@@ -1473,6 +1473,26 @@ provisional_of(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string], pa
     seeded_readings(cx, span, scope, tparams, params, slots, written, held, known, needs, &tys, &soft,
                     &kept)
 
+    // What may give way to a box is what the call wrote and read bare: a default is the
+    // declaration's, and a kept reading is the node the call is handed.
+    var refs: Buf[TypeRef] = buf()
+    var yielding: Buf[Option[Expr]] = buf()
+    var stated: Buf[Binding] = buf()
+
+    for i in 0..<params.len()
+        refs.push(params[i].typ)
+        yielding.push(if i < slots.len() && kept[i].is_none() then slots[i] else None)
+
+    for item in known
+        stated.push(item)
+
+    for at in held
+        if slots[at].is_some() && is_closure_literal(written_arg(slots[at].unwrap())) then
+            stated_parameters(cx, scope, slots[at].unwrap(), params[at].typ, tparams, bounds, &stated)
+
+    yield_to_boxes(cx, scope, tparams, refs, yielding, tys, &soft, known, needs, result, expected,
+                   cx.payload_here, stated)
+
     // With no callable to consult, a bare result standing in a `&T` is that `&T` (`box_wanted`).
     if held.is_empty()
         var position = expected
@@ -2348,6 +2368,144 @@ private settled_yield(cx: &Analyzer, scope: Scope, e: Expr, want: Type, ptype: T
 
     settled.unwrap()
 end settled_yield
+
+// **A value gives way to a type that asks for it in a box.** An argument of type `X` settles its
+// parameter at `X`, except where another argument, a closure's written parameter type or the call's
+// position settles that parameter at `&X` -- or at a `&Trait` that `X` implements. A position of that
+// type takes the `X` and boxes it, so the parameter is the `&X` and the argument is read against it:
+// `val b: Buf[&Cell] = buf_filled(3, Cell(v))` is a call at `&Cell`, as it is with a literal in place
+// of the `v`. The argument is marked soft, so what asked for the box is unified ahead of it.
+//
+// **Only a box, never a width**: an `int` beside a `long` keeps the type it was written at
+// (`boxes_into`). And only where the argument, read at that type, is taken -- `Some(Cell(v))` is an
+// `Option[&Cell]` there, but a variable already holding an `Option[Cell]` is not one.
+//
+// **It reaches only calls that would otherwise be refused**, so no call changes the type it is made
+// at. A bare result in a `&T` position is boxed after the call (`position_asks`), and a function
+// named at a callable's parameter is adapted to the value, so neither asks for the box here.
+//
+// `values` is what the call wrote, `None` where there is nothing to read again.
+yield_to_boxes(cx: &Analyzer, scope: Scope, tparams: Buf[string], refs: Buf[TypeRef],
+               values: Buf[Option[Expr]], tys: Buf[Type], soft: *Buf[bool], known: Buf[Binding],
+               needs: Buf[string], result: Option[TypeRef], expected: Option[Type],
+               payload: Option[Type], stated: Buf[Binding])
+    val open = unsolved_names(tparams, known)
+
+    if open.is_empty() then return
+
+    // What each source settles by itself. A soft argument is no source: it takes what it is given.
+    var asked: Buf[Buf[Binding]] = buf()
+    var from: Buf[Option[usize]] = buf()
+    var position = copied(known)
+
+    if result.is_some() && expected.is_some() && position_asks(result.unwrap(), expected.unwrap(), tparams) then
+        unify(cx.an, scope, result.unwrap(), expected.unwrap(), tparams, &position)
+
+    if result.is_some() && payload.is_some()
+        *result.unwrap().kind match
+            NamedType(_, args) ->
+                if !args.is_empty() && position_asks(args[0], payload.unwrap(), tparams) then
+                    unify_payload(cx.an, scope, result.unwrap(), payload.unwrap(), tparams, &position)
+            _ -> ()
+    end if
+
+    if position.len() > known.len()
+        asked.push(position)
+        from.push(None)
+
+    if stated.len() > known.len()
+        asked.push(stated)
+        from.push(None)
+
+    for j in 0..<refs.len()
+        if j < tys.len() && !soft[j] && tys[j] != Unknown && ref_mentions(refs[j], open)
+            var sub = copied(known)
+
+            unify(cx.an, scope, refs[j], tys[j], tparams, &sub)
+            asked.push(sub)
+            from.push(Some(j))
+        end if
+
+    var gives: Buf[usize] = buf()
+
+    for i in 0..<refs.len()
+        if i >= tys.len() || i >= values.len() || soft[i] || tys[i] == Unknown || values[i].is_none() ||
+           !ref_mentions(refs[i], open) then continue
+
+        for k in 0..<asked.len()
+            if from[k] == Some(i) then continue
+
+            var sub = copied(asked[k])
+
+            // What the source left open of this parameter's type is the argument's own to say.
+            unify(cx.an, scope, refs[i], tys[i], tparams, &sub)
+
+            if ref_mentions(refs[i], unsolved_names(tparams, sub)) then continue
+
+            val want = signature_type(cx.an, needs, scope, refs[i], sub)
+
+            if type_eq(tys[i], want) || !boxes_into(tys[i], want) then continue
+
+            val tried = refusing_trial(cx, values[i].unwrap(), Some(want))
+
+            if !tried.1 && !disagree(texpr_type(tried.0), want)
+                gives.push(i)
+                break
+            end if
+        end for
+    end for
+
+    for i in gives
+        soft[i] = true
+end yield_to_boxes
+
+private is_closure_literal(e: Expr) -> bool = *e.kind match
+    Lambda(_, _, _) -> true
+    _ -> false
+
+private copied(from: Buf[Binding]) -> Buf[Binding]
+    var out: Buf[Binding] = buf()
+
+    for item in from
+        out.push(item)
+
+    out
+end copied
+
+// Whether the type a call's position wants is one the arguments are read against. A result that is a
+// bare type parameter, in a position that wants a reference, comes back as the value and is boxed
+// there, so the position says nothing about the argument.
+private position_asks(result: TypeRef, wanted: Type, tparams: Buf[string]) -> bool
+    if !is_box(wanted) then return true
+
+    *result.kind match
+        NamedType(n, args) -> !args.is_empty() || !holds_string(tparams, n)
+        _ -> true
+end position_asks
+
+// Whether two types differ only in that the second holds in a `&T` what the first holds by value, or
+// behind a `&Trait` what the first holds as an implementation of it -- at the outside, or in the
+// arguments of the struct, tuple or variant around it.
+private boxes_into(from: Type, to: Type) -> bool
+    if type_eq(from, to) then return true
+
+    (from, to) match
+        (Ref(held, _, _), Ref(inner, _, _)) -> is_trait(*inner) && !is_trait(*held)
+        (_, Ref(inner, _, _)) -> is_trait(*inner) || boxes_into(from, *inner)
+        (Struct(a), Struct(b)) -> a.base == b.base && all_box_into(a.targs, b.targs)
+        (Enum(a), Enum(b)) -> a.base == b.base && all_box_into(a.targs, b.targs)
+        (Array(_, a, _), Array(_, b, _)) -> boxes_into(*a, *b)
+        _ -> false
+end boxes_into
+
+private all_box_into(from: Buf[Type], to: Buf[Type]) -> bool
+    if from.len() != to.len() then return false
+
+    for i in 0..<from.len()
+        if !boxes_into(from[i], to[i]) then return false
+
+    true
+end all_box_into
 
 // A reading of an argument with everything it said put back, and whether it complained.
 private refusing_trial(cx: &Analyzer, e: Expr, expected: Option[Type]) -> (TExpr, bool)

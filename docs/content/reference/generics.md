@@ -449,6 +449,50 @@ e match
 none
 ```
 
+**A value gives way to a type that asks for it in a box.** An argument of type `X` settles `T` at
+`X`, except where the expected type, another argument or a closure's written parameter type asks for
+`&X`, or for a `&Trait` that `X` implements: `T` is then that reference, and the argument is boxed as
+it is in any position that takes one.
+
+```sysl
+import sysl.buf.{Buf, buf_filled}
+
+struct Cell
+    n: int
+
+pair[T](a: T, b: T) -> (T, T) = (a, b)
+
+run(v: int)
+    val row: Buf[&Cell] = buf_filled(3, Cell(v))
+    val shared: &Cell = Cell(8)
+    val both = pair(Cell(v), shared)
+
+    row[0].n += 1
+    println(row[2].n, both.0.n, both.1 === shared)
+
+run(4)
+```
+
+```output
+5 4 true
+```
+
+`buf_filled` is called at `&Cell`, so the three elements are one box. A box is all that is supplied.
+A width is part of the value's own type, so an `int` variable is not widened to settle `T`:
+
+```sysl
+import sysl.buf.{Buf, buf_filled}
+
+run(n: int)
+    val b: Buf[long] = buf_filled(3, n)
+
+run(4)
+```
+
+```error
+cannot initialize 'b': declared Buf[long] but the value is Buf[int]
+```
+
 **A binding with no type written waits for its first use that fixes one**
 ([declarations](/reference/declarations/#a-generic-value-takes-its-type-arguments-from-its-first-use)):
 `val e = empty()` is read again at the type of the first `return`, argument or typed place it meets,

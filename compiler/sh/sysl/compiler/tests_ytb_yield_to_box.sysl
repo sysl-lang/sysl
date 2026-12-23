@@ -1,0 +1,290 @@
+module sh.sysl.compiler
+@tests
+
+// An argument of type `X` gives way to a type that asks for it in a box: where the call's position,
+// another argument or a closure's written parameter type settles a type parameter at `&X`, or at a
+// `&Trait` that `X` implements, the parameter is that reference and the argument is boxed
+// (`expr_generic.sysl`'s `yield_to_boxes`, `reference/generics.md § From the expected type`).
+// `val b: Buf[&Cell] = buf_filled(3, Cell(4))` was a call at `&Cell` and the same line with a `v` in
+// place of the `4` was refused, a construction from literals alone being consulted last. Only a box is
+// supplied, never a width, and no call that was accepted before is made at another type.
+
+// `text` is refused, and `message` is what it is told.
+private ytb_refused(text: string, message: string)
+    if !rng_ready() then return
+
+    val said = rng_ran(ytb_decls + text) match
+        Err(why) -> why
+        Ok(_) -> ""
+
+    assert(said.contains(s"error: $message\n"), s"no '$message' in:\n$said")
+end ytb_refused
+
+private ytb_prints(text: string, expected: string)
+    if !rng_ready() then return
+
+    rng_prints(ytb_decls + text, expected)
+
+private val ytb_decls = raw"""
+    import sysl.buf.{Buf, buf, buf_filled, try_buf_filled}
+
+    trait Named
+        name(*self) -> string
+
+    struct Cell
+        n: int
+
+    impl Named for Cell
+        name(*self) -> string = s"cell${self.n}"
+
+    struct Dog
+        n: int
+
+    impl Named for Dog
+        name(*self) -> string = s"dog${self.n}"
+
+    struct Two[T]
+        a: T
+        b: T
+
+        make(a: T, b: T) -> Two[T] = Two(a, b)
+
+    struct Gen[T]
+        v: T
+
+    enum Duo[T]
+        Both(a: T, b: T)
+        Neither
+
+    struct Maker
+        k: usize
+
+        fill[T](self, v: T) -> Buf[T] = buf_filled(self.k, v)
+
+    one[T](v: T) -> Buf[T] = buf_filled(1, v)
+
+    pair[T](a: T, b: T) -> Buf[T]
+        var out: Buf[T] = buf()
+        out.push(a)
+        out.push(b)
+        out
+
+    three[T](a: T, b: T, c: T) -> Buf[T]
+        var out = pair(a, b)
+        out.push(c)
+        out
+
+    same[T](v: T) -> T = v
+    boxed[T](v: T) -> bool = const T::Kind == Kind.Ref
+    held[T](b: Buf[T]) -> bool = const T::Kind == Kind.Ref
+    apply[T, R](v: T, f: T -> R) -> R = f(v)
+    keep[T, R](v: T, f: T -> R) -> (T, R) = (v, f(v))
+    cell_of(n: int) -> Cell = Cell(n)
+    use_ref(c: &Cell) -> int = c.n
+    total(b: Buf[&Cell]) -> int
+        var t = 0
+        for c in b
+            t += c.n
+        t
+
+    """
+
+@test("a declared Buf[&Cell] makes the call at &Cell however the value is written")
+ytb_every_spelling() =
+    ytb_prints(raw"""
+        const K = 4
+
+        run(p: int)
+            val w = 4
+            var x = 4
+            var c = Cell(4)
+            val a: Buf[&Cell] = buf_filled(3, Cell(4))
+            val b: Buf[&Cell] = buf_filled(3, Cell(2 + 2))
+            val d: Buf[&Cell] = buf_filled(3, Cell(K))
+            val e: Buf[&Cell] = buf_filled(3, Cell(w))
+            val f: Buf[&Cell] = buf_filled(3, Cell(x))
+            val g: Buf[&Cell] = buf_filled(3, Cell(4i32))
+            val h: Buf[&Cell] = buf_filled(3, Cell(n = x))
+            val i: Buf[&Cell] = buf_filled(3, cell_of(4))
+            val j: Buf[&Cell] = buf_filled(3, c)
+            val k: Buf[&Cell] = buf_filled(3, if p > 1 then Cell(x) else Cell(5))
+
+            println(total(a), total(b), total(d), total(e), total(f))
+            println(total(g), total(h), total(i), total(j), total(k))
+
+        run(3)
+        """, "12 12 12 12 12\n12 12 12 12 12\n")
+
+@test("the box is one box, of a copy of the variable it was made from")
+ytb_one_box_of_a_copy() =
+    ytb_prints(raw"""
+        run()
+            var c = Cell(4)
+            val b: Buf[&Cell] = buf_filled(2, c)
+
+            c.n = 9
+            b[0].n += 1
+            println(c.n, b[1].n, b[0] === b[1])
+
+        run()
+        """, "9 5 true\n")
+
+@test("a return, an argument, a method, an unwrapping form and a '?' ask as a declaration does")
+ytb_every_position() =
+    ytb_prints(raw"""
+        tail(x: int) -> Buf[&Cell] = one(Cell(x))
+        stated(x: int) -> Buf[&Cell]
+            return one(Cell(x))
+        asked(x: int) -> Result[Buf[&Cell], AllocError]
+            val b: Buf[&Cell] = try_buf_filled(2, Cell(x))?
+            Ok(b)
+
+        run(x: int)
+            val m: Buf[&Cell] = Maker(2).fill(Cell(x))
+            val u: Buf[&Cell] = try_buf_filled(2, Cell(x)).unwrap()
+            val s: Option[Buf[&Cell]] = Some(one(Cell(x)))
+
+            println(total(tail(x)), total(stated(x)), total(one(Cell(x))), total(asked(x).unwrap()))
+            println(total(m), total(u), total(s.unwrap()))
+
+        run(4)
+        """, "4 4 4 8\n8 8 4\n")
+
+@test("another argument that is the &Cell asks for it, on either side and past a third")
+ytb_another_argument() =
+    ytb_prints(raw"""
+        run(x: int)
+            val r: &Cell = Cell(8)
+            var c = Cell(x)
+            val a = pair(Cell(x), r)
+            val b = pair(r, Cell(x))
+            val d = pair(c, r)
+            val e = three(Cell(x), c, r)
+            val s = Two(Cell(x), r)
+            val t = Two.make(Cell(x), r)
+
+            println(total(a), total(b), total(d), total(e), a[1] === r)
+            println(s.a.n, s.b === r, t.a.n, t.b === r)
+
+            Both(Cell(x), r) match
+                Both(p, q) -> println(p.n, q === r)
+                Neither -> println("neither")
+
+        run(4)
+        """, "12 12 12 16 true\n4 true 4 true\n4 true\n")
+
+@test("a closure's written parameter type asks for the box")
+ytb_closure_parameter() =
+    ytb_prints(raw"""
+        run(x: int)
+            println(apply(Cell(x), (q: &Cell) -> q.n + 1), apply(Cell(4), (q: &Cell) -> q.n + 1))
+
+        run(4)
+        """, "5 5\n")
+
+@test("a box is supplied inside a construction, at any depth")
+ytb_nested() =
+    ytb_prints(raw"""
+        run(x: int)
+            val o: Buf[Option[&Cell]] = one(Some(Cell(x)))
+            val t: Buf[(&Cell, int)] = one((Cell(x), 1))
+            val g: Buf[Gen[&Cell]] = one(Gen(Cell(x)))
+            val h: Buf[&Gen[&Cell]] = one(Gen(Cell(x)))
+            val d: Buf[Option[Option[&Cell]]] = one(Some(Some(Cell(x))))
+
+            println(o[0].unwrap().n, t[0].0.n, g[0].v.n, h[0].v.n, d[0].unwrap().unwrap().n)
+
+        run(4)
+        """, "4 4 4 4 4\n")
+
+@test("a &Trait asks for any implementation, a reference to one as much as a value")
+ytb_trait_object() =
+    ytb_prints(raw"""
+        run(x: int)
+            val r: &Cell = Cell(x)
+            val v: Buf[&Named] = one(Cell(x))
+            val w: Buf[&Named] = one(r)
+            val n: &Named = Dog(x)
+            val p: Buf[&Named] = three(Cell(x), Dog(x), n)
+
+            println(v[0].name(), w[0].name(), p[0].name(), p[1].name(), p[2].name())
+
+        run(4)
+        """, "cell4 cell4 cell4 dog4 dog4\n")
+
+@test("a call accepted before is made at the type it was: a bare result, a named function, an overload")
+ytb_unchanged() =
+    ytb_prints(raw"""
+        which(b: Buf[&Cell]) -> string = "refs"
+        which(b: Buf[Cell]) -> string = "values"
+
+        seen[T](v: T) -> T
+            println(boxed(v))
+            v
+
+        run(x: int)
+            val a: &Cell = seen(Cell(x))
+            val b = keep(Cell(x), use_ref)
+            val c: Cell = b.0
+
+            println(a.n, b.1, c.n, which(one(Cell(x))), held(one(Cell(x))))
+
+        run(4)
+        """, "false\n4 4 4 values false\n")
+
+@test("a width is never supplied, by the position or by another argument")
+ytb_no_width()
+    ytb_refused(raw"""
+        run(x: int)
+            val b: Buf[long] = one(x)
+            println(b.len())
+
+        run(4)
+        """, "cannot initialize 'b': declared Buf[long] but the value is Buf[int]")
+    ytb_refused(raw"""
+        run(x: int)
+            val b: Buf[Option[long]] = one(Some(x))
+            println(b.len())
+
+        run(4)
+        """, "cannot initialize 'b': declared Buf[Option[long]] but the value is Buf[Option[int]]")
+end ytb_no_width
+
+@test("a variable already holding an Option[Cell], and a value of another type, are refused as before")
+ytb_nothing_to_box()
+    ytb_refused(raw"""
+        run(x: int)
+            val o = Some(Cell(x))
+            val b: Buf[Option[&Cell]] = one(o)
+            println(b.len())
+
+        run(4)
+        """, "cannot initialize 'b': declared Buf[Option[&Cell]] but the value is Buf[Option[Cell]]")
+    ytb_refused(raw"""
+        run(x: int)
+            val b: Buf[&Cell] = one(Dog(x))
+            println(b.len())
+
+        run(4)
+        """, "cannot initialize 'b': declared Buf[&Cell] but the value is Buf[Dog]")
+end ytb_nothing_to_box
+
+@test("a type with a Drop goes behind the &Trait asked for, and is dropped once")
+ytb_drop_behind_trait() =
+    ytb_prints(raw"""
+        struct Handle
+            n: int
+
+        impl Drop for Handle
+            drop(*self) = println("drop", self.n)
+
+        impl Named for Handle
+            name(*self) -> string = s"handle${self.n}"
+
+        run(x: int)
+            val b: Buf[&Named] = buf_filled(2, Handle(x))
+            println(b[0].name(), b[1].name())
+
+        run(4)
+        println("end")
+        """, "handle4 handle4\ndrop 4\nend\n")
