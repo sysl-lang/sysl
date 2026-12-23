@@ -39,20 +39,21 @@ sysl --version
 sysl --help
 ```
 
-**The formula supports macOS on Apple silicon only.** For Linux on arm64 there is a tarball, described
-next. On any other platform, build from source as described below.
+**The formula supports macOS on Apple silicon only.** For Linux on arm64 and x86_64 there are tarballs,
+described next. On any other platform, build from source as described below.
 
 ## Install on Linux
 
-Each release has a tarball for **Linux on arm64**, `sysl-<version>-linux-arm64.tar.gz`, on the
-[releases page](https://github.com/sysl-lang/sysl/releases). It is a prefix, holding `bin/sysl` and the
+Each release has a tarball for **Linux on arm64**, `sysl-<version>-linux-arm64.tar.gz`, and one for
+**Linux on x86_64**, `sysl-<version>-linux-x86_64.tar.gz`, on the
+[releases page](https://github.com/sysl-lang/sysl/releases). Each is a prefix, holding `bin/sysl` and the
 standard library under `share/sysl`, so it can be unpacked anywhere as long as the two stay together.
-On Ubuntu 24.04, `clang` is the only package it needs:
+On Ubuntu 24.04, `clang` is the only package it needs. On x86_64:
 
 ```bash
 sudo apt install clang
 mkdir -p ~/.local/sysl
-tar -xzf sysl-<version>-linux-arm64.tar.gz -C ~/.local/sysl
+tar -xzf sysl-<version>-linux-x86_64.tar.gz -C ~/.local/sysl
 export PATH="$HOME/.local/sysl/bin:$PATH"
 sysl --version
 ```
@@ -60,7 +61,7 @@ sysl --version
 The `clang` package brings `llvm-ar`, the linker and the C library's headers with it. A package that
 names an installed C library through `pkg-config` also needs the `pkg-config` package.
 
-**The binary needs glibc 2.35 or newer**, which is Ubuntu 22.04's. It also needs clang 16 or newer, and
+**Either binary needs glibc 2.35 or newer**, which is Ubuntu 22.04's. It also needs clang 16 or newer, and
 the newest clang Ubuntu 22.04 packages is 15. On that system, install `clang-18` from
 [apt.llvm.org](https://apt.llvm.org) and put `/usr/lib/llvm-18/bin` first on the `PATH`.
 

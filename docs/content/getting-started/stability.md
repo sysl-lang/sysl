@@ -72,13 +72,11 @@ The release platforms are:
 | platform | |
 |---|---|
 | `darwin-arm64` | Apple silicon |
-| `linux-arm64` | |
-| `linux-x86_64` | |
+| `linux-arm64` | glibc 2.35 or newer |
+| `linux-x86_64` | glibc 2.35 or newer |
 
-**No `linux-x86_64` binary is shipped yet.** On that platform, build the compiler from source as
-described in [installation](/getting-started/installation/#build-from-source). The `linux-arm64` binary
-is a [tarball](/getting-started/installation/#install-on-linux), and the Homebrew formula is for
-`darwin-arm64`.
+The two Linux binaries are [tarballs](/getting-started/installation/#install-on-linux), and the Homebrew
+formula is for `darwin-arm64`.
 
 There is **no darwin-x86_64 build and no Windows build**, by design. Building from source reaches
 more platforms than this list; the table describes what is downloadable, not what the compiler

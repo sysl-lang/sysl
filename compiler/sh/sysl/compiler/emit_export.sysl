@@ -76,7 +76,8 @@ gen_export_thunk(e: *Emit, f: TFunc, symbol: string, enters: bool) -> Option[IrF
         CrSret(_, _) -> Some(VReg("c.sret"))
         _ -> None
 
-    val incoming = thunk_names(e, types)
+    val crossing = c_params(e.layout, f.ret_ty, types, e.target)
+    val incoming = thunk_names(crossing)
 
     var named: Buf[Val] = buf()
 
@@ -104,7 +105,7 @@ gen_export_thunk(e: *Emit, f: TFunc, symbol: string, enters: bool) -> Option[IrF
     var passed: Buf[IrArg] = buf()
 
     for i in 0..<types.len()
-        if !zero_sized(types[i]) then passed.push(thunk_argument(e, types[i], incoming[i]))
+        if !zero_sized(types[i]) then passed.push(thunk_argument(e, types[i], crossing[i], incoming[i]))
 
     // An export answering out of memory counts itself in first (`oom_boundary.sysl`).
     val was = if oom_opted(e, f.name) then Some(oom_enter_export(e)) else None
@@ -156,13 +157,13 @@ end exported_weak
 
 // The LLVM name of each incoming parameter, grouped by the sysl parameter it belongs to -- one name
 // for most, several where the convention hands an aggregate over in more than one register.
-private thunk_names(e: *Emit, params: Buf[Type]) -> Buf[Buf[Val]]
+private thunk_names(crossing: Buf[CParam]) -> Buf[Buf[Val]]
     var out: Buf[Buf[Val]] = buf()
 
-    for i in 0..<params.len()
+    for i in 0..<crossing.len()
         var group: Buf[Val] = buf()
 
-        c_param(e.layout, params[i], e.target) match
+        crossing[i] match
             CpCoerced(pieces) ->
                 if pieces.len() > 1
                     for j in 0..<pieces.len()
@@ -182,8 +183,8 @@ end thunk_names
 // either that storage or the value in it, whichever its own convention asks for. Going through
 // memory is what a call *to* C does in the other direction and for the same reason -- LLVM has no
 // instruction that reinterprets one aggregate as another.
-private thunk_argument(e: *Emit, t: Type, incoming: Buf[Val]) -> IrArg
-    c_param(e.layout, t, e.target) match
+private thunk_argument(e: *Emit, t: Type, crossing: CParam, incoming: Buf[Val]) -> IrArg
+    crossing match
         // A scalar sysl also passes as itself: there is nothing to convert and no slot to make.
         CpPlain ->
             if !e.layout.indirect(t) then ir_arg(lty(e, t), incoming[0])
