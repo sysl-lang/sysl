@@ -361,3 +361,46 @@ bxj_only_a_box()
         run(4, Cell(1))
         """, "return type mismatch: expected int, got &Cell")
 end bxj_only_a_box
+
+@test("a mistake inside an alternative is told once, and not that the alternatives disagree")
+bxj_one_complaint()
+    if !rng_ready() then return
+
+    val said = rng_ran(bxj_decls + raw"""
+        run(c: bool, x: int, r: &Cell, d: &Named)
+            val a = if c then Cell(nowhere) else r
+            val b = if c then d elif x == 1 then Cell(x) else Dog(missing)
+            println(a.n, b.name())
+
+        run(true, 4, Cell(1), Cell(2))
+        """) match
+        Err(why) -> why
+        Ok(_) -> ""
+
+    assert(said.contains("nowhere") && said.contains("missing"), said)
+    assert(!said.contains("different types"), said)
+    assert(said.split("error: ").len() == 3, said)
+end bxj_one_complaint
+
+// A form read again at its box reads what it holds again. Were each of these read twice at every
+// level, the innermost would be read 2^24 times and the test would never finish.
+@test("forms nested in one another, each meeting at a box, are read a few times and not twice a level")
+bxj_deep() =
+    bxj_prints(bxj_nest(24, "r") + "for k in [0, 1, 7, 24, 30] do s(deep(k, 4, Cell(8)))\n", "4\n4\n4\n4\n8\n")
+
+// A function of `depth` forms, each a statement of a branch of the one around it: an `if` or a `match`
+// by turns, whose other alternative is a `Cell` and whose value is read out of an array of two types.
+// The innermost ends in `last`.
+private bxj_nest(depth: int, last: string) -> string =
+    "deep(k: int, x: int, r: &Cell) -> &Cell\n" + bxj_level(depth, 0, last, "    ") + "    q0\n\n"
+
+private bxj_level(depth: int, at: int, last: string, pad: string) -> string
+    if at == depth then return s"${pad}val q$at = if k == $at then Cell(x) else $last\n"
+
+    val within = pad + "        "
+    val inner = bxj_level(depth, at + 1, last, within) + s"${within}val a$at = [Cell(x), q${at + 1}]\n" +
+                s"${within}a$at[1]\n"
+
+    if at % 2 == 0 then s"${pad}val q$at = if k == $at then Cell(x) else\n$inner"
+    else s"${pad}val q$at = k match\n$pad    $at -> Cell(x)\n$pad    _ ->\n$inner"
+end bxj_level
