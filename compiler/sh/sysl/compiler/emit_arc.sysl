@@ -1715,6 +1715,59 @@ move_into_task(e: *Emit, mark: usize, worked_out: usize, exprs: Buf[TExpr], args
         e.temps.push(t)
 end move_into_task
 
+// **A task handed as a temporary to any call that answers a task belongs to that task**: a plain
+// function, a method, a closure or a table slot passing its argument on to an async one answers the
+// same `Task[T]` the async function would, so a caller cannot tell the two apart, and the task the
+// callee let go of is cancelled as soon as the call returns. The callee has taken a count of whatever
+// its answer keeps (`answer`, the register the call left, is this frame's and stays), so what is given
+// back here is only this frame's own.
+//
+// **Only temporaries whose every count is a task's go.** An async callee's frame holds each parameter,
+// which is what lets `move_into_task` give back the rest too. A plain callee holds nothing once it has
+// returned, and may have answered a task over a raw pointer it took into a parameter's object, so any
+// other owner stays with the statement, as at every plain call. No pointer reaches into a task.
+leave_to_task(e: *Emit, mark: usize, ty: Type, answer: Val) -> Val
+    if task_result(ty).is_none() then return answer
+
+    var moved: Buf[(Val, Type)] = buf()
+    var kept: Buf[(Val, Type)] = buf()
+
+    for i in mark..<e.temps.len()
+        val t = e.temps[i]
+
+        if reg_name(t.0) != reg_name(answer) && contains_counted(t.1) && counts_only_tasks(t.1) &&
+           !value_drops(e, t.1) then moved.push(t) else kept.push(t)
+
+    if moved.is_empty() then return answer
+
+    release_values(e, moved)
+    e.temps.truncate(mark)
+
+    for t in kept
+        e.temps.push(t)
+
+    answer
+end leave_to_task
+
+// Whether every count a value of this type holds is a share of a task: a task, or a tuple, struct,
+// enum or array holding nothing else counted.
+private counts_only_tasks(t: Type) -> bool = !contains_counted(t) || (t match
+    Struct(d) ->
+        if d.base == TaskBase then return true
+
+        for item in d.fields
+            if !counts_only_tasks(item.1) then return false
+
+        true
+    Enum(d) ->
+        for v in d.variants
+            for item in v.fields
+                if !counts_only_tasks(item.1) then return false
+
+        true
+    Array(_, elem, _) -> counts_only_tasks(*elem)
+    _ -> false)
+
 // Whether a register is one of a call's arguments.
 private handed(args: Buf[IrArg], v: Val) -> bool
     val name = reg_name(v)
