@@ -213,27 +213,32 @@ checked_union_place(x: TExpr) -> bool = read_under_union(x) && needs_union_check
 // Traps unless the value of type `t` lying at `p` is one its type can hold. An enum holding no
 // variant's number reports the number and `site` first, as a bitfield's enum field does
 // (`check_variant`); a `bool`, a `char` and a subtype trap as their conversions do.
-emit_union_check(e: *Emit, p: Val, t: Type, site: Span)
+//
+// `reversed` is the width the bytes at `p` are reversed at, or `0` (`place_reversal`): what is checked
+// is the value the read answers, not the bytes a `@byte_order` struct keeps it in.
+emit_union_check(e: *Emit, p: Val, t: Type, reversed: int, site: Span)
     if !needs_union_check(t) then return
 
     t match
         Constrained(d) ->
             if !checks_values(d)
-                emit_union_check(e, p, d.base, site)
+                emit_union_check(e, p, d.base, reversed, site)
                 return
             end if
 
             val bt = underlying(d.base)
-            val v = fresh_reg(e)
+            val raw = fresh_reg(e)
 
-            emit(e, InLoad(v, lty(e, bt), p, AccPlain, None))
+            emit(e, InLoad(raw, lty(e, bt), p, AccPlain, None))
+
+            val v = reordered(e, reversed, raw)
 
             if bt == Char then checked_char(e, 32, false, v)
 
             emit_constraint_checks(e, v, t)
             return
         Volatile(inner) ->
-            emit_union_check(e, p, *inner, site)
+            emit_union_check(e, p, *inner, reversed, site)
             return
         _ -> ()
 
@@ -243,7 +248,7 @@ emit_union_check(e: *Emit, p: Val, t: Type, site: Span)
             val v = fresh_reg(e)
 
             emit(e, InLoad(v, lty(e, d.underlying), p, AccPlain, None))
-            check_variant(e, underlying(t), v, site)
+            check_variant(e, underlying(t), reordered(e, reversed, v), site)
         Char ->
             val v = fresh_reg(e)
 
@@ -261,7 +266,7 @@ emit_union_check(e: *Emit, p: Val, t: Type, site: Span)
                     idx.push(ir_arg(l_i32(), VInt(from_int(0))))
                     idx.push(ir_arg(l_i32(), VInt(from_int(long(struct_field_index(e.layout, d, d.slot(i)))))))
                     emit(e, InGep(fp, struct_lty(d), p, idx))
-                    emit_union_check(e, fp, ft, site)
+                    emit_union_check(e, fp, ft, reversed_width(d, ft, e.target.little_endian()), site)
         Array(n, elem, _) -> each_checked(e, p, n, *elem, site)
         _ -> ()
 end emit_union_check
@@ -293,7 +298,8 @@ private each_checked(e: *Emit, p: Val, n: int, elem: Type, site: Span)
 
     idx.push(ir_arg(wl, i))
     emit(e, InGep(ep, lty(e, elem), p, idx))
-    emit_union_check(e, ep, elem, site)
+    // No element of an array is reversed: a `@byte_order` struct holds no array of wider integers.
+    emit_union_check(e, ep, elem, 0, site)
 
     val next = fresh_reg(e)
 
