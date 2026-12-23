@@ -1,0 +1,614 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.Buf
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Var}
+import sysl.text.{cstring, Search}
+
+// A struct with an `invariant` is built like any other and then checked. The check hands the value on
+// as it was, so what the value was built from is still there for its destination to take over
+// (`emit_moves.sysl`'s `checked_value`), and a parameter it is built around is one the body keeps
+// (`owned_params.sysl`). Without that, every counted field was retained for the destination and
+// released by the statement: two counts a construction, on every `Buf` made with room.
+//
+// The axes and their cells: what the struct is built from (a fresh call, a slot storage, a local at
+// its last use, a parameter, a local used again), what it holds (a view, a view and a `&T`, another
+// struct with an invariant), where it lands (a box, a box in a struct, a local, an answer, an enum's
+// payload, an `Option`, `try_heap`), whether its count runs a destructor, and which way the function
+// is left (through the end, an early `return`, a `?` before the box and one between two of its
+// arguments). Each count is held to the same program's with the clause taken out. Skipped: a struct
+// past the by-value boundary, which is written in place and never reaches the rule; a constrained
+// subtype, whose base is never counted; a clause that fails, which ends the program.
+
+private struct InmRun
+    out: string
+    err: string
+    hooks: usize
+end InmRun
+
+private inm_ready() -> bool = std_root().is_ok() && clang_available()
+
+// The program built at `level` and run: plain, counting its allocations, counting its shares, or under
+// AddressSanitizer.
+private inm_run(text: string, level: string, allocs: bool, shares: bool, asan: bool) -> InmRun
+    val root = make_temp_dir("sysl-inm").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val flags = cstring("SYSL_EXTRA_CFLAGS")
+
+    if asan
+        val given = cstring("-fsanitize=address -g")
+
+        inm_c_setenv(flags.ptr, given.ptr, 1)
+    end if
+
+    force_alloc_counting(allocs)
+    force_retain_counting(shares)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    force_retain_counting(false)
+    force_alloc_counting(false)
+
+    if asan then inm_c_unsetenv(flags.ptr)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return InmRun(failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val ran = capture(exe, [], "", [Var("ASAN_OPTIONS", "detect_stack_use_after_return=1")], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> InmRun("could not be started", "", hooks)
+        Ok(o) -> InmRun(o.text, o.err.unwrap_or(""), hooks)
+end inm_run
+
+private extern "setenv" inm_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" inm_c_unsetenv(name: *u8) -> int
+
+// -- the counts ---------------------------------------------------------------------------------------
+
+private inm_types(clauses: bool) -> string
+    val clause = if clauses then "    invariant count <= elems.len\n" else ""
+
+    s"""
+import sysl.buf.*
+
+struct Leaf
+    v: int
+
+struct Core
+    elems: []int
+    count: usize
+$clause
+struct Two
+    leaf: &Leaf
+    elems: []int
+    count: usize
+$clause
+struct Outer
+    core: Core
+    leaf: &Leaf
+
+struct Shell
+    core: &Core
+
+enum Pay
+    Nil
+    Held(core: Core, leaf: &Leaf)
+
+@noinline
+fresh(n: usize) -> []int = [7; n]
+
+@noinline
+leaf(n: int) -> &Leaf = Leaf(n)
+
+"""
+end inm_types
+
+// The shares taken by a program that calls `made` once, with the clauses or without.
+private inm_retains(made: string, read: string, clauses: bool) -> long
+    val run = inm_run(s"${inm_types(clauses)}$made\n\nmain() = println($read)\n", "0", false, true, false)
+
+    assert_eq(run.out, "3\n")
+
+    retain_count_reported(run.err) match
+        Some(c) -> c.retains
+        None -> panic(s"no count was reported: '${run.err}'")
+end inm_retains
+
+private struct InmShape
+    name: string
+    made: string
+    read: string
+    takes: long
+end InmShape
+
+// guards: a struct with an invariant takes exactly the shares it takes without one, whatever it is built from and wherever it lands
+@test("building a struct with an invariant takes the shares it takes without one: none for a fresh part or a local's last use")
+inm_exact_counts()
+    if !inm_ready() then return
+
+    val shapes = [
+        InmShape("a call's answer, boxed", "@noinline\nf(n: usize) -> &Core = Core(fresh(n), 0)", "f(3).elems.len", 0),
+        InmShape("slot storage, boxed in a struct",
+                 "@noinline\nf(n: usize) -> Shell = Shell(Core(slot_storage(n), 0))", "f(3).core.elems.len", 0),
+        InmShape("a local at its last use",
+                 "@noinline\nf(n: usize) -> &Core\n    val s = fresh(n)\n\n    Core(s, 0)", "f(3).elems.len", 0),
+        InmShape("a local used after it is boxed",
+                 "@noinline\nf(n: usize) -> usize\n    val s = fresh(n)\n    val c = Shell(Core(s, 1))\n\n" +
+                 "    if c.core.count == 1 then s.len else 0", "f(3)", 1),
+        InmShape("two counted fields", "@noinline\nf(n: usize) -> &Two = Two(leaf(1), fresh(n), 0)", "f(3).elems.len", 0),
+        InmShape("nested in another struct",
+                 "@noinline\nf(n: usize) -> &Outer = Outer(Core(fresh(n), 0), leaf(1))", "f(3).core.elems.len", 0),
+        InmShape("an enum's payload",
+                 "@noinline\nf(n: usize) -> &Pay = Held(Core(fresh(n), 0), leaf(1))\n\n" +
+                 "size(p: &Pay) -> usize = *p match\n    Held(c, _) -> c.elems.len\n    Nil -> 0", "size(f(3))", 0),
+        InmShape("an answer by value", "@noinline\nf(n: usize) -> Core = Core(fresh(n), 0)", "f(3).elems.len", 0),
+        InmShape("a local by value",
+                 "@noinline\nf(n: usize) -> usize\n    val c = Core(fresh(n), 0)\n\n    c.elems.len", "f(3)", 0),
+        InmShape("try_heap", "@noinline\nf(n: usize) -> Option[&Core] = try_heap(Core(fresh(n), 0))",
+                 "if f(3).is_some() then 3 else 0", 0),
+        InmShape("an argument its function keeps",
+                 "@noinline\nkeep(c: Core) -> &Core = c\n\n" +
+                 "@noinline\nf(n: usize) -> Shell = Shell(keep(Core(fresh(n), 0)))", "f(3).core.elems.len", 0),
+        InmShape("an argument its function keeps, from a local",
+                 "@noinline\nkeep(c: Core) -> &Core = c\n\n" +
+                 "@noinline\nf(n: usize) -> Shell\n    val s = fresh(n)\n\n    Shell(keep(Core(s, 0)))",
+                 "f(3).core.elems.len", 0),
+        InmShape("an argument only read", "@noinline\nsize(c: Core) -> usize = c.elems.len\n\n" +
+                 "@noinline\nf(n: usize) -> usize = size(Core(fresh(n), 0))", "f(3)", 0),
+        InmShape("a parameter, handed a fresh value",
+                 "@noinline\nf(s: []int) -> Shell = Shell(Core(s, 0))", "f(fresh(3)).core.elems.len", 0),
+        InmShape("a parameter and a fresh value beside it",
+                 "@noinline\nf(l: &Leaf, n: usize) -> Option[&Two] = Some(Two(l, fresh(n), 0))",
+                 "if f(leaf(1), 3).is_some() then 3 else 0", 0)]
+
+    for s in shapes
+        val plain = inm_retains(s.made, s.read, false)
+        val checked = inm_retains(s.made, s.read, true)
+
+        assert_eq(checked, plain, s"${s.name}: with the clause and without")
+        assert_eq(checked, s.takes, s.name)
+end inm_exact_counts
+
+// The shares taken by each way out of `?` with a counted payload, of a program that calls `made` once.
+private val InmTried: string = """
+import sysl.buf.*
+
+struct Leaf
+    v: int
+
+struct Core
+    elems: []int
+    count: usize
+    invariant count <= elems.len
+
+struct Read
+    elems: []const int
+    count: usize
+
+struct Two
+    leaf: &Leaf
+    elems: []int
+
+@noinline
+fresh(n: usize) -> []int = [7; n]
+
+@noinline
+leaf(n: int) -> &Leaf = Leaf(n)
+
+@noinline
+tried(n: usize) -> Result[[]int, string] = if n > 0 then Ok(fresh(n)) else Err("none")
+
+@noinline
+asked(n: usize) -> Option[&Leaf] = if n > 0 then Some(Leaf(3)) else None
+
+"""
+
+// A result asked about rather than unwrapped: `unwrap` takes a share of what it answers.
+private val InmOk: string = "if f(3).is_ok() then 3 else 0"
+
+// guards: what '?' reads out of a call's answer, and a fresh view made read-only, are handed over like any fresh value
+@test("what '?' reads out of a call's answer is handed over, and so is a fresh view a read-only field takes")
+inm_tried_counts()
+    if !inm_ready() then return
+
+    val shapes = [
+        InmShape("'?' into a box", "@noinline\nf(n: usize) -> Result[&Core, string] = Ok(Core(tried(n)?, 0))",
+                 InmOk, 0),
+        InmShape("'?' bound, then boxed",
+                 "@noinline\nf(n: usize) -> Result[&Core, string]\n    val s = tried(n)?\n\n    Ok(Core(s, 0))",
+                 InmOk, 0),
+        InmShape("'?' answered", "@noinline\nf(n: usize) -> Result[[]int, string] = Ok(tried(n)?)", InmOk, 0),
+        InmShape("'?' of an option", "@noinline\nf(n: usize) -> Option[&Leaf] = Some(asked(n)?)", "if f(3).is_some() then 3 else 0", 0),
+        InmShape("two '?' in one value",
+                 "@noinline\ng(n: usize) -> Result[&Leaf, string] = Ok(leaf(1))\n\n" +
+                 "@noinline\nf(n: usize) -> Result[&Two, string] = Ok(Two(g(n)?, tried(n)?))",
+                 InmOk, 0),
+        InmShape("a read-only field", "@noinline\nf(n: usize) -> &Read = Read(fresh(n), 0)", "f(3).elems.len", 0)]
+
+    for s in shapes
+        val run = inm_run(s"$InmTried${s.made}\n\nmain() = println(${s.read})\n", "0", false, true, false)
+
+        assert_eq(run.out, "3\n", s.name)
+
+        retain_count_reported(run.err) match
+            Some(c) -> assert_eq(c.retains, s.takes, s.name)
+            None -> panic(s"no count was reported: '${run.err}'")
+    end for
+end inm_tried_counts
+
+// The fallible routes take two, each the library's own source: `try_storage` answers its local from one
+// arm of an `if`, and `try_core` what a `match` bound, and a use inside a branch copies.
+//
+// guards: making a buffer with room, or filled, takes no share of its storage
+@test("making a buffer takes no share of its storage, with room or filled, and the fallible routes only their branches' two")
+inm_buffers_take_nothing()
+    if !inm_ready() then return
+
+    // Each named by the call, with the type it answers in place of a function.
+    val shapes = [InmShape("buf_with_capacity(9, 0)", "Buf[int]", "f().len() < 9", 0),
+                  InmShape("buf_filled(3, 1)", "Buf[int]", "f().len() == 3", 0),
+                  InmShape("try_buf_with_capacity(9, 0)", "Result[Buf[int], AllocError]", "f().is_ok()", 2),
+                  InmShape("try_buf_filled(3, 1)", "Result[Buf[int], AllocError]", "f().is_ok()", 2)]
+
+    for s in shapes
+        val run = inm_run(s"import sysl.alloc.AllocError\nimport sysl.buf.*\n\n@noinline\nf() -> ${s.made} = ${s.name}\n\n" +
+                          s"main() = println(${s.read})\n", "0", false, true, false)
+
+        assert_eq(run.out, "true\n", s.name)
+
+        retain_count_reported(run.err) match
+            Some(c) -> assert_eq(c.retains, s.takes, s.name)
+            None -> panic(s"no count was reported: '${run.err}'")
+    end for
+end inm_buffers_take_nothing
+
+// -- lives --------------------------------------------------------------------------------------------
+
+// Every way out between making a counted value and boxing it, with a destructor that prints and views
+// whose elements are read after the point a count too few would have freed them.
+private val InmLives: string = raw"""
+    import sysl.buf.*
+
+    struct Tag
+        id: int
+
+    impl Drop for Tag
+        drop(self) = println("drop", self.id)
+
+    struct Core
+        elems: []int
+        count: usize
+        invariant count <= elems.len
+
+    struct Held
+        tag: &Tag
+        elems: []int
+        count: usize
+        invariant count <= elems.len
+
+    struct Outer
+        core: Core
+        held: Held
+
+    @noinline
+    fresh(n: usize, v: int) -> []int = [v; n]
+
+    @noinline
+    tag(n: int) -> &Tag = Tag(n)
+
+    @noinline
+    check(ok: bool) -> Result[usize, string] = if ok then Ok(1) else Err("no")
+
+    @noinline
+    sum(xs: []int) -> int
+        var t = 0
+
+        for x in xs do t += x
+        t
+
+    // The heap is asked for blocks of the same sizes, so storage given back too early is written over.
+    @noinline
+    churn()
+        for i in 0..<8
+            val c: &Core = Core(fresh(3, 100 + i), 0)
+
+            if sum(c.elems) == 0 then println("never")
+
+    fresh_box(n: int) -> &Held = Held(tag(n), fresh(3, n), 1)
+
+    local_box(n: int) -> &Core
+        val s = fresh(3, n)
+
+        Core(s, 1)
+
+    early(n: int, stop: bool) -> Option[&Core]
+        val s = fresh(3, n)
+
+        if stop then return None
+
+        Some(Core(s, 1))
+
+    early_tag(n: int, stop: bool) -> Option[&Held]
+        val t = tag(n)
+        val s = fresh(3, n)
+
+        if stop then return None
+
+        Some(Held(t, s, 1))
+
+    tried_before(n: int, ok: bool) -> Result[&Held, string]
+        val t = tag(n)
+        val s = fresh(3, n)
+        val k = check(ok)?
+
+        Ok(Held(t, s, k))
+
+    tried_between(n: int, ok: bool) -> Result[&Held, string] = Ok(Held(tag(n), fresh(3, n), check(ok)?))
+
+    tried_nested(n: int, ok: bool) -> Result[&Outer, string] =
+        Ok(Outer(Core(fresh(3, n), 1), Held(tag(n), fresh(3, n), check(ok)?)))
+
+    @noinline
+    made(n: int, ok: bool) -> Result[&Held, string] = if ok then Ok(fresh_box(n)) else Err("not made")
+
+    // The payload of one `?` is held while a later one fails, in a value and in a call's arguments.
+    chained(n: int, first: bool, second: bool) -> Result[int, string]
+        val both = Both(made(n, first)?, made(n + 1, second)?)
+
+        churn()
+        println("both", both.a.tag.id, both.b.tag.id)
+        Ok(sum(both.a.elems) + sum(both.b.elems) + pair_sum(made(n, true)?, made(n + 1, true)?))
+
+    // Read through and thrown away, bound, and read out of a local that is still read after.
+    payloads(n: int) -> Result[int, string]
+        val r = made(n, true)
+        val a = r?
+        val inner = made(n + 1, true)?.tag
+        val b: Read = Read(numbers(n)?, 1)
+
+        made(n + 2, true)?
+        churn()
+        println("payloads", a.tag.id, inner.id, r.unwrap().tag.id)
+        Ok(sum(a.elems) + total(b.elems))
+
+    @noinline
+    numbers(n: int) -> Result[[]int, string] = Ok(fresh(3, n))
+
+    @noinline
+    pair_sum(a: &Held, b: &Held) -> int = sum(a.elems) + sum(b.elems)
+
+    @noinline
+    total(xs: []const int) -> int = xs[0] + xs[1] + xs[2]
+
+    struct Both
+        a: &Held
+        b: &Held
+
+    struct Read
+        elems: []const int
+        count: usize
+
+    used_after(n: int) -> int
+        val s = fresh(3, n)
+        val c: &Core = Core(s, 1)
+        val before = sum(c.elems)
+
+        churn()
+        before + sum(s)
+
+    @noinline
+    total_of(c: Core, more: int) -> int
+        churn()
+        sum(c.elems) + more
+
+    // A later argument rewrites the local the value is built around, and lets go of what it held.
+    rewritten(n: int) -> int
+        var s = fresh(3, n)
+        val got = total_of(Core(s, 1), n match
+            0 -> 0
+            _ ->
+                s = fresh(3, n + 1)
+                churn()
+                1000)
+
+        got + sum(s)
+
+    @noinline
+    view_sum(xs: []int, more: int) -> int
+        churn()
+        sum(xs) + more
+
+    // The same for what `?` reads out of a local that a later argument rewrites.
+    rewritten_result(n: int) -> Result[int, string]
+        var r = numbers(n)
+
+        Ok(view_sum(r?, n match
+            0 -> 0
+            _ ->
+                r = Err("gone")
+                churn()
+                1000))
+
+    // The box is a temporary of one statement, and the local is read in the next.
+    gone_first(n: int) -> int
+        val s = fresh(3, n)
+        val inside = box_sum(Core(s, 1))
+
+        churn()
+        inside + sum(s)
+
+    @noinline
+    box_sum(c: &Core) -> int = sum(c.elems)
+
+    // The box is gone before the local it was built from is read.
+    outlives(n: int) -> int
+        val s = fresh(3, n)
+
+        if true
+            var c = Some(local_of(s))
+
+            println("inner", sum(c.unwrap().elems))
+            c = None
+
+        churn()
+        sum(s)
+
+    @noinline
+    local_of(s: []int) -> &Core = Core(s, 1)
+
+    twice(n: int) -> int
+        val s = fresh(3, n)
+        var a = Some(local_of(s))
+        val b = local_of(s)
+
+        a = None
+        churn()
+        sum(b.elems) + sum(s)
+
+    // One local in two fields of one value: neither use is the last one alone.
+    shared_field(n: int) -> int
+        val s = fresh(3, n)
+        val o: &Pair = Pair(s, s, 1)
+
+        churn()
+        sum(o.a) + sum(o.b)
+
+    struct Pair
+        a: []int
+        b: []int
+        count: usize
+        invariant count <= a.len
+
+    looped(n: int) -> int
+        val s = fresh(3, n)
+        var last: Option[&Core] = None
+
+        for _ in 0..<3
+            last = Some(Core(s, 1))
+
+        churn()
+        sum(last.unwrap().elems) + sum(s)
+
+    deferred(n: int) -> &Core
+        val s = fresh(3, n)
+
+        defer println("deferred", sum(s))
+        Core(s, 1)
+
+    // A self-jump whose argument is built around a value read out of the parameter it replaces.
+    walk(c: Core, n: int) -> int
+        if n == 0 then return sum(c.elems)
+
+        walk(Core(c.elems, c.count), n - 1)
+
+    // The same through a local, and with a fresh part, turn about.
+    replaced(c: Core, n: int) -> int
+        if n == 0 then return sum(c.elems)
+
+        val s = c.elems
+
+        if n % 2 == 0 then return replaced(Core(s, 0), n - 1)
+
+        replaced(Core(fresh(3, n), 1), n - 1)
+
+    stored(h: *Core, n: int)
+        val s = fresh(3, n)
+
+        *h = Core(s, 1)
+
+    main()
+        val f = fresh_box(1)
+        val l = local_box(2)
+
+        churn()
+        println("fresh", f.tag.id, sum(f.elems))
+        println("local", sum(l.elems))
+
+        for stop in [false, true]
+            println("early", early(3, stop).map(c -> sum(c.elems)).unwrap_or(-1))
+            println("early tag", early_tag(4, stop).map(c -> sum(c.elems)).unwrap_or(-1))
+            println("before", tried_before(5, !stop).map(c -> sum(c.elems)).unwrap_or(-1))
+            println("between", tried_between(6, !stop).map(c -> sum(c.elems)).unwrap_or(-1))
+            println("nested", tried_nested(7, !stop).map(c -> sum(c.core.elems)).unwrap_or(-1))
+
+        println("chained", chained(30, true, true).unwrap_or(-1))
+        println("chained", chained(32, true, false).unwrap_or(-1))
+        println("chained", chained(34, false, true).unwrap_or(-1))
+        println("payloads", payloads(40).unwrap_or(-1))
+        println("used after", used_after(8))
+        println("rewritten", rewritten(20))
+        println("rewritten result", rewritten_result(21).unwrap_or(-1))
+        println("gone first", gone_first(20))
+        println("outlives", outlives(9))
+        println("twice", twice(10))
+        println("shared field", shared_field(11))
+        println("looped", looped(12))
+        println("deferred", sum(deferred(13).elems))
+
+        println("jumps", walk(Core(fresh(3, 5), 1), 4), replaced(Core(fresh(3, 5), 1), 7))
+
+        var h = Core(fresh(3, 14), 1)
+
+        stored(&h, 15)
+        churn()
+        println("stored", sum(h.elems))
+
+        val room: Buf[&Tag] = buf_with_capacity(4, tag(16))
+
+        room.push(tag(17))
+        println("room", room.len())
+
+        val filled = buf_filled(3, tag(18))
+
+        churn()
+        println("filled", filled[2].id)
+        println("tried", try_buf_filled(3, tag(19)).unwrap()[1].id)
+        println("end")
+    end main
+    """
+
+private val InmLivesSaid: string =
+    "fresh 1 3\nlocal 6\n" +
+    "early 9\nearly tag 12\ndrop 4\nbefore 15\ndrop 5\nbetween 18\ndrop 6\nnested 21\ndrop 7\n" +
+    "early -1\ndrop 4\nearly tag -1\ndrop 5\nbefore -1\ndrop 6\nbetween -1\ndrop 7\nnested -1\n" +
+    "both 30 31\ndrop 31\ndrop 30\ndrop 30\ndrop 31\nchained 366\ndrop 32\nchained -1\nchained -1\n" +
+    "drop 42\npayloads 40 41 40\ndrop 41\ndrop 40\npayloads 240\n" +
+    "used after 48\nrewritten 1123\nrewritten result 1063\ngone first 120\ninner 27\noutlives 27\ntwice 60\nshared field 66\nlooped 72\ndeferred 39\ndeferred 39\n" +
+    "jumps 15 3\nstored 45\ndrop 16\nroom 1\nfilled 18\ntried 19\ndrop 19\nend\ndrop 18\ndrop 17\ndrop 1\n"
+
+// guards: no way out between making a counted value and boxing it frees it twice, early or never
+@test("a value boxed through an invariant is freed once and in time on every way out, under ASan at -O0 and -O1")
+inm_lives_under_asan()
+    if !inm_ready() then return
+
+    for level in ["0", "1"]
+        val run = inm_run(InmLives, level, false, false, true)
+
+        assert(run.hooks > 0, s"not instrumented: ${run.out}")
+        assert_eq(run.err, "", s"at -O$level")
+        assert_eq(run.out, InmLivesSaid, s"at -O$level")
+end inm_lives_under_asan
+
+@test("and leaves nothing live on the counted heap")
+inm_lives_leave_nothing()
+    if !inm_ready() then return
+
+    val run = inm_run(InmLives, "0", true, false, false)
+
+    assert_eq(run.out, InmLivesSaid)
+    assert(!run.err.contains("still live"), run.err)
+end inm_lives_leave_nothing
