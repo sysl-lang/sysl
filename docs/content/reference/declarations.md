@@ -2144,6 +2144,12 @@ releases, so a share of it stranded by the abandoning call strands nothing; the 
 field or element laid inside one by value. A module `var` is different: assigning it gives its share
 back, so a frame passing one is refused as holding *a share of the module 'var'*.
 
+**A call the compiler writes is followed as one you write is**: a `where` predicate, a `require` or
+an `ensure`, a `defer` — which runs with the function's answer already in hand — and a destructor.
+A destructor that can reach an `@abandons` call is refused wherever an object on the heap is let go
+of, whatever else is held, since the object is freed only once its destructor returns. A `@unique`
+value's destructor runs on the value itself, and is refused only where something else is held.
+
 ```sysl
 @abandons
 leave(code: int) -> never

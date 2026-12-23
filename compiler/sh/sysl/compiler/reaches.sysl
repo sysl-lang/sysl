@@ -88,7 +88,32 @@ node_refs(out: &Refs, e: TExpr)
         TErase(_, vtable, _) -> out.erase(vtable)
         TVCall(receiver, slot, _, _, _) -> dynamic_ref(out, texpr_type(receiver), slot)
         _ -> ()
+
+    if PredicatesCountEverywhere then predicate_refs(out, e)
 end node_refs
+
+// Whether every walk over names counts a `where` predicate as a call. While it is false only the
+// checks that ask for predicates see them (`predicate_refs`): `@abandons` and the fiber switch, where
+// a call not seen corrupts or strands memory. Made true, `@no_alloc`, `@needs`, `@blocks` and every
+// other check written over `node_refs` and `write_refs` counts them too.
+const PredicatesCountEverywhere: bool = false
+
+// The `where` predicate ONE node runs on a value it makes or changes, which nothing in the tree calls:
+// the type it converts to names it, or the type of the place it writes.
+predicate_refs(out: &Refs, e: TExpr) = *e.kind match
+    TConstrainedCheck(_, target) -> predicate_ref(out, target)
+    TUpdate(_, _, _, _, _, check, _) -> if check.is_some() then predicate_ref(out, check.unwrap())
+    TIncDec(_, _, _, _, check) -> if check.is_some() then predicate_ref(out, check.unwrap())
+    _ -> ()
+
+// The same for a write.
+predicate_write_refs(out: &Refs, w: TWrite)
+    if w.constraint.is_some() then predicate_ref(out, w.constraint.unwrap())
+end predicate_write_refs
+
+private predicate_ref(out: &Refs, t: Type) = t match
+    Constrained(d) -> if d.pred_fn.is_some() then out.call(d.pred_fn.unwrap())
+    _ -> ()
 
 // The same for a write, which carries its dispatched operator and its re-checks as data.
 write_refs(out: &Refs, w: TWrite)
@@ -96,6 +121,8 @@ write_refs(out: &Refs, w: TWrite)
 
     for item in w.check
         out.call(item.inv_fn)
+
+    if PredicatesCountEverywhere then predicate_write_refs(out, w)
 end write_refs
 
 private dispatch_ref(out: &Refs, d: Option[TDispatch])
