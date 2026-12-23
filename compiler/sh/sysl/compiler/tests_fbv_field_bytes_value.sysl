@@ -57,16 +57,18 @@ private fbv_prints(text: string, printed: string, c: string = "")
         assert(state == Status.Exited(0), s"-O$level stopped with $state")
 end fbv_prints
 
-private fbv_ir(text: string, target: string) -> string
+// The program's IR for this machine, which has every function the program defines.
+private fbv_ir(text: string) -> string
     val root = make_temp_dir("sysl-fbv").unwrap()
 
     write_text(s"$root/main.sysl", text).unwrap()
 
-    val ir = emit_llvm_text(root, Some(target)) match
+    val ir = emit_llvm_text(root, None) match
         Err(why) -> s"did not compile: ${failure_text(why)}"
         Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
 
     remove_dir_all(root).unwrap_or(())
+    assert(ir.contains("define i32 @main("), ir)
     ir
 end fbv_ir
 
@@ -349,7 +351,7 @@ fbv_union_refuses()
 
         """
 
-    for use in ["println(t.kind == Two)", "val l = Large(t.kind, [0; 40])\n        println(l.k == Two)"]
+    for use in ["println(t.kind == Two)", "println(Large(t.kind, [0; 40]).k == Two)"]
         for level in ["0", "2"]
             val (state, out, err) = fbv_run(head + use + "\n", "", level)
 
@@ -432,13 +434,14 @@ fbv_volatile()
         val m = Many(p.status, [0; 40])
 
         println(m.a, plain_of(n))
-        """, "x86_64-linux")
+        """)
 
     for name in ["status_of", "whole_of", "through", "word"]
         assert(!ir.contains(s"@$name$$$$sysl-place"), s"'$name' answers the address of a register\n$ir")
 
-    // One in each of the three bodies, two at the arguments of 'word', and one for 'm'.
-    assert_eq(ir.count_of("load volatile i32"), 6)
+    // One in each of the three bodies, two at the arguments of 'word', and one for 'm'. AArch64 writes
+    // its volatile loads as the instruction itself (`AccVolatileA64`).
+    assert_eq(ir.count_of("load volatile i32") + ir.count_of("= call i32 asm sideeffect \"ldr"), 6)
 
     // What is read plainly is still read where it lies.
     assert(ir.contains("@plain_of$$sysl-place"), ir)
@@ -473,7 +476,7 @@ fbv_packed()
 
     fbv_prints(text, "1 2 3.5 2 2 2\n")
 
-    val ir = fbv_ir(text, "x86_64-linux")
+    val ir = fbv_ir(text)
 
     for name in ["n_of", "f_of", "inner_of"]
         assert(!ir.contains(s"@$name$$$$sysl-place"), s"'$name' answers an address off its boundary\n$ir")
