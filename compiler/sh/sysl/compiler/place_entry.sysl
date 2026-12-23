@@ -157,15 +157,15 @@ end has_root
 
 // Whether `x` is a place this lowering can answer the address of, rooted at one of `roots`. A union
 // field whose read checks its bytes is not one: the body reads it, and that read is the check.
-private place_shape(e: *Emit, x: TExpr, roots: Buf[string]) -> bool = !checked_union_place(x) && shaped(e, x, roots)
+//
+// **The caller reads the address as it would read any `T`**, knowing nothing of how the body reached
+// it. So a place is one only where that load is the read the body would have made (`bytes_are_value`),
+// and where no `@packed` struct put it off its type's boundary (`on_boundary`).
+private place_shape(e: *Emit, x: TExpr, roots: Buf[string]) -> bool = bytes_are_value(e, x) && shaped(e, x, roots)
 
 private shaped(e: *Emit, x: TExpr, roots: Buf[string]) -> bool = *x.kind match
     TLoad(name, _) -> has_root(roots, name)
-    TField(r, index, _) ->
-        val rty = texpr_type(r)
-
-        if bitfield_ranges_of(rty).is_some() || c_bit_field(rty, index) then false
-        else place_shape(e, r, roots)
+    TField(r, index, _) -> on_boundary(e, texpr_type(r), index) && place_shape(e, r, roots)
     TIndex(r, index, _) -> nameless(texpr_type(r)) match
         Array(_, _, _) -> changes_nothing(index) && place_shape(e, r, roots)
         _ -> false
@@ -362,7 +362,8 @@ end place_call_target
 // with a slot, what a reference or a pointer refers to, or a field or array element of one of those.
 // **A union field whose read checks its bytes is not** (`union_fields.sysl`): the ordinary entry is
 // handed it by value, which is the read that checks, and the place entry would read past the check.
-private nameable(e: *Emit, x: TExpr) -> bool = !checked_union_place(x) && named_storage(e, x)
+// Nor is any other place whose bytes are not its value (`bytes_are_value`).
+private nameable(e: *Emit, x: TExpr) -> bool = bytes_are_value(e, x) && named_storage(e, x)
 
 private named_storage(e: *Emit, x: TExpr) -> bool = *x.kind match
     TLoad(name, ty) ->
@@ -374,10 +375,7 @@ private named_storage(e: *Emit, x: TExpr) -> bool = *x.kind match
         true
     TGlobal(_, _, _) -> true
     TDeref(operand, _) -> changes_nothing(operand)
-    TField(r, index, _) ->
-        val rty = texpr_type(r)
-
-        !(bitfield_ranges_of(rty).is_some() || c_bit_field(rty, index)) && nameable(e, r)
+    TField(r, _, _) -> nameable(e, r)
     TIndex(r, index, _) -> nameless(texpr_type(r)) match
         Array(_, _, _) -> changes_nothing(index) && nameable(e, r)
         _ -> false
