@@ -5,8 +5,10 @@ module sysl.process
 import sysl.buf.{Buf, buf}
 import sysl.posix.time.sleep
 import sysl.time.millis
+import sysl.text.join
 import sysl.fs.{IoError, executable, link_metadata, make_temp_dir, metadata, remove_dir_all}
 import sysl.fs.{set_link_owner, set_owner, set_permissions, space, symlink, unchanged, write_text}
+import sysl.process.hosted.{meminfo_available, meminfo_field, vm_available}
 import sysl.process.sys as psys
 import sysl.slices.as_mut_ptr
 import sysl.testing.skip
@@ -755,3 +757,213 @@ id_space_matches_df()
 
     remove_dir_all(dir)
 end id_space_matches_df
+
+@test("available_memory answers a size: positive, and no more than the machine has")
+avm_is_positive_and_within_total()
+    val avail = available_memory().unwrap()
+    val total = total_memory().unwrap()
+
+    assert(avail > 0, "the machine has no memory to give")
+    assert(avail <= total, s"available $avail is more than total $total")
+
+@test("available_memory asked twice a moment apart answers a sane size both times")
+avm_twice_is_sane()
+    val total = total_memory().unwrap()
+    val first = available_memory().unwrap()
+    val second = available_memory().unwrap()
+
+    assert(first > 0 && first <= total, s"first answer $first of $total")
+    assert(second > 0 && second <= total, s"second answer $second of $total")
+
+// macOS answers a program asking for its page counts more than a few times a second, or while other
+// programs are asking, with the answer it gave last, up to a second old.
+private avm_fresh() -> u64
+    sleep(millis(1100))
+    available_memory().unwrap()
+end avm_fresh
+
+private extern "mmap" avm_mmap(at: *u8, length: usize, protection: int, flags: int, fd: int, offset: i64) -> *u8
+private extern "munmap" avm_munmap(at: *u8, length: usize) -> int
+
+// `MAP_PRIVATE | MAP_ANON`: memory of no file, whose second bit each system numbers for itself.
+#if linux
+private const avm_anonymous: int = 0x22
+#else
+private const avm_anonymous: int = 0x1002
+#endif
+
+private const avm_block: u64 = 1024 * 1024 * 1024
+
+// The answer while 1 GiB of fresh pages is mapped and each one written, and the answer at once after
+// they are unmapped. The pages come from the kernel rather than the heap, because a heap that is
+// given a large block back keeps it resident and hands it out again.
+private avm_held_and_released() -> (u64, u64)
+    val size = usize(avm_block)
+    val held = avm_mmap(null, size, 3, avm_anonymous, -1, 0)
+
+    assert(usize(held) != usize::Max, "mmap refused 1 GiB")
+
+    var i: usize = 0
+
+    loop
+        if i >= size then break
+        held[i] = u8(1)
+        i += 4096
+    end loop
+
+    val during = avm_fresh()
+
+    assert_eq(held[4096], u8(1))
+    assert_eq(avm_munmap(held, size), 0)
+    (during, available_memory().unwrap())
+end avm_held_and_released
+
+// Other programs take and give back memory all the time, so one round proves nothing either way. The
+// answers each side of the release are a moment apart, so there the rise must be the block's size to
+// within a quarter: a constant, a wrong unit, half the answer and double it never rise so. The block is
+// then held again, and the answer must fall by half of it or more; that reading comes a second later,
+// when other programs have had time to move it. The round starts from the block held, because a
+// machine with less than the block to give cannot answer that much less while it is held, but does
+// answer that much more once it is released.
+@test("available_memory rises by 1 GiB when the program gives it back, and falls when it is held again")
+avm_follows_a_held_block()
+    var seen: Buf[string] = buf()
+
+    for round in 0..<20
+        val (held, released) = avm_held_and_released()
+        val (again, _) = avm_held_and_released()
+
+        if released >= held + avm_block / 4 * 3 && released <= held + avm_block / 4 * 5 && again + avm_block / 2 <= released then return
+
+        seen.push(s"$held/$released/$again")
+    end for
+
+    assert(false, s"no round of 20 rose by 1 GiB and fell again (held/released/held): ${join(seen.view(), " ")}")
+end avm_follows_a_held_block
+
+@test("vm_available takes the speculative pages off once, though free and file-backed both count them")
+avm_vm_counts_speculative_once()
+    assert_eq(vm_available(1000, 200, 5000, 30), 5830)
+
+@test("vm_available counts the free, the file-backed and the purgeable pages, each once")
+avm_vm_counts_each_once()
+    assert_eq(vm_available(1000, 0, 0, 0), 1000)
+    assert_eq(vm_available(0, 0, 5000, 0), 5000)
+    assert_eq(vm_available(0, 0, 0, 30), 30)
+    assert_eq(vm_available(1000, 0, 5000, 30), 6030)
+
+@test("vm_available with every free page speculative, and with nothing at all")
+avm_vm_edges()
+    assert_eq(vm_available(200, 200, 5000, 30), 5030)
+    assert_eq(vm_available(100, 200, 0, 0), 0)
+    assert_eq(vm_available(0, 0, 0, 0), 0)
+
+#if macos
+// The digits of `text`, read as one number.
+private avm_number(text: string) -> u64
+    var n: u64 = 0
+
+    for b in text.bytes
+        if b >= u8('0') && b <= u8('9') then n = n * 10 + u64(b - u8('0'))
+
+    n
+end avm_number
+
+// The count on the line of `vm_stat`'s output that begins with `name`.
+private avm_pages(text: string, name: string) -> u64
+    for line in text.lines()
+        if line.starts_with(name) then return avm_number(line)
+
+    panic(s"vm_stat has no '$name' line in '$text'")
+end avm_pages
+
+// The same sum from `vm_stat`, which prints the kernel's counts under a first line naming the page
+// size, its free pages without the speculative ones. Beside it, a wrong sum that is often near it: the
+// inactive pages in place of the file-backed and purgeable ones, and the speculative counted twice.
+private avm_counted() -> (u64, u64)
+    val text = capture("vm_stat", []).unwrap().text
+    val page = avm_number(text.lines()[0])
+    val free = avm_pages(text, "Pages free")
+    val right = free + avm_pages(text, "File-backed pages") + avm_pages(text, "Pages purgeable")
+    val wrong = free + avm_pages(text, "Pages inactive") + 2 * avm_pages(text, "Pages speculative")
+
+    (right * page, wrong * page)
+end avm_counted
+
+// Whether `a` and `b` are within one part in `part` of `b`.
+private avm_near(a: u64, b: u64, part: u64) -> bool
+    val apart = if a > b then a - b else b - a
+
+    apart <= b / part
+end avm_near
+
+// A busy machine's counts move between two readings, so the answer is read between two countings, and
+// judged only where those agree to one part in a hundred: it must then be within one in fifty of both.
+// Half the answer, double it, another unit and the machine's total are far outside that. The wrong sum
+// of `avm_counted` is outside it only while it is not itself near the right one, so a round that agrees
+// ends the test when the two are apart by more than one in twenty. Where they stay together for every
+// round, no reading can tell them apart, and an answer that agreed with both passes.
+@test("available_memory agrees with what vm_stat counts")
+avm_agrees_with_vm_stat()
+    var seen: Buf[string] = buf()
+    var agreed = false
+    var refuted = false
+
+    for round in 0..<20
+        sleep(millis(1100))
+
+        val (before, wrong) = avm_counted()
+        val answer = available_memory().unwrap()
+        val (after, _) = avm_counted()
+
+        if avm_near(before, after, 100) then
+            val right = avm_near(answer, before, 50) && avm_near(answer, after, 50)
+            val apart = !avm_near(wrong, before, 20)
+
+            if right && apart then return
+            if right then agreed = true
+            if apart then refuted = true
+        end if
+
+        seen.push(s"$before/$answer/$after")
+    end for
+
+    assert(agreed && !refuted, s"no reading of 20 agreed (vm_stat/available_memory/vm_stat): ${join(seen.view(), " ")}")
+end avm_agrees_with_vm_stat
+#endif
+
+private const meminfo_modern = "MemTotal:       16384000 kB\nMemFree:          100000 kB\nMemAvailable:    8000000 kB\nBuffers:           20000 kB\nCached:           300000 kB\n"
+private const meminfo_old = "MemTotal:       16384000 kB\nMemFree:          100000 kB\nBuffers:           20000 kB\nCached:           300000 kB\nSwapCached:            0 kB\n"
+
+@test("meminfo_available reads MemAvailable when the kernel has it, in bytes")
+avm_meminfo_prefers_mem_available()
+    assert_eq(meminfo_available(meminfo_modern), Some(u64(8000000) * 1024))
+
+@test("meminfo_available sums MemFree, Buffers and Cached where there is no MemAvailable")
+avm_meminfo_old_kernel_sums()
+    assert_eq(meminfo_available(meminfo_old), Some(u64(100000 + 20000 + 300000) * 1024))
+
+@test("meminfo_available does not take SwapCached for Cached")
+avm_meminfo_names_are_whole()
+    assert_eq(meminfo_available("MemFree: 10 kB\nSwapCached: 99 kB\n"), Some(u64(10) * 1024))
+
+@test("meminfo_available with no Buffers or Cached line is MemFree alone")
+avm_meminfo_missing_optional_lines()
+    assert_eq(meminfo_available("MemFree: 7 kB\n"), Some(u64(7) * 1024))
+
+@test("meminfo_available is None with neither MemAvailable nor MemFree, or for empty text")
+avm_meminfo_nothing_to_say()
+    assert_eq(meminfo_available(""), None)
+    assert_eq(meminfo_available("MemTotal: 5 kB\nBuffers: 1 kB\n"), None)
+
+@test("meminfo_available is None for a line with no number, and reads a last line with no newline")
+avm_meminfo_malformed_and_unterminated()
+    assert_eq(meminfo_field("MemAvailable: kB\n", "MemAvailable"), None)
+    assert_eq(meminfo_field("MemAvailable:\n", "MemAvailable"), None)
+    assert_eq(meminfo_field("A: 1 kB\nMemAvailable: 42 kB", "MemAvailable"), Some(u64(42) * 1024))
+    assert_eq(meminfo_field("MemAvailable:\t5 kB\n", "MemAvailable"), Some(u64(5) * 1024))
+
+@test("meminfo_field is None for a name that is only a prefix of a line's, and for a number too big")
+avm_meminfo_prefix_and_overflow()
+    assert_eq(meminfo_field("MemAvailableX: 5 kB\n", "MemAvailable"), None)
+    assert_eq(meminfo_field("MemAvailable: 99999999999999999999 kB\n", "MemAvailable"), None)

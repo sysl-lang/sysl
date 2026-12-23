@@ -481,6 +481,7 @@ sysl test <path> --fail-fast
 sysl test <path> --show-output
 sysl test <path> --jobs <n>
 sysl test <path> --build-jobs <n>
+sysl test <path> --max-mem <size>
 sysl test <path> --timeout <seconds>
 sysl test <path> --std
 ```
@@ -655,7 +656,9 @@ link compiles its code in several pieces at once, and `--jobs <n>` keeps at most
 running too. `--build-jobs <n>` (or the `test` block's `build_jobs`) bounds the compiles alone, and
 `--build-jobs 1` compiles the pieces one after another — the slower build that holds the least memory
 at once, for a machine running other work. The pieces and the binary are the same at any count, so
-neither flag makes a different cached build. The suite is compiled by a second
+neither flag makes a different cached build. **A memory budget bounds both as well**:
+[`--max-mem <size>`](#max-mem), or the `MARSHAL_MEM_BYTES` a job manager exports, holds the compiles,
+the test processes and the shards' builds to what fits it, with at least one always running. The suite is compiled by a second
 `sysl` process, which exits before the first test starts. A long run therefore holds only what its
 tests need, not what the compile needed. **A suite that has to be linked is linked by a third**, which
 takes up the compiled text once the second has exited, so the link's compiles never run beside the
@@ -749,7 +752,7 @@ exports — the deepest stack a call can need, at the level and for the machine 
 down that needs it:
 
 ```text
-main: 896 bytes, by 'main' → 'sysl.println' → 'sysl.digits_long', not counting the C it calls: 'fflush', 'sysl_install_stack_guard', 'sysl_stdout_write', 'write'
+main: 896 bytes, by 'main' → 'sysl.println' → 'sysl.digits_long', not counting the C it calls: 'sysl_flush_all', 'sysl_install_stack_guard', 'sysl_stdout_write', 'sysl_write_waits', 'write'
 handler: 4192 bytes, by 'handler' → 'deep'
 rec: unbounded — 'fib' recurses by the cycle 'fib' → 'fib'
 render: 2160 bytes, by 'render' → 'Shown.display' → 'sysl.Stderr.write' (through a trait object)
@@ -1534,6 +1537,7 @@ grammars.
 | `-O <level>` | the optimization level handed to clang; `-Os` also marks every function `optsize` and `-Oz` marks it `optsize minsize`, as clang does for C, so the optimizer keeps fixed-count loops rolled |
 | `--debug`, `--release` | the [build mode](#debug-and-release): whether integer overflow of a plain operator stops the program or wraps |
 | `--lto <mode>` | optimize across every object at the link: `thin` or `full` |
+| `--max-mem <size>` | how much memory the clangs and test processes a command starts may hold at once, as `512M` or `8G` — [the memory budget](#max-mem); defaults to `MARSHAL_MEM_BYTES`, then no limit |
 | `--link <how>` | link `pkg_config` libraries from their static archives: `static`, `dynamic`, or a comma-separated list of their names |
 | `--profile-generate <dir>` | build an instrumented program that writes its counters into this directory |
 | `--profile-use <file>` | build against a merged profile |
@@ -1844,6 +1848,55 @@ artifact`, and a `compile:` line follows for each of the library's C files. Each
 chose the allocator where one did. A test suite links like any other build and reports the same
 lines. `--verbose` reports what the build did, not how long it took; for phase timings, use
 [`SYSL_TIMINGS=1`](#run).
+
+### `--max-mem`
+
+**A memory budget for the children a command starts.** `build`, `build-lib`, `build-c` and `run`
+compile a large program as several clangs at once, and `test` also runs one process per test and,
+for a very large suite, builds several shards at once. Each of those pools is sized by the processor
+count. `--max-mem <size>` also holds each to what fits the budget: a child starts only where the
+ones already running, plus it, fit at the pool's estimate of one child, in what is left of the budget
+once the command's own memory is taken out of it. So a pool runs as many at
+once as the fewer of the processors and the budget allow. At least one always runs, so a budget
+smaller than any child makes the run slower, never stuck. The size is a whole number with a binary
+unit — `K`, `M`, `G` or `T`, in either case:
+
+```bash
+sysl test . --max-mem 8G
+sysl build . --max-mem=512M
+```
+
+Anything else, `0G` included, is refused before the command starts. The estimate of one child begins at a
+deliberately high figure — 2 GiB for a clang, 1 GiB for a test, 6 GiB for a shard's build — until
+the first child has ended, then becomes the mean of the peaks of the children that have ended, so it
+comes down to what the run really uses. A clang's or test's peak is the most of its resident memory
+seen while it ran; a process it starts in turn is counted on its own, not in its parent's figure.
+
+**Each test process and each shard's build is handed its share of the budget**, as
+`MARSHAL_MEM_BYTES` in its environment: the budget, less the command's own memory, divided among the
+children that may run at once. The compiles a test makes, and a shard's clangs, are held to that
+share, so the children together stay within the budget instead of each holding the whole of it again.
+With no budget, nothing is measured or handed down, and a run starts exactly what it did before.
+
+**Where no `--max-mem` is given, `MARSHAL_MEM_BYTES` is the budget**: the memory, in decimal bytes,
+that a job manager reserved for the job this command is. A value that is not a whole number of bytes
+is ignored, since the variable is the job manager's. Without either, there is no memory limit, only
+the processor count. Under `--verbose`, the first time the budget holds back a child the processors
+would have allowed, one line says so:
+
+```
+sysl: the 8.0G memory budget holds clangs to 4 at once of 10, each estimated at 2.0G
+```
+
+and, once a test run's tests or a suite's shard builds are done, one more says where the estimate
+ended and the most that ran at once:
+
+```
+sysl: the memory budget's tests ended estimated at 350M each, over 258 seen, 18 at most out at once
+```
+
+The budget changes how many children run at once, never what any of them makes, so it is in no
+cache key.
 
 ### `--explain-escapes`
 

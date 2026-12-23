@@ -32,7 +32,12 @@ import sysl.text.Search
 // writes the storage -- judged exactly for a stack slot whose address never leaves the frame, and
 // for anything else by assuming any store or call may. Otherwise the value is first copied into a
 // slot of its own at the load, which is what the load was, made of bytes.
-lower_large_values(e: *Emit, whole: Buf[IrBlock]) -> Buf[IrBlock]
+//
+// **A large zero is laid as bytes too** (`lay_large_zeros`), last, so that the loads are judged against
+// the stores the body wrote.
+lower_large_values(e: *Emit, whole: Buf[IrBlock]) -> Buf[IrBlock] = lay_large_zeros(e, copy_large_values(e, whole))
+
+private copy_large_values(e: *Emit, whole: Buf[IrBlock]) -> Buf[IrBlock]
     val blocks = members_read_in_place(e, whole)
     var cands: Buf[LargeLoad] = buf()
     var by_name: Map[string, usize] = map()
@@ -46,13 +51,9 @@ lower_large_values(e: *Emit, whole: Buf[IrBlock]) -> Buf[IrBlock]
                     if is_plain_access(acc)
                         large_shape(e, ty) match
                             Some(shape) ->
-                                val a = align match
-                                    Some(given) -> if given < shape.1 then given else shape.1
-                                    None -> shape.1
-
                                 by_name.put(n, cands.len())
-                                cands.push(LargeLoad(n, ty, src, shape.0, a, bi, ii, false, ii, false, src,
-                                                     false, false))
+                                cands.push(LargeLoad(n, ty, src, shape.0, boundary_at(e, src, align, shape.1), bi,
+                                                     ii, false, ii, false, src, false, false, false))
                             None -> ()
                 _ -> ()
 
@@ -76,7 +77,9 @@ lower_large_values(e: *Emit, whole: Buf[IrBlock]) -> Buf[IrBlock]
         val c = cands[ci]
 
         if c.used
-            var stable = !c.far
+            // A walk is a call to a helper that reads on the type's boundary, so it takes the address
+            // of no storage inside a `@packed` struct.
+            var stable = !c.far && !(c.walked && in_packed(e, c.src))
 
             if stable
                 val sealed = v_is_reg(c.src) && private_slots.has(v_name(c.src))
@@ -102,20 +105,124 @@ lower_large_values(e: *Emit, whole: Buf[IrBlock]) -> Buf[IrBlock]
 
         out.push(IrBlock(b.label, instrs, b.terminator))
 
-    // The slots made here go where every slot is: at the head of the entry block.
-    if !slots.is_empty()
-        var entry: Buf[Inst] = buf()
-
-        for s in slots
-            entry.push(s)
-
-        for inst in out[0].instrs
-            entry.push(inst)
-
-        out[0] = IrBlock(out[0].label, entry, out[0].terminator)
-
+    slots_at_entry(&out, slots)
     out
-end lower_large_values
+end copy_large_values
+
+// The slots made here go where every slot is: at the head of the entry block.
+private slots_at_entry(blocks: *Buf[IrBlock], slots: Buf[Inst])
+    if slots.is_empty() then return
+
+    var entry: Buf[Inst] = buf()
+
+    for s in slots
+        entry.push(s)
+
+    for inst in blocks[0].instrs
+        entry.push(inst)
+
+    blocks[0] = IrBlock(blocks[0].label, entry, blocks[0].terminator)
+end slots_at_entry
+
+// **A large type zeroed is a block of zero bytes, never a store of one LLVM value.** `store [20000 x
+// i8] zeroinitializer` -- what `var out: [20000]u8` begins with -- is taken apart into twenty thousand
+// stores before LLVM puts them back together, in time that grows as their square: twenty-three seconds
+// of `clang -O2` for that one line.
+//
+// Where a C library is under the program the bytes are one `memset`. A bare machine need not have one
+// (`lays_bytes`), and there the store never called it, so the zeros are laid by a loop, `ZeroChunk`
+// bytes a turn: a store small enough for LLVM to write as the machine's widest stores.
+//
+// Only a plain store is rewritten. A volatile or an atomic one is the access the program asked for.
+private lay_large_zeros(e: *Emit, blocks: Buf[IrBlock]) -> Buf[IrBlock]
+    val called = lays_bytes(e)
+    var out: Buf[IrBlock] = buf()
+    var slots: Buf[Inst] = buf()
+
+    for b in blocks
+        var label = b.label
+        var instrs: Buf[Inst] = buf()
+
+        for inst in b.instrs
+            large_zero(e, inst) match
+                None -> instrs.push(inst)
+                Some((dst, bytes, align)) ->
+                    if called then instrs.push(memset_inst(e, dst, 0, VInt(from_int(long(bytes))), align))
+                    else label = zero_loop(e, dst, bytes, align, label, &instrs, &slots, &out)
+
+        // A region that closed in a block the loops split closes in the part that ends it.
+        if label != b.label
+            for i in 0..<e.regions.len()
+                if e.regions[i].last == b.label then e.regions[i] = e.regions[i] with { last = label }
+
+        out.push(IrBlock(label, instrs, b.terminator))
+
+    slots_at_entry(&out, slots)
+    out
+end lay_large_zeros
+
+// What a store of a large zero writes: where, how many bytes, and the boundary they may be written at,
+// which is the store's own where it states one.
+private large_zero(e: *Emit, inst: Inst) -> Option[(Val, int, int)] = inst match
+    InStore(ty, VZero, dst, acc, stated) ->
+        if !is_plain_access(acc) then None
+        else natural_shape(e, ty) match
+            Some(s) -> if s.0 > int(DirectBytes) then Some((dst, s.0, stated.unwrap_or(s.1))) else None
+            None -> None
+    _ -> None
+
+// How many bytes one turn of a zeroing loop writes.
+private const ZeroChunk: int = 64
+
+// Zeros laid by a loop, which ends the block being written and answers the label of the block that goes
+// on after it. The bytes past the last whole chunk are one store more. The function has no `phi` to
+// update, since nothing here writes one: the offset lives in a slot, as every loop's counter does.
+private zero_loop(e: *Emit, dst: Val, bytes: int, align: int, label: string, instrs: *Buf[Inst],
+                  slots: *Buf[Inst], out: *Buf[IrBlock]) -> string
+    val word = word_lty(e)
+    val step = fresh_label(e, "zero.step")
+    val done = fresh_label(e, "zero.done")
+    val at = fresh_reg(e)
+    val claim = Some(if align < ZeroChunk then align else ZeroChunk)
+    val whole = bytes / ZeroChunk * ZeroChunk
+
+    slots.push(InAlloca(at, word, None))
+    instrs.push(InStore(word, VInt(from_int(0)), at, AccPlain, None))
+    out.push(IrBlock(label, *instrs, Some(InBr(step))))
+
+    var turn: Buf[Inst] = buf()
+    val off = fresh_reg(e)
+    val p = fresh_reg(e)
+    val next = fresh_reg(e)
+    val more = fresh_reg(e)
+
+    turn.push(InLoad(off, word, at, AccPlain, None))
+    turn.push(InGep(p, LInt(8), dst, byte_step(e, off)))
+    turn.push(InStore(LArr(ZeroChunk, LInt(8)), VZero, p, AccPlain, claim))
+    turn.push(InBin(next, OpAdd, word, off, VInt(from_int(long(ZeroChunk)))))
+    turn.push(InStore(word, next, at, AccPlain, None))
+    turn.push(InIntCmp(more, IUlt, word, next, VInt(from_int(long(whole)))))
+    out.push(IrBlock(step, turn, Some(InCondBr(more, step, done))))
+
+    var rest: Buf[Inst] = buf()
+
+    if bytes > whole
+        val tail = fresh_reg(e)
+
+        rest.push(InGep(tail, LInt(8), dst, byte_step(e, VInt(from_int(long(whole))))))
+        rest.push(InStore(LArr(bytes - whole, LInt(8)), VZero, tail, AccPlain, claim))
+
+    *instrs = rest
+    done
+end zero_loop
+
+// The one index of a step of `by` bytes.
+private byte_step(e: *Emit, by: Val) -> Buf[IrArg]
+    var idx: Buf[IrArg] = buf()
+
+    idx.push(ir_arg(word_lty(e), by))
+    idx
+end byte_step
 
 // **A large member of a large value is read where it lies.** A pattern binding a variant's payload
 // loads the whole payload and then takes one member of it; where that member is itself large, it is
@@ -150,9 +257,9 @@ private members_read_in_place(e: *Emit, blocks: Buf[IrBlock]) -> Buf[IrBlock]
                                         if untouched
                                             val at = fresh_reg(e)
 
-                                            instrs.push(InGep(at, ty, found.0, member_steps(idx)))
+                                            instrs.push(packed_aligned(e, InGep(at, ty, found.0, member_steps(idx))))
                                             loads.put(v_name(d), (at, instrs.len()))
-                                            instrs.push(InLoad(d, f, at, AccPlain, None))
+                                            instrs.push(packed_aligned(e, InLoad(d, f, at, AccPlain, None)))
                                             done = true
                                 None -> ()
                         None -> ()
@@ -190,6 +297,8 @@ private note_uses(e: *Emit, inst: Inst, bi: usize, ii: usize, cands: *Buf[LargeL
                         if rewritten_use(e, inst, n)
                             c.used = true
 
+                            if value_walk(inst).is_some() then c.walked = true
+
                             if bi != c.block then c.far = true
                             else if ii > c.last then c.last = ii
                         else c.keep = true
@@ -216,7 +325,16 @@ private struct LargeLoad
     backing: Val
     copied: bool
     far: bool
+    // Some use is an ownership walk.
+    walked: bool
 end LargeLoad
+
+// The boundary a copy at `p` may claim, where the access it stands for stated `stated` and the type's
+// own is `own`. An address inside packed storage claims the type's here: each end of the copy is judged
+// by itself once it is written (`emit.sysl`'s `packed_claims`), and the other end is on its boundary.
+private boundary_at(e: *Emit, p: Val, stated: Option[int], own: int) -> int = stated match
+    Some(given) if given < own && !in_packed(e, p) -> given
+    _ -> own
 
 private v_is_reg(v: Val) -> bool = v match
     VReg(_) -> true
@@ -289,17 +407,63 @@ private large_shape(e: *Emit, ty: LType) -> Option[(int, int)] = shape_of(e, ty)
 
 // The size and the boundary of a value of `ty`, where they are known exactly. A boundary of one is
 // claimed for a scalar element, which is always true; a named type has the layout's own.
-private shape_of(e: *Emit, ty: LType) -> Option[(int, int)] = ty match
+private shape_of(e: *Emit, ty: LType) -> Option[(int, int)] = natural_shape(e, ty) match
+    Some(s) -> Some((s.0, claimed_boundary(ty, s.1)))
+    None -> None
+
+private claimed_boundary(ty: LType, natural: int) -> int = ty match
+    LNamed(_) -> natural
+    LArr(_, elem) -> claimed_boundary(*elem, natural)
+    _ -> 1
+
+// The room a value of `ty` takes in storage and the boundary it sits on, as the layout has them
+// (`layout.sysl`): the boundary a plain load or store of the type assumes where it states none.
+private natural_shape(e: *Emit, ty: LType) -> Option[(int, int)] = ty match
     LNamed(_) -> e.shapes.get(l_render(ty)) match
         Some(s) -> Some((s.bytes, s.align))
         None -> None
-    LArr(n, elem) -> shape_of(e, *elem) match
+    LArr(n, elem) -> natural_shape(e, *elem) match
         Some(s) -> Some((n * s.0, s.1))
         None -> None
-    LInt(bits) -> if bits == 8 || bits == 16 || bits == 32 || bits == 64 then Some((bits / 8, 1)) else None
-    LFloat(bits, _) -> if bits == 32 || bits == 64 then Some((bits / 8, 1)) else None
-    LPtr -> Some((e.word_bits / 8, 1))
+    LInt(bits) -> Some((int(int_alloc(bits)), int(int_align(bits))))
+    LFloat(bits, _) -> Some((bits / 8, bits / 8))
+    LPtr -> Some((e.word_bits / 8, e.word_bits / 8))
+    LVec(n, elem) -> vector_shape(e, n, *elem)
+    LStruct(fields) -> fields_shape(e, fields)
     _ -> None
+
+// A vector's lanes lie end to end -- eight to the byte where they are single bits -- on the boundary of
+// the power of two that holds them.
+private vector_shape(e: *Emit, n: int, elem: LType) -> Option[(int, int)]
+    val bytes = elem match
+        LInt(1) -> (n + 7) / 8
+        _ -> natural_shape(e, elem) match
+            Some(s) -> n * s.0
+            None -> return None
+
+    var align = 1
+
+    while align < bytes
+        align *= 2
+
+    Some((align, align))
+end vector_shape
+
+// An anonymous aggregate's members, each on its own boundary, rounded up to the widest of them.
+private fields_shape(e: *Emit, fields: Buf[LType]) -> Option[(int, int)]
+    var at = 0
+    var widest = 1
+
+    for f in fields
+        natural_shape(e, f) match
+            Some(s) ->
+                if s.1 > widest then widest = s.1
+
+                at = (at + s.1 - 1) / s.1 * s.1 + s.0
+            None -> return None
+
+    Some(((at + widest - 1) / widest * widest, widest))
+end fields_shape
 
 // The member of `ty` an `extractvalue` with these indices reads.
 private field_type(e: *Emit, ty: LType, indices: Buf[int]) -> Option[LType]
@@ -424,10 +588,12 @@ private rewrite_inst(e: *Emit, inst: Inst, cands: Buf[LargeLoad], by_name: Map[s
                     if c.used && c.copied then out.push(memcpy_inst(e, c.backing, c.src, c.bytes, c.align))
                     if c.keep then out.push(inst)
                 None -> out.push(inst)
-        InStore(_, VReg(n), p, _, _) ->
+        InStore(_, VReg(n), p, _, stated) ->
             backing_for(cands, by_name, n) match
                 Some(c) ->
-                    if rewritten_use(e, inst, n) then out.push(memcpy_inst(e, p, c.backing, c.bytes, c.align))
+                    if rewritten_use(e, inst, n)
+                        // The copy claims one boundary for both its ends, so it is the lesser.
+                        out.push(memcpy_inst(e, p, c.backing, c.bytes, boundary_at(e, p, stated, c.align)))
                     else out.push(inst)
                 None -> out.push(inst)
         InExtract(d, ty, VReg(n), idx) ->

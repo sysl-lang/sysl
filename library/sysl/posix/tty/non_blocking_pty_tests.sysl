@@ -1,0 +1,215 @@
+module sysl.posix.tty
+@requires(posix, libc)
+@tests
+
+import sysl.fs.File
+import sysl.io.Reader
+import sysl.io.wait.{Interest, Readable, Writable, ready}
+import sysl.process.{Status, Stdio, spawn}
+import sysl.time.{millis, monotonic, whole_millis}
+
+// `File.non_blocking` and `File.write_some` on a pseudo-terminal, which is one descriptor read and
+// written at once: output the program on the terminal is not taking must neither stop its own output
+// from being read nor be lost. The pipes are `non_blocking_pipe_tests.sysl`.
+//
+// What one side writes may reach the other a moment later (Linux hands it over from a work queue), so
+// "nothing yet" is asked for again until a time limit rather than taken as final.
+
+// The byte at position `i`: printable, so that no line discipline has anything to say about it.
+private nbt_byte(i: usize) -> u8 = u8(33 + i % 89)
+
+private nbt_pattern(from: usize, n: usize) -> []u8
+    var out: []u8 = [0; n]
+
+    for i in 0..<n do out[i] = nbt_byte(from + i)
+
+    out
+end nbt_pattern
+
+private nbt_wait(f: File, interest: Interest, what: string) =
+    assert(ready(f.fd().unwrap(), interest, millis(5000)).unwrap(), what)
+
+// Exactly `n` bytes from `f`, which is non-blocking, and which are the stream from `from`.
+private nbt_expect(f: File, from: usize, n: usize)
+    var g = f
+    var into: []u8 = [0; n]
+    var got: usize = 0
+
+    while got < n
+        val piece = g.read(into[got..]).len
+
+        if piece == 0
+            assert(g.read_failure().unwrap().would_block(), g.read_failure().unwrap().message())
+            nbt_wait(f, Readable, s"nothing more after ${from + got}")
+
+        got += piece
+
+    for i in 0..<n
+        if into[i] != nbt_byte(from + i) then assert(false, s"byte ${from + i} is ${into[i]}")
+end nbt_expect
+
+// `f` has nothing to read, now and for a moment after.
+private nbt_quiet(f: File)
+    var g = f
+    var one: [1]u8 = [0]
+
+    assert(!ready(f.fd().unwrap(), Readable, millis(100)).unwrap(), "something arrived")
+    assert_eq(g.read(one[..]).len, 0)
+    assert(g.failed() && g.read_failure().unwrap().would_block(), "nothing yet read as the end")
+    assert(!g.at_end())
+end nbt_quiet
+
+// A pair with no line discipline between the sides -- no echo, no lines, no newline turned into two
+// bytes -- both of them non-blocking.
+private nbt_raw() -> Pty
+    val p = open_pty().unwrap()
+    val stty = spawn("stty", ["raw", "-echo"], timeout = 10000, stdin = Stdio.FromFile(p.secondary)).unwrap()
+
+    assert_eq(stty.wait().unwrap(), Status.Exited(0))
+    p.controller.non_blocking().unwrap()
+    p.secondary.non_blocking().unwrap()
+    p
+end nbt_raw
+
+// The stream from position 0 written until `f` has had no room for a tenth of a second: how much went.
+private nbt_fill(f: File) -> usize
+    var at: usize = 0
+    val began = monotonic()
+
+    loop
+        assert(whole_millis(monotonic() - began) < 20000, "the terminal never filled")
+
+        f.write_some(nbt_pattern(at, 500)) match
+            Ok(n) -> at += n
+            Err(e) ->
+                assert(e.would_block(), e.message())
+                if !ready(f.fd().unwrap(), Writable, millis(100)).unwrap() then break
+
+    assert(at > 0, "an empty terminal took nothing")
+    at
+end nbt_fill
+
+@test("nbt_ a controller with nothing to read says so, and gives a burst without a full sliceful", timeout: 30)
+nbt_empty_then_a_burst()
+    val p = open_pty().unwrap()
+    var c = p.controller
+    var s = p.secondary
+    var into: [100]u8 = [0; 100]
+
+    c.non_blocking().unwrap()
+    nbt_quiet(c)
+
+    s.write("out\n".bytes)
+    s.flush().unwrap()
+    nbt_wait(c, Readable, "the burst never came")
+
+    assert_eq(c.read(into[..]).len, 5)
+    assert(into[0..<5] == "out\r\n".bytes)
+    assert(!c.failed(), "a short read was latched")
+    nbt_quiet(c)
+end nbt_empty_then_a_burst
+
+@test("nbt_ a full terminal answers would_block, and a write resumed from its count arrives whole", timeout: 60)
+nbt_partial_then_resumed()
+    val p = nbt_raw()
+    val all = nbt_pattern(0, 60000)
+    var sent: usize = 0
+    var read: usize = 0
+    var refused = 0
+    val began = monotonic()
+
+    while sent < all.len
+        assert(whole_millis(monotonic() - began) < 40000, s"stuck at $sent")
+
+        p.controller.write_some(all[sent..]) match
+            Ok(n) ->
+                assert(n > 0 && n <= all.len - sent)
+                sent += n
+            Err(e) ->
+                assert(e.would_block(), e.message())
+                refused += 1
+
+                val take = if sent - read < 301 then sent - read else 301
+
+                nbt_expect(p.secondary, read, take)
+                read += take
+
+    assert(refused > 0, "no write was refused")
+    nbt_expect(p.secondary, read, all.len - read)
+    nbt_quiet(p.secondary)
+end nbt_partial_then_resumed
+
+@test("nbt_ input the program is not taking stays kept while its output is read, and then arrives", timeout: 60)
+nbt_both_directions()
+    val p = nbt_raw()
+    var c = p.controller
+    var s = p.secondary
+    val full = nbt_fill(c)
+
+    c.write(nbt_pattern(full, 30000))
+    assert(!c.failed(), "a kept write was latched as a failure")
+    assert(c.flush().unwrap_err().would_block(), "30000 bytes fitted a full terminal")
+
+    // The program's own output, small and then larger than was asked for, read past the kept input.
+    s.write(nbt_pattern(0, 700))
+    s.flush().unwrap()
+    nbt_expect(c, 0, 10)
+    nbt_expect(c, 10, 690)
+    nbt_quiet(c)
+
+    // Read ahead and written again: what is written goes behind what was already kept.
+    s.write(nbt_pattern(700, 50))
+    s.flush().unwrap()
+    nbt_wait(c, Readable, "the second burst never came")
+    nbt_expect(c, 700, 1)
+    c.write(nbt_pattern(full + 30000, 100))
+    assert(!c.failed(), "written with bytes read ahead, it was latched as a failure")
+    nbt_expect(c, 701, 49)
+
+    var read: usize = 0
+    val began = monotonic()
+
+    loop
+        c.flush() match
+            Ok(_) -> break
+            Err(e) -> assert(e.would_block(), e.message())
+
+        assert(whole_millis(monotonic() - began) < 40000, s"stuck at $read")
+
+        val left = full + 30100 - read
+        val take = if left < 200 then left else 200
+
+        nbt_expect(s, read, take)
+        read += take
+
+    nbt_expect(s, read, full + 30100 - read)
+    nbt_quiet(s)
+end nbt_both_directions
+
+@test("nbt_ the terminal's own side fills too when the emulator stops reading, and loses nothing", timeout: 60)
+nbt_secondary_fills()
+    val p = nbt_raw()
+    var s = p.secondary
+    val full = nbt_fill(s)
+
+    s.write(nbt_pattern(full, 5000))
+    assert(s.flush().unwrap_err().would_block(), "5000 bytes fitted a full terminal")
+
+    nbt_expect(p.controller, 0, full)
+
+    var read = full
+    val began = monotonic()
+
+    loop
+        s.flush() match
+            Ok(_) -> break
+            Err(e) -> assert(e.would_block(), e.message())
+
+        assert(whole_millis(monotonic() - began) < 40000, s"stuck at $read")
+        nbt_wait(p.controller, Readable, "nothing to read, and no room to write")
+        nbt_expect(p.controller, read, 1)
+        read += 1
+
+    nbt_expect(p.controller, read, full + 5000 - read)
+    nbt_quiet(p.controller)
+end nbt_secondary_fills

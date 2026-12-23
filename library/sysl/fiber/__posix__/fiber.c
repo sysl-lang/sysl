@@ -80,6 +80,9 @@ void sysl_stack_guard_add(struct sysl_guard_node *n, char *lo, char *hi);
 void sysl_stack_guard_remove(struct sysl_guard_node *n);
 void sysl_stack_guard_thread(void);
 
+/* `fflush(stdout)`, waiting where the descriptor is full (`library/sysl/__hosted__/stdout.c`). */
+int sysl_stdout_flush(void);
+
 /* Room at the top of every mapping for the guard's registry node, rounded to keep the stack's top
  * 16-byte aligned. */
 #define SYSL_NODE_ROOM 64
@@ -172,7 +175,7 @@ __attribute__((used, noreturn)) static void sysl_fiber_returned(void) {
 
   /* What the program had printed, which would otherwise go with the process: this is no signal
    * handler, so stdio's lock is safe to take. */
-  fflush(stdout);
+  sysl_stdout_flush();
   __builtin_trap();
 }
 

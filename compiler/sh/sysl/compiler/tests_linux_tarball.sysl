@@ -1,0 +1,195 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all}
+import sysl.process.{capture, Output}
+import sysl.testing.skip
+
+// The scripts of a release's Linux leg: `scripts/linux_sysroot.sh`, `scripts/glibc_limit.sh` and
+// `scripts/linux_tarball.sh`. Nothing here builds a compiler or reaches the network. A mirror is a
+// directory read through `file://`, a package is a small archive of the same shape as Ubuntu's, and the
+// compiler and the readelf are shell scripts, so each check can be made to pass and to fail.
+
+// Runs `text` with `sh -e` from `compiler/`, as the gate does, `$1` being a fresh directory and `$s` the
+// scripts' own; hands back what it answered.
+private scripted(text: string) -> Output
+    val dir = make_temp_dir("sysl-lxt").unwrap()
+    val answer = capture("sh", ["-ec", "s=$(cd ../scripts && pwd)\n" + text, "sh", dir], "", [], true).unwrap()
+
+    remove_dir_all(dir).unwrap_or(())
+    answer
+end scripted
+
+// The script ends well; what it wrote is the message when it does not.
+private holds(text: string)
+    val answer = scripted(text)
+
+    assert(answer.status.ok(), answer.text + answer.err.unwrap_or(""))
+
+// A readelf that names the glibc versions in `names`, one a line, whatever file it is given.
+private limit_of(names: string, limit: string) -> Output = scripted(s"names='$names' limit=$limit\n" + raw"""
+    printf '#!/bin/sh\nprintf "%%s\\n" %s\n' "$names" > $1/readelf
+    chmod +x $1/readelf
+    : > $1/binary
+    SYSL_READELF=$1/readelf sh $s/glibc_limit.sh $limit $1/binary
+    """)
+
+@test("a binary within the glibc limit passes, and the newest version it needs is printed")
+lxt_within_the_limit()
+    for (names, limit, newest) in [("GLIBC_2.17 GLIBC_2.34", "2.35", "GLIBC_2.34"),
+                                   ("GLIBC_2.35 GLIBC_2.4", "2.35", "GLIBC_2.35"),
+                                   ("GLIBC_2.9 GLIBC_2.17", "2.35", "GLIBC_2.17"),
+                                   ("GLIBC_2.2.5", "2.35", "GLIBC_2.2.5")]
+        val answer = limit_of(names, limit)
+
+        assert(answer.status.ok(), answer.err.unwrap_or(""))
+        assert_eq(answer.text, newest + "\n")
+end lxt_within_the_limit
+
+@test("a binary past the glibc limit is refused, versions being compared as numbers")
+lxt_past_the_limit()
+    for (names, limit, said) in [("GLIBC_2.17 GLIBC_2.36", "2.35", "needs GLIBC_2.36, and the limit is GLIBC_2.35"),
+                                 ("GLIBC_2.35.1", "2.35", "needs GLIBC_2.35.1"),
+                                 ("GLIBC_2.10", "2.9", "needs GLIBC_2.10"),
+                                 ("GLIBC_3.0", "2.35", "needs GLIBC_3.0"),
+                                 ("GLIBC_2.17 GLIBC_PRIVATE", "2.35", "GLIBC_PRIVATE"),
+                                 ("nothing", "2.35", "names no glibc version")]
+        val answer = limit_of(names, limit)
+
+        assert(!answer.status.ok(), s"$names passed a limit of $limit")
+        assert(answer.err.unwrap_or("").contains(said), answer.err.unwrap_or(""))
+end lxt_past_the_limit
+
+// A mirror of one package under `$1/mirror`, and the pins that name it in `$1/pins`.
+private val Mirror = raw"""
+    mkdir -p $1/files/usr/include $1/mirror/pool
+    echo 'int here;' > $1/files/usr/include/here.h
+    tar -czf $1/data.tar.gz -C $1/files .
+    echo 2.0 > $1/debian-binary
+    (cd $1 && ar rcS mirror/pool/one.deb debian-binary data.tar.gz)
+    echo "# a comment" > $1/pins
+    echo "$(shasum -a 256 $1/mirror/pool/one.deb | cut -d' ' -f1)  pool/one.deb" >> $1/pins
+    export SYSL_SYSROOT_CACHE=$1/cache SYSL_SYSROOT_MIRROR=file://$1/mirror
+    """
+
+@test("the sysroot is unpacked from its pinned packages, and a second run needs no mirror")
+lxt_the_sysroot_is_made_once()
+    holds(Mirror + raw"""
+    made=$(sh $s/linux_sysroot.sh $1/pins)
+    test "$(cat $made/usr/include/here.h)" = 'int here;'
+    test "$(ls $1/cache)" = "$(basename $made)"
+    rm -r $1/mirror
+    test "$(sh $s/linux_sysroot.sh $1/pins)" = "$made"
+    """)
+
+@test("a package that is not the pinned one is refused, and leaves no sysroot")
+lxt_a_changed_package_is_refused()
+    val answer = scripted(Mirror + raw"""
+    echo more >> $1/mirror/pool/one.deb
+    if sh $s/linux_sysroot.sh $1/pins; then echo made; fi
+    ls -A $1/cache
+    """)
+
+    assert(answer.err.unwrap_or("").contains("and the pin says"), answer.err.unwrap_or(""))
+    assert_eq(answer.text, "")
+end lxt_a_changed_package_is_refused
+
+@test("a package the mirror has not got fails the sysroot, though the one before it was unpacked")
+lxt_a_missing_package_is_refused()
+    val answer = scripted(Mirror + raw"""
+    echo "0000  pool/two.deb" >> $1/pins
+    if sh $s/linux_sysroot.sh $1/pins; then echo made; fi
+    ls -A $1/cache
+    """)
+
+    assert(answer.err.unwrap_or("").contains("cannot fetch"), answer.err.unwrap_or(""))
+    assert_eq(answer.text, "")
+end lxt_a_missing_package_is_refused
+
+// The sysroot is the real one here, and is not fetched for a test: where no release has cached it on this
+// machine the test skips.
+@test("the library's C compiles against the headers of the oldest glibc supported")
+lxt_the_librarys_c_compiles_on_the_oldest_glibc()
+    val answer = scripted(raw"""
+    if ! root=$(SYSL_SYSROOT_MIRROR=file:///nowhere sh $s/linux_sysroot.sh 2>/dev/null); then echo none; exit 0; fi
+    find ../library -name '*.c' | while read -r file; do
+        clang --target=aarch64-linux-gnu --sysroot=$root -fsyntax-only -w "$file" || echo "$file"
+    done
+    """)
+
+    if answer.text == "none\n" then skip("scripts/linux_sysroot.sh has not been run on this machine")
+
+    assert(answer.status.ok() && answer.text == "", answer.text + answer.err.unwrap_or(""))
+end lxt_the_librarys_c_compiles_on_the_oldest_glibc
+
+// Everything `linux_tarball.sh` asks for, faked under `$1`: a compiler that writes the header of an
+// aarch64 ELF file where `-o` says, a readelf, a linker's name on the PATH, and a sysroot's landmarks.
+// A tarball an earlier run left stands in `$1/out`.
+private val Leg = raw"""
+    mkdir -p $1/bin $1/out $1/root/usr/include/linux $1/root/usr/lib/aarch64-linux-gnu
+    mkdir -p $1/root/lib/aarch64-linux-gnu $1/root/usr/lib/gcc/aarch64-linux-gnu
+    : > $1/root/usr/include/stdio.h
+    : > $1/root/usr/include/linux/version.h
+    : > $1/root/usr/lib/aarch64-linux-gnu/crt1.o
+    : > $1/root/lib/aarch64-linux-gnu/libc.so.6
+    cat > $1/bin/fake-sysl <<'EOF'
+    #!/bin/sh
+    echo "$SYSL_EXTRA_CFLAGS" > "$(dirname "$0")/cflags"
+    while [ "$1" != -o ]; do shift; done
+    { printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\003\000\267\000\001\000\000\000'
+      head -c 40 /dev/zero; } > "$2"
+    EOF
+    printf '#!/bin/sh\necho GLIBC_2.34\n' > $1/bin/readelf
+    printf '#!/bin/sh\n' > $1/bin/ld.lld
+    chmod +x $1/bin/*
+    export PATH=$1/bin:$PATH SYSL_READELF=$1/bin/readelf SYSL_RELEASE_SYSROOT=$1/root
+    unset SYSL_RELEASE_SLOT
+    echo old > $1/out/sysl-9.9.9-linux-arm64.tar.gz
+    echo old > $1/out/sysl-9.9.9-linux-arm64.tar.gz.sha256
+    """
+
+// Runs the leg after `change`, which breaks one thing; it has to fail saying `said`, with nothing of a
+// finished tarball's name left behind, the earlier run's included.
+private refused(change: string, said: string)
+    val answer = scripted(Leg + change + raw"""
+    if sh $s/linux_tarball.sh 9.9.9 $1/bin/fake-sysl $1/out > $1/log; then echo finished; fi
+    find $1/out -name '*.tar.gz' -o -name '*.sha256'
+    """)
+
+    assert(answer.err.unwrap_or("").contains(said), answer.err.unwrap_or(""))
+    assert_eq(answer.text, "")
+end refused
+
+@test("a sysroot that is missing, or is not one, fails the Linux leg")
+lxt_no_sysroot_no_tarball()
+    refused("\nrm -r $1/root\n", "is not a linux-arm64 sysroot")
+    refused("\nrm $1/root/lib/aarch64-linux-gnu/libc.so.6\n", "it has no lib/aarch64-linux-gnu/libc.so.6")
+
+@test("a build that fails, or is not an aarch64 Linux binary, fails the Linux leg")
+lxt_a_bad_build_no_tarball()
+    refused("\nprintf '#!/bin/sh\\nexit 1\\n' > $1/bin/fake-sysl\n", "the Linux build failed")
+    refused("\nprintf '#!/bin/sh\\nexit 0\\n' > $1/bin/fake-sysl\n", "wrote no binary")
+    refused("\nprintf '#!/bin/sh\\necho text > \"$6\"\\n' > $1/bin/fake-sysl\n", "not an aarch64 Linux binary")
+
+@test("a binary that needs a newer glibc than 2.35 fails the Linux leg")
+lxt_a_new_glibc_no_tarball() =
+    refused("\nprintf '#!/bin/sh\\necho GLIBC_2.38\\n' > $1/bin/readelf\n", "needs GLIBC_2.38")
+
+#if macos
+// The macOS `tar` alone has the flags that keep a Mac's attributes out of the archive.
+@test("the Linux tarball is laid out as the macOS one, owned by root, and named only when finished")
+lxt_the_tarball_is_a_prefix()
+    holds(Leg + raw"""
+    sh $s/linux_tarball.sh 9.9.9 $1/bin/fake-sysl $1/out
+    test "$(cat $1/bin/cflags)" = "--sysroot=$1/root -fuse-ld=lld"
+    test "$(ls $1/out)" = "$(printf 'sysl-9.9.9-linux-arm64.tar.gz\nsysl-9.9.9-linux-arm64.tar.gz.sha256')"
+    (cd $1/out && shasum -a 256 -c *.sha256)
+    mkdir $1/prefix
+    tar -xzf $1/out/*.tar.gz -C $1/prefix
+    test -x $1/prefix/bin/sysl
+    diff -r ../library $1/prefix/share/sysl/library
+    cmp ../docs/grammars/sysl.tmLanguage.json $1/prefix/share/sysl/editors/sysl.tmLanguage.json
+    test "$(cd $1/prefix && echo * bin/* share/* share/sysl/*)" = 'bin share bin/sysl share/sysl share/sysl/editors share/sysl/library'
+    tar -tvzf $1/out/*.tar.gz | awk '$3 != "root" || $4 != "root" { exit 1 }'
+    """)
+#endif

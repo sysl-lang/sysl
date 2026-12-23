@@ -1,0 +1,312 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Status}
+import sysl.text.{from_utf8, lines, repeat}
+
+// **Printing to a descriptor in non-blocking mode loses nothing** (`library/sysl/__hosted__/stdout.c`).
+// The mode belongs to the open file description, so anything sharing a program's standard output can
+// turn it on. A full pipe then answers `EAGAIN` rather than waiting, and C's stdio drops or repeats
+// what did not fit.
+//
+// Each test builds a program, runs it into a pipe whose reader sleeps first, and compares every byte.
+// The pipe is therefore full, whatever the machine is doing, while the program is still printing.
+//
+// The axes: standard output and standard error; many short lines, one line longer than any pipe; a
+// buffer kept by block, by line, and not at all; what leaves it -- a print, `flush()`, the end of
+// `main`, `exit`, a trap, starting another program; a slow reader and one that closes; one thread and
+// two; `-O0` and the default level.
+//
+// Skipped: C's own `printf` finding the buffer full, which writes through stdio and not through the
+// library; and the mode set by a second process, which is the same bit of the same description.
+
+private nbo_ready() -> bool = std_root().is_ok() && clang_available()
+
+// `nonblock(fd)` turns the mode on, and `kept(fd)` says whether it is still on.
+private val NboHead: string = raw"""
+    extern fcntl(fd: int, cmd: int, ...) -> int
+    extern setvbuf(stream: *u8, into: *u8, mode: int, n: usize) -> int
+    extern atexit(f: *extern()) -> int
+
+    #if bsd
+    extern "__stdoutp" c_stdout: *u8
+    const Mode: int = 4
+    #else
+    extern "stdout" c_stdout: *u8
+    const Mode: int = 2048
+    #endif
+
+    nonblock(fd: int)
+        fcntl(fd, 4, fcntl(fd, 3, 0) | Mode)
+
+    kept(fd: int) -> bool = (fcntl(fd, 3, 0) & Mode) != 0
+
+    """
+
+// Builds `text` after the head, and answers what `script` -- a shell command naming the program
+// `"$0"` -- wrote to its standard output and its standard error.
+private nbo_run(text: string, level: string, script: string) -> (string, string)
+    val root = make_temp_dir("sysl-nbo").unwrap()
+
+    write_text(s"$root/main.sysl", NboHead + text).unwrap()
+
+    val exe = s"$root/built"
+    val made = build_native_program(root, None, None, level, Some(exe))
+
+    if made.is_err()
+        remove_dir_all(root).unwrap_or(())
+        return ("", failure_text(made.unwrap_err()))
+
+    val said = capture("/bin/sh", ["-c", script, exe], stderr = true, timeout = 60000)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(e) -> ("", s"the program could not be run: ${e.message()}")
+        Ok(out) ->
+            assert(out.status == Status.Exited(0), s"the shell ended with ${out.status}")
+            (out.text, out.err.unwrap_or(""))
+end nbo_run
+
+// Its standard output read by a reader that sleeps first, and its exit status on standard error.
+private val NboSlow: string = "{ \"$0\"; echo \"status $?\" >&2; } | { sleep 0.4; cat; }"
+
+// Compares without printing a megabyte: the lengths, and the first byte the two part at.
+private nbo_same(got: string, want: string)
+    for i in 0..<(if got.len < want.len then got.len else want.len)
+        if got.bytes[i] != want.bytes[i]
+            assert(false, s"byte $i differs, of ${got.len} that arrived and ${want.len} printed")
+            return
+
+    assert_eq(got.len, want.len)
+end nbo_same
+
+// Under both levels, `text` prints `want` to a slow reader and `said` on standard error.
+private nbo_prints(text: string, want: string, said: string)
+    if !nbo_ready() then return
+
+    for level in ["0", DefaultOptimization]
+        val (out, err) = nbo_run(text, level, NboSlow)
+
+        assert_eq(err, said)
+        nbo_same(out, want)
+end nbo_prints
+
+private nbo_lines(from: int, to: int) -> string
+    var out: Buf[u8] = buf()
+
+    for i in from..<to do out.extend(s"line $i of the output\n".bytes)
+
+    from_utf8(out[..]).unwrap()
+end nbo_lines
+
+@test("many short lines to a slow reader arrive whole and in order, and the mode is left on", timeout: 120)
+nbo_short_lines()
+    nbo_prints(raw"""
+        main()
+            nonblock(1)
+
+            for i in 0..<20000 do println(s"line $i of the output")
+
+            eprintln(kept(1))
+        """, nbo_lines(0, 20000), "true\nstatus 0\n")
+
+@test("one line longer than the pipe arrives whole, among short ones", timeout: 120)
+nbo_long_line()
+    nbo_prints(raw"""
+        import sysl.text.repeat
+
+        main()
+            nonblock(1)
+            println("before")
+            println(repeat("0123456789abc", 40000))
+            println("after")
+        """, "before\n" + repeat("0123456789abc", 40000) + "\nafter\n", "status 0\n")
+
+@test("a stream kept by line, and one not kept at all, lose nothing either", timeout: 240)
+nbo_other_buffering()
+    for mode in [1, 2]
+        nbo_prints(s"private const Kept: int = $mode\n\n" + raw"""
+            main()
+                setvbuf(c_stdout, null, Kept, 0)
+                nonblock(1)
+
+                for i in 0..<6000
+                    prints("line ")
+                    print(i)
+                    println(" of the output")
+
+                prints("no newline")
+            """, nbo_lines(0, 6000) + "no newline", "status 0\n")
+end nbo_other_buffering
+
+// The pipe is filled and `flush()` returns only once it has all gone, so what each of these prints
+// afterwards is in the buffer, and the pipe is full again, when the program ends.
+private val NboFill: string = raw"""
+    fill()
+        nonblock(1)
+
+        for i in 0..<8000 do println(s"line $i of the output")
+
+        flush()
+
+    """
+
+@test("flush() waits until everything printed has gone", timeout: 120)
+nbo_flush()
+    nbo_prints(NboFill + raw"""
+        extern _exit(code: int) -> never
+
+        main()
+            fill()
+            _exit(0)
+        """, nbo_lines(0, 8000), "status 0\n")
+
+@test("the flush at the end of main waits for a full pipe", timeout: 120)
+nbo_end_of_main()
+    nbo_prints(NboFill + raw"""
+        main()
+            fill()
+            prints("the last words")
+        """, nbo_lines(0, 8000) + "the last words", "status 0\n")
+
+@test("exit waits for a full pipe, and for what an atexit handler prints", timeout: 120)
+nbo_exit()
+    nbo_prints(NboFill + raw"""
+        extern exit(code: int) -> never
+
+        last()
+            prints("the last words")
+
+        main()
+            atexit(&last)
+            fill()
+            prints("then ")
+            exit(3)
+        """, nbo_lines(0, 8000) + "then the last words", "status 3\n")
+
+@test("a trap waits for a full pipe before it stops the program", timeout: 120)
+nbo_trap()
+    if !nbo_ready() then return
+
+    for level in ["0", DefaultOptimization]
+        val (out, err) = nbo_run(NboFill + raw"""
+            main()
+                fill()
+                prints("the last words")
+                trap()
+            """, level, NboSlow)
+
+        assert(err.contains("status 133\n"), err)
+        nbo_same(out, nbo_lines(0, 8000) + "the last words")
+end nbo_trap
+
+@test("starting another program writes out what was printed first, waiting for a full pipe", timeout: 120)
+nbo_child()
+    nbo_prints(NboFill + raw"""
+        import sysl.process.run
+
+        main()
+            fill()
+            println("parent")
+            run("/bin/sh", ["-c", "sleep 1; echo child"]).unwrap()
+            println("parent again")
+        """, nbo_lines(0, 8000) + "parent\nchild\nparent again\n", "status 0\n")
+
+@test("standard error loses nothing to a slow reader", timeout: 120)
+nbo_standard_error()
+    if !nbo_ready() then return
+
+    for level in ["0", DefaultOptimization]
+        val (out, _) = nbo_run(raw"""
+            import sysl.text.repeat
+
+            main()
+                nonblock(2)
+
+                for i in 0..<8000 do eprintln(s"line $i of the output")
+
+                stderr().write(repeat("0123456789abc", 20000).bytes)
+            """, level, "\"$0\" 2>&1 >/dev/null | { sleep 0.4; cat; }")
+
+        nbo_same(out, nbo_lines(0, 8000) + repeat("0123456789abc", 20000))
+end nbo_standard_error
+
+@test("a reader that closes while the program waits ends it by SIGPIPE, as it does a program that blocks",
+      timeout: 120)
+nbo_closed_reader()
+    if !nbo_ready() then return
+
+    val text = raw"""
+        main()
+            nonblock(1)
+
+            for i in 0..<20000 do println(s"line $i of the output")
+        """
+
+    for level in ["0", DefaultOptimization]
+        val (_, err) = nbo_run(text, level, "{ \"$0\"; echo \"status $?\" >&2; } | sleep 0.4")
+
+        assert(err.contains("status 141\n"), err)
+end nbo_closed_reader
+
+@test("with SIGPIPE ignored, a reader that closes ends the wait and the program goes on", timeout: 120)
+nbo_closed_reader_ignored()
+    if !nbo_ready() then return
+
+    val text = raw"""
+        import sysl.signal.{PIPE, ignore}
+
+        main()
+            ignore(PIPE).unwrap()
+            nonblock(1)
+
+            for i in 0..<20000 do println(s"line $i of the output")
+
+            eprintln("still here")
+        """
+
+    for level in ["0", DefaultOptimization]
+        val (_, err) = nbo_run(text, level, "{ \"$0\"; echo \"status $?\" >&2; } | sleep 0.4")
+
+        assert_eq(err, "still here\nstatus 0\n")
+end nbo_closed_reader_ignored
+
+@test("two threads printing to a slow reader keep every line whole, and each its own order", timeout: 120)
+nbo_two_threads()
+    if !nbo_ready() then return
+
+    val text = raw"""
+        import sysl.threads.scope
+
+        many(name: string)
+            for i in 0..<10000 do prints(s"$name $i\n")
+
+        main()
+            nonblock(1)
+
+            scope((s) ->
+                s.spawn(() -> many("a"))
+                s.spawn(() -> many("b")))
+        """
+
+    for level in ["0", DefaultOptimization]
+        val (out, err) = nbo_run(text, level, NboSlow)
+
+        assert_eq(err, "status 0\n")
+
+        var a = 0
+        var b = 0
+
+        for line in lines(out)
+            if line == s"a $a"
+                a += 1
+            else
+                assert_eq(line, s"b $b")
+                b += 1
+
+        assert_eq(a, 10000)
+        assert_eq(b, 10000)
+end nbo_two_threads

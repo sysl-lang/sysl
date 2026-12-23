@@ -9,9 +9,34 @@ requires: "requires { libc }, requires { posix }"
 
 ## Index
 
-[`proc_exec`](#proc_exec) [`proc_exit_now`](#proc_exit_now) [`proc_fork`](#proc_fork) [`proc_get_id`](#proc_get_id) [`proc_getpgrp`](#proc_getpgrp) [`proc_group_id`](#proc_group_id) [`proc_group_name`](#proc_group_name) [`proc_hostname`](#proc_hostname) [`proc_kill`](#proc_kill) [`proc_list`](#proc_list) [`proc_pipe`](#proc_pipe) [`proc_poll`](#proc_poll) [`proc_poll_change`](#proc_poll_change) [`proc_poll_usage`](#proc_poll_usage) [`proc_resident`](#proc_resident) [`proc_set_id`](#proc_set_id) [`proc_setpgid`](#proc_setpgid) [`proc_setsid`](#proc_setsid) [`proc_spawn`](#proc_spawn) [`proc_tcgetpgrp`](#proc_tcgetpgrp) [`proc_tcsetpgrp`](#proc_tcsetpgrp) [`proc_temp_path`](#proc_temp_path) [`proc_total_memory`](#proc_total_memory) [`proc_user_id`](#proc_user_id) [`proc_user_name`](#proc_user_name) [`proc_wait`](#proc_wait) [`proc_wait_change`](#proc_wait_change) [`proc_wait_usage`](#proc_wait_usage)
+[`meminfo_available`](#meminfo_available) [`meminfo_field`](#meminfo_field) [`proc_available_memory`](#proc_available_memory) [`proc_exec`](#proc_exec) [`proc_exit_now`](#proc_exit_now) [`proc_fork`](#proc_fork) [`proc_get_id`](#proc_get_id) [`proc_get_open_files`](#proc_get_open_files) [`proc_getpgrp`](#proc_getpgrp) [`proc_group_id`](#proc_group_id) [`proc_group_name`](#proc_group_name) [`proc_hostname`](#proc_hostname) [`proc_kill`](#proc_kill) [`proc_list`](#proc_list) [`proc_pipe`](#proc_pipe) [`proc_poll`](#proc_poll) [`proc_poll_change`](#proc_poll_change) [`proc_poll_usage`](#proc_poll_usage) [`proc_raise_open_files`](#proc_raise_open_files) [`proc_resident`](#proc_resident) [`proc_set_id`](#proc_set_id) [`proc_set_open_files`](#proc_set_open_files) [`proc_setpgid`](#proc_setpgid) [`proc_setsid`](#proc_setsid) [`proc_spawn`](#proc_spawn) [`proc_tcgetpgrp`](#proc_tcgetpgrp) [`proc_tcsetpgrp`](#proc_tcsetpgrp) [`proc_temp_path`](#proc_temp_path) [`proc_total_memory`](#proc_total_memory) [`proc_user_id`](#proc_user_id) [`proc_user_name`](#proc_user_name) [`proc_wait`](#proc_wait) [`proc_wait_change`](#proc_wait_change) [`proc_wait_usage`](#proc_wait_usage) [`vm_available`](#vm_available)
 
 ## Functions
+
+### `meminfo_available`
+
+```sysl
+meminfo_available(text: string) -> Option[u64]
+```
+
+What `/proc/meminfo`'s text says is available, in bytes: `MemAvailable`, or `MemFree + Buffers +
+Cached` where the kernel (before 3.14) has no such line. `None` where neither can be had.
+
+### `meminfo_field`
+
+```sysl
+meminfo_field(text: string, name: string) -> Option[u64]
+```
+
+The value of the `/proc/meminfo` line `name` (`MemFree`, say) in bytes: the line reads
+`Name:   <n> kB`, and the count is in kibibytes. `None` where no line has that name or its number is
+missing or does not fit.
+
+### `proc_available_memory`
+
+```sysl
+proc_available_memory(bytes: *u64) -> int
+```
 
 ### `proc_exec`
 
@@ -35,6 +60,12 @@ proc_fork() -> i64
 
 ```sysl
 proc_get_id(which: int) -> i64
+```
+
+### `proc_get_open_files`
+
+```sysl
+proc_get_open_files(soft: *u64, hard: *u64) -> int
 ```
 
 ### `proc_getpgrp`
@@ -97,6 +128,12 @@ proc_poll_change(pid: i64, stops: int, how: *int, value: *int) -> i64
 proc_poll_usage(pid: i64, how: *int, value: *int, usage: *Usage) -> int
 ```
 
+### `proc_raise_open_files`
+
+```sysl
+proc_raise_open_files(to: u64, now: *u64) -> int
+```
+
 ### `proc_resident`
 
 ```sysl
@@ -107,6 +144,12 @@ proc_resident(pid: i64, bytes: *u64) -> int
 
 ```sysl
 proc_set_id(which: int, id: u32) -> int
+```
+
+### `proc_set_open_files`
+
+```sysl
+proc_set_open_files(to: u64) -> int
 ```
 
 ### `proc_setpgid`
@@ -124,7 +167,7 @@ proc_setsid() -> i64
 ### `proc_spawn`
 
 ```sysl
-proc_spawn(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize, inherit_env: int, dir: *const u8, dir_len: usize, stdin_fd: int, stdout_fd: int, stderr_fd: int, started: *i64, pgid: i64, foreground: int) -> i64
+proc_spawn(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize, inherit_env: int, dir: *const u8, dir_len: usize, stdin_fd: int, stdout_fd: int, stderr_fd: int, started: *i64, pgid: i64, foreground: int, terminal: int) -> i64
 ```
 
 ### `proc_tcgetpgrp`
@@ -180,3 +223,13 @@ proc_wait_change(pid: i64, stops: int, how: *int, value: *int) -> i64
 ```sysl
 proc_wait_usage(pid: i64, started: i64, timeout_ms: i64, how: *int, value: *int, usage: *Usage) -> int
 ```
+
+### `vm_available`
+
+```sysl
+vm_available(free: u64, speculative: u64, file_backed: u64, purgeable: u64) -> u64
+```
+
+The pages macOS has free or can drop, from its own counts of pages: the free ones, the file-backed
+ones and the purgeable ones. `free` and `file_backed` both count the `speculative` pages (read from
+a file ahead of need), so they are taken off once.

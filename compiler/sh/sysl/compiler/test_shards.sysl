@@ -433,16 +433,23 @@ private shards_built(dir: string, file: string, count: usize, at_once: usize) ->
 
     var next: usize = 0
     var out: usize = 0
+    var most_out: usize = 0
 
     loop
-        while out < at_once && next < count
-            val child = shard_child(dir, file, next, count, false)
+        // Held to what the memory budget fits as well, at a shard's learned peak (`mem_gate.sysl`).
+        val room = mem_room(Shards, at_once)
+
+        if out >= room && next < count then mem_held(Shards, room, at_once)
+
+        while out < room && next < count
+            val child = shard_child(dir, file, next, count, false, mem_share(Shards, at_once))
 
             if child.is_none()
                 codes[next] = Failed
                 done[next] = true
             else
                 out += 1
+                if out > most_out then most_out = out
             end if
 
             children[next] = child
@@ -459,9 +466,15 @@ private shards_built(dir: string, file: string, count: usize, at_once: usize) ->
                 None -> continue
                 Some(c) -> c
 
-            val ended = child.try_wait() match
+            // Reaped with what it cost, so a build child's peak -- `ru_maxrss`, its largest reaped
+            // descendant's where that held more -- teaches the gate. A link child takes the place its
+            // build child held, so the estimate stays the build's, the larger of the two.
+            val ended = child.try_wait_usage() match
                 Ok(None) -> continue
-                Ok(Some(state)) -> shell_status(state)
+                Ok(Some(done_with)) ->
+                    if !linking[k] then mem_observed(Shards, done_with.1.peak_resident)
+
+                    shell_status(done_with.0)
                 Err(_) -> Failed
 
             builder_ended(child.pid())
@@ -472,7 +485,7 @@ private shards_built(dir: string, file: string, count: usize, at_once: usize) ->
             // A suite compiled and not yet linked is linked by a child that never held the compilation.
             if !linking[k] && ended == Fine && !is_file(plan) && is_file(stash_of(plan))
                 linking[k] = true
-                children[k] = shard_child(dir, file, k, count, true)
+                children[k] = shard_child(dir, file, k, count, true, mem_share(Shards, at_once))
 
                 if children[k].is_some() then continue
 
@@ -489,11 +502,14 @@ private shards_built(dir: string, file: string, count: usize, at_once: usize) ->
         if !landed then sleep(millis(20))
     end loop
 
+    mem_pool_done(Shards, most_out)
     codes
 end shards_built
 
-// Shard `k`'s build child, or its link child where `link` says; its streams go to files of its own.
-private shard_child(dir: string, file: string, k: usize, count: usize, link: bool) -> Option[&Spawned]
+// Shard `k`'s build child, or its link child where `link` says, under `share` of the memory budget
+// (`mem_share`); its streams go to files of its own.
+private shard_child(dir: string, file: string, k: usize, count: usize, link: bool,
+                    share: Option[u64]) -> Option[&Spawned]
     val plan = s"$dir/$k.plan"
     val step = if link then "link" else "build"
     var env: Buf[Var] = buf()
@@ -505,6 +521,9 @@ private shard_child(dir: string, file: string, k: usize, count: usize, link: boo
     env.push(Var(ShardFilesVariable, s"$dir/$k.files"))
 
     if link then env.push(Var(BuiltVariable, stash_of(plan)))
+
+    for v in mem_vars(share)
+        env.push(v)
 
     started_child(env.view(), s"$dir/$k.$step.out", s"$dir/$k.$step.err")
 end shard_child

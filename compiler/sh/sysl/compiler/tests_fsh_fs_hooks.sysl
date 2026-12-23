@@ -89,6 +89,7 @@ private fsh_hooks(left_out: []string) -> string
     rows.push(("unmap", "at: *u8, len: usize"))
     rows.push(("lock", "fd: int, how: int"))
     rows.push(("lock_now", "fd: int, how: int"))
+    rows.push(("non_blocking", "fd: int, on: int"))
     rows.push(("stat", "path: *const u8, len: usize, follow: int, out: *Stat"))
     rows.push(("truncate", "path: *const u8, len: usize, length: long"))
     rows.push(("mkdir", "path: *const u8, len: usize, mode: u32"))
@@ -310,6 +311,7 @@ fsh_refusal_names_only_what_is_reached()
     assert(!said.1.contains("sysl_fs_map"), said.1)
     assert(!said.1.contains("sysl_fs_unmap"), said.1)
     assert(!said.1.contains("sysl_fs_lock"), said.1)
+    assert(!said.1.contains("sysl_fs_non_blocking"), said.1)
 
     lbr_drop([p, out])
 end fsh_refusal_names_only_what_is_reached
@@ -399,6 +401,82 @@ fsh_try_lock_asks_only_lock_now()
 
     lbr_drop([p, out])
 end fsh_try_lock_asks_only_lock_now
+
+// -- non-blocking mode ---------------------------------------------------------------------------------
+
+// A program taking a file's non-blocking mode on and off and writing what fits: the mode is a hook of
+// its own, and `write_some` is the `write` and `seek` every write already asks.
+private val fsh_non_blocking: string = raw"""
+    import sysl.fs.open
+    import sysl.fs.sys.Stat
+
+    run() -> int
+        var n = 0
+
+        open("/hello.txt") match
+            Ok(f) ->
+                if f.non_blocking().is_ok() then n += 1
+                if f.write_some("x".bytes).is_ok() then n += 1
+                if f.non_blocking(false).is_ok() then n += 1
+            Err(_) -> ()
+
+        n
+    end run
+    """
+
+@test("a freestanding program taking the non-blocking mode links once it answers the hook, with no fcntl in it")
+fsh_non_blocking_hook_answered_links()
+    if !fsh_link_ready() then return
+
+    val p = fsh_tree(fsh_non_blocking + fsh_runtime + fsh_hooks([]))
+    val (said, out) = fsh_build(p)
+
+    assert(said.0 == 0, said.1)
+
+    val elf = s"$out/img.elf"
+    val all = fsh_symbols(elf, false)
+
+    assert_eq(fsh_symbols(elf, true).trim(), "")
+    assert(all.contains(" T sysl_fs_non_blocking\n") || all.contains(" T k_non_blocking$$sysl\n"), all)
+
+    for name in ["fcntl", "__errno_location"]
+        assert(!fsh_names(all, name), s"'$name' is in the image")
+
+    lbr_drop([p, out])
+end fsh_non_blocking_hook_answered_links
+
+@test("a freestanding program taking the non-blocking mode with the hook unanswered is refused naming it alone")
+fsh_non_blocking_hook_unanswered_refused()
+    if !lbr_ready() then return
+
+    val p = fsh_tree(fsh_non_blocking + fsh_runtime + fsh_hooks(["non_blocking"]))
+    val (said, out) = fsh_build(p)
+
+    assert(said.0 != 0, "built with the non_blocking hook unanswered")
+    assert(said.1.contains("define 'sysl_fs_non_blocking' with '@export'"), said.1)
+
+    lbr_drop([p, out])
+end fsh_non_blocking_hook_unanswered_refused
+
+@test("a non_blocking hook answering UNSUPPORTED is heard as not supported, and one answering EPERM as that")
+fsh_non_blocking_statuses()
+    if !lbr_ready() then return
+
+    val p = lbr_program(raw"""
+        import sysl.fs.open
+
+        @export("sysl_fs_non_blocking")
+        no_mode(fd: int, on: int) -> int = if on != 0 then -38 else -1
+
+        val f = open("/dev/null").unwrap()
+
+        println(f.non_blocking())
+        println(f.non_blocking(false).unwrap_err().code())
+        """)
+
+    assert_eq(lbr_run(p, []), "Err(not supported on this target)\n1\n")
+    lbr_drop([p])
+end fsh_non_blocking_statuses
 
 // -- mapping a file ------------------------------------------------------------------------------------
 
@@ -1512,7 +1590,8 @@ fsh_one_negated_contract_across_hook_modules()
         @export("sysl_proc_spawn")
         deny_spawn(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize,
                    inherit_env: int, dir: *const u8, dir_len: usize, stdin_fd: int, stdout_fd: int,
-                   stderr_fd: int, started: *i64, pgid: i64, foreground: int) -> i64 = -13
+                   stderr_fd: int, started: *i64, pgid: i64, foreground: int,
+                   terminal: int) -> i64 = -13
 
         @export("sysl_io_read")
         deny_read(fd: int, into: *u8, room: usize) -> isize = -13
@@ -1550,7 +1629,8 @@ private fsh_status_program(status: string, shows: string) -> string
     @export("sysl_proc_spawn")
     answer_spawn(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize,
                  inherit_env: int, dir: *const u8, dir_len: usize, stdin_fd: int, stdout_fd: int,
-                 stderr_fd: int, started: *i64, pgid: i64, foreground: int) -> i64 = STATUS
+                 stderr_fd: int, started: *i64, pgid: i64, foreground: int,
+                 terminal: int) -> i64 = STATUS
 
     @export("sysl_io_read")
     answer_read(fd: int, into: *u8, room: usize) -> isize = STATUS

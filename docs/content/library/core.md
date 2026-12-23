@@ -736,6 +736,20 @@ a b
 A program's own `print` — a function, a local, a parameter or a method — is found before the library's,
 as with any other name. Writing a string's bytes with no rendering at all is `prints`.
 
+### Printing waits for a full pipe, and loses nothing
+
+**`println` and everything else that writes to `stdout()` or `stderr()` wait until a full pipe or
+terminal takes the rest, even where the descriptor is in non-blocking mode.** The mode belongs to the
+open file rather than to the program: a shell, a parent process or a C library sharing it can turn it
+on under a program that never asked. The bytes that do not fit wait and arrive once, in order, and the
+mode is left as it was. `flush()`, a normal end of the program and a trap wait in the same way. A reader
+that has closed, or a full disk, ends the wait. To be told that there is no room instead of waiting,
+write through a [`File`](/library/fs/) with `write_some`.
+
+C's own `printf` in the same program keeps C's behaviour: where it is the call that finds the shared
+buffer full, a non-blocking descriptor can still lose what the buffer held. Calling `flush()` before
+handing over to C leaves it nothing of the program's to lose.
+
 ### Everything goes through one sink, and that is not incidental
 
 `putbytes` is the bottom of the whole surface. Every function above writes through it, including the
@@ -744,7 +758,7 @@ numbers — they render into a stack buffer and then hand the bytes here.
 Two mechanisms would mean two buffers, and output emerging in an order the program did not write.
 That is the entire reason for the shape.
 
-Where there is a C library it hands the **whole buffer** to stdio's `fwrite` in one call. The call is
+Where there is a C library it hands the **whole buffer** to stdio's `stdout` in one call. The call is
 *counted* rather than terminated, and that is the point of choosing it: a sysl `string` may hold an
 interior NUL, and every other shortcut through C stops at one — `puts`, `%s`, even `%.*s`. It stays on
 stdio rather than a raw `write(1, …)` because C in the same program printing with `printf` or
@@ -770,7 +784,7 @@ putbytes(b: []const u8)
 #endif
 ```
 
-A short `fwrite` is looped over, and one that wrote nothing ends the loop — the stream has failed, and
+A short answer is looped over, and one that took nothing ends the loop — the stream has failed, and
 there is nowhere left to report that to.
 
 **`putbytes` is one of exactly two functions a freestanding target has to replace.** Swap its body

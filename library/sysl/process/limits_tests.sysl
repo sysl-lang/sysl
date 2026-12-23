@@ -1,0 +1,433 @@
+module sysl.process
+@requires(posix)
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env.is_set
+import sysl.fs.{File, IoError, make_temp_dir, open, read_text, remove_dir_all, write_text}
+import sysl.io.read_all_text
+import sysl.path.join
+import sysl.text.Text
+import sysl.threads.scope
+import sysl.time.{micros, millis, monotonic, sleep}
+
+// The limit on open files: read, set and raised, and what a program started afterwards is given.
+//
+// **Every test that changes the limit does so in a child `fork` made** (`lim_apart`), so the limit of
+// the program running the tests is never touched. A child's own limit is what `ulimit -n` says in a
+// shell it starts, which is the kernel's answer and not this module's.
+//
+// The cells: a raise used by really opening the descriptors; twice; below the limit in force; above the
+// hard limit; from several threads at once. The children of a program that raised, set, raised and
+// then set, and did neither, through each call that starts one -- `run`, `capture`, `start` and
+// `spawn`, in a group -- and through `exec` and `fork`. And since a raise changes how a child is
+// started, everything else a start promises, asserted again after one.
+//
+// Skipped here: a child leading a session on a terminal, which is `sysl/posix/tty/pty_tests.sysl`'s,
+// and one given the foreground, which needs the runner's own terminal and takes the same path; a target with no such limit and a kernel's own answer, which are
+// `compiler/tests_ofl_open_file_limit.sysl`'s.
+
+// `body` in a copy of this program, which must end by itself: a failed assertion in it ends the copy
+// with a signal, after saying what failed.
+private lim_apart(body: () -> unit)
+    fork().unwrap() match
+        InChild ->
+            body()
+            exit_now(0)
+        InParent(child) -> assert_eq(child.wait().unwrap(), Status.Exited(0))
+end lim_apart
+
+private lim_soft() -> Limit = open_file_limit().unwrap().soft
+
+// The limit a program started now is given, as its shell reports it.
+private lim_of_child() -> string = capture("sh", ["-c", "ulimit -Sn"]).unwrap().text.trim()
+
+// As many files as can be open at once, up to `most`, all closed again; and why the next was refused.
+private lim_openable(most: int) -> (int, Option[IoError])
+    var held: Buf[File] = buf()
+    var why: Option[IoError] = None
+
+    for _ in 0..<most
+        open("/dev/null") match
+            Ok(f) -> held.push(f)
+            Err(e) ->
+                why = Some(e)
+                break
+    end for
+
+    val n = int(held.len())
+
+    for i in 0..<held.len()
+        var f = held[i]
+
+        f.close().unwrap()
+
+    (n, why)
+end lim_openable
+
+// ## The limit itself
+
+@test("lim_ a limit reads as a number or unlimited, and unlimited is above every number")
+lim_limits_compare_and_show()
+    assert_eq(s"${AtMost(256)} $Unlimited", "256 unlimited")
+    assert(AtMost(1024) > AtMost(256))
+    assert(Unlimited > AtMost(0xFFFF_FFFF_FFFF_FFFE))
+    assert(AtMost(7) == AtMost(7) && AtMost(7) != Unlimited)
+
+@test("lim_ the soft limit is no higher than the hard one, and there is room for the standard streams")
+lim_reads_both()
+    val l = open_file_limit().unwrap()
+
+    assert(l.soft <= l.hard, s"soft ${l.soft}, hard ${l.hard}")
+    assert(l.soft > AtMost(3), s"soft ${l.soft}")
+
+@test("lim_ a limit that is set is the one in force, and the hard limit stays")
+lim_set_is_in_force()
+    lim_apart(() ->
+        val hard = open_file_limit().unwrap().hard
+
+        set_open_file_limit(AtMost(90)).unwrap()
+        assert_eq(lim_soft(), AtMost(90))
+        assert_eq(open_file_limit().unwrap().hard, hard)
+
+        val (n, why) = lim_openable(200)
+
+        assert(n < 90, s"$n files opened under a limit of 90")
+        assert_eq(why, Some(IoError.Other(24)))
+
+        set_open_file_limit(AtMost(120)).unwrap()
+        assert_eq(lim_soft(), AtMost(120)))
+end lim_set_is_in_force
+
+@test("lim_ after a raise, more files than the old limit allowed are really open at once")
+lim_raise_opens_more()
+    lim_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+
+        val (few, _) = lim_openable(400)
+
+        assert(few < 100, s"$few files opened under a limit of 100")
+        assert_eq(raise_open_file_limit(AtMost(600)).unwrap(), AtMost(600))
+        assert_eq(lim_openable(400), (400, None)))
+end lim_raise_opens_more
+
+@test("lim_ a raise with no argument goes to the hard limit, which stays, and one above it does the same")
+lim_raise_to_the_hard_limit()
+    lim_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+
+        val hard = open_file_limit().unwrap().hard
+
+        assert_eq(raise_open_file_limit().unwrap(), hard)
+        assert_eq(lim_soft(), hard)
+        assert_eq(open_file_limit().unwrap().hard, hard)
+
+        set_open_file_limit(AtMost(100)).unwrap()
+        assert_eq(raise_open_file_limit(AtMost(0xFFFF_FFFF_FFFF_FFF0)).unwrap(), hard)
+        assert_eq(open_file_limit().unwrap().hard, hard))
+end lim_raise_to_the_hard_limit
+
+@test("lim_ a limit set above the hard one is refused with EINVAL, and changes nothing")
+lim_set_above_hard_is_refused()
+    lim_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+
+        open_file_limit().unwrap().hard match
+            AtMost(n) ->
+                assert_eq(set_open_file_limit(AtMost(n + 1)), Err(IoError.Other(22)))
+                assert_eq(set_open_file_limit(Unlimited), Err(IoError.Other(22)))
+                assert_eq(lim_soft(), AtMost(100))
+                set_open_file_limit(AtMost(n)).unwrap()
+                assert_eq(lim_soft(), AtMost(n))
+            Unlimited -> set_open_file_limit(Unlimited).unwrap())
+end lim_set_above_hard_is_refused
+
+@test("lim_ a second raise goes on from the first, and a raise never lowers")
+lim_raise_twice_and_never_lowers()
+    lim_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+        assert_eq(raise_open_file_limit(AtMost(300)).unwrap(), AtMost(300))
+        assert_eq(raise_open_file_limit(AtMost(500)).unwrap(), AtMost(500))
+        assert_eq(raise_open_file_limit(AtMost(500)).unwrap(), AtMost(500))
+        assert_eq(raise_open_file_limit(AtMost(200)).unwrap(), AtMost(500))
+        assert_eq(raise_open_file_limit(AtMost(0)).unwrap(), AtMost(500))
+        assert_eq(lim_soft(), AtMost(500)))
+end lim_raise_twice_and_never_lowers
+
+// The limit raised `step` above wherever it is, over and over, and never found lower than this thread
+// has just raised it -- which is what another thread's look at the limit, made before this one's raise
+// and acted on after it, would leave. Starting from the limit in force keeps every thread at the front,
+// where each raise has something to do.
+private lim_climb(step: u64)
+    for _ in 0..<4000
+        val from = lim_soft() match
+            AtMost(n) -> n
+            Unlimited -> return
+
+        val now = raise_open_file_limit(AtMost(from + step)).unwrap()
+        val found = lim_soft()
+
+        assert(found >= now, s"raised to $now and found at $found")
+end lim_climb
+
+@test("lim_ threads raising the limit at once never lower it")
+lim_threads_raise_together()
+    lim_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+
+        scope((s) ->
+            for i in 0..<4u64 do s.spawn(() -> lim_climb(1 + i)))
+
+        assert(lim_soft() > AtMost(100))
+        assert_eq(lim_of_child(), "100"))
+end lim_threads_raise_together
+
+// ## What a child is given
+
+@test("lim_ a program that never raises gives its children its own limit, set or not")
+lim_child_inherits_a_set_limit()
+    lim_apart(() ->
+        set_open_file_limit(AtMost(150)).unwrap()
+        assert_eq(lim_of_child(), "150")
+        set_open_file_limit(AtMost(90)).unwrap()
+        assert_eq(lim_of_child(), "90")
+
+        // A raise that has nothing to do leaves this as it is.
+        assert_eq(raise_open_file_limit(AtMost(80)).unwrap(), AtMost(90))
+        set_open_file_limit(AtMost(120)).unwrap()
+        assert_eq(lim_of_child(), "120"))
+end lim_child_inherits_a_set_limit
+
+@test("lim_ a child is given the limit from before the first raise, however many there were")
+lim_child_is_given_the_old_limit()
+    lim_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+        raise_open_file_limit(AtMost(300)).unwrap()
+        assert_eq(lim_of_child(), "100")
+        raise_open_file_limit(AtMost(500)).unwrap()
+        assert_eq(lim_of_child(), "100")
+
+        // And this program's own is as it was.
+        assert_eq(lim_soft(), AtMost(500))
+        assert_eq(lim_openable(400), (400, None)))
+end lim_child_is_given_the_old_limit
+
+@test("lim_ a limit set after a raise is the children's too, and a raise after that starts again from it")
+lim_set_after_a_raise()
+    lim_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+        raise_open_file_limit(AtMost(300)).unwrap()
+        set_open_file_limit(AtMost(400)).unwrap()
+        assert_eq(lim_of_child(), "400")
+        raise_open_file_limit(AtMost(500)).unwrap()
+        assert_eq(lim_of_child(), "400"))
+end lim_set_after_a_raise
+
+@test("lim_ a refused set after a raise leaves the children the limit from before it")
+lim_refused_set_after_a_raise()
+    lim_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+        raise_open_file_limit(AtMost(300)).unwrap()
+
+        if open_file_limit().unwrap().hard != Unlimited
+            assert(set_open_file_limit(Unlimited).is_err())
+            assert_eq(lim_soft(), AtMost(300))
+            assert_eq(lim_of_child(), "100"))
+end lim_refused_set_after_a_raise
+
+@test("lim_ run, start and spawn give the old limit too, in a group as out of one")
+lim_every_way_to_start()
+    val dir = make_temp_dir("sysl-lim").unwrap()
+    val said = join(dir, "said")
+
+    lim_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+        raise_open_file_limit(AtMost(300)).unwrap()
+
+        assert_eq(run("sh", ["-c", "ulimit -Sn"], stdout = Stdio.ToPath(said)).unwrap(), Exited(0))
+        assert_eq(read_text(said).unwrap(), "100\n")
+
+        assert_eq(start("sh", ["-c", "ulimit -Sn"]).unwrap().wait().unwrap().text, "100\n")
+
+        val grouped = spawn("sh", ["-c", "ulimit -Sn; ps -o pgid= -p $$ | tr -d ' '; echo $$"],
+                            stdout = Stdio.ToPath(said), group = Group.New).unwrap()
+
+        assert_eq(grouped.wait().unwrap(), Status.Exited(0))
+        assert_eq(read_text(said).unwrap(), s"100\n${grouped.pid()}\n${grouped.pid()}\n"))
+
+    remove_dir_all(dir).unwrap()
+end lim_every_way_to_start
+
+@test("lim_ no child started while another thread raises the limit is given the raised one")
+lim_start_beside_a_raise()
+    lim_apart(() ->
+        scope((s) ->
+            s.spawn(() ->
+                val end = monotonic() + millis(400)
+
+                loop
+                    if monotonic() > end then break
+
+                    raise_open_file_limit(AtMost(300)).unwrap()
+                    sleep(micros(50)))
+
+            // Setting the limit is what makes the next raise a first one, and the next child one
+            // that `posix_spawn` starts unless that raise comes before it.
+            for _ in 0..<80
+                set_open_file_limit(AtMost(100)).unwrap()
+                assert_eq(lim_of_child(), "100")))
+end lim_start_beside_a_raise
+
+@test("lim_ a copy fork makes keeps the raised limit, can raise it, and gives its children the old one")
+lim_fork_keeps_it()
+    lim_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+        raise_open_file_limit(AtMost(300)).unwrap()
+
+        lim_apart(() ->
+            assert_eq(lim_soft(), AtMost(300))
+            assert_eq(raise_open_file_limit(AtMost(500)).unwrap(), AtMost(500))
+            assert_eq(lim_of_child(), "100"))
+
+        assert_eq(lim_soft(), AtMost(300)))
+end lim_fork_keeps_it
+
+@test("lim_ the program exec becomes is given the old limit, or one that was set")
+lim_exec_is_given_the_old_limit()
+    val dir = make_temp_dir("sysl-lim-exec").unwrap()
+    val said = join(dir, "said")
+
+    lim_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+        raise_open_file_limit(AtMost(300)).unwrap()
+        panic(s"${exec("sh", ["-c", s"ulimit -Sn > $said"])}"))
+    assert_eq(read_text(said).unwrap(), "100\n")
+
+    lim_apart(() ->
+        raise_open_file_limit(AtMost(300)).unwrap()
+        set_open_file_limit(AtMost(200)).unwrap()
+        panic(s"${exec("sh", ["-c", s"ulimit -Sn > $said"])}"))
+    assert_eq(read_text(said).unwrap(), "200\n")
+
+    remove_dir_all(dir).unwrap()
+end lim_exec_is_given_the_old_limit
+
+@test("lim_ an exec that fails leaves the raised limit in force")
+lim_failed_exec_keeps_it()
+    lim_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+        raise_open_file_limit(AtMost(300)).unwrap()
+
+        // The one is refused before the limit is touched, the other by the system after it.
+        assert_eq(exec("sysl-no-such-program"), IoError.NotFound)
+        assert_eq(lim_soft(), AtMost(300))
+        assert_eq(exec("/etc/hosts"), IoError.PermissionDenied)
+        assert_eq(lim_soft(), AtMost(300))
+        assert_eq(lim_of_child(), "100"))
+end lim_failed_exec_keeps_it
+
+// ## Everything else a start promises, once the limit has been raised
+
+// The limit lowered and raised again, as each of these begins.
+private lim_raised()
+    set_open_file_limit(AtMost(100)).unwrap()
+    raise_open_file_limit(AtMost(300)).unwrap()
+
+@test("lim_ after a raise a child still has its environment, its directory and its PATH search")
+lim_raised_environment()
+    lim_apart(() ->
+        lim_raised()
+
+        val added = capture("sh", ["-c", "echo $SYSL_LIM; test -n \"$PATH\" && pwd"], dir = "/",
+                            env = [Var("SYSL_LIM", "yes")]).unwrap()
+
+        assert_eq(added.text, "yes\n/\n")
+        assert(!is_set("SYSL_LIM"))
+
+        val whole = capture("/usr/bin/env", env = [Var("SYSL_LIM", "only")], inherit_env = false).unwrap()
+
+        assert_eq(whole.text, "SYSL_LIM=only\n")
+
+        val bare = capture("printenv", ["SYSL_LIM"], env = [Var("SYSL_LIM", "x")], inherit_env = false)
+
+        assert_eq(bare.unwrap().text, "x\n")
+        assert_eq(run("printenv", env = [Var("PATH", "/nowhere")]), Err(IoError.NotFound)))
+end lim_raised_environment
+
+@test("lim_ after a raise a program that cannot be started is still an error, and one that fails a status")
+lim_raised_failures()
+    lim_apart(() ->
+        lim_raised()
+        assert_eq(run("sysl-no-such-program"), Err(IoError.NotFound))
+        assert_eq(run("/etc/hosts"), Err(IoError.PermissionDenied))
+        assert_eq(run("true", dir = "/sysl-no-such-dir"), Err(IoError.NotFound))
+        assert_eq(run("sh", ["-c", "exit 127"]).unwrap(), Status.Exited(127))
+        assert_eq(run("sleep", ["5"], timeout = 50).unwrap(), Status.TimedOut)
+        assert_eq(lim_soft(), AtMost(300)))
+end lim_raised_failures
+
+@test("lim_ after a raise a pipeline still ends, its descriptors above the children's limit")
+lim_raised_pipeline()
+    lim_apart(() ->
+        lim_raised()
+
+        // Every descriptor the old limit allows is taken, so the pipe's own are above it.
+        var held: Buf[File] = buf()
+
+        for _ in 0..<150 do held.push(open("/dev/null").unwrap())
+
+        val (r, w) = pipe().unwrap()
+        val (r2, w2) = pipe().unwrap()
+
+        assert(r.fd().unwrap() > 100)
+
+        val one = spawn("echo", ["through"], stdout = Stdio.ToFile(w)).unwrap()
+        val two = spawn("cat", stdin = Stdio.FromFile(r), stdout = Stdio.ToFile(w2)).unwrap()
+        var (a, b, c, last) = (r, w, w2, r2)
+
+        a.close().unwrap()
+        b.close().unwrap()
+        c.close().unwrap()
+        assert_eq(read_all_text(&last).unwrap(), "through\n")
+        assert_eq(one.wait().unwrap(), Status.Exited(0))
+        assert_eq(two.wait().unwrap(), Status.Exited(0))
+        assert(held.len() == 150))
+end lim_raised_pipeline
+
+#if macos
+private extern "dup" lim_dup(fd: int) -> int
+
+// What a linked C library opened without close-on-exec is closed in a macOS child, raised or not.
+@test("lim_ after a raise a child is still not handed a descriptor that does not close on exec")
+lim_raised_leaks_nothing()
+    lim_apart(() ->
+        lim_raised()
+
+        val f = open("/dev/null").unwrap()
+        val leaky = lim_dup(f.fd().unwrap())
+
+        assert(leaky > 2)
+
+        val probe = s"(exec 9<&$leaky) 2>/dev/null && echo open || echo closed"
+
+        assert_eq(capture("sh", ["-c", probe]).unwrap().text, "closed\n"))
+end lim_raised_leaks_nothing
+#endif
+
+@test("lim_ after a raise a script with no #! line still runs by its path")
+lim_raised_script()
+    val dir = make_temp_dir("sysl-lim-script").unwrap()
+    val script = join(dir, "plain")
+
+    write_text(script, "echo from a script\n").unwrap()
+    run("chmod", ["+x", script]).unwrap()
+
+    // Whatever a start answers for one before a raise, it answers after it.
+    val before = capture(script).map((o) -> o.text)
+
+    lim_apart(() ->
+        lim_raised()
+        assert_eq(capture(script).map((o) -> o.text), before))
+
+    remove_dir_all(dir).unwrap()
+end lim_raised_script

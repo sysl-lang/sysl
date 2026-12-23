@@ -8,7 +8,7 @@ module: sysl.process.sys
 
 ## Index
 
-[`changed_continued`](#changed_continued) [`changed_stopped`](#changed_stopped) [`ended_exited`](#ended_exited) [`ended_signalled`](#ended_signalled) [`ended_timed_out`](#ended_timed_out) [`group_inherit`](#group_inherit) [`group_new`](#group_new) [`id_group`](#id_group) [`id_process`](#id_process) [`id_real_group`](#id_real_group) [`id_real_user`](#id_real_user) [`id_user`](#id_user) [`list_group`](#list_group) [`list_children`](#list_children) [`Text`](#text) [`Usage`](#usage)
+[`changed_continued`](#changed_continued) [`changed_stopped`](#changed_stopped) [`ended_exited`](#ended_exited) [`ended_signalled`](#ended_signalled) [`ended_timed_out`](#ended_timed_out) [`files_unlimited`](#files_unlimited) [`group_inherit`](#group_inherit) [`group_new`](#group_new) [`id_group`](#id_group) [`id_process`](#id_process) [`id_real_group`](#id_real_group) [`id_real_user`](#id_real_user) [`id_user`](#id_user) [`list_group`](#list_group) [`list_children`](#list_children) [`Text`](#text) [`Usage`](#usage)
 
 ## Constants
 
@@ -57,6 +57,14 @@ const ended_timed_out: int = 2
 ```
 
 What `wait` writes into `how` for a child it stopped because its deadline passed.
+
+### `files_unlimited`
+
+```sysl
+const files_unlimited: u64 = 18446744073709551615
+```
+
+What the open-file hooks read and write for "no limit".
 
 ### `group_inherit`
 
