@@ -30,7 +30,7 @@ leaf that needs nothing, which is what a platform module should be.
 
 ## Index
 
-[`widest_label`](#widest_label) [`args_of`](#args_of) [`byte_args_of`](#byte_args_of) [`dash_flag`](#dash_flag) [`dash_option`](#dash_option) [`flag`](#flag) [`help`](#help) [`long_flag`](#long_flag) [`long_option`](#long_option) [`option`](#option) [`options`](#options) [`parse`](#parse) [`parse_or_exit`](#parse_or_exit) [`prefix_option`](#prefix_option) [`scan`](#scan) [`scan_all`](#scan_all) [`short_flag`](#short_flag) [`short_option`](#short_option) [`usage_line`](#usage_line) [`Arg`](#arg) [`ArgError`](#argerror) [`Item`](#item) [`Opt`](#opt) [`Options`](#options-1) [`Outcome`](#outcome) [`Parsed`](#parsed) [`Scan`](#scan-1) [Display for ArgError](#display-for-argerror) [Display for Scan](#display-for-scan)
+[`widest_label`](#widest_label) [`args_of`](#args_of) [`byte_args_of`](#byte_args_of) [`dash_flag`](#dash_flag) [`dash_option`](#dash_option) [`flag`](#flag) [`help`](#help) [`long_flag`](#long_flag) [`long_option`](#long_option) [`option`](#option) [`options`](#options) [`parse`](#parse) [`parse_or_exit`](#parse_or_exit) [`prefix_option`](#prefix_option) [`scan`](#scan) [`scan_all`](#scan_all) [`short_flag`](#short_flag) [`short_option`](#short_option) [`usage_line`](#usage_line) [`Arg`](#arg) [`ArgError`](#argerror) [`Item`](#item) [`Opt`](#opt) [`Options`](#options-1) [`Outcome`](#outcome) [`Parsed`](#parsed) [`Scan`](#scan-1) [Display for ArgError](#display-for-argerror) [Display for Scan[A]](#display-for-scana)
 
 ## Constants
 
@@ -168,7 +168,7 @@ and the suffix rule is why `opts` comes second.
 ### `parse`
 
 ```sysl
-parse(spec: Options, argv: []string) -> Result[Outcome, ArgError]
+parse[A: PathLike = string](spec: Options, argv: []const A) -> Result[Outcome[A], ArgError]
 ```
 
 A command line read against a description.
@@ -177,10 +177,13 @@ It neither prints nor stops the program, whatever it finds -- a failure comes ba
 a `--help` comes back as an `Outcome`, so this is the entry point a test drives and the one a
 program with something of its own to say about a bad option calls.
 
+`argv` is text or bytes, a `main`'s arguments either way, and the answer's values and operands are
+of the same type.
+
 ### `parse_or_exit`
 
 ```sysl
-parse_or_exit(spec: Options, argv: []string) -> Parsed
+parse_or_exit[A: PathLike = string](spec: Options, argv: []const A) -> Parsed[A]
 ```
 
 The same, doing the conventional thing with what it finds.
@@ -192,6 +195,7 @@ getopt, argp and every parser after them reserve for "you invoked me wrongly", a
 "I ran and it did not work out".
 
 It exits, and the name is what says so: a caller who would rather decide for itself calls `parse`.
+`argv` is text or bytes, as it is there.
 
 ### `prefix_option`
 
@@ -207,7 +211,7 @@ refused unless `joined_value_or` gives it a meaning.
 ### `scan`
 
 ```sysl
-scan(args: []string) -> Scan
+scan[A: PathLike = string](args: []const A) -> Scan[A]
 ```
 
 A cursor over the words a program was started with, with the zeroth left out.
@@ -217,10 +221,12 @@ argument -- and forgetting to skip it is the mistake this would otherwise invite
 mysterious operand that is always there. A program wanting to read a vector that is not its own,
 or wanting the zeroth as well, uses `scan_all`.
 
+The words are text or bytes, and the values and operands handed out are of the type given.
+
 ### `scan_all`
 
 ```sysl
-scan_all(args: []string) -> Scan
+scan_all[A: PathLike = string](args: []const A) -> Scan[A]
 ```
 
 The same over every word given, reading nothing as a program name.
@@ -261,10 +267,10 @@ saying what was mistyped.
 ### `Arg`
 
 ```sysl
-enum Arg
+enum Arg[A: PathLike = string]
     Short(name: char)
     Long(name: string)
-    Positional(value: string)
+    Positional(value: A)
 ```
 
 What one step of a command line turned out to be.
@@ -302,9 +308,9 @@ been written -- `-O<level>` -- which is what the message offers the user instead
 ### `Item`
 
 ```sysl
-enum Item
-    Given(opt: Opt, value: Option[string])
-    Operand(text: string)
+enum Item[A: PathLike = string]
+    Given(opt: Opt, value: Option[A])
+    Operand(text: A)
 ```
 
 One thing a command line held, in the place it was written.
@@ -358,8 +364,8 @@ A whole command line described: the program, what it is for, and what it takes.
 ### `Outcome`
 
 ```sysl
-enum Outcome
-    Ready(opts: Parsed)
+enum Outcome[A: PathLike = string]
+    Ready(opts: Parsed[A])
     HelpRequested
     VersionRequested
 ```
@@ -373,32 +379,35 @@ conventional behaviour calls `parse_or_exit`, which is the one that decides.
 ### `Parsed`
 
 ```sysl
-struct Parsed
+struct Parsed[A: PathLike = string]
     opts: []Opt
     counts: []int
-    last: []string
-    positionals: []string
-    items: []Item
+    last: []A
+    positionals: []A
+    items: []Item[A]
 ```
 
 What a command line held, asked about by the `Opt` values that described it.
+
+Its values and operands are of the type the command line was given as: a `string` each from a
+`[]string`, and the bytes from a `[][]u8`. `Parsed` written alone is the text one.
 
 | Member | Signature | Description |
 |---|---|---|
 | `given` | `given(self, o: Opt) -> bool` | Whether the option was given at all. |
 | `count` | `count(self, o: Opt) -> int` | How many times it was given, which is what `-vvv` is for. |
-| `value` | `value(self, o: Opt) -> Option[string]` | The value it was given, or `None` where it was not given at all. |
-| `values` | `values(self, o: Opt) -> []string` | Every value it was given, in the order they were written, and empty where it was not given. |
-| `value_or` | `value_or(self, o: Opt, default: string) -> string` | The same with the program's own default standing in, which is what most callers want. |
+| `value` | `value(self, o: Opt) -> Option[A]` | The value it was given, or `None` where it was not given at all. |
+| `values` | `values(self, o: Opt) -> []A` | Every value it was given, in the order they were written, and empty where it was not given. |
+| `value_or` | `value_or(self, o: Opt, default: A) -> A` | The same with the program's own default standing in, which is what most callers want. |
 
 ### `Scan`
 
 ```sysl
-struct Scan
-    argv: []string
+struct Scan[A: PathLike = string]
+    argv: []const A
     at: usize
-    bundle: string
-    attached: Option[string]
+    bundle: A
+    attached: Option[A]
     last: string
     rest_are_positional: bool
 ```
@@ -412,10 +421,10 @@ the fields below are what they are rather than a pointer into something shared.
 | Member | Signature | Description |
 |---|---|---|
 | `option` | `option -> string` | The option most recently reported, as it was written -- `-o` or `--output`. |
-| `next` | `next(*self) -> Result[Option[Arg], ArgError]` | The next option or operand, or `None` at the end of the line. |
-| `value` | `value(*self) -> Result[string, ArgError]` | The value belonging to the option just reported, from wherever the user put it. |
-| `joined_value` | `joined_value(*self) -> Option[string]` | The value written in the same word as the option just reported, or `None` where there is none. |
-| `rest` | `rest(*self) -> []string` | Every word that is left, read as operands whatever they look like. |
+| `next` | `next(*self) -> Result[Option[Arg[A]], ArgError]` | The next option or operand, or `None` at the end of the line. |
+| `value` | `value(*self) -> Result[A, ArgError]` | The value belonging to the option just reported, from wherever the user put it. |
+| `joined_value` | `joined_value(*self) -> Option[A]` | The value written in the same word as the option just reported, or `None` where there is none. |
+| `rest` | `rest(*self) -> []A` | Every word that is left, read as operands whatever they look like. |
 
 ## Implementations
 
@@ -427,10 +436,10 @@ impl Display for ArgError
 
 So that `println(e)` and `f"$e%s"` say the sentence rather than the shape of the value.
 
-### Display for Scan
+### Display for Scan[A]
 
 ```sysl
-impl Display for Scan
+impl[A: PathLike] Display for Scan[A]
 ```
 
 A scan shows as the word it has reached, `Scan(at: 2)`, rather than as every word and the state of
