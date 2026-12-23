@@ -1174,8 +1174,8 @@ set_foreground_group(process_group())?
 
 `foreground_group()` answers which group has the terminal now, and `foreground_group(fd)` the same
 of the terminal at a descriptor (`tcgetpgrp`), which is how a terminal emulator asks about the shell
-it hosts ([Being the terminal](/library/term/#being-the-terminal--a-pseudo-terminal)); a descriptor that is no terminal
-is `Other(25)`. **Without one the terminal is the program's
+it hosts ([Being the terminal](/library/term/#being-the-terminal-a-pseudo-terminal)); a descriptor that is no terminal
+is `Other(25)`. **With no descriptor, the terminal is the program's
 *controlling* terminal** — the one its session belongs to, whatever its standard streams have been
 pointed at — so a program with none (started by a service manager, a test runner, a pipe from another
 machine) is refused where it asks: `foreground_group()`, `set_foreground_group(…)` and a `spawn` with
