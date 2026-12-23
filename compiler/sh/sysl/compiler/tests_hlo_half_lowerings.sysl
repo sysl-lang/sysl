@@ -32,33 +32,22 @@ private hlo_rt(extra: string) -> string = raw"""
     """ + extra
 
 // Refused only once lowered: `s` is assigned, so the lowering keeps a count for it.
-private hlo_grow() -> string = raw"""
-    grow(q: *Pair, s: string) -> usize
+private hlo_grow(name: string = "grow") -> string = name + raw"""
+    (q: *Pair, s: string) -> usize
         s = s + "x"
         wait(q)
         s.len
 
     """
 
-// Refused whatever the lowering decides: `mine` is a local's count. It has a counted parameter too,
-// which is what makes the refusal wait for the half rather than fail the library.
+// Refused whatever the lowering decides: `mine` is a local's count. The library is refused for it
+// before it has a half (`tests_blh_build_lib_switch_holds.sysl`).
 private hlo_local() -> string = raw"""
     local(q: *Pair, p: Option[&Node]) -> int
         val mine = Node(5, p)
 
         wait(q)
         mine.v
-
-    """
-
-// Both refusals in one body, at one call.
-private hlo_twice() -> string = raw"""
-    twice(q: *Pair, s: string) -> usize
-        val mine = Node(5, None)
-
-        s = s + "x"
-        wait(q)
-        s.len + usize(mine.v)
 
     """
 
@@ -173,53 +162,32 @@ hlo_kept_parameter()
         hlo_kept(half, "rt$walk")
         hlo_kept(half, "rt$plain")
 
-// guards: a refusal that no lowering takes back was found again after every one, and the half was
-// lowered for ever.
-@test("a local held across a switch is deferred before the first lowering, and the half is finished")
-hlo_held_local()
+// Two bodies refused by one lowering are deferred together, and the lowering after it finds neither new:
+// a refusal still in the list does not have the half lowered again.
+@test("two bodies that keep a parameter are deferred together, by one more lowering")
+hlo_two_kept()
     if !lbr_ready() then return
 
-    val built = hlo_built(hlo_rt(hlo_local() + hlo_walk()))
-    val half = hlo_half(built)
-
-    assert_eq(half.lowerings, 1)
-    assert(half.text == hlo_lowered(built, ["rt$local"]), "the half leaves the holding body out")
-    hlo_left(half, "rt$local")
-    hlo_kept(half, "rt$walk")
-
-@test("a body refused for a local and for a kept parameter is deferred once")
-hlo_both_in_one_body()
-    if !lbr_ready() then return
-
-    val half = hlo_half(hlo_built(hlo_rt(hlo_twice())))
-
-    assert_eq(half.lowerings, 1)
-    hlo_left(half, "rt$twice")
-    hlo_kept(half, "rt$plain")
-
-@test("a held local in one body and a kept parameter in another are both deferred")
-hlo_both_in_two_bodies()
-    if !lbr_ready() then return
-
-    val built = hlo_built(hlo_rt(hlo_local() + hlo_grow()))
+    val built = hlo_built(hlo_rt(hlo_grow() + hlo_grow("swell") + hlo_walk()))
     val half = hlo_half(built)
 
     assert_eq(half.lowerings, 2)
-    assert(half.text == hlo_lowered(built, ["rt$local", "rt$grow"]), "the half leaves both out")
-    hlo_left(half, "rt$local")
+    assert(half.text == hlo_lowered(built, ["rt$grow", "rt$swell"]), "the half leaves both out")
     hlo_left(half, "rt$grow")
+    hlo_left(half, "rt$swell")
+    hlo_kept(half, "rt$walk")
     hlo_kept(half, "rt$plain")
 
 // A file-private body cannot be declared, so whatever calls it goes with it.
-@test("a private body holding a local takes its caller out of the half too")
+@test("a private body that keeps a parameter takes its caller out of the half too")
 hlo_private_holder()
     if !lbr_ready() then return
 
-    val half = hlo_half(hlo_built(hlo_rt("private " + hlo_local() +
-                                         "calls(q: *Pair, p: Option[&Node]) -> int = local(q, p) + 1\n")))
+    val half = hlo_half(hlo_built(hlo_rt("private " + hlo_grow() +
+                                         "calls(q: *Pair, s: string) -> usize = grow(q, s) + 1\n")))
 
-    assert_eq(half.lowerings, 1)
-    assert(!half.text.contains("rt$local"), "the half never names the private body")
+    assert_eq(half.lowerings, 2)
+    assert(!half.text.contains("rt$grow"), "the half never names the private body")
     hlo_left(half, "rt$calls")
     hlo_kept(half, "rt$plain")
 
