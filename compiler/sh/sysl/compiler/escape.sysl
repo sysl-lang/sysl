@@ -1689,7 +1689,7 @@ private views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) -> EVie
     val t = texpr_type(e)
 
     if carries_view(t) then return views_value(p, keeps, w, e)
-    if !points_at_view(t, 0) then return raw_bytes_views(p, keeps, w, e)
+    if !points_at_view(t) then return raw_bytes_views(p, keeps, w, e)
 
     *e.kind match
         TAddrOf(place, _) -> views(p, keeps, w, place)
@@ -1702,7 +1702,7 @@ end views
 // compiler made and the reader never wrote, so the pointer is tracked to the slot (`EView.raw`) and
 // refused where it would outlive it (`raw_refusal`). Nothing is tracked with the short form off.
 private raw_bytes_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) -> EView
-    if w.bytes_sites.is_empty() || !holds_raw_pointer(texpr_type(e), 0) then return no_view()
+    if w.bytes_sites.is_empty() || !holds_raw_pointer(texpr_type(e)) then return no_view()
 
     val all = pointer_source_views(p, keeps, w, e)
     var out = no_view()
@@ -1731,18 +1731,18 @@ private pointer_source_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e:
         _ -> views_value(p, keeps, w, e)
 
 private raw_or_view(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) -> EView =
-    if holds_raw_pointer(texpr_type(e), 0) then pointer_source_views(p, keeps, w, e) else views(p, keeps, w, e)
+    if holds_raw_pointer(texpr_type(e)) then pointer_source_views(p, keeps, w, e) else views(p, keeps, w, e)
 
 private answer_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, args: Buf[TExpr], answer: Type) -> EView
     var out = no_view()
     var held: Buf[Type] = buf()
 
-    pointees(answer, 0, &held)
+    pointees(answer, &held)
 
     for arg in args
         var given: Buf[Type] = buf()
 
-        pointees(texpr_type(arg), 0, &given)
+        pointees(texpr_type(arg), &given)
 
         if shares_pointee(held, given) then out = join_views(out, views(p, keeps, w, arg))
 
@@ -1801,7 +1801,7 @@ private holds_raw_pointer(t: Type) -> bool = t match
             if any_field(v.fields, holds_raw_pointer) then return true
 
         false
-    _ -> viewless(t)
+    _ -> may_be_address(t)
 
 private any_field(fields: Buf[(string, Type)], asks: &Fn(Type) -> bool) -> bool
     for item in fields
@@ -1813,7 +1813,7 @@ end any_field
 // **The types that hold no address of somebody's storage**, for the walks above and below: a number, a
 // flag, a counted reference (what it reaches left the frame when it was boxed), a function's address.
 // The rest -- a type nothing has settled, or one a walk does not name -- may hold one.
-private viewless(t: Type) -> bool = t match
+private may_be_address(t: Type) -> bool = t match
     Integer(_, _, _, _) | Floating(_, _, _) | Fixed(_, _, _) | Char | Bool | Unit | Never | VaList |
     CFn(_, _, _) | Ref(_, _, _) | Weak(_) | Vector(_, _, _) | ConstArg(_, _, _, _) | Descriptor(_, _, _) -> false
     Slice(_, _) | Str -> false
@@ -1847,7 +1847,7 @@ private reaches_view(t: Type, seen: *Buf[Type]) -> bool = t match
             if fields_reach_view(v.fields, seen) then return true
 
         false
-    _ -> viewless(t)
+    _ -> may_be_address(t)
 
 private fields_reach_view(fields: Buf[(string, Type)], seen: *Buf[Type]) -> bool
     for item in fields
@@ -2190,8 +2190,11 @@ private is_raw_pointer(t: Type) -> bool = t match
 // Whether an element member's answer is an address in, or a view of, its receiver's own bytes: read
 // from its body's last expression, through a forwarding to another element member of a part of the
 // receiver. A body that is not here (a library compiled already) answers no.
+//
+// A chain of forwardings longer than the walk follows answers yes, which costs a refusal and never a
+// view of storage that is gone.
 private answers_own_bytes(p: TProgram, keeps: &KeptParams, name: string, depth: int) -> bool
-    if depth > 8 then return false
+    if depth > 8 then return true
 
     val f = keeps.index.get(name) match
         Some(id) -> p.funcs[id]
@@ -2309,11 +2312,12 @@ private break_values(stmts: Buf[TStmt]) -> Buf[TExpr]
 end break_values
 
 private note_break(found: &ExprList, s: TStmt) = s match
-    TBreak(v, depth) ->
-        if depth == 0
-            v match
-                Some(x) -> found.exprs.push(x)
-                None -> ()
+    // One written in a loop inside may name this one, so every `break` of the body is taken for its own,
+    // which can only name more.
+    TBreak(v, _) ->
+        v match
+            Some(x) -> found.exprs.push(x)
+            None -> ()
     _ -> ()
 
 // The four little boxes a closure writes its findings into. A closure captures by value, so what a
@@ -2332,7 +2336,8 @@ private rebound_locals(stmts: Buf[TStmt]) -> Buf[string]
     val found: &RefList = RefList(buf())
     val refs = ref_bindings(stmts)
 
-    walk_stmts(stmts, expr_walk(false, x -> note_rebound(found, refs, x)))
+    walk_stmts(stmts, TWalk(false, x -> note_rebound(found, refs, x), x -> note_bound_name(found, refs, x.place),
+                            s -> ()))
 
     var out: Buf[string] = buf()
 
@@ -2344,6 +2349,7 @@ end rebound_locals
 
 private note_rebound(found: &RefList, refs: Buf[(string, TExpr)], x: TExpr) = *x.kind match
     TStore(place, _, _, _) -> note_bound_name(found, refs, place)
+    TUpdate(place, _, _, _, _, _, _) -> note_bound_name(found, refs, place)
     TAddrOf(place, _) -> note_bound_name(found, refs, place)
     _ -> ()
 
