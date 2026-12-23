@@ -1,0 +1,534 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{cstring, Search}
+
+// `slot_pop(xs, n)` (`slots.sysl`) moves the last live slot of a buffer out, and copies it where something
+// else still reads the storage; `slot_spent(place)` says that what a place holds is held elsewhere too.
+// The claims: a moved value is let go of once, by whoever took it; a view handed out earlier reads what it
+// read before the containers were written over the form; no count is taken for a move; the same bodies run
+// while compiling; and a misuse is refused by name.
+
+private extern "setenv" spo_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" spo_c_unsetenv(name: *u8) -> int
+
+private struct SpoRun
+    out: string
+    err: string
+    hooks: usize
+
+private spo_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end spo_ready
+
+// A program built at `level` and run, with `flags` handed to clang.
+private spo_run(text: string, level: string, flags: string, allocs: bool, retains: bool) -> SpoRun
+    val root = make_temp_dir("sysl-spo").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val n = cstring("SYSL_EXTRA_CFLAGS")
+    val v = cstring(flags)
+
+    if flags != "" then spo_c_setenv(n.ptr, v.ptr, 1)
+
+    force_alloc_counting(allocs)
+    force_retain_counting(retains)
+
+    val exe = s"$root/built"
+    val made = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    force_retain_counting(false)
+    force_alloc_counting(false)
+
+    if flags != "" then spo_c_unsetenv(n.ptr)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return SpoRun(s"it did not build: ${failure_text(why)}", "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> SpoRun("the program that was built could not be run", "", hooks)
+        Ok(o) ->
+            val err = o.err.unwrap_or("")
+
+            if o.status.ok() then SpoRun(o.text, err, hooks) else SpoRun(s"${o.text}it failed: $err", err, hooks)
+end spo_run
+
+// The program prints `want` at -O0 and at the default level with nothing left on its counted heap, and
+// under AddressSanitizer with the sysl side instrumented.
+private spo_runs(text: string, want: string)
+    for level in ["0", DefaultOptimization]
+        val got = spo_run(text, level, "", true, false)
+
+        assert_eq(got.out, want, s"-O$level")
+        assert(!got.err.contains(alloc_count_said()), s"-O$level: ${got.err}")
+
+    val checked = spo_run(text, DefaultOptimization, "-fsanitize=address -g", false, false)
+
+    assert_eq(checked.out, want, "under ASan")
+    assert(checked.hooks > 1, s"the binary calls ${checked.hooks} ASan report hooks, so it is not instrumented")
+end spo_runs
+
+private spo_refused(text: string, why: string)
+    val said = spo_run(text, "0", "", false, false).out
+
+    assert(said.contains(why), said)
+end spo_refused
+
+// A counted element whose destructor says it ran, holding a string made for it.
+private spo_noisy() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.{Deque, deque}
+
+    struct N
+        v: int
+        tag: string
+
+    impl Drop for N
+        drop(self) = println("dropped", self.v, self.tag)
+
+    n(v: int) -> &N = N(v, s"n$v")
+
+    made() -> Buf[&N]
+        var b: Buf[&N] = buf()
+
+        for i in 1..4
+            b.push(n(i))
+
+        b
+
+    row(v: []const &N) -> string = f"${v[0].tag} ${v[1].tag} ${v[2].tag} ${v[3].tag}"
+
+    """
+
+// -- the form ----------------------------------------------------------------------------------------------
+
+@test("the last live slot is moved out, and the slot may be filled again")
+spo_moves_out()
+    if !spo_ready() then return
+
+    spo_runs(spo_noisy() + raw"""
+        took(s: []&N, at: usize) = println("took", slot_pop(s, at).v)
+
+        raw()
+            var s: []&N = slot_storage(3)
+
+            slot_place(s, 0, n(1))
+            slot_place(s, 1, n(2))
+            took(s, 1)
+            slot_place(s, 1, n(3))
+            println("filled", s[1].v)
+
+        raw()
+        println("gone")
+        """, "took 2\ndropped 2 n2\nfilled 3\ndropped 1 n1\ndropped 3 n3\ngone\n")
+end spo_moves_out
+
+@test("an element of any kind is moved: a number, a string, a struct of both, an option")
+spo_element_kinds()
+    if !spo_ready() then return
+
+    spo_runs(raw"""
+        struct P
+            name: string
+            n: int
+
+        last[T](a: T, b: T) -> T
+            var s: []T = slot_storage(2)
+
+            slot_place(s, 0, a)
+            slot_place(s, 1, b)
+
+            val got = slot_pop(s, 1)
+
+            slot_place(s, 1, a)
+            got
+
+        text(n: int) -> string = s"text $n"
+
+        println(last(1, 2), last(1.5, 2.5), last(text(1), text(2)))
+
+        val p = last(P(text(3), 3), P(text(4), 4))
+
+        println(p.name, p.n)
+        println(last(Some(text(5)), Some(text(6))).unwrap(), last[Option[string]](Some(text(7)), None).is_none())
+        """, "2 2.5 text 2\ntext 4 4\ntext 6 true\n")
+end spo_element_kinds
+
+@test("a buffer the form did not make is read, and its element shared")
+spo_ordinary_buffer()
+    if !spo_ready() then return
+
+    spo_runs(spo_noisy() + raw"""
+        ordinary()
+            val s: []&N = [n(1), n(2)]
+
+            println("took", slot_pop(s, 1).v)
+            println("still", s[1].v)
+
+        ordinary()
+        println("gone")
+        """, "took 2\nstill 2\ndropped 1 n1\ndropped 2 n2\ngone\n")
+end spo_ordinary_buffer
+
+@test("popping past the storage's length is a bounds trap")
+spo_out_of_bounds()
+    if !spo_ready() then return
+
+    val said = spo_run("var s: []int = slot_storage(2)\nval at = s.len\n\nprintln(slot_pop(s, at))\nprintln(\"past\")\n",
+                       DefaultOptimization, "", false, false).out
+
+    assert(said.contains("it failed") && !said.contains("past"), said)
+end spo_out_of_bounds
+
+// -- the containers over it --------------------------------------------------------------------------------
+
+@test("what a removal takes out is let go of by the caller, and the rest once each, where they were")
+spo_removals()
+    if !spo_ready() then return
+
+    spo_runs(spo_noisy() + raw"""
+        list(b: Buf[&N])
+            var said = ""
+
+            for x in b
+                said += x.tag + " "
+
+            println(said)
+
+        taking(what: string, i: usize)
+            val b = made()
+            val gone = if what == "remove" then b.remove(i) else b.swap_remove(i)
+
+            list(b)
+            b.clear()
+            println(what, i, gone.v)
+
+        for i in 0..3
+            taking("remove", usize(i))
+            taking("swap", usize(i))
+        """, spo_removals_said())
+end spo_removals
+
+// Every element is let go of by the `clear`, in the order the buffer held it, and the one taken last.
+private spo_removals_said() -> string
+    val rows = [("n2 n3 n4", "n4 n2 n3"), ("n1 n3 n4", "n1 n4 n3"), ("n1 n2 n4", "n1 n2 n4"), ("n1 n2 n3", "n1 n2 n3")]
+    var out = ""
+
+    for i in 0..<rows.len
+        for part in [("remove", rows[i].0), ("swap", rows[i].1)]
+            out += part.1 + " \n"
+
+            for tag in part.1.split(" ")
+                out += s"dropped ${tag[1..]} $tag\n"
+
+            out += s"${part.0} $i ${i + 1}\ndropped ${i + 1} n${i + 1}\n"
+    end for
+
+    out
+end spo_removals_said
+
+@test("a view handed out earlier reads what it read when the elements were copied")
+spo_view_out()
+    if !spo_ready() then return
+
+    spo_runs(spo_noisy().replace_all("println(\"dropped\", self.v, self.tag)", "()") + raw"""
+        popped() -> string
+            val b = made()
+            val v = b.view()
+
+            b.pop()
+            row(v)
+
+        removed(i: usize) -> string
+            val b = made()
+            val v = b.view()
+
+            b.remove(i)
+            row(v)
+
+        swapped(i: usize) -> string
+            val b = made()
+            val v = b.view()
+
+            b.swap_remove(i)
+            row(v)
+
+        inserted(i: usize) -> string
+            val b = made()
+            val v = b.view()
+
+            b.insert(i, n(9))
+            row(v)
+
+        said(text: string) = println("view", text)
+
+        said(popped())
+        said(removed(0))
+        said(removed(2))
+        said(removed(3))
+        said(swapped(0))
+        said(swapped(3))
+        said(inserted(0))
+        said(inserted(2))
+        said(inserted(4))
+        """, "view n1 n2 n3 n4\nview n2 n3 n4 n4\nview n1 n2 n4 n4\nview n1 n2 n3 n4\nview n4 n2 n3 n4\n" +
+             "view n1 n2 n3 n4\nview n9 n1 n2 n3\nview n1 n2 n9 n3\nview n1 n2 n3 n4\n")
+end spo_view_out
+
+@test("an element popped while a view was out is let go of by the next pop after it")
+spo_after_a_view()
+    if !spo_ready() then return
+
+    spo_runs(spo_noisy() + raw"""
+        peeked(b: Buf[&N]) -> int
+            val v = b.view()
+
+            b.pop()
+            v[3].v
+
+        val b = made()
+
+        println("peeked", peeked(b))
+
+        val got = b.pop().unwrap()
+
+        println("popped", got.v, b.len())
+        b.clear()
+        println("cleared")
+        """, "peeked 4\ndropped 4 n4\npopped 3 2\ndropped 1 n1\ndropped 2 n2\ncleared\ndropped 3 n3\n")
+end spo_after_a_view
+
+@test("a deque's ends are moved in and out, across a growth and while a walk reads it")
+spo_deque()
+    if !spo_ready() then return
+
+    spo_runs(spo_noisy() + raw"""
+        ring()
+            val d: Deque[&N] = deque()
+
+            for i in 1..9
+                d.push_back(n(i))
+
+            d.push_front(n(0))
+            println(d.len(), d.pop_front().unwrap().v, d.pop_back().unwrap().v)
+
+            for x in d
+                if x.v == 2 then println("back", d.pop_back().unwrap().v)
+
+            while d.len() > 2
+                d.pop_front()
+
+            println(d.first().unwrap().v, d.last().unwrap().v)
+
+        ring()
+        println("gone")
+        """, "10 0 9\ndropped 0 n0\ndropped 9 n9\nback 8\ndropped 8 n8\ndropped 1 n1\ndropped 2 n2\ndropped 3 n3\n" +
+             "dropped 4 n4\ndropped 5 n5\n6 7\ndropped 6 n6\ndropped 7 n7\ngone\n")
+end spo_deque
+
+@test("no count is taken to pop, to remove or to insert")
+spo_no_counts()
+    if !spo_ready() then return
+
+    // The same program with the taking left out, so that what is compared is the taking alone.
+    val prog = raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct N
+            v: int
+
+        @noinline
+        fill(b: Buf[&N])
+            for i in 0..<1000
+                b.push(N(i))
+
+        @noinline
+        drain(b: Buf[&N]) -> int
+            var got = 0
+
+            while !b.is_empty()
+                if b.pop().is_some() then got += 1
+
+            got
+
+        val b: Buf[&N] = buf()
+
+        fill(b)
+        println(drain(b))
+        """
+    val without = prog.replace_all("println(drain(b))", "b.clear()\nprintln(1000)")
+    val popped = spo_run(prog, DefaultOptimization, "", false, true)
+    val cleared = spo_run(without, DefaultOptimization, "", false, true)
+
+    assert_eq(popped.out, "1000\n")
+    assert_eq(cleared.out, "1000\n")
+
+    val (a, b) = (retain_count_reported(popped.err).unwrap(), retain_count_reported(cleared.err).unwrap())
+
+    assert(a.retains < b.retains + 10, s"popping took ${a.retains} counts, clearing ${b.retains}")
+end spo_no_counts
+
+// -- while compiling ---------------------------------------------------------------------------------------
+
+@test("the form, and the containers over it, run while compiling as they run in the program")
+spo_while_compiling()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        import sysl.buf.{Buf, buf}
+
+        digits(b: Buf[int]) -> int
+            var out = 0
+
+            for x in b
+                out = out * 10 + x
+
+            out
+
+        made() -> Buf[int]
+            var b = buf[int]()
+
+            for i in 1..5
+                b.push(i)
+
+            b
+
+        popped() -> int
+            val b = made()
+
+            b.pop().unwrap() * 100000 + digits(b)
+
+        removed(i: usize) -> int
+            val b = made()
+
+            b.remove(i) * 100000 + digits(b)
+
+        swapped(i: usize) -> int
+            val b = made()
+
+            b.swap_remove(i) * 100000 + digits(b)
+
+        inserted(i: usize) -> int
+            val b = made()
+
+            b.insert(i, 9)
+            digits(b)
+
+        words() -> int
+            var b: Buf[string] = buf()
+
+            b.push("a")
+            b.push("bcd")
+            b.insert(0, "ef")
+
+            val got = b.remove(1)
+
+            int(got.len) * 100 + int(b.pop().unwrap().len) * 10 + int(b[0].len)
+
+        raw() -> int
+            var s: []int = slot_storage(2)
+
+            slot_place(s, 0, 4)
+            slot_place(s, 1, 5)
+
+            val got = slot_pop(s, 1)
+            val moved = slot_take(&s[0])
+
+            slot_put(&s[0], 7)
+            got * 100 + moved * 10 + s[0]
+
+        viewed() -> int
+            val b = made()
+            val v = b.view()
+
+            b.remove(1)
+            v[1] * 100 + v[3] * 10 + v[4]
+
+        const P: int = popped()
+        const R0: int = removed(0)
+        const R3: int = removed(3)
+        const R4: int = removed(4)
+        const S1: int = swapped(1)
+        const I0: int = inserted(0)
+        const I5: int = inserted(5)
+        const W: int = words()
+        const X: int = raw()
+        const V: int = viewed()
+
+        println(P, R0, R3, R4, S1, I0, I5, W, X, V)
+        println(P == popped(), R0 == removed(0), R3 == removed(3), R4 == removed(4), S1 == swapped(1))
+        println(I0 == inserted(0), I5 == inserted(5), W == words(), X == raw(), V == viewed())
+        """), "501234 102345 401235 501234 201534 912345 123459 132 547 355\ntrue true true true true\n" +
+              "true true true true true\n")
+end spo_while_compiling
+
+@test("while compiling, a slot moved out of is empty, and one past the storage traps")
+spo_compiling_refusals()
+    if !enm_ready() then return
+
+    val said = enm_outcome(raw"""
+        emptied() -> int
+            var s: []int = slot_storage(1)
+
+            slot_place(s, 0, 4)
+
+            val got = slot_take(&s[0])
+
+            got + s[0]
+
+        past() -> int
+            var s: []int = slot_storage(1)
+
+            slot_pop(s, 1)
+
+        const E: int = emptied()
+        const P: int = past()
+
+        println(E, P)
+        """).0
+
+    for part in ["'E' cannot be computed while compiling", "'P' traps while it is being compiled",
+                 "index 1 is out of bounds for a slice of 1 elements"]
+        assert(said.contains(part), said)
+end spo_compiling_refusals
+
+// -- what is refused ---------------------------------------------------------------------------------------
+
+@test("a misuse of either form is refused by name")
+spo_misuse()
+    if !spo_ready() then return
+
+    spo_refused("println(slot_pop(3, 1))\n", "'slot_pop' works on the slots of a buffer, which is a '[]T' — this is int")
+    spo_refused("var s: []int = slot_storage(1)\n\nslot_pop(s)\n", "'slot_pop' takes 2 arguments — a buffer and a slot")
+    spo_refused("val s: []const int = [1]\n\nslot_pop(s, 0)\n", "is a read-only view of one")
+    spo_refused("f() -> int = 1\n\nslot_spent(f())\n", "'slot_spent' speaks for a local or a field reached from one")
+    spo_refused("var a = 1\n\nslot_spent(a, a)\n", "'slot_spent' takes 1 argument")
+    spo_refused("@pure\nf(s: []int) -> int = slot_pop(s, 0)\n\nprintln(f([1]))\n", "with 'slot_pop'")
+end spo_misuse
+
+@test("a function of either name is called")
+spo_yields()
+    if !spo_ready() then return
+
+    spo_runs("slot_pop(a: int, b: int) -> int = a - b\nslot_spent(a: int) = println(\"spent\", a)\n\nslot_spent(slot_pop(5, 2))\n",
+             "spent 3\n")
+end spo_yields

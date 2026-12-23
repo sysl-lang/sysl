@@ -4388,6 +4388,13 @@ with them:
   `src`, under the same rules; the slots `at ..< at + src.len` must exist, or it is a bounds trap.
 - **`slot_vacate(xs, n)`** lets go of every live slot from `n` on — only where nothing else holds the
   storage; while a view handed out earlier exists it does nothing, and the next vacate catches up.
+- **`slot_pop(xs, n)`** answers what the last live slot, `n`, holds, and gives the slot up. Where nothing
+  else holds the storage the slot's share becomes the result's, so no count is taken or given back;
+  while a view exists the result takes a share of its own and the view goes on reading the slot.
+- **`slot_spent(place)`** says that what `place` — a local, or a field reached from one — holds is held
+  somewhere else too, so letting go of it lets go of nothing: said of a local, wherever the local ends;
+  of a field, at the next write over it in the block. It emits nothing. The checks that follow the
+  destructors a body runs ([attributes](/reference/attributes/)) believe it.
 
 ```sysl
 struct Node
@@ -4404,11 +4411,16 @@ slot_vacate(xs, 1)
 slot_place(xs, 1, Node(5))
 
 println(xs[0].n + xs[1].n)
+
+val last = slot_pop(xs, 1)
+
+println(last.n)
 ```
 
 ```output
 4 3
 6
+5
 ```
 
 **The live run is the storage's own**: the buffer's box counts the live slots, and its destructor

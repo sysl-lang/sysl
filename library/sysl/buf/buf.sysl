@@ -25,8 +25,9 @@ import sysl.slices
  * **The spare capacity holds nothing.** The storage comes from `slot_storage`, whose slots start out
  * empty: a buffer box releases only its *live prefix*, and `slot_place` is what fills the first slot
  * past it. So a push of a counted value takes exactly one count for the buffer, and a slot this
- * buffer has given up -- by `pop`, `truncate`, `clear` or `remove` -- is let go of by `slot_vacate`
- * there and then, which is when a destructor behind it runs. The one exception is storage somebody
+ * buffer has given up -- by `truncate` or `clear` -- is let go of by `slot_vacate` there and then,
+ * which is when a destructor behind it runs; `pop` and the removals hand the element on instead, and
+ * run none (`slot_pop`). The one exception is storage somebody
  * else is still reading: a `view()` held elsewhere, or storage a growth replaced while a view of it
  * was out, keeps those slots alive until it lets go.
  *
@@ -216,8 +217,11 @@ private[buf] struct BufCore[T]
 
         var bigger: []T = slot_storage(bigger_len)
 
+        // Every element is in both from here to the end, so neither lets go of one.
+        slot_spent(self.elems)
         slot_place_run(bigger, 0, self.elems[0..<self.count])
         self.elems = bigger
+        slot_spent(bigger)
     end grow
 
     /** Every element of a slice appended at once, which is what `push` in a loop was costing more
@@ -249,17 +253,14 @@ private[buf] struct BufCore[T]
         self.count = n
 
     /** The last element, taken out. The buffer gives up its own count of it here, so what the
-     * caller is handed is the only one left unless something else holds the value too.
+     * caller is handed is the only one left unless something else holds the value too -- and where
+     * nothing else holds the storage, the count itself is what the caller is handed (`slot_pop`).
      */
     pop(*self) -> Option[T]
         if self.count == 0 then return None
 
-        val n = self.count - 1
-        val v = self.elems[n]
-
-        self.count = n
-        slot_vacate(self.elems, n)
-        Some(v)
+        self.count -= 1
+        Some(slot_pop(self.elems, self.count))
     end pop
 
     /** The elements from `n` on, given up -- each let go of now rather than when the storage goes,
@@ -291,41 +292,64 @@ private[buf] struct BufCore[T]
 
         var j = self.count - 1
 
+        if i == j then return
+
+        // Moved, not copied: every slot is full again by the end, and nothing is let go of on the way.
+        val put = slot_take(&self.elems[j])
+
         while j > i
-            self.elems[j] = self.elems[j - 1]
+            slot_put(&self.elems[j], slot_take(&self.elems[j - 1]))
             j -= 1
 
-        self.elems[i] = v
+        slot_put(&self.elems[i], put)
+        slot_spent(put)
     end insert
 
+    /** The element at `i`, taken out, with everything after it moved down one. The last element is taken
+     * out of its own slot first (`slot_pop`), which is the one a view handed out earlier goes on reading;
+     * the rest are moved from slot to slot, so nothing is let go of but the result, by its caller.
+     */
     @track_caller
     remove(*self, i: usize) -> T
         if i >= self.count then index_past(i, self.count)
 
-        var gone = self.elems[i]
+        self.count -= 1
 
-        for j in i..<self.count - 1
-            self.elems[j] = self.elems[j + 1]
+        val last = self.count
+        val tail = slot_pop(self.elems, last)
 
-        self.truncate(self.count - 1)
+        if i == last then return tail
+
+        val gone = slot_take(&self.elems[i])
+
+        for j in i..<last - 1
+            slot_put(&self.elems[j], slot_take(&self.elems[j + 1]))
+
+        slot_put(&self.elems[last - 1], tail)
+        slot_spent(tail)
         gone
     end remove
 
     /** The element at `i`, taken out in constant time by moving the last element into its place.
      * Order is not kept -- that is the price of not shifting everything after the hole. Removing the
-     * last element moves nothing. The slot the last element came from is let go of by `truncate`, so
-     * the buffer holds exactly one count of every element it still has.
+     * last element moves nothing. The last element is taken out of its slot by `slot_pop`, so the
+     * buffer holds exactly one count of every element it still has.
      */
     @track_caller
     swap_remove(*self, i: usize) -> T
         if i >= self.count then index_past(i, self.count)
 
-        val gone = self.elems[i]
-        val last = self.count - 1
+        self.count -= 1
 
-        if i != last then self.elems[i] = self.elems[last]
+        val last = self.count
+        val tail = slot_pop(self.elems, last)
 
-        self.truncate(last)
+        if i == last then return tail
+
+        val gone = slot_take(&self.elems[i])
+
+        slot_put(&self.elems[i], tail)
+        slot_spent(tail)
         gone
     end swap_remove
 
@@ -359,8 +383,10 @@ private[buf] struct BufCore[T]
 
         if bigger.len != bigger_len then return Err(storage_refused(bigger_len, sizeof(T)))
 
+        slot_spent(self.elems)
         slot_place_run(bigger, 0, self.elems[0..<self.count])
         self.elems = bigger
+        slot_spent(bigger)
         Ok(())
     end try_grow
 

@@ -68,20 +68,6 @@ end DrainPlan
 // The copy that statement `k` of `xs` is, where it is one. `tail` is the block's value, which follows
 // the last statement.
 drain_plan(e: *Emit, xs: Buf[TStmt], k: usize, tail: Option[TExpr]) -> Option[DrainPlan]
-    val found = drain_copy(xs, k, tail)
-
-    if found.is_none() then return None
-
-    val p = found.unwrap().0
-
-    if !contains_counted(p.elem) || zero_sized(p.elem) || e.layout.indirect(p.elem) then return None
-
-    Some(p)
-end drain_plan
-
-// The two statements, whatever the element is: the copy, and the local whose storage replaces the old.
-// `let_goes.sysl` asks as well, since the elements are the new storage's by the time the old is let go.
-drain_copy(xs: Buf[TStmt], k: usize, tail: Option[TExpr]) -> Option[(DrainPlan, string)]
     val copy = xs[k] match
         TExprStmt(x) -> x
         _ -> return None
@@ -118,18 +104,19 @@ drain_copy(xs: Buf[TStmt], k: usize, tail: Option[TExpr]) -> Option[(DrainPlan, 
 
     val p = plan.unwrap()
 
+    if !contains_counted(p.0.elem) || zero_sized(p.0.elem) || e.layout.indirect(p.0.elem) then return None
     if !fresh_storage(xs, k, p.1) || p.1 == root.unwrap() then return None
 
-    plan
-end drain_copy
+    Some(p.0)
+end drain_plan
 
 // `place = value` as a statement: an ordinary write, or a store standing as one.
-private stmt_store(s: TStmt) -> Option[(TExpr, TExpr)] = s match
+stmt_store(s: TStmt) -> Option[(TExpr, TExpr)] = s match
     TWriteStmt(w) -> if w.op == "=" && w.dispatch.is_none() then Some((w.place, w.value)) else None
     TExprStmt(x) -> expr_store(x)
     _ -> None
 
-private expr_store(x: TExpr) -> Option[(TExpr, TExpr)] = *x.kind match
+expr_store(x: TExpr) -> Option[(TExpr, TExpr)] = *x.kind match
     TStore(place, value, _, _) -> Some((place, value))
     // A struct's `invariant` is re-checked after the write, which still lets go of the old storage
     // first; the check reads the struct's fields, and the elements now live in the new storage.
@@ -137,7 +124,7 @@ private expr_store(x: TExpr) -> Option[(TExpr, TExpr)] = *x.kind match
     _ -> None
 
 // The local a path starts from: `a`, `a.f`, `p.f.g` through a pointer.
-private path_root(x: TExpr) -> Option[string] = *x.kind match
+path_root(x: TExpr) -> Option[string] = *x.kind match
     TLoad(n, _) -> Some(n)
     TField(r, _, _) -> path_root(r)
     TDeref(r, _) -> path_root(r)

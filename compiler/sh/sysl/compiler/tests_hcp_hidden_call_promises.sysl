@@ -442,6 +442,44 @@ hcp_destructor_in_a_callee()
              "var b: Buf[&Conn] = buf()\nprintln(f(b, open(1)).is_some())\n")
 end hcp_destructor_in_a_callee
 
+@test("a container that moves its elements lets go of none: each member that does, and one that does not")
+hcp_containers_that_move()
+    if hcp_skip() then return
+
+    val head = "import sysl.buf.{Buf, buf}\nimport sysl.container.{Deque, deque}\n" + hcp_wait() + hcp_conn()
+    val rest = "\nval b: Buf[&Conn] = buf()\nval d: Deque[&Conn] = deque()\n\nb.push(open(1))\nd.push_back(open(1))\nf(b, d, open(2))\n"
+    val sign = "@no_block\nf(b: Buf[&Conn], d: Deque[&Conn], c: &Conn) -> Option[&Conn]\n"
+
+    for body in ["b.push(c)\n    b.pop()", "b.insert(0, c)\n    None", "Some(b.remove(0))", "Some(b.swap_remove(0))",
+                 "d.push_back(c)\n    d.pop_front()", "d.push_front(c)\n    d.pop_back()"]
+        hcp_fine(head + sign + s"    $body\n" + rest)
+
+    // The answer of a removal nobody keeps is let go of there, and so is all that is cleared.
+    for body in ["b.remove(0)\n    None", "b.truncate(0)\n    None", "b.set(0, c)\n    None", "d.clear()\n    None"]
+        hcp_refused(head + sign + s"    $body\n" + rest, ["which blocks", "'f' declared '@no_block'"])
+end hcp_containers_that_move
+
+@test("'slot_spent' answers for the next write over a field, and for a local")
+hcp_slot_spent()
+    if hcp_skip() then return
+
+    val field = "@no_block\nf(b: *Box, d: &Conn) -> &Conn\n    val old = b.c\n\n    slot_spent(b.c)\n    b.c = d\n    old\n\n" +
+                "var b = Box(open(1))\n\nprintln(f(&b, open(2)).n)\n"
+
+    hcp_fine(hcp_wait() + hcp_conn() + field)
+    hcp_refused(hcp_wait() + hcp_conn() + field.replace_all("    slot_spent(b.c)\n", ""), ["is let go of in this body"])
+
+    // One write and no more: the second lets go of what the first put there.
+    hcp_refused(hcp_wait() + hcp_conn() + field.replace_all("    b.c = d\n", "    b.c = d\n    b.c = old\n"),
+                ["is let go of in this body"])
+
+    val named = "@no_block\nf(xs: []&Conn)\n    val c = open(3)\n\n    slot_put(&xs[0], c)\n    slot_spent(c)\n\n" +
+                "var xs: []&Conn = slot_storage(1)\n\nf(xs)\n"
+
+    hcp_fine(hcp_wait() + hcp_conn() + named)
+    hcp_refused(hcp_wait() + hcp_conn() + named.replace_all("    slot_spent(c)\n", ""), ["is let go of in this body"])
+end hcp_slot_spent
+
 @test("a compound assignment's operator is asked for what it needs")
 hcp_needs_at_a_write()
     if hcp_skip() then return

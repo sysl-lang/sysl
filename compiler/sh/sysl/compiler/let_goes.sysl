@@ -33,7 +33,7 @@ struct Watched
     answers: Set[string]
 
     // The locals of the body that never hold more than a share, by their unique names; and the places
-    // `excuse` found to let go of nothing.
+    // written over that `slot_spent` spoke for.
     lent: Set[string]
     passed: Buf[Span]
 
@@ -61,62 +61,49 @@ struct Watched
         false
     end moved
 
-    // The two things a container of the library does with its slots that the types do not show:
-    //
-    // - storage replaced by storage its elements were just copied into (`slot_drain.sysl`) is let go of
-    //   with each of them held by the new one;
-    // - a slot vacated after its element was read into a local gives back a share the local still has.
-    //
-    // Asked of the library alone, which keeps every live slot in the run it copies or vacates.
-    excuse(*self, xs: Buf[TStmt], tail: Option[TExpr])
+    // What the program said of its own storage with `slot_spent` (`slots.sysl`): a local it names holds no
+    // more than a share, and the next write over any other place it names, in the same block, lets go of
+    // no more than one.
+    spent(*self, xs: Buf[TStmt], tail: Option[TExpr])
         for k in 0..<xs.len()
-            drain_copy(xs, k, tail) match
-                Some(found) ->
-                    self.lent.add(found.1)
+            val named = spent_place(xs[k])
 
-                    if k + 1 < xs.len() then self.pass_write(xs[k + 1]) else self.passed.push(found.0.source.span)
-                None -> ()
+            if named.is_none() then continue
 
-            vacated(xs[k]) match
-                Some((storage, n)) -> if read_before(xs, k, storage, n) then self.passed.push(stmt_expr_span(xs[k]))
-                None -> ()
-    end excuse
+            val place = named.unwrap()
 
-    pass_write(*self, s: TStmt) = s match
-        TWriteStmt(w) -> self.passed.push(w.place.span)
-        TExprStmt(e) -> self.pass_store(e)
-        _ -> ()
+            *place.kind match
+                TLoad(name, _) ->
+                    val _ = self.lent.add(name)
+                _ -> self.pass_write(xs, k + 1, tail, place)
+        end for
+    end spent
 
-    pass_store(*self, e: TExpr) -> unit = *e.kind match
-        TStore(place, _, _, _) -> self.passed.push(place.span)
-        TRecheck(after, _, _, _) -> self.pass_store(after)
-        _ -> ()
+    pass_write(*self, xs: Buf[TStmt], from: usize, tail: Option[TExpr], place: TExpr)
+        for i in from..<xs.len()
+            if self.passes(stmt_store(xs[i]), place) then return
+
+        val _ = self.passes(tail.and_then(x -> expr_store(x)), place)
+    end pass_write
+
+    passes(*self, store: Option[(TExpr, TExpr)], place: TExpr) -> bool
+        if store.is_none() then return false
+
+        val written = store.unwrap().0
+
+        if !same_path(written, place) then return false
+
+        self.passed.push(written.span)
+        true
+    end passes
 end Watched
 
-// The storage and the slot of a `slot_vacate(xs, n)` standing as a statement.
-private vacated(s: TStmt) -> Option[(TExpr, TExpr)] = s match
+// The place of a `slot_spent(place)` standing as a statement.
+private spent_place(s: TStmt) -> Option[TExpr] = s match
     TExprStmt(e) -> *e.kind match
-        TSlots(op, args, _, _) if op == "slot_vacate" && args.len() == 2 -> Some((args[0], args[1]))
+        TSlots(op, args, _, _) if op == "slot_spent" && args.len() == 1 -> Some(args[0])
         _ -> None
     _ -> None
-
-private stmt_expr_span(s: TStmt) -> Span = s match
-    TExprStmt(e) -> e.span
-    _ -> Span(0, 0)
-
-// Whether a statement before the `k`th reads slot `n` of `storage` into a local.
-private read_before(xs: Buf[TStmt], k: usize, storage: TExpr, n: TExpr) -> bool
-    for i in 0..<k
-        val read = xs[i] match
-            TVarDecl(_, _, init, _) -> *init.kind match
-                TIndex(base, index, _) -> same_path(base, storage) && same_path(index, n)
-                _ -> false
-            _ -> false
-
-        if read then return true
-
-    false
-end read_before
 
 // -- what answers only a share -----------------------------------------------------------------------
 
