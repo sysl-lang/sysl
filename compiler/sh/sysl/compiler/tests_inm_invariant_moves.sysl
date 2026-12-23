@@ -160,6 +160,14 @@ inm_exact_counts()
                  "@noinline\nf(n: usize) -> usize\n    val c = Core(fresh(n), 0)\n\n    c.elems.len", "f(3)", 0),
         InmShape("try_heap", "@noinline\nf(n: usize) -> Option[&Core] = try_heap(Core(fresh(n), 0))",
                  "f(3).unwrap().elems.len", 0),
+        InmShape("an argument its function keeps",
+                 "@noinline\nkeep(c: Core) -> &Core = c\n\n@noinline\nf(n: usize) -> &Core = keep(Core(fresh(n), 0))",
+                 "f(3).elems.len", 0),
+        InmShape("an argument its function keeps, from a local",
+                 "@noinline\nkeep(c: Core) -> &Core = c\n\n" +
+                 "@noinline\nf(n: usize) -> &Core\n    val s = fresh(n)\n\n    keep(Core(s, 0))", "f(3).elems.len", 0),
+        InmShape("an argument only read", "@noinline\nsize(c: Core) -> usize = c.elems.len\n\n" +
+                 "@noinline\nf(n: usize) -> usize = size(Core(fresh(n), 0))", "f(3)", 0),
         InmShape("a parameter, handed a fresh value",
                  "@noinline\nf(s: []int) -> &Core = Core(s, 0)", "f(fresh(3)).elems.len", 0),
         InmShape("a parameter and a fresh value beside it",
@@ -388,6 +396,23 @@ private val InmLives: string = raw"""
         churn()
         before + sum(s)
 
+    @noinline
+    total_of(c: Core, more: int) -> int
+        churn()
+        sum(c.elems) + more
+
+    // A later argument rewrites the local the value is built around, and lets go of what it held.
+    rewritten(n: int) -> int
+        var s = fresh(3, n)
+        val got = total_of(Core(s, 1), n match
+            0 -> 0
+            _ ->
+                s = fresh(3, n + 1)
+                churn()
+                1000)
+
+        got + sum(s)
+
     // The box is a temporary of one statement, and the local is read in the next.
     gone_first(n: int) -> int
         val s = fresh(3, n)
@@ -495,6 +520,7 @@ private val InmLives: string = raw"""
         println("chained", chained(34, false, true).unwrap_or(-1))
         println("payloads", payloads(40).unwrap_or(-1))
         println("used after", used_after(8))
+        println("rewritten", rewritten(20))
         println("gone first", gone_first(20))
         println("outlives", outlives(9))
         println("twice", twice(10))
@@ -530,7 +556,7 @@ private val InmLivesSaid: string =
     "early -1\ndrop 4\nearly tag -1\ndrop 5\nbefore -1\ndrop 6\nbetween -1\ndrop 7\nnested -1\n" +
     "both 30 31\ndrop 31\ndrop 30\ndrop 30\ndrop 31\nchained 366\ndrop 32\nchained -1\nchained -1\n" +
     "drop 42\npayloads 40 41 40\ndrop 41\ndrop 40\npayloads 240\n" +
-    "used after 48\ngone first 120\ninner 27\noutlives 27\ntwice 60\nshared field 66\nlooped 72\ndeferred 39\ndeferred 39\n" +
+    "used after 48\nrewritten 1123\ngone first 120\ninner 27\noutlives 27\ntwice 60\nshared field 66\nlooped 72\ndeferred 39\ndeferred 39\n" +
     "jumps 15 3\nstored 45\ndrop 16\nroom 1\nfilled 18\ntried 19\ndrop 19\nend\ndrop 18\ndrop 17\ndrop 1\n"
 
 // guards: no way out between making a counted value and boxing it frees it twice, early or never
