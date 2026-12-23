@@ -147,18 +147,21 @@ private struct LendCx
     foreign_sums: Map[string, &LendSum]
 
     // The traits some lend reaches a `*Trait` of, by the key a lend files them under, with what holds
-    // each; each body's calls through one, by the key its answer files them under; and where each
-    // closure was made (`§ a pointer to an object`).
+    // each; each body's calls through one, by the key its answer files them under; where each closure
+    // was made; and the capture being walked (`§ a pointer to an object`).
     pointed: Set[string]
     holders: Buf[PointerHolder]
     uses: Map[string, PointerUse]
     made: Map[string, (string, Span)]
+    capture: string
 end LendCx
 
-// Where a lend reaches a `*Trait`: the key it is filed under, the type of the object that holds it, the
-// fields read to reach it from there, and its own type.
+// Where a lend reaches a `*Trait`: the key it is filed under, the capture it is reached from
+// (`captured_at`), the type of the object that holds it, the fields read to reach it from there, and its
+// own type.
 private struct PointerHolder
     key: string
+    capture: string
     holder: Type
     path: string
     ty: Type
@@ -196,7 +199,7 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
 
     val tables: Option[TraitTables] = if a.closed then Some(tables_by_trait(vtables)) else None
     val cx: &LendCx = LendCx(a, byname, foreign, tables, boxed, set(), set(), map(), lend_sum_none(0), map(),
-                             dtors, map(), false, map(), map(), set(), buf(), map(), map())
+                             dtors, map(), false, map(), map(), set(), buf(), map(), map(), "")
     val found: &SiteSink = SiteSink(buf())
 
     for f in funcs
@@ -357,6 +360,7 @@ private note_lend_site(cx: &LendCx, out: &SiteSink, home: string, e: TExpr) = *e
                 var met: Set[string] = set()
 
                 lend_keys(cx, item.1, &ks, &seen)
+                cx.capture = captured_at(s"${d.base}.call", item.0)
                 lend_pointers(cx, item.1, Struct(d), item.0, &ks, &met)
                 names.push(item.0)
                 keys.push(ks)
@@ -515,7 +519,7 @@ private lend_pointers(cx: &LendCx, t: Type, holder: Type, path: string, out: *Se
             Some(key) ->
                 out.add(key)
                 cx.pointed.add(key)
-                cx.holders.push(PointerHolder(key, holder, path, t))
+                cx.holders.push(PointerHolder(key, cx.capture, holder, path, t))
             None -> ()
         Ref(inner, sync, _) -> if !sync then pointers_behind(cx, *inner, holder, path, out, met)
         Weak(inner) -> pointers_behind(cx, *inner, holder, path, out, met)
@@ -1793,11 +1797,13 @@ end refuse_call
 // **A child's call through a `*Trait` the lend reaches**, said with what holds the pointer: the closure
 // the call runs, where that is the one, or the first object found to hold a pointer to such a value.
 private refuse_pointer(cx: &LendCx, lent: Lent, scope: Scope, at: Span, shown: string, callee: string, u: PointerUse)
-    val o = hit_origin(lent, u.key)
+    val o = pointer_origin(lent, shown, u.key)
+    val from = captured_at(lent.sites[o.1].call, o.0)
+    val called = if shown == "the callee" then "this calls" else s"'$shown' calls"
     var held = ""
 
     for item in cx.holders
-        if item.key != u.key then continue
+        if item.key != u.key || item.capture != from then continue
 
         val body = item.holder match
             Struct(d) -> s"${d.base}.call"
@@ -1812,11 +1818,28 @@ private refuse_pointer(cx: &LendCx, lent: Lent, scope: Scope, at: Span, shown: s
         Ptr(inner, ro, nn) -> (type_show(Ptr(with_sync(*inner), ro, nn)), s"&${type_show(*inner)}")
         _ -> (type_show(u.ty), type_show(u.ty))
 
-    cx.a.fault(scope, at, s"'$shown' calls through a '${type_show(u.ty)}' on a thread of this scope, and nothing asked " +
+    cx.a.fault(scope, at, s"$called through a '${type_show(u.ty)}' on a thread of this scope, and nothing asked " +
                s"whether two threads may be inside the value it points at: $held, and '${o.0}', which is lent to the " +
                s"threads of this scope, reaches it. Hold a '$synced' there, whose value is asked where '&' takes its " +
                s"address, or a '$counted', which is lent with the rest; or make the call after the scope returns")
 end refuse_pointer
+
+// How a capture of the lent closure with the body `call` is filed among the holders.
+private captured_at(call: string, name: string) -> string = s"$call $name"
+
+// The capture a pointer filed under `key` is reached from: the one `shown` is read off, where that one
+// reaches such a pointer, or the first that does.
+private pointer_origin(lent: Lent, shown: string, key: string) -> (string, usize)
+    for j in 0..<lent.sites.len()
+        val s = lent.sites[j]
+
+        for i in 0..<s.names.len()
+            if (shown == s.names[i] || shown.starts_with(s"${s.names[i]}.")) && s.keys[i].has(key) then
+                return (s.names[i], j)
+    end for
+
+    hit_origin(lent, key)
+end pointer_origin
 
 // What holds a pointer, as the head of a sentence that goes on to name the field.
 private holder_shown(cx: &LendCx, scope: Scope, h: PointerHolder) -> string = h.holder match
