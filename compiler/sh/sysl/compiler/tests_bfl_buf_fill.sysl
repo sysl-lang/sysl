@@ -1,0 +1,86 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.is_file
+import sysl.testing.skip
+
+// A buffer filled at a length -- `buf_filled`, `try_buf_filled`, `resize`, `try_resize` -- is one loop
+// of stores over room settled beforehand (`place_all`, `library/sysl/buf/buf.sysl`), not a run of
+// appends. What a run can see of it, the counts of elements and of shares, is the library's own
+// `fill_tests.sysl`; here is what it compiles to, and that a bare machine is asked for no `memset`,
+// which the loop is the shape of.
+
+private val BflShapes: string = raw"""
+    module demo
+
+    import sysl.buf.{Buf, buf_filled, try_buf_filled}
+
+    bytes(n: usize, v: u8) -> Buf[u8] = buf_filled(n, v)
+
+    tried(n: usize, v: u8) -> Buf[u8] = try_buf_filled(n, v).unwrap()
+
+    longer(b: Buf[u8], n: usize, v: u8) = b.resize(n, v)
+
+    println(bytes(3, 1).len(), tried(4, 1).len())
+    longer(bytes(1, 1), 5, 2)
+"""
+
+// Kept as IR text: no capacity test per element is a performance promise no run can see.
+@test("a filled buffer and a grown one store into settled room, and push nothing")
+bfl_no_push()
+    if xvr_no_library() then return
+
+    val ir = xvr_ir([("main.sysl", BflShapes)])
+
+    assert(!ir.contains("BufCore.push.byte"), "something still pushes")
+    assert(!ir.contains("BufCore.grow_store.byte"), "something still grows a push at a time")
+
+    for name in ["@sysl.buf$buf_filled.byte(", "@sysl.buf$try_buf_filled.byte(", "@sysl.buf$BufCore.fill_to.byte("]
+        val body = spr_body(ir, name)
+
+        assert(body.contains("@sysl.buf$place_all.byte("), s"$name:\n$body")
+
+    val fill = spr_body(ir, "@sysl.buf$place_all.byte(")
+
+    assert(fill.contains("store i8 "), fill)
+    assert(!fill.contains("BufCore") && !fill.contains("arc.slotplace"), fill)
+end bfl_no_push
+
+private val BflBare: string = raw"""
+    import sysl.buf.{Buf, buf_filled}
+
+    @export("fill_bytes")
+    fill_bytes(n: usize, v: int) -> int
+        val b: Buf[u8] = buf_filled(n, u8(v))
+
+        b.resize(n + 90, 0)
+        int(b[n / 2])
+
+    @export("fill_words")
+    fill_words(n: usize, v: int) -> int
+        val b: Buf[int] = buf_filled(n, v)
+
+        b[n / 2]
+"""
+
+// guards: a fill loop on a bare target is never made a call to memset, which the image may not have
+@test("a fill on a bare machine leaves no memset undefined")
+bfl_bare_metal_needs_no_memset()
+    if xvr_no_library() then return
+    if !is_file(SprNm) then skip(s"there is no llvm-nm at $SprNm to read the object")
+
+    for name in ["thumb-freestanding-softfp", "riscv32-freestanding", "aarch64-freestanding"]
+        find_backend_clang(target_named(name).unwrap()) match
+            Err(why) ->
+                skip(why)
+                return
+            Ok(_) -> ()
+
+        spr_undefined(name, BflBare) match
+            Err(why) -> assert(false, why)
+            Ok(got) ->
+                for n in got.1
+                    assert(!n.contains("memset") && !n.contains("memclr") && !n.contains("bzero"),
+                           s"$name leaves $n undefined; all: ${joined(got.1, ", ")}")
+    end for
+end bfl_bare_metal_needs_no_memset

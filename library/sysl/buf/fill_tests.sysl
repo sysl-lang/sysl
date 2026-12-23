@@ -1,0 +1,252 @@
+module sysl.buf
+@tests
+
+import sysl.alloc.AllocError
+
+// A fill at a length: `buf_filled`, `try_buf_filled`, `resize` and `try_resize`, which place a run of
+// copies of one value into slots whose room is already known. What a fill can get wrong is the count of
+// elements, and for an element that holds something the count of holders: one too few and a later read
+// is of freed memory, one too many and it is never let go. So each counted test gives up its own name for
+// the value first, and then takes the buffer's holds away one at a time, reading the value until the
+// last -- the destructor must run at that one and at no other.
+
+private var fill_drops: int = 0
+
+private struct Kept
+    tag: int
+
+impl Drop for Kept
+    drop(self)
+        fill_drops += 1
+
+// A plain element wider than a word with padding in it, and one whose copy is more than its bits: a
+// string and a reference, each holding a share.
+private struct Plain
+    a: u8
+    b: f64
+    c: u16
+
+private struct Named
+    name: string
+    held: &Kept
+    n: u8
+
+private struct Nothing
+end Nothing
+
+private all_are[T: Eq](b: Buf[T], n: usize, v: T) -> bool
+    if b.len() != n then return false
+
+    for x in b
+        if x != v then return false
+
+    true
+end all_are
+
+@test("a fill of plain elements holds exactly n of them, at every length round a vector's width")
+fill_plain_lengths()
+    for n in 0usize..<140
+        assert(all_are(buf_filled(n, 0xA5u8), n, 0xA5), f"u8 at $n")
+        assert(all_are(buf_filled(n, -7), n, -7), f"int at $n")
+        assert(all_are(buf_filled(n, 1.5), n, 1.5), f"real at $n")
+        assert(all_are(try_buf_filled(n, 0x0102u16).unwrap(), n, 0x0102), f"u16 at $n")
+
+        assert_eq(buf_filled(n, 9u8).cap(), n, "the storage is sized to n")
+end fill_plain_lengths
+
+@test("a large fill reaches its last element and nothing past the length")
+fill_large()
+    val n = 1048577usize
+    val b = buf_filled(n, 3u8)
+    var sum = 0usize
+
+    for x in b do sum += usize(x)
+
+    assert_eq(b.len(), n)
+    assert_eq(sum, 3 * n)
+
+    b.push(200)
+    assert_eq((b.len(), b[0], b[n - 1], b[n]), (n + 1, 3, 3, 200))
+end fill_large
+
+@test("a fill of a struct with padding, and of an element of no size")
+fill_struct_and_nothing()
+    val b = buf_filled(33, Plain(1, 2.5, 3))
+
+    for p in b do assert(p.a == 1 && p.b == 2.5 && p.c == 3)
+
+    assert_eq(b.len(), 33)
+    assert_eq(buf_filled(5, Nothing()).len(), 5)
+end fill_struct_and_nothing
+
+// `n` holds of one object and no other: the caller's own name for it ends with this function.
+private kept_run(n: usize, tag: int) -> Buf[&Kept] = buf_filled(n, Kept(tag))
+
+private try_kept_run(n: usize, tag: int) -> Buf[&Kept] = try_buf_filled(n, Kept(tag)).unwrap()
+
+// Every hold taken away in turn, the object read through each, and how many times it was let go of
+// before the last one went.
+private early_drops(b: Buf[&Kept], tag: int) -> int
+    val before = fill_drops
+    var early = 0
+
+    while b.len() > 0
+        assert_eq(b[b.len() - 1].tag, tag)
+        early = fill_drops - before
+        b.truncate(b.len() - 1)
+
+    early
+end early_drops
+
+@test("a fill of a counted element holds exactly n shares, and the last to go lets go of it")
+fill_counted_exact()
+    for n in [1usize, 2, 3, 100]
+        val before = fill_drops
+
+        assert_eq(early_drops(kept_run(n, 41), 41), 0, f"$n: none before the last")
+        assert_eq(fill_drops, before + 1, f"$n: once, at the last")
+        assert_eq(early_drops(try_kept_run(n, 42), 42), 0, f"try, $n: none before the last")
+        assert_eq(fill_drops, before + 2, f"try, $n: once, at the last")
+end fill_counted_exact
+
+@test("a fill of no elements keeps nothing of its value")
+fill_counted_none()
+    val before = fill_drops
+    val b = kept_run(0, 1)
+
+    assert_eq(fill_drops, before + 1, "nothing holds it")
+    b.push(Kept(2))
+    assert_eq((b.len(), b[0].tag, fill_drops), (1, 2, before + 1))
+end fill_counted_none
+
+private filled_then_dropped(n: usize)
+    val b = kept_run(n, 5)
+
+    assert_eq(b[n - 1].tag, 5)
+end filled_then_dropped
+
+private filled_then_grown(n: usize)
+    val b = kept_run(n, 6)
+    val old = b.view()
+
+    for i in 0..<20 do b.push(Kept(100 + i))
+
+    assert_eq((b.len(), b[0].tag, b[n - 1].tag, b[n].tag), (n + 20, 6, 6, 100))
+    assert_eq(old[n - 1].tag, 6, "a view taken before the growth still reads it")
+end filled_then_grown
+
+@test("a filled buffer dropped whole, or grown past its fill, lets go of each object once")
+fill_counted_dropped_and_grown()
+    val before = fill_drops
+
+    filled_then_dropped(7)
+    assert_eq(fill_drops, before + 1)
+    filled_then_grown(7)
+    assert_eq(fill_drops, before + 1 + 21)
+end fill_counted_dropped_and_grown
+
+private named_run(n: usize) -> Buf[Named]
+    val i = 40
+
+    buf_filled(n, Named(f"name ${i + 2}", Kept(8), 9))
+end named_run
+
+private named_case()
+    val b = named_run(6)
+
+    b.truncate(3)
+    b[1] = Named("other", Kept(9), 1)
+
+    val last = b.pop().unwrap()
+
+    assert_eq((last.name, last.held.tag, b[0].name, b[0].held.tag), ("name 42", 8, "name 42", 8))
+    assert_eq((b[1].name, b[1].held.tag, b.len()), ("other", 9, 2))
+end named_case
+
+@test("a fill of a struct holding a string and a reference shares both, once per element")
+fill_struct_of_counted()
+    val before = fill_drops
+
+    named_case()
+    assert_eq(fill_drops, before + 2, "the shared one and the one put over it")
+end fill_struct_of_counted
+
+// A buffer grown with one of its own elements: the storage the value was read from is replaced
+// before the value is placed.
+private grown_with_own()
+    val b = kept_run(1, 11)
+
+    b.resize(50, b[0])
+    assert_eq((b.len(), b[0].tag, b[49].tag), (50, 11, 11))
+    b.truncate(1)
+    b.resize(3, b[0])
+    assert_eq(b[2].tag, 11)
+    assert(b.try_resize(200, b[2]).is_ok())
+    assert_eq((b.len(), b[199].tag), (200, 11))
+end grown_with_own
+
+@test("resize with one of the buffer's own elements, in place and past its storage")
+resize_with_own_element()
+    val before = fill_drops
+
+    grown_with_own()
+    assert_eq(fill_drops, before + 1)
+end resize_with_own_element
+
+private resized_run(n: usize, refusable: bool) -> Buf[&Kept]
+    val b: Buf[&Kept] = buf()
+
+    b.reserve(4)
+
+    if refusable then b.try_resize(n, Kept(21)).unwrap() else b.resize(n, Kept(21))
+
+    b
+end resized_run
+
+@test("resize of a counted element takes exactly one share per slot it fills")
+resize_counted_exact()
+    for n in [1usize, 4, 5, 64]
+        for refusable in [false, true]
+            val before = fill_drops
+
+            assert_eq(early_drops(resized_run(n, refusable), 21), 0, f"$n: none before the last")
+            assert_eq(fill_drops, before + 1, f"$n: once, at the last")
+end resize_counted_exact
+
+private too_many[T](n: usize, v: T) -> bool = try_buf_filled(n, v) match
+    Err(CapacityOverflow) -> true
+    _ -> false
+
+@test("a fill whose bytes do not fit in a word is CapacityOverflow and keeps nothing of its value")
+fill_capacity_overflow()
+    val before = fill_drops
+
+    assert(too_many(usize::Max, 0u64))
+    assert(too_many(usize::Max / 2, Kept(1)))
+    assert_eq(fill_drops, before + 1)
+
+    val b = buf_filled(2, 7u32)
+
+    assert(b.try_resize(usize::Max, 0).is_err())
+    assert_eq(b.view(), [7u32, 7][..], "a refused resize leaves the buffer as it was")
+end fill_capacity_overflow
+
+private const Ones: usize = 5
+
+private val laid: usize = summed()
+
+private const summed() -> usize
+    val b = buf_filled(Ones, 3usize)
+
+    b.resize(7, 10)
+
+    var sum = 0usize
+
+    for i in 0..<b.len() do sum += b[i]
+
+    sum
+end summed
+
+@test("a fill and a resize are worked out while compiling as they are while running")
+fill_at_compile_time()
+    assert_eq(laid, 35)
