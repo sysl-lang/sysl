@@ -986,7 +986,10 @@ inert_leaf(x: TExpr) -> bool = *x.kind match
 // `var` of the function's own; plain assignment statements, which a function body is refused for, are
 // judged by where they land the same way. A write to a local the sequence names is refused, since an
 // array walked in place is that local's storage, and so is a write to the variable itself, which is no
-// `var` of the function's own and whose old value the assignment would give back.
+// `var` of the function's own and whose old value the assignment would give back. A write into an array
+// of the element's type refuses as well: a view or a pointer may walk that array and name no local.
+//
+// **What the body lets go of may run a destructor**, which is judged as a call is (`lent_release`).
 //
 // **Each call must release nothing** (`inert_callees`), **or reach no storage a value of the element's
 // type, or of any type the sequence is made of, could be in** (`untouched_by`) -- the second is what
@@ -1036,9 +1039,9 @@ lent_element(e: *Emit, name: string, elem_ty: Type, seq: TExpr, body: Buf[TStmt]
     val none: &KindSink = KindSink(buf())
     val b = Body(buf(), locals, set(), none)
 
-    walk_stmts(body, TWalk(true, x -> inert_node(v, calls, calls, q, b, x),
-                           w -> lent_write(v, calls, locals, w),
-                           s -> if !lent_stmt(s) then v.refuse()))
+    walk_stmts(body, TWalk(true, x -> lent_node(e, v, calls, q, b, roots, elem_ty, x),
+                           w -> lent_write(e, v, calls, locals, elem_ty, w),
+                           s -> lent_stmt(e, v, calls, parts, s)))
 
     if !v.ok then return None
 
@@ -1074,18 +1077,105 @@ private note_load(into: &NameSink, x: TExpr) = *x.kind match
 
 // A write a lent loop's body makes: to a `var` of the function's own, through no operator but one the
 // loop can also call, and with no invariant to re-establish.
-private lent_write(v: &Verdict, calls: &CallSink, locals: Set[string], w: TWrite)
+private lent_write(e: *Emit, v: &Verdict, calls: &CallSink, locals: Set[string], elem_ty: Type, w: TWrite)
     if !own_place(w.place, locals) || !w.check.is_empty() then v.refuse()
     if w.dispatch.is_some() then calls.add(w.dispatch.unwrap().name)
 
     calls.check(checked_with(w.constraint))
+    lent_store(e, v, calls, elem_ty, w.place)
+end lent_write
+
+// One node of a lent loop's body: judged as an inert body's is, and by what it lets go of. A store lets
+// go of what the place held; a value made here, or a call's answer, of itself at the statement's end;
+// and a local matched on may have its count handed to the arm that binds it (`emit_moves.sysl`), which
+// gives it back. Reading a place gives nothing back.
+private lent_node(e: *Emit, v: &Verdict, calls: &CallSink, q: &QuietSink, b: Body, roots: Set[string],
+                  elem_ty: Type, x: TExpr)
+    inert_node(v, calls, calls, q, b, x)
+
+    *x.kind match
+        TLoad(_, _) | TGlobal(_, _, _) | TField(_, _, _) | TIndex(_, _, _) | TDeref(_, _) -> ()
+        TStore(place, _, _, _) -> lent_store(e, v, calls, elem_ty, place)
+        TIncDec(place, _, _, _, _) -> lent_store(e, v, calls, elem_ty, place)
+        TUpdate(place, _, _, _, _, _, _) -> lent_store(e, v, calls, elem_ty, place)
+        TMatch(scrutinee, _, ty) ->
+            lent_matched(e, v, calls, roots, scrutinee)
+            lent_release(e, v, calls, ty)
+        TIf(cond, _, _, ty) ->
+            lent_tested(e, v, calls, roots, cond)
+            lent_release(e, v, calls, ty)
+        TWhile(cond, _, _, ty) ->
+            lent_tested(e, v, calls, roots, cond)
+            lent_release(e, v, calls, ty)
+        _ -> lent_release(e, v, calls, texpr_type(x))
+end lent_node
+
+private lent_tested(e: *Emit, v: &Verdict, calls: &CallSink, roots: Set[string], cond: Buf[TCondTerm])
+    for term in cond
+        term match
+            TCondIs(subject, _, _) -> lent_matched(e, v, calls, roots, subject)
+            TCondTest(_) -> ()
+
+private lent_matched(e: *Emit, v: &Verdict, calls: &CallSink, roots: Set[string], subject: TExpr) = *subject.kind match
+    TLoad(name, ty) -> if !roots.has(name) then lent_release(e, v, calls, ty)
+    _ -> ()
+
+// A store a lent loop's body makes to a local of its own: the old value it lets go of, and the array it
+// may be part of. **An array of the element's type may be the very storage the loop walks**, through a
+// view of it or a pointer to it that names no such local, so a write into one refuses the loan.
+private lent_store(e: *Emit, v: &Verdict, calls: &CallSink, elem_ty: Type, place: TExpr)
+    lent_release(e, v, calls, place_type(place))
+
+    if holds_array_of(base_type(place), elem_ty) then v.refuse()
+end lent_store
+
+// The type of the whole local a place is part of, reached without a dereference.
+private base_type(place: TExpr) -> Type = *place.kind match
+    TField(r, _, _) -> base_type(r)
+    TIndex(r, _, _) -> base_type(r)
+    _ -> place_type(place)
+
+// Whether a value of `t` lays out an array whose elements lay out an `elem`.
+private holds_array_of(t: Type, elem: Type) -> bool
+    var parts: Buf[Type] = buf()
+
+    by_value_parts(t, &parts)
+
+    for part in parts
+        repr(part) match
+            Array(_, inner, _) ->
+                var held: Buf[Type] = buf()
+
+                by_value_parts(*inner, &held)
+
+                if has_type(held, underlying(elem)) then return true
+            _ -> ()
+
+    false
+end holds_array_of
+
+// **Letting go of a value may run a destructor, and a destructor is code that may write the very storage
+// the loop walks**: each one a value of `t` may run is judged as a call the body makes, and one that no
+// name says refuses the loan.
+private lent_release(e: *Emit, v: &Verdict, calls: &CallSink, t: Type)
+    if !contains_counted(t) then return
+
+    var names: Buf[string] = buf()
+
+    if !released_by(&e.untouched, t, &names) then v.refuse()
+
+    for item in names
+        calls.add(item)
+end lent_release
 
 // The statements a lent loop's body may hold: an inert function body's, and an assignment, whose write
-// is judged on its own (`lent_write`).
-private lent_stmt(s: TStmt) -> bool = s match
-    TWriteStmt(_) -> true
-    TMultiAssign(_) -> true
-    _ -> inert_stmt(s)
+// is judged on its own (`lent_write`). A local of the body's is let go of where its block ends, unless
+// it is a part of the variable lent with it (`parts`).
+private lent_stmt(e: *Emit, v: &Verdict, calls: &CallSink, parts: Set[string], s: TStmt) = s match
+    TWriteStmt(_) -> ()
+    TMultiAssign(_) -> ()
+    TVarDecl(name, ty, _, _) -> if !parts.has(name) then lent_release(e, v, calls, ty)
+    _ -> if !inert_stmt(s) then v.refuse()
 
 // -- the callee: a body that cannot reach a value of one type ---------------------------------------
 
@@ -2357,6 +2447,20 @@ private drop_bodies(u: *Untouched, t: Type, dtors: Map[string, string], out: *Bu
 
     true
 end drop_bodies
+
+// The same, asked once the summary is whole: the destructors letting go of a value of `t` may run, added
+// to `out`; false where one may run that no name says.
+private released_by(u: *Untouched, t: Type, out: *Buf[string]) -> bool
+    if !drops(u, t) then return true
+
+    var dtors: Map[string, string] = map()
+
+    if !u.drop_named.has(mangle(t)) && u.edge_program.is_some()
+        for item in u.edge_program.unwrap().destructors
+            dtors.put(item.0, item.1)
+
+    drop_bodies(u, t, dtors, out)
+end released_by
 
 // Every destructor a value of `t` holds, by value or through what keeps its object alive -- as
 // `holds_dropping` finds one -- with a trait object opened into the types its tables were built for
