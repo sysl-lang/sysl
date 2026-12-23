@@ -1,0 +1,159 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+
+// Where alternatives of two types meet at a box.
+//
+// **A value of type `X` joins a sibling `&X`, or a `&Trait` that `X` implements, by being boxed**,
+// whichever of them is written first: `[Cell(v), r]` over a `&Cell` `r` is a `[2]&Cell`, as
+// `if c then Cell(v) else r` is a `&Cell`. It is the rule a call's arguments follow
+// (`expr_generic.sysl`'s `yield_to_boxes`), for the forms that have no type parameter to settle: the
+// elements of an array literal, the branches of an `if`, the arms of a `match`, a function's
+// clauses, a loop's `break` values and its `else`, and what a body returns where its result is read
+// off it.
+//
+// **Only a box, never a width**, and only where the alternatives have no other type to meet at: each
+// form joins its types as it always did, and what it could not join is asked here. The alternatives
+// are then read again at the type found, as an annotation would have had them read, so each boxes
+// its own value where the value is made. One that is not that type and cannot be made it -- a variable
+// holding an `Option[Cell]` beside an `Option[&Cell]` -- leaves the form refused as it was written.
+
+// A form whose alternatives must agree, read with nothing expected, and read again at the box they
+// meet at where that is all that kept them apart. `read` is told the type to read them at.
+met_at_box(cx: &Analyzer, read: Option[Type] -> TExpr) -> TExpr
+    val outer = cx.box_miss
+
+    cx.box_miss = None
+
+    val tried = begin_trial(cx)
+    val first = read(None)
+    val miss = cx.box_miss
+
+    cx.box_miss = outer
+
+    val want = miss.and_then(tys -> box_meet(cx, tys))
+
+    if want.is_none()
+        keep_trial(cx)
+        return first
+    end if
+
+    discard_trial(cx, tried)
+
+    val again = begin_trial(cx)
+    val boxed = read(want)
+
+    if !refused_since(cx, again)
+        keep_trial(cx)
+        return boxed
+    end if
+
+    // Read as it was written once more, for the complaint that reading makes.
+    discard_trial(cx, again)
+
+    val refused = read(None)
+
+    cx.box_miss = outer
+    refused
+end met_at_box
+
+// The type a body whose result is read off it comes to, where its last line comes to `last` and each
+// `return` in it to one of `early`: the box they meet at, or nothing where the last line's own type
+// is the result, as it is wherever no box is asked for.
+result_box(cx: &Analyzer, last: Type, early: Buf[Type]) -> Option[Type]
+    if early.is_empty() || last == Never then return None
+
+    var tys: Buf[Type] = buf()
+
+    tys.push(last)
+
+    for ty in early
+        tys.push(ty)
+
+    box_meet(cx, tys).and_then(met -> if type_eq(met, last) then None else Some(met))
+end result_box
+
+// The type `tys` meet at where one of them, or a part of one, asks for another in a box, and nothing
+// where they already agree, where one is no value, or where they differ in anything else.
+box_meet(cx: &Analyzer, tys: Buf[Type]) -> Option[Type]
+    var kept: Buf[Type] = buf()
+
+    for ty in tys
+        // An alternative that does not finish is no part of the meeting.
+        if ty == Never then continue
+        if ty == Unknown || ty == Unit then return None
+
+        kept.push(ty)
+
+    if kept.is_empty() || all_alike(kept) then None else boxes_met(cx, kept)
+end box_meet
+
+// The one of the types that takes every other in a box; failing that, for one struct, tuple, variant
+// or array at different arguments, that type at what each column of arguments meets at -- so
+// `(Cell, &Dog)` and `(&Cell, Dog)` meet at `(&Cell, &Dog)`, which neither of them is.
+//
+// **The whole list is asked at once, not two at a time**, so the order the alternatives are written in
+// decides nothing: a `Cell` and a `Dog` have no meeting between them and meet at a `&Named` beside
+// them, wherever it stands.
+private boxes_met(cx: &Analyzer, tys: Buf[Type]) -> Option[Type]
+    if all_alike(tys) then return Some(tys[0])
+
+    for candidate in tys
+        if tys.all(ty -> boxes_into(ty, candidate)) then return Some(candidate)
+
+    tys[0] match
+        Struct(d) ->
+            var rows: Buf[Buf[Type]] = buf()
+
+            for ty in tys
+                ty match
+                    Struct(o) -> if o.base == d.base then rows.push(o.targs) else return None
+                    _ -> return None
+
+            columns_met(cx, rows).map(targs -> if is_tuple(d) then Struct(registered_tuple(cx.an, targs))
+                                               else reinstantiate(cx.an, d.base, targs))
+        Enum(d) ->
+            var rows: Buf[Buf[Type]] = buf()
+
+            for ty in tys
+                ty match
+                    Enum(o) -> if o.base == d.base then rows.push(o.targs) else return None
+                    _ -> return None
+
+            columns_met(cx, rows).map(targs -> reinstantiate(cx.an, d.base, targs))
+        Array(n, _, term) ->
+            var elems: Buf[Type] = buf()
+
+            for ty in tys
+                ty match
+                    Array(m, elem, other) ->
+                        if m != n || !extents_agree(n, term, m, other) then return None
+
+                        elems.push(*elem)
+                    _ -> return None
+
+            boxes_met(cx, elems).map(elem -> Array(n, elem, term))
+        _ -> None
+end boxes_met
+
+// What each column of several types' arguments meets at, or nothing where one of them meets at none.
+private columns_met(cx: &Analyzer, rows: Buf[Buf[Type]]) -> Option[Buf[Type]]
+    var out: Buf[Type] = buf()
+
+    if rows.is_empty() || rows[0].is_empty() then return None
+
+    for j in 0..<rows[0].len()
+        var column: Buf[Type] = buf()
+
+        for row in rows
+            if j >= row.len() then return None
+
+            column.push(row[j])
+
+        out.push(boxes_met(cx, column)?)
+    end for
+
+    Some(out)
+end columns_met
+
+private all_alike(tys: Buf[Type]) -> bool = tys.all(ty -> type_eq(ty, tys[0]))

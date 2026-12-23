@@ -203,6 +203,10 @@ if_expr(cx: &Analyzer, span: Span, cond: Expr, then_body: Buf[Stmt],
 
     val ty = if_type(cx, span, then_block, t_else)
 
+    if expected.is_none() && !discarded && ty == Unknown && t_else.is_some() then
+        cx.box_miss = chain_types(cx, span, cond, then_body, else_body.unwrap(), then_block.ty,
+                                  t_else.unwrap().ty)
+
     cx.choices.truncate(cx.choices.len() - 1)
     TExpr(span, TIf(tc, then_block, t_else, ty))
 end if_expr
@@ -218,6 +222,25 @@ private shared_branch_type(cx: &Analyzer, span: Span, cond: Expr, then_body: Buf
                  (i, want) -> offering(cx, want, () -> trial(cx, () -> branch_reading(cx, span, cond,
                                                              then_body, else_body, i, want, discarded))))
 end shared_branch_type
+
+// The types an `if`'s branches could not meet at. An `elif` chain whose later branches could not meet
+// by themselves is asked branch by branch, since a type before them may be the one they meet at.
+private chain_types(cx: &Analyzer, span: Span, cond: Expr, then_body: Buf[Stmt], else_body: Buf[Stmt],
+                    then_ty: Type, else_ty: Type) -> Option[Buf[Type]]
+    var tys: Buf[Type] = buf()
+    val n = chain_branches(else_body)
+
+    if else_ty != Unknown || n == 2
+        tys.push(then_ty)
+        tys.push(else_ty)
+        return Some(tys)
+    end if
+
+    for i in 0..<n
+        tys.push(trial(cx, () -> branch_reading(cx, span, cond, then_body, else_body, i, None, false))?)
+
+    Some(tys)
+end chain_types
 
 // Branch `i` of an `if` chain: the *then* branch, read in the condition's scope, for `i` 0, an
 // `elif`'s branches after it, and the last `else`.
@@ -557,6 +580,15 @@ match_expr(cx: &Analyzer, span: Span, scrut: Expr, arms: Buf[MatchArm], expected
     // own anchor being its member.
     val met = arms_widened(tarms)
     val ty = match_result_type(cx, ts.span, texpr_type(ts), met)
+
+    if expected.is_none() && !discarded && ty == Unknown
+        var missed: Buf[Type] = buf()
+
+        for arm in met
+            missed.push(arm.body.ty)
+
+        cx.box_miss = Some(missed)
+    end if
 
     if cx.an.complaints() > before then say_what_match_took(cx, before, scrut, arms)
 
@@ -1375,9 +1407,14 @@ end joined_types
 // The loop is therefore read once as it is, and where its results then fail to meet with a
 // literal's value among them, read again at the type the others settle -- the reading a type
 // annotation on the loop would have given it. A loop read at a type already is told it everywhere.
-loop_reading(cx: &Analyzer, e: Expr, expected: Option[Type], discarded: bool) -> TExpr
-    if expected.is_some() then return loop_once(cx, e, expected, discarded)
+//
+// Results that know their types and differ only in a box are read again at it (`box_meet.sysl`).
+loop_reading(cx: &Analyzer, e: Expr, expected: Option[Type], discarded: bool) -> TExpr =
+    if expected.is_some() then loop_once(cx, e, expected, discarded)
+    else met_at_box(cx, want -> if want.is_some() then loop_once(cx, e, want, discarded)
+                                else loop_settled(cx, e, discarded))
 
+private loop_settled(cx: &Analyzer, e: Expr, discarded: bool) -> TExpr
     val outer = cx.loop_miss
 
     cx.loop_miss = None
@@ -1392,12 +1429,15 @@ loop_reading(cx: &Analyzer, e: Expr, expected: Option[Type], discarded: bool) ->
 
     if want.is_none()
         keep_trial(cx)
+
+        if miss.is_some() then cx.box_miss = Some(known_results(cx, miss.unwrap(), loop_else(e)).0)
+
         return first
     end if
 
     discard_trial(cx, tried)
     loop_once(cx, e, want, discarded)
-end loop_reading
+end loop_settled
 
 private loop_once(cx: &Analyzer, e: Expr, expected: Option[Type], discarded: bool) -> TExpr = *e.kind match
     While(label, cond, body, else_body) ->
@@ -1422,6 +1462,15 @@ private loop_else(e: Expr) -> Option[Buf[Stmt]] = *e.kind match
 // nothing where none is one, where the rest do not meet either, or where all they settle is a
 // `unit`, a `never` or a mistake already reported.
 private sibling_type(cx: &Analyzer, m: LoopMiss, else_body: Option[Buf[Stmt]]) -> Option[Type]
+    val (known, soft) = known_results(cx, m, else_body)
+
+    if !soft then return None
+
+    meet_all(known).and_then(t -> if t == Never || t == Unit || t == Unknown then None else Some(t))
+end sibling_type
+
+// The types of a loop's results that know their own, and whether any is a literal's value.
+private known_results(cx: &Analyzer, m: LoopMiss, else_body: Option[Buf[Stmt]]) -> (Buf[Type], bool)
     var known: Buf[Type] = buf()
     var soft = false
 
@@ -1434,10 +1483,8 @@ private sibling_type(cx: &Analyzer, m: LoopMiss, else_body: Option[Buf[Stmt]]) -
         else known.push(m.else_ty.unwrap())
     end if
 
-    if !soft then return None
-
-    meet_all(known).and_then(t -> if t == Never || t == Unit || t == Unknown then None else Some(t))
-end sibling_type
+    (known, soft)
+end known_results
 
 // A loop's `else` is a block like any other, so a loop in statement position discards it too --
 // without which Python's own idiom, walk and set a flag in the `else` when nothing hit, would be

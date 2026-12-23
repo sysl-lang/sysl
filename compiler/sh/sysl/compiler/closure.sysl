@@ -1868,6 +1868,7 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
         inner.try_shape = shape
         inner.open_try = false
         inner.try_seen = buf()
+        inner.early_tys = buf()
 
         val opened = begin_trial(inner)
         var first = closure_block(inner, rest, None)
@@ -1910,6 +1911,7 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
                     if clash.is_none()
                         val again = begin_trial(inner)
 
+                        inner.early_tys = buf()
                         first = closure_block(inner, rest, None)
                         refused = refused_since(inner, again)
                         discard_trial(inner, again)
@@ -1923,7 +1925,23 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
             if refused then still_open = true
             // Where nothing said which enum, what the body yields is the result, and a `?` it cannot
             // carry is told so in the words a declared result gets.
-            else if shape.unwrap().key == "" || enum_base(yields) == shape.unwrap().key then result = Some(yields)
+            else if shape.unwrap().key == "" || enum_base(yields) == shape.unwrap().key
+                result = Some(yields)
+
+                // A last line and a `return` that differ only in a box meet at it, where the whole
+                // body reads at that (`box_meet.sysl`).
+                val met = result_box(inner, yields, inner.early_tys)
+
+                if met.is_some()
+                    inner.open_result = ""
+
+                    val boxed = begin_trial(inner)
+                    val held = closure_block(inner, rest, met)
+
+                    if !refused_since(inner, boxed) && !disagree(held.ty, met.unwrap()) then result = met
+
+                    discard_trial(inner, boxed)
+                end if
             // What the callable yields is the one thing the trial knew, so a body yielding something
             // else is told that, as a closure given its whole result is.
             else
