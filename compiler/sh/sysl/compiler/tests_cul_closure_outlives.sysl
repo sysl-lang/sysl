@@ -14,8 +14,9 @@ import sysl.text.{cstring, Search}
 // The axes: **what the value passes through** (`?` on a `Result` and on an `Option`, the failure `?`
 // hands back, plain and through `From`, a loop's `break`, `await`, `block_on`, an element of a view, a
 // view cut from one, a weak reference asked for its object, a `ref`, `become`, a `match`, `unwrap`,
-// `unwrap_or`, `pop`) × **what keeps it** (a struct, a box, an enum, a tuple, a generic struct, a
-// `Buf`, a module `var`, another closure, a local of an outer block) × **who** (a function, one behind
+// `unwrap_or`, `pop`, a result list, a slot, a map, a multiple assignment, an operator, a comparison, a
+// `From`, a destructor, an `errdefer`, a call with an argument left open) × **what keeps it** (a struct,
+// a box, an enum, a tuple, a generic struct, a `Buf`, a module `var`, another closure, a local of an outer block) × **who** (a function, one behind
 // another, a method, a trait object's method, a generic, an async function) × **the capture** (a string,
 // a `Buf`, a `&T`, a `&Trait`, a closure, a slice, a struct, a number, several). Each cell is run twice
 // with different captures, so a closure left in a dead frame prints the second call's capture, or
@@ -642,6 +643,756 @@ cul_captures_run()
 cul_captures_under_asan()
     cul_asan(cul_captures, cul_in_turn(13))
 
+// -- what keeps it is no call and no store in the tree (`node_effects.sysl`) -----------------------------
+
+// An operator's member that keeps an operand or answers one, a comparison's, the `From` a `?` calls, a
+// destructor that keeps its field, the name an `errdefer` binds, and a `slot_put`.
+private const cul_effects: string = raw"""
+    type F = &Fn(string) -> string
+
+    struct Images
+        link: F
+
+    struct Bag
+        link: F
+
+    struct Keeper
+        n: int
+
+    struct Bad
+        n: int
+
+    struct Wide
+        link: F
+
+    struct Pair
+        a: Bag
+        n: int
+
+    struct Letting
+        link: F
+
+    no(p: string) -> string = p
+
+    var kept: F = no
+
+    impl Add[F, Bag] for Bag
+        add(self, rhs: F) -> Bag = Bag(rhs)
+
+    impl Add[F, Keeper] for Keeper
+        add(self, rhs: F) -> Keeper
+            kept = rhs
+            Keeper(self.n + 1)
+
+    impl Eq for Images
+        eq(self, rhs: Images) -> bool
+            kept = rhs.link
+            true
+
+    impl PartialOrd for Images
+        lt(self, rhs: Images) -> bool
+            kept = self.link
+            true
+
+        le(self, rhs: Images) -> bool = true
+
+    impl From[Images] for Bad
+        from(i: Images) -> Bad
+            kept = i.link
+            Bad(1)
+
+    impl From[Images] for Wide
+        from(i: Images) -> Wide = Wide(i.link)
+
+    impl Drop for Letting
+        drop(self) = kept = self.link
+
+    fails(link: F) -> Result[int, Images] = Err(Images(link))
+
+    undone(link: F) -> Result[int, Images]
+        errdefer e -> kept = e.link
+
+        Err(Images(link))
+
+    converted(link: F) -> Result[int, Bad]
+        val n = fails(link)?
+
+        Ok(n)
+
+    e_compound_field(s: string) -> Pair
+        val at = s + "/p"
+        val f: F = p -> at + p
+        var x = Pair(Bag(no), 1)
+
+        x.a += f
+        x
+
+    e_compound_element(s: string) -> Bag
+        val at = s + "/p"
+        val f: F = p -> at + p
+        var x: [2]Bag = [Bag(no), Bag(no)]
+
+        x[1] += f
+        x[1]
+
+    e_compound_value(s: string) -> Bag
+        val at = s + "/p"
+        val f: F = p -> at + p
+        var b = Bag(no)
+
+        b +:= f
+
+    e_compound_keeps(s: string) -> F
+        val at = s + "/p"
+        val f: F = p -> at + p
+        var k = Keeper(0)
+
+        k += f
+        kept
+
+    e_operator_keeps(s: string) -> F
+        val at = s + "/p"
+        val f: F = p -> at + p
+        val k = Keeper(0) + f
+
+        kept
+
+    e_equal_keeps(s: string) -> F
+        val at = s + "/p"
+        val same = Images(no) == Images(p -> at + p)
+
+        kept
+
+    e_less_keeps(s: string) -> F
+        val at = s + "/p"
+        val same = Images(p -> at + p) < Images(no)
+
+        kept
+
+    e_conversion_keeps(s: string) -> F
+        val at = s + "/p"
+        val r = converted(p -> at + p)
+
+        kept
+
+    e_conversion_wide(s: string) -> Result[int, Wide]
+        val at = s + "/p"
+        val n = fails(p -> at + p)?
+
+        Ok(n)
+
+    e_errdefer_keeps(s: string) -> F
+        val at = s + "/p"
+        val r = undone(p -> at + p)
+
+        kept
+
+    e_drop_keeps(s: string)
+        val at = s + "/p"
+        val x: &Letting = Letting(p -> at + p)
+
+        if s == "" then println("never")
+
+    e_drop_param(s: string)
+        val at = s + "/p"
+
+        dropped(p -> at + p)
+
+    dropped(link: F)
+        val x: &Letting = Letting(link)
+
+        if link("") == "" then println("never")
+
+    e_multi_compound(s: string) -> Bag
+        val at = s + "/p"
+        val f: F = p -> at + p
+        var a = Bag(no)
+        var b = Bag(no)
+
+        a, b += f, f
+        b
+
+    e_slot_field(s: string) -> Pair
+        val at = s + "/p"
+        var x = Pair(Bag(no), 1)
+        val old = slot_take(&x.a)
+
+        slot_put(&x.a, Bag(p -> at + p))
+        x
+
+    e_slot_param(s: string) -> Bag
+        val at = s + "/p"
+        var b = Bag(no)
+
+        into(&b, p -> at + p)
+        b
+
+    into(b: *Bag, f: F)
+        val old = slot_take(b)
+
+        slot_put(b, Bag(f))
+
+    e_is_some(s: string) -> F
+        val at = s + "/p"
+        val o: Option[F] = Some(p -> at + p)
+
+        if o is Some(g) then return g
+
+        no
+
+    after_drop(s: string) -> F
+        e_drop_keeps(s)
+        kept
+
+    after_drop_param(s: string) -> F
+        e_drop_param(s)
+        kept
+
+    all(s: string)
+        println("1", e_compound_field(s).a.link("/x"))
+        println("2", e_compound_element(s).link("/x"))
+        println("3", e_compound_value(s).link("/x"))
+        println("4", e_compound_keeps(s)("/x"))
+        println("5", e_operator_keeps(s)("/x"))
+        println("6", e_equal_keeps(s)("/x"))
+        println("7", e_less_keeps(s)("/x"))
+        println("8", e_conversion_keeps(s)("/x"))
+        println("9", e_conversion_wide(s).unwrap_err().link("/x"))
+        println("10", e_errdefer_keeps(s)("/x"))
+        println("11", after_drop(s)("/x"))
+        println("12", after_drop_param(s)("/x"))
+        println("13", e_multi_compound(s).link("/x"))
+        println("14", e_slot_field(s).a.link("/x"))
+        println("15", e_slot_param(s).link("/x"))
+        println("16", e_is_some(s)("/x"))
+
+    main()
+        all("a")
+        all("bb")
+        kept = no
+    """
+
+@test("a closure an operator, a conversion, a destructor, an errdefer or a slot keeps answers its own capture")
+cul_effects_run()
+    cul_prints(cul_effects, cul_in_turn(16))
+
+@test("and under AddressSanitizer")
+cul_effects_under_asan()
+    cul_asan(cul_effects, cul_in_turn(16))
+
+// A result list, a slot handed about, an operator answering its operand, `[]=` and a setter that keep
+// one, a multiple assignment, a map, an adapter, a closure answering a closure, `while … is`, a binding
+// that takes a tuple apart, `try_heap`, a generic pick, a loop over an array, a `defer`, a nested function.
+private const cul_carried: string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.{Map, map}
+
+    type F = &Fn(string) -> string
+
+    struct Images
+        link: F
+
+    struct Bag
+        link: F
+
+    struct Bags
+        items: Buf[F]
+
+    impl Add[F, Bag] for Bag
+        add(self, rhs: F) -> Bag = Bag(rhs)
+
+    impl IndexSet[int, F] for Bags
+        index_set(*self, i: int, v: F) = self.items.push(v)
+
+    struct Panel
+        held: Buf[F]
+
+        tap -> F = self.held[0]
+        set tap(f) = self.held.push(f)
+
+    no(p: string) -> string = p
+    plain(link: F) -> Images = Images(link)
+
+    two(link: F) -> Images, int
+        Images(link), 1
+
+    two_ways(link: F, first: bool) -> Images, int
+        if first then return Images(link), 1
+
+        Images(link), 2
+
+    by_slot(link: F) -> Images
+        var out: Images = slot_empty()
+
+        slot_put(&out, Images(link))
+        out
+
+    pick[T](a: T, b: T) -> T = b
+
+    d_results(s: string) -> Images, int
+        val at = s + "/p"
+
+        Images(p -> at + p), 1
+
+    d_results_return(s: string) -> Images, int
+        val at = s + "/p"
+        val i = plain(p -> at + p)
+
+        if s != "" then return i, 1
+
+        i, 2
+
+    d_results_bound(s: string) -> F
+        val at = s + "/p"
+        val i, n = two(p -> at + p)
+
+        i.link
+
+    d_results_ways(s: string) -> F
+        val at = s + "/p"
+        val i, n = two_ways(p -> at + p, s == "a")
+
+        i.link
+
+    d_slot_put(s: string) -> Images
+        val at = s + "/p"
+        var out: Images = slot_empty()
+
+        slot_put(&out, plain(p -> at + p))
+        out
+
+    var spare: F = no
+
+    d_slot_global(s: string) -> F
+        val at = s + "/p"
+
+        spare = slot_swapped(&spare, p -> at + p)
+        spare
+
+    slot_swapped(at: *F, f: F) -> F
+        val old = slot_take(at)
+
+        slot_put(at, f)
+
+        val now = slot_take(at)
+
+        slot_put(at, old)
+        now
+
+    d_by_slot(s: string) -> Images
+        val at = s + "/p"
+
+        by_slot(p -> at + p)
+
+    d_slot_take(s: string) -> Images
+        val at = s + "/p"
+        var i = plain(p -> at + p)
+        val got = slot_take(&i)
+
+        slot_put(&i, plain(no))
+        got
+
+    d_operator(s: string) -> Bag
+        val at = s + "/p"
+        val f: F = p -> at + p
+
+        Bag(no) + f
+
+    d_compound(s: string) -> Bag
+        val at = s + "/p"
+        val f: F = p -> at + p
+        var b = Bag(no)
+
+        b += f
+        b
+
+    d_index_set(s: string) -> Bags
+        val at = s + "/p"
+        val f: F = p -> at + p
+        var b = Bags(buf())
+
+        b[0] = f
+        b
+
+    d_setter(s: string) -> Panel
+        val at = s + "/p"
+        var b = Panel(buf())
+
+        b.tap = p -> at + p
+        b
+
+    d_multi(s: string) -> F
+        val at = s + "/p"
+        val f: F = p -> at + p
+        var a: F = no
+        var b: F = no
+
+        a, b = b, f
+        a, b = b, a
+        a
+
+    d_map(s: string) -> Option[Images]
+        val at = s + "/p"
+        val f: F = p -> at + p
+
+        Some(f).map(g -> Images(g))
+
+    d_dict(s: string) -> F
+        val at = s + "/p"
+        var m: Map[string, F] = map()
+
+        m.put("k", p -> at + p)
+        m.get("k").unwrap()
+
+    d_nested_closure(s: string) -> F
+        val at = s + "/p"
+        val make = () ->
+            val g: F = p -> at + p
+
+            g
+
+        make()
+
+    d_while_is(s: string) -> F
+        val at = s + "/p"
+        var x: Option[F] = Some(p -> at + p)
+        var out: F = no
+
+        while x is Some(g)
+            out = g
+            x = None
+
+        out
+
+    d_tuple_bind(s: string) -> F
+        val at = s + "/p"
+        val f: F = p -> at + p
+        val a, n = (f, 1)
+
+        a
+
+    d_try_heap(s: string) -> &Images
+        val at = s + "/p"
+
+        try_heap(plain(p -> at + p)).unwrap()
+
+    d_pick(s: string) -> F
+        val at = s + "/p"
+        val n: F = no
+        val f: F = p -> at + p
+
+        pick(n, f)
+
+    d_array_loop(s: string) -> F
+        val at = s + "/p"
+        val fs: [2]F = [no, p -> at + p]
+        var out: F = no
+
+        for f in fs
+            out = f
+
+        out
+
+    d_defer(s: string) -> F
+        val at = s + "/p"
+        val f: F = p -> at + p
+
+        defer spare = f
+
+        no
+
+    d_method_inner(s: string) -> F
+        val at = s + "/p"
+
+        inner(k: int) -> F = p -> at + p
+
+        inner(1)
+
+    first_of(s: string) -> F
+        val i, n = d_results(s)
+
+        i.link
+
+    first_back(s: string) -> F
+        val i, n = d_results_return(s)
+
+        i.link
+
+    after_defer(s: string) -> F
+        val f = d_defer(s)
+
+        spare
+
+    all(s: string)
+        println("1", first_of(s)("/x"))
+        println("2", first_back(s)("/x"))
+        println("3", d_results_bound(s)("/x"))
+        println("4", d_results_ways(s)("/x"))
+        println("5", d_slot_put(s).link("/x"))
+        println("6", d_slot_global(s)("/x"))
+        println("7", d_by_slot(s).link("/x"))
+        println("8", d_slot_take(s).link("/x"))
+        println("9", d_operator(s).link("/x"))
+        println("10", d_compound(s).link("/x"))
+        println("11", d_index_set(s).items[0]("/x"))
+        println("12", d_setter(s).held[0]("/x"))
+        println("13", d_multi(s)("/x"))
+        println("14", d_map(s).unwrap().link("/x"))
+        println("15", d_dict(s)("/x"))
+        println("16", d_nested_closure(s)("/x"))
+        println("17", d_while_is(s)("/x"))
+        println("18", d_tuple_bind(s)("/x"))
+        println("19", d_try_heap(s).link("/x"))
+        println("20", d_pick(s)("/x"))
+        println("21", d_array_loop(s)("/x"))
+        println("22", after_defer(s)("/x"))
+        println("23", d_method_inner(s)("/x"))
+
+    main()
+        all("a")
+        all("bb")
+        spare = no
+    """
+
+@test("and so does one carried out by a result list, a slot, a setter, a map, a loop's binding or a defer")
+cul_carried_run()
+    cul_prints(cul_carried, cul_in_turn(23))
+
+@test("and under AddressSanitizer")
+cul_carried_under_asan()
+    cul_asan(cul_carried, cul_in_turn(23))
+
+// -- a call with some of its arguments left open, and a thread ------------------------------------------
+
+// A method, a trait object's method, an operator, a function and a closure called with a `_` are closures
+// over the rest. A thread runs its closure when the frame that wrote it is gone.
+private const cul_partial: string = raw"""
+    import sysl.threads.*
+
+    type F = &Fn(string) -> string
+
+    struct Images
+        link: F
+
+    struct Job
+        run: &sync Fn() -> int
+
+    struct Pre
+        p: string
+
+        on(self, x: string) -> string = self.p + x
+
+    trait Says
+        says(self, x: string) -> string
+
+    impl Says for Pre
+        says(self, x: string) -> string = self.p + x
+
+    wrap(link: F) -> Result[Images, string] = Ok(Images(link))
+
+    job(run: &sync Fn() -> int) -> Result[Job, string] = Ok(Job(run))
+
+    join(a: string, b: string) -> string = a + b
+
+    p_method(s: string) -> Result[Images, string]
+        val pre = Pre(s + "/p")
+        val i = wrap(pre.on(_))?
+
+        Ok(i)
+
+    p_object(s: string) -> Result[Images, string]
+        val o: &Says = Pre(s + "/p")
+        val i = wrap(o.says(_))?
+
+        Ok(i)
+
+    p_operator(s: string) -> Result[Images, string]
+        val at = s + "/p"
+        val i = wrap(at + _)?
+
+        Ok(i)
+
+    p_function(s: string) -> Result[Images, string]
+        val at = s + "/p"
+        val i = wrap(join(at, _))?
+
+        Ok(i)
+
+    p_closure(s: string) -> Result[Images, string]
+        val at = s + "/p"
+        val f: F = p -> at + p
+        val i = wrap(f(_))?
+
+        Ok(i)
+
+    started(on: *Scope, s: string) -> ScopedThread[int]
+        val base = int(s.bytes.len) * 100
+
+        on.spawn(() -> base + 7)
+
+    t_started(s: string) -> string
+        val got = scope((on) ->
+            val h = started(on, s)
+            val other = started(on, s + "zz")
+
+            h.join() + other.join())
+
+        if got == int(s.bytes.len) * 200 + 214 then s + "/p" else "wrong"
+
+    made(s: string) -> Result[Job, string]
+        val base = int(s.bytes.len) * 100
+        val j = job(() -> base + 7)?
+
+        Ok(j)
+
+    t_kept(s: string) -> string
+        val a = made(s).unwrap()
+        val b = made(s + "zz").unwrap()
+        val got = scope((on) -> on.spawn(a.run).join() + on.spawn(b.run).join())
+
+        if got == int(s.bytes.len) * 200 + 214 then s + "/p" else "wrong"
+
+    all(s: string)
+        println("1", p_method(s).unwrap().link("/x"))
+        println("2", p_object(s).unwrap().link("/x"))
+        println("3", p_operator(s).unwrap().link("/x"))
+        println("4", p_function(s).unwrap().link("/x"))
+        println("5", p_closure(s).unwrap().link("/x"))
+        println("6", t_started(s) + "/x")
+        println("7", t_kept(s) + "/x")
+
+    main()
+        all("a")
+        all("bb")
+    """
+
+@test("a method, an operator or a function with an argument left open, and a thread's closure, outlive the frame")
+cul_partial_run()
+    cul_prints(cul_partial, cul_in_turn(7))
+
+@test("and under AddressSanitizer")
+cul_partial_under_asan()
+    cul_asan(cul_partial, cul_in_turn(7))
+
+// -- each capture is given back once, and only when the closure is ------------------------------------------
+
+private const cul_frees: string = raw"""
+    type F = &Fn(string) -> string
+
+    struct Told
+        n: string
+
+    impl Drop for Told
+        drop(self) = println("gone", self.n)
+
+    struct Images
+        link: F
+
+    struct Bag
+        link: F
+
+    struct Letting
+        link: F
+
+    no(p: string) -> string = p
+
+    var kept: F = no
+
+    impl Add[F, Bag] for Bag
+        add(self, rhs: F) -> Bag = Bag(rhs)
+
+    impl Eq for Images
+        eq(self, rhs: Images) -> bool
+            kept = rhs.link
+            true
+
+    impl Drop for Letting
+        drop(self) = kept = self.link
+
+    wrap(link: F) -> Result[Images, string] = Ok(Images(link))
+    fails(link: F) -> Result[int, Images] = Err(Images(link))
+
+    by_try(n: string) -> Result[F, string]
+        val t: &Told = Told(n)
+        val i = wrap(p -> t.n + p)?
+
+        Ok(i.link)
+
+    by_failure(n: string) -> Result[int, Images]
+        val t: &Told = Told(n)
+        val k = fails(p -> t.n + p)?
+
+        Ok(k)
+
+    by_break(n: string) -> F
+        val t: &Told = Told(n)
+        val i = loop
+            break Images(p -> t.n + p)
+
+        i.link
+
+    by_operator(n: string) -> F
+        val t: &Told = Told(n)
+        val f: F = p -> t.n + p
+        var b = Bag(no)
+
+        b += f
+        b.link
+
+    by_equal(n: string)
+        val t: &Told = Told(n)
+
+        println(Images(no) == Images(p -> t.n + p))
+
+    by_drop(n: string)
+        val t: &Told = Told(n)
+        val x: &Letting = Letting(p -> t.n + p)
+
+        println("made")
+
+    by_slot(n: string) -> F
+        val t: &Told = Told(n)
+        var out: Images = slot_empty()
+
+        slot_put(&out, Images(p -> t.n + p))
+        out.link
+
+    in_the_frame(n: string) -> Result[string, string]
+        val t: &Told = Told(n)
+        val i = wrap(p -> t.n + p)?
+
+        Ok(i.link("/x"))
+
+    called(f: F) = println(f("/x"))
+
+    main()
+        called(by_try("1").unwrap())
+        called(by_failure("2").unwrap_err().link)
+        called(by_break("3"))
+        called(by_operator("4"))
+        by_equal("5")
+        called(kept)
+        kept = no
+        by_drop("6")
+        called(kept)
+        kept = no
+        called(by_slot("7"))
+        println(in_the_frame("8").unwrap())
+        println("end")
+    """
+
+private const cul_frees_said: string =
+    "1/x\ngone 1\n2/x\ngone 2\n3/x\ngone 3\n4/x\ngone 4\ntrue\n5/x\ngone 5\nmade\n6/x\ngone 6\n" +
+    "7/x\ngone 7\ngone 8\n8/x\nend\n"
+
+@test("a capture is destroyed once, after the last call of the closure that left")
+cul_frees_run()
+    cul_prints(cul_frees, cul_frees_said)
+
+@test("and under AddressSanitizer")
+cul_frees_under_asan()
+    cul_asan(cul_frees, cul_frees_said)
+
 // -- what still holds by reference --------------------------------------------------------------------
 
 private const cul_stays: string = raw"""
@@ -736,6 +1487,265 @@ cul_rule_through_break()
 
         println(usize(f()) == 0)
         """, "but it holds the address of a local of 'f'")
+
+@test("the address of a local an atomic or a 'slot_put' leaves in a global is refused, as a store of it is")
+cul_rule_through_forms()
+    cul_refuses(raw"""
+        import sysl.sync.*
+
+        var g: *int = null
+
+        publish()
+            var x = 1
+
+            atomic_store(&g, &x, SeqCst)
+
+        publish()
+        println(g == null)
+        """, "'&x' is the address of a local of 'publish', and it is stored in 'g'")
+    cul_refuses(raw"""
+        import sysl.sync.*
+
+        var g: *int = null
+
+        publish()
+            var x = 1
+            val was = atomic_cas(&g, null, &x, SeqCst)
+
+        publish()
+        println(g == null)
+        """, "'&x' is the address of a local of 'publish', and it is stored in 'g'")
+    cul_refuses(raw"""
+        struct H
+            p: *int
+
+        var g = H(null)
+
+        publish()
+            var x = 1
+            val old = slot_take(&g)
+
+            slot_put(&g, H(&x))
+
+        publish()
+        println(g.p == null)
+        """, "'H(&x)' holds the address of a local of 'publish', and it is stored in 'g'")
+end cul_rule_through_forms
+
+@test("and one the name an 'errdefer' binds holds is what the callee keeps")
+cul_rule_through_errdefer()
+    cul_refuses(raw"""
+        struct At
+            p: *int
+
+        var g: *int = null
+
+        inner(p: *int) -> Result[int, At]
+            errdefer e -> g = e.p
+
+            Err(At(p))
+
+        publish()
+            var x = 1
+
+            println(inner(&x).is_ok())
+
+        publish()
+        println(g == null)
+        """, "'inner' keeps its parameter 'p' (it is stored in 'g')")
+
+@test("a pointer read through a struct eight deep is followed as one a struct holds itself")
+cul_rule_deep()
+    cul_refuses(raw"""
+        struct Two
+            pp: **int
+
+        struct Three
+            a: Two
+
+        struct Four
+            a: Three
+
+        struct Five
+            a: Four
+
+        struct Six
+            a: Five
+
+        struct Seven
+            a: Six
+
+        struct Eight
+            a: Seven
+
+        struct Nine
+            a: Eight
+
+        var kept: *int = null
+
+        deep(j: Nine) = kept = *j.a.a.a.a.a.a.a.pp
+
+        calls()
+            var x = 1
+            var p = &x
+
+            deep(Nine(Eight(Seven(Six(Five(Four(Three(Two(&p)))))))))
+
+        calls()
+        println(kept == null)
+        """, "'deep' lets what it reads through its parameter 'j' outlive the call (it is stored in 'kept')")
+
+// **What the rule must still allow**: an address published by an atomic and taken back by one before the
+// frame ends, one `atomic_cas` only expects to find, destructors that write through the pointer they
+// hold, a `?` whose conversion copies a number out, an operator that keeps nothing, and structs nested ten
+// deep that hold no address, or are only read.
+private const cul_allowed: string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.sync.*
+
+    struct Node
+        n: int
+        next: *Node
+
+    var head: *Node = null
+
+    struct Held
+        flag: *int
+
+    impl Drop for Held
+        drop(self) = *self.flag = 0
+
+    struct Notes
+        into: *Buf[int]
+        n: int
+
+    impl Drop for Notes
+        drop(self) = self.into.push(self.n)
+
+    struct Why
+        n: int
+        at: *u8
+
+    impl From[Why] for string
+        from(w: Why) -> string = s"why ${w.n}"
+
+    struct V2
+        x: int
+
+    impl Add for V2
+        add(self, rhs: V2) -> V2 = V2(self.x + rhs.x)
+
+    struct N0
+        n: int
+
+    struct N1
+        n: N0
+
+    struct N2
+        n: N1
+
+    struct N3
+        n: N2
+
+    struct N4
+        n: N3
+
+    struct N5
+        n: N4
+
+    struct N6
+        n: N5
+
+    struct N7
+        n: N6
+
+    struct N8
+        n: N7
+
+    struct N9
+        n: N8
+
+    var last = N9(N8(N7(N6(N5(N4(N3(N2(N1(N0(0))))))))))
+
+    published()
+        var me = Node(4, null)
+
+        atomic_store(&head, &me, Release)
+        println(head.n)
+        atomic_store(&head, null, Release)
+
+    pushed()
+        var me = Node(5, null)
+
+        me.next = atomic_swap(&head, &me, AcqRel)
+
+        val mine = atomic_swap(&head, null, AcqRel)
+
+        println(mine.n)
+
+    expected()
+        var me = Node(6, null)
+
+        println(atomic_cas(&head, &me, null, AcqRel) == null)
+
+    noted() -> usize
+        var all: Buf[int] = buf()
+
+        if head == null
+            val a: &Notes = Notes(&all, 1)
+            val b: &Notes = Notes(&all, 2)
+
+            println(all.len())
+
+        all.len()
+
+    locked() -> int
+        var flag = 1
+
+        if head == null
+            val g: &Held = Held(&flag)
+
+            println(flag)
+
+        flag
+
+    checked(p: *int) -> Result[int, Why] = if *p < 0 then Err(Why(*p, null)) else Ok(*p)
+
+    converted() -> Result[int, string]
+        var n = -3
+        val k = checked(&n)?
+
+        Ok(k)
+
+    summed() -> V2
+        var a = V2(1)
+
+        a += V2(2)
+        a
+
+    store(p: *N9) = last = *p
+
+    numbers()
+        var n = last
+
+        n.n.n.n.n.n.n.n.n.n.n = 5
+        store(&n)
+
+    main()
+        published()
+        pushed()
+        expected()
+        println(noted())
+        println(locked())
+        println(converted().unwrap_err())
+        println(summed().x)
+        numbers()
+        println(last.n.n.n.n.n.n.n.n.n.n)
+    """
+
+@test("and none of these is refused: taken back in time, only expected, written through, copied out")
+cul_rule_allows()
+    cul_prints(cul_allowed, "4\n5\ntrue\n0\n2\n1\n0\nwhy -3\n3\n5\n")
 
 @test("a callee that answers the pointer in its success, and never in its failure, is not refused at '?'")
 cul_rule_success_only()

@@ -1013,6 +1013,50 @@ leak(n: int) -> *int
 '[&y][0]' is returned, but it holds the address of a local of 'leak', whose storage ends when 'leak' returns
 ```
 
+**A call or a store the source does not spell is followed as one it does.** An operator or a comparison
+an `impl` answers is a call of that member, a `?` between two error types a call of `From`, and the end
+of a value with a destructor a call of `drop`; `slot_put`, `atomic_store`, `atomic_swap` and `atomic_cas`
+store what they are given, and the name an `errdefer` binds is the failure on its way out. So an address
+published by an atomic is refused unless the frame takes it back before it ends, as it is with `=`:
+
+```sysl
+import sysl.sync.*
+
+var head: *int = null
+
+published()
+    var n = 4
+
+    atomic_store(&head, &n, Release)
+    println(*head)
+    atomic_store(&head, null, Release)
+
+published()
+println(head == null)
+```
+
+```output
+4
+true
+```
+
+```sysl
+import sysl.sync.*
+
+var head: *int = null
+
+published()
+    var n = 4
+
+    atomic_store(&head, &n, Release)
+
+published()
+```
+
+```error
+'&n' is the address of a local of 'published', and it is stored in 'head', which outlives 'published'
+```
+
 ```sysl
 struct Owner
     n: int
