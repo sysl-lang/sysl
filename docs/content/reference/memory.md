@@ -1022,7 +1022,7 @@ published by an atomic is refused unless the frame takes it back before it ends,
 ```sysl
 import sysl.sync.*
 
-var head: *int = null
+static var head: *int = null
 
 published()
     var n = 4
@@ -1043,7 +1043,7 @@ true
 ```sysl
 import sysl.sync.*
 
-var head: *int = null
+static var head: *int = null
 
 published()
     var n = 4
@@ -2469,6 +2469,9 @@ println(r)
   member called on something it reaches: each is refused. What a child made itself — an object, a
   `Buf` of the lent element type — it writes freely, and the lent graph is written again once the
   scope returns.
+- **A `*Trait` is not lent**, a `*Fn` among them: no count leads to what it points at, so nothing marks
+  what that holds. A capture may not reach one, and a child may not call through one that a lent `&Fn`
+  or `&Trait` holds ([below](#a-trait-behind-a-lent-closure)).
 
 ```sysl
 import sysl.buf.{Buf, buf}
@@ -2568,6 +2571,55 @@ program exports itself runs only that function, and the standard library's outpu
 and `eprints`) and a scoped thread's join and lock waits run no code of the program's, so a child that
 prints beside a lend is not refused for what some other function writes. An Armv6-M board, which
 cannot change a count indivisibly, cannot lend at all.
+
+#### A `*Trait` behind a lent closure
+
+**A child may not call through a `*Trait` that a lent closure or trait object holds.** A
+[`*Trait` stays in its domain](/reference/traits/#a-sync-trait-crosses), and a lend does not change
+that: the value it points at is reached by no count the lend marks, and nothing asked whether two
+threads may be inside it. Where a capture's own type reaches a `*Trait`, the closure handed to `spawn`
+is refused. A `&Fn` or a `&Trait` does not say what is behind it, so there the call is refused, in the
+child that makes it, by the bodies the call may run:
+
+```sysl
+import sysl.threads.scope
+
+trait Bump
+    bump(*self) -> int
+
+struct Count
+    n: int
+
+impl Bump for Count
+    bump(*self) -> int
+        self.n += 1
+        self.n
+
+struct Holder
+    f: &Fn() -> int
+
+main()
+    var c = Count(0)
+    val p: *Bump = &c
+    val h: &Holder = Holder(() -> p.bump())
+
+    println(scope((s) ->
+        val a = s.spawn(() -> h.f())
+        val b = s.spawn(() -> h.f())
+
+        a.join() + b.join()))
+```
+
+```error
+'h.f' calls through a '*Bump' on a thread of this scope, and nothing asked whether two threads may be inside the value it points at: the closure made at 20:29 captures 'p', a '*Bump', and 'h', which is lent to the threads of this scope, reaches it. Hold a '*sync Bump' there, whose value is asked where '&' takes its address, or a '&Bump', which is lent with the rest; or make the call after the scope returns
+```
+
+Three things are still allowed. The scope's body may make the call, since no child can be inside the
+value. A child may call through a `*Trait` it made itself. And a closure that holds one may be lent to
+children that never call it. **What is judged is every closure of the called type the program boxes**,
+so a call through a lent `&Fn() -> int` is refused where any boxed `() -> int` closure calls through a
+`*Trait` it holds, whether or not that closure is the one lent. A `*T` to a type the program names is
+the raw tier behind a closure as it is anywhere, and promises nothing.
 
 **A lent value handed to C goes only through a parameter C cannot write through** — a `*const T` or a
 `[]const T`; anything else is refused, since C could change what the other threads are reading:

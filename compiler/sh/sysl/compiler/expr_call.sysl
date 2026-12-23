@@ -3629,9 +3629,9 @@ among_overloads(cx: &Analyzer, span: Span, written: string, keys: Buf[string], a
     // where it is what the candidates differ in, it is no reason to prefer either -- `name(.Ripe)`
     // over a `Colour` and a `Fruit` that both declare `Ripe` is the ambiguity
     // (`reference/declarations.md § Overloading`), not a call meaning whichever was written first.
-    // That step is asked first; only where it leaves nothing tied do the three tie-breaks run.
-    val tie = position_tie(cx, fitting, args)
-    val chosen = if tie.is_empty() then narrowed(cx, fitting, fitted, args) else tie
+    // That step is asked first; only where it leaves nothing tied do the three tie-breaks run, and
+    // the parts of a written-out literal are asked last (`overload_elements.sysl`).
+    val chosen = settled_overload(cx, fitting, fitted, args)
 
     if chosen.len() == 1 then return read(chosen[0], true)
 
@@ -3640,8 +3640,8 @@ among_overloads(cx: &Analyzer, span: Span, written: string, keys: Buf[string], a
     if chosen.len() > 1
         return cx.err(span, s"'${qualified_callee(keys[0], written)}' is ambiguous here — " +
                       s"${chosen.len()} of its declarations take these arguments:\n" +
-                      s"${signature_list(cx, chosen)}\nAnnotate an argument, or name the type a " +
-                      "literal is meant at")
+                      s"${signature_list(cx, chosen)}${overload_element_note(cx, fitting, fitted, args)}" +
+                      "\nAnnotate an argument, or name the type a literal is meant at")
 
     // **Nothing fits, and where exactly one declaration could have taken this many arguments, its
     // own complaint is the message** -- the reader wrote a call meaning that one and got an argument
@@ -3691,6 +3691,127 @@ private same_refusal(said: Buf[Placed], count: usize, args: Buf[Expr]) -> bool
 
     false
 end same_refusal
+
+// The declarations a call that fits `fitting` is left meaning: one where it is decided, several where
+// it is ambiguous, none where nothing fits. The arguments their position types are asked first
+// (`position_tie`), then the tie-breaks (`narrowed`), and what those leave tied is told apart by the
+// parts of the literals written out among the arguments (`element_candidates`), after which the same
+// questions are asked again of the declarations still standing.
+private settled_overload(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
+                         args: Buf[Expr]) -> Buf[string]
+    val tie = position_tie(cx, fitting, args)
+    var chosen = if tie.is_empty() then narrowed(cx, fitting, fitted, args) else tie
+
+    if chosen.len() > 1 && tie.is_empty() then chosen = narrowed_by_name(cx, fitting, fitted, args, chosen)
+    if chosen.len() < 2 then return chosen
+
+    var at: Buf[usize] = buf()
+
+    for i in 0..<fitting.len()
+        if holds_string(chosen, fitting[i]) then at.push(i)
+
+    val values = argument_values(args)
+    val kept = element_candidates(cx, types_beside(cx, fitting, fitted, args), at, values,
+                                  natural_types(cx, values))
+
+    if kept.is_empty() || kept.len() == chosen.len() then return chosen
+
+    var fitted_here: Buf[Buf[Type]] = buf()
+
+    for k in kept
+        fitted_here.push(fitted[k])
+
+    settled_overload(cx, keys_at(fitting, kept), fitted_here, args)
+end settled_overload
+
+// **What a call leaves tied is weighed again with each named argument put as the value it is, at the
+// parameter it names**: `g(n = 3)` over a
+// `long` and a `u64` means the `long` one, as `g(3)` does, whatever order the names are written in.
+// `tied` as it was where nothing is named, or a declaration takes another count of parameters.
+private narrowed_by_name(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]], args: Buf[Expr],
+                         tied: Buf[string]) -> Buf[string]
+    var named = false
+
+    for a in args
+        *a.kind match
+            NamedArg(_, _) -> named = true
+            _ -> ()
+
+    if !named then return tied
+
+    var declared: Buf[usize] = buf()
+    var generic: Buf[bool] = buf()
+
+    for key in fitting
+        val d = cx.an.tables.funcs.get(key).unwrap().decl
+
+        if d.params.len() != args.len() then return tied
+
+        declared.push(d.params.len())
+        generic.push(!d.tparams.is_empty())
+
+    val values = argument_values(args)
+
+    keys_at(fitting, narrowed_at(cx, declared, generic, types_beside(cx, fitting, fitted, args), values,
+                                 natural_types(cx, values)))
+end narrowed_by_name
+
+// What an ambiguous call is told of a part of its literals that no declaration it fits holds.
+private overload_element_note(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
+                              args: Buf[Expr]) -> string
+    val values = argument_values(args)
+
+    element_note(cx, types_beside(cx, fitting, fitted, args), values, natural_types(cx, values))
+end overload_element_note
+
+// The arguments of a call, each without the name it may have been given.
+private argument_values(args: Buf[Expr]) -> Buf[Expr]
+    var out: Buf[Expr] = buf()
+
+    for a in args
+        out.push(*a.kind match
+            NamedArg(_, value) -> value
+            _ -> a
+        )
+
+    out
+end argument_values
+
+// For each declaration, the type of the parameter each argument fills, argument by argument:
+// `Unknown` where that is a `const` parameter, which is no part of the signature it fitted at, or
+// the variadic tail.
+private types_beside(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
+                     args: Buf[Expr]) -> Buf[Buf[Type]]
+    var out: Buf[Buf[Type]] = buf()
+
+    for k in 0..<fitting.len()
+        val d = cx.an.tables.funcs.get(fitting[k]).unwrap().decl
+        var row: Buf[Type] = buf()
+        // How many `const` parameters stand before this argument's, which the signature left out.
+        var lifted: usize = 0
+
+        for i in 0..<args.len()
+            var at = i - lifted
+
+            *args[i].kind match
+                NamedArg(name, _) ->
+                    at = fitted[k].len()
+
+                    for j in 0..<d.params.len()
+                        if d.params[j].name == name then at = j
+                _ ->
+                    if is_const_slot(d, i)
+                        lifted += 1
+                        at = fitted[k].len()
+
+            row.push(if at < fitted[k].len() then fitted[k][at] else Unknown)
+        end for
+
+        out.push(row)
+    end for
+
+    out
+end types_beside
 
 // Which of the declarations a call fits is the one meant (`reference/declarations.md §
 // Overloading`): the three tie-breaks, in order, stopping as soon as one leaves a single answer.
