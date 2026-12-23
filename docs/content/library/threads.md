@@ -89,7 +89,7 @@ println(job.input, job.output)
 `&square` is the address of a named function, and the parameter's type is
 `*extern(@lets_out *T) -> unit` — C's own shape, because what is underneath is a system's thread
 start: `pthread_create` on a hosted target, a kernel's `clone` on a bare one. The
-[`@lets_out`](/reference/types/#what-the-callable-reads-may-outlive-the-call-lets-out) says the body
+[`@lets_out`](/reference/types/#what-the-callable-reads-may-outlive-the-call-lets_out) says the body
 may hand on what it reads through its argument, as a thread that runs past its start may well do; a
 body that does not, like `square`, stands there all the same. **A closure will not do**, and the refusal is
 worth seeing in both of the ways a reader will hit it. Written bare, the argument has nothing to
@@ -159,7 +159,7 @@ asking for the type rather than a guess.
 
 It answers a `bool` — whether it waited — and nothing else. That is the crossing rule rather than an
 oversight: **a result coming out of another domain is a value crossing a boundary**, which is what a
-[channel](#channel-t) is for. So a body that has something to say writes it through the address it was
+[channel](#channelt) is for. So a body that has something to say writes it through the address it was
 given, or sends it, which is what the `Job` above does. A [scoped thread](#scoped-threads) is the
 exception, because its scope holds the caller until it is joined: its `join` answers the closure's value.
 
@@ -882,7 +882,7 @@ println(halves(xs[..]))
 ```
 
 **What a scoped closure may capture is what `@scoped(f)` allows**
-([attributes § `@scoped(f)`](/reference/attributes/#scoped-f-a-member-that-finishes-what-it-starts-before-its-scope-closes)):
+([attributes § `@scoped(f)`](/reference/attributes/#scopedf--a-member-that-finishes-what-it-starts-before-its-scope-closes)):
 scalars, arrays, `&sync T`, raw pointers, the scope itself, views, and strings — a string is not lent
 but [shared](/reference/memory/#a-string-crosses-into-a-shared-object), copied once into bytes with
 an atomic count. A `&T`, a `Buf`, a `Map`, a view of references, and a struct of them are

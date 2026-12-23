@@ -781,7 +781,7 @@ private extern "__errno_location" errno_location() -> *i32
 | `__NAME__` | `string` | the `name` in the `sysl.hocon` of the package the file belongs to — as a default, the caller's |
 | `__VERSION__` | `string` | the `version` in the `sysl.hocon` of the package the file belongs to — as a default, the caller's |
 | `__TARGET__` | `string` | the name of the target the build is for, as `--target` takes it — the host's own name where none was given |
-| `__CALLER__` | `*u8` | where the enclosing function was called from, as a NUL-terminated `file:line:column` — see [`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line) |
+| `__CALLER__` | `*u8` | where the enclosing function was called from, as a NUL-terminated `file:line:column` — see [`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line) |
 
 `__LINE__` and `__COLUMN__` are ordinary integer literals, so each takes the type its context asks
 for and is range-checked with it.
@@ -1873,7 +1873,7 @@ The exclusions follow from the same rule:
 - **`=`, every assignment operator and `->`** are binary but already open an indented block — a
   function body, a match arm, a
   [binding's value](/reference/declarations/#the-value-may-be-an-indented-block), an
-  [assignment's value](/reference/expressions/#an-assignment-s-value-may-be-an-indented-block) — and
+  [assignment's value](/reference/expressions/#an-assignments-value-may-be-an-indented-block) — and
   one token cannot mean both "a block starts here" and "the line continues". A value too long for its
   line therefore goes *under* the `=` as a block rather than after it as a continuation, and the same
   holds of `+=`, `:=` and every other assignment operator, which are assignments as much as `=` is.

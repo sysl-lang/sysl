@@ -27,7 +27,7 @@ and no dangling pointer. The one unsafe primitive over memory is the raw pointer
 | `*T` | a machine address | you | no |
 | `[]T`, `[]const T` | a view: owner word, address, length | its owner | no |
 
-`ref x = place` is a [declaration](#ref-a-name-for-a-place), not a kind. `Buf`, `Frozen`, `Map` and
+`ref x = place` is a [declaration](#ref--a-name-for-a-place), not a kind. `Buf`, `Frozen`, `Map` and
 the other collections are library types built from these. **There is no other kind.**
 
 ```sysl
@@ -191,7 +191,7 @@ true true
 
 So an `Option[*T]` is not C's nullable pointer, and an `extern` or `@export` naming one is refused
 ([`ffi.md`](/reference/ffi/#a-nullable-pointer-is-a-plain-t)). A raw pointer that is never null,
-[`*nonnull T`](#nonnull-t-a-pointer-that-is-never-null), has the niche a reference has: an
+[`*nonnull T`](#nonnull-t--a-pointer-that-is-never-null), has the niche a reference has: an
 `Option[*nonnull T]` is one word, and it is C's nullable pointer. The guarantee is for a thin reference: a
 `&Shape` of a trait is two words, the value and its table, and an `Option` of one keeps its tag, as
 does an `Option` of a `weak T` and every other enum.
@@ -308,7 +308,7 @@ trait, or a reference of the type it holds
 - **A reference to a reference** compares as the inner reference does. **A trait object** (`&Shape`)
   has no `==`, and its `===` compares the objects. **A pointer compares and hashes by address**, whatever `T` defines. There is no ordering
   on a reference or a pointer. Its other bounds a reference meets through its referent
-  ([generics](/reference/generics/#a-reference-meets-its-referent-s-bounds)).
+  ([generics](/reference/generics/#a-reference-meets-its-referents-bounds)).
 
 ```sysl
 import sysl.container.{Map, map}
@@ -1148,10 +1148,10 @@ one C programs live by — **a pointer handed to a call is borrowed for the call
 | a method through a trait object | what the trait's declaration of the method says: nothing, unless it says [`@keeps(p)`](/reference/attributes/#keeps-and-answers-on-a-trait-method), or `@keeps(self)` for the object itself; an `async` method's task holds every argument until it is awaited |
 | a closure, a `&Fn` | nothing, unless its type marks the parameter [`@keeps`](#a-callable-that-keeps-what-it-is-handed); what is read through one it marks `@lets_out` may be kept |
 | a function through a pointer | nothing, unless the pointer type marks the parameter `@keeps` or `@lets_out` |
-| an `extern` | nothing, and nothing it reads through a pointer, unless its declaration says [`@keeps(p)`](/reference/ffi/#keeps-a-c-function-that-holds-on-to-a-pointer) |
+| an `extern` | nothing, and nothing it reads through a pointer, unless its declaration says [`@keeps(p)`](/reference/ffi/#keeps--a-c-function-that-holds-on-to-a-pointer) |
 
 - **The answer is fresh** — an `extern`'s is storage the library made — unless the declaration says
-  [`@answers(p)`](/reference/ffi/#answers-a-c-function-whose-answer-points-into-an-argument), and then
+  [`@answers(p)`](/reference/ffi/#answers--a-c-function-whose-answer-points-into-an-argument), and then
   it is made of what `p` was handed. An inline-assembly output is fresh the same way. The answer of a
   call through an object may be made of the receiver, and of nothing else unless the declaration says
   `@answers(p)` — Rust's elision rule for a method. A callable's type cannot say `@answers`, so a call
@@ -1362,7 +1362,7 @@ main()
 ```
 
 **A callable that only lets out what it reads is marked
-[`@lets_out`](/reference/types/#what-the-callable-reads-may-outlive-the-call-lets-out)**:
+[`@lets_out`](/reference/types/#what-the-callable-reads-may-outlive-the-call-lets_out)**:
 `*extern(@lets_out *Heap) -> unit`. A function or closure taken at the type may let out what it reads
 through that parameter, and is still refused where it keeps the parameter itself. A call through the
 type borrows the argument — a collector's heap on the caller's stack may be handed there — but what is
@@ -1893,7 +1893,7 @@ through a struct a member returns. A trait member may carry it, and then a call 
 is held to it; an implementation inherits it, and an implementation may not add it where the trait's
 member lacks it. A marked member is called only on a value (`Column.bytes(c)` is refused). A member
 whose answer is simply read out of its receiver's storage needs no mark: the compiler works that out
-from the body ([below](#a-method-s-answer-borrowed-from-its-receiver)).
+from the body ([below](#a-methods-answer-borrowed-from-its-receiver)).
 
 ### Nothing moves under a live interior name
 
@@ -2209,12 +2209,12 @@ where it has none**. They exist for the code the rules above cannot see into:
 
 | spelling | where | says |
 |---|---|---|
-| `@keeps(p)` | `extern`, trait method | `p` may be held past the call ([ffi](/reference/ffi/#keeps-a-c-function-that-holds-on-to-a-pointer), [attributes](/reference/attributes/#keeps-and-answers-on-a-trait-method)) |
+| `@keeps(p)` | `extern`, trait method | `p` may be held past the call ([ffi](/reference/ffi/#keeps--a-c-function-that-holds-on-to-a-pointer), [attributes](/reference/attributes/#keeps-and-answers-on-a-trait-method)) |
 | `@keeps *T` | a parameter of a callable or function pointer type | the same, for whatever is made at that type |
 | `@lets_out *T` | a parameter of a callable or function pointer type | what is read through it may be held past the call; the pointer itself is borrowed |
 | `@answers(p)` | `extern`, trait method | the answer is made of `p` |
 | `@scoped(p)` | a primitive | `p` is held only while the caller waits — a scope's join, an `await`, a wake |
-| `@bounded(f)` | a function, a member | every run of the callable `f` finishes before the call returns, so a closure written there may capture the caller's views and addresses ([attributes](/reference/attributes/#bounded-f-every-run-of-a-callable-finishes-before-the-call-returns)) |
+| `@bounded(f)` | a function, a member | every run of the callable `f` finishes before the call returns, so a closure written there may capture the caller's views and addresses ([attributes](/reference/attributes/#boundedf--every-run-of-a-callable-finishes-before-the-call-returns)) |
 | `@views(self)` | a member | the view it answers is borrowed from the receiver |
 | `@relocates` | a member | it may move or give up the receiver's storage |
 | `@crossing(p)` | a function, a member | `p` reaches another concurrency domain ([below](#crossing-a-concurrency-domain)) |
@@ -2223,7 +2223,7 @@ where it has none**. They exist for the code the rules above cannot see into:
 **Released in another context, the primitive says `@scoped`.** A scope's join, the `deliver` that ends
 an `await`, a kernel's `wake` hold a pointer past the call and let go of it somewhere the compiler
 cannot follow, while the caller is suspended or still inside its scope. The primitive declares it once
-with [`@scoped(p)`](/reference/attributes/#scoped-p-on-a-pointer-held-only-while-the-caller-waits) and
+with [`@scoped(p)`](/reference/attributes/#scopedp-on-a-pointer--held-only-while-the-caller-waits) and
 is trusted, so `block(&local)` and `await read(&buf)` carry no annotation. Handing `p` on to a callee
 that keeps it is refused unless that callee says `@scoped` too.
 
@@ -2259,7 +2259,7 @@ println(count())
 
 **[`scope`](/library/threads/#scoped-threads) joins every thread started on it before it returns**,
 whichever way its body leaves, and its `spawn` is
-[`@scoped(f)`](/reference/attributes/#scoped-f-a-member-that-finishes-what-it-starts-before-its-scope-closes),
+[`@scoped(f)`](/reference/attributes/#scopedf--a-member-that-finishes-what-it-starts-before-its-scope-closes),
 so a closure started there may hold a view of the caller's array or the address of its local — Rust's
 `std::thread::scope`:
 
@@ -2981,7 +2981,7 @@ scalar, an `Atomic`, a `&sync T`, a raw pointer, a
 constant data (a `val` over a slice literal is one; a `val` over a call is not, and a `[]T` without
 `const` is writable). A string in module storage is refused where a captured one is not, because
 [nothing copies it](#a-string-crosses-into-a-shared-object) on the way. An interrupt handler — the `interrupt` convention, or
-[`@domain(interrupt)`](/reference/attributes/#domain-interrupt-a-function-entered-on-top-of-whatever-was-running)
+[`@domain(interrupt)`](/reference/attributes/#domaininterrupt--a-function-entered-on-top-of-whatever-was-running)
 — is held to it too; a bare `@export` is not, since nothing says a second domain exists until `@domain`
 does.
 
@@ -4116,7 +4116,7 @@ made by `&f`, with the same niche and the same refusals. At the C boundary `Opti
 nullable `T *`, matched rather than compared ([`ffi.md`](/reference/ffi/#a-pointer-c-never-makes-null)).
 An `extern` and the `@export` defining its symbol may differ in a pointer's `nonnull`, one way for a
 result and either way for a parameter
-([the table](/reference/ffi/#the-supplier-is-held-to-the-declaration-s-signature)).
+([the table](/reference/ffi/#the-supplier-is-held-to-the-declarations-signature)).
 
 ### Arithmetic: two directions, one spelling each
 
@@ -5280,7 +5280,7 @@ provided the parent stays put (not a `var` assigned in the loop or whose address
 stays in a local, and nothing between may look at a count: only arithmetic, reads, and calls to
 functions that release nothing and write only their own locals (`slot_vacate` frees only at a strong
 count of one). A view of a parameter's own storage held in a local needs none of that
-([A view of a parameter's storage takes no count](#a-view-of-a-parameter-s-storage-takes-no-count)).
+([A view of a parameter's storage takes no count](#a-view-of-a-parameters-storage-takes-no-count)).
 
 **The same goes for a reference read out of storage** — a field through a parameter, a buffer's
 element, a matched payload, a key built for a lookup — where nothing between can give a count back,
@@ -5595,7 +5595,7 @@ it, so `peek(x: &Get) -> int = x.get().v` costs no count when every `get` answer
 laid out as before wherever something outside the program may read it -- a library, an archive C
 links, a table a precompiled module may have made -- and a function whose answer is borrowed only
 through such a call still keeps its ordinary call. `--explain-borrows`
-([the CLI](/getting-started/cli/#explain-borrows)) reports each — here for a `Table` whose `find`
+([the CLI](/getting-started/cli/#--explain-borrows)) reports each — here for a `Table` whose `find`
 answers `Some(it)` for an element of its `items`, a `look` built on it, and a `drained` that clears
 the buffer after asking:
 

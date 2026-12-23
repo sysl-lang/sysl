@@ -6,7 +6,6 @@ import sysl.env.{get as env_var}
 import sysl.fs.{make_dir_all, make_temp_dir, metadata, read_bytes, remove_dir_all, walk, write_text}
 import sysl.slices.sort
 import sysl.text.{from_utf8, join, split, str_builder, Search}
-import sysl.unicode
 
 // Three checks over the documentation that no compiler test makes, ported from the two repositories
 // the documentation used to sit between.
@@ -23,10 +22,11 @@ import sysl.unicode
 //   left the library leaves its row pointing at nothing. Ported from sysl.sh's `LibraryIndexTests`, in
 //   its one direction: every module the table names is one the library declares. A module does not
 //   have to have a row -- which modules earn a written page is an editorial decision.
-// - **An anchored link** -- `](/reference/errors/#a-section)` -- lands a reader at the top of the
-//   right page, reading the wrong section, when the heading it named was reworded. Ported from
-//   sysl.sh's `AnchorTests`: the destination is folded the way a browser folds it, each page's
-//   headings are slugged the way juicer slugs them, and a miss offers the near ones.
+// - **A link** -- `](/reference/errors/#a-section)` -- is dead where it names no page or file the site
+//   publishes, and lands a reader at the top of the right page, reading the wrong section, when the
+//   heading it named was reworded. The destination is folded the way a browser folds it, each page's
+//   headings are slugged the way juicer's `slugStyle = "github"` slugs them, and a miss offers the
+//   near ones.
 //
 // They read `../docs/content` and `../library` from `compiler/`, as `tests_docs.sysl` does, or the pages of
 // the `sysl.sh` checkout `SYSL_SITE` names. `SYSL_DOCCHECK_SUMMARY` names a file prefix each check
@@ -500,27 +500,6 @@ private dck_url_of(page: string) -> string
     s"/$s/"
 end dck_url_of
 
-// A page's `slugStyle`, if its frontmatter names one, and the empty string otherwise. The frontmatter
-// here is flat and one key deep, so a line match is the whole of reading it.
-private dck_slug_style(lines: Buf[string]) -> string
-    if lines.is_empty() || lines[0] != "---" then return ""
-
-    for i in 1..<lines.len()
-        val l = lines[i]
-
-        if l == "---" then return ""
-
-        if l.starts_with("slugStyle:")
-            val v = l[10..].trim()
-            val open = if v.starts_with("\"") then v[1..] else v
-
-            return if open.ends_with("\"") then open[0..<(open.len - 1)] else open
-        end if
-    end for
-
-    ""
-end dck_slug_style
-
 // A page without its frontmatter. Not cosmetic: the `---` fences read as a thematic break and a setext
 // underline, so a page left whole gains a heading made of its own metadata, with an id to match.
 private dck_body(lines: Buf[string]) -> Buf[string]
@@ -769,35 +748,9 @@ private dck_link_end(b: []const u8, at: usize) -> Option[usize]
     if j >= b.len then None else Some(j + 1)
 end dck_link_end
 
-// juicer's default slug: lowercase, every run of what is not a letter or a digit one `-`, and none
-// at either end. An em dash in a heading therefore contributes one hyphen, and `struct's` -- an
-// apostrophe, `’` by then -- is `struct-s`.
-private dck_default_slug(text: string) -> string
-    var out = str_builder()
-    var dash = false
-    var any = false
-
-    for c in text.chars
-        val l = unicode.to_lower(c)
-
-        if unicode.is_alpha(l) || unicode.is_digit(l)
-            out.push_char(l)
-            dash = false
-            any = true
-        elif !dash && any
-            out.push_char('-')
-            dash = true
-    end for
-
-    val s = out.finish()
-
-    if s.ends_with("-") then s[0..<(s.len - 1)] else s
-end dck_default_slug
-
 // The id one heading is given: an explicit `{#id}` at its end where it writes one, and otherwise its
-// text slugged the way its page asks -- `slugStyle: github`, which every generated `api/` page sets,
-// is `doc_slug`, the generator's own copy of GitHub's rule.
-private dck_heading_id(raw: string, style: string) -> string
+// text slugged by GitHub's rule, as `doc_slug`, the generator's own copy of it, has it.
+private dck_heading_id(raw: string) -> string
     val t = raw.trim()
 
     if t.ends_with("}")
@@ -810,7 +763,7 @@ private dck_heading_id(raw: string, style: string) -> string
 
     val text = dck_plain(t)
 
-    if style == "github" then doc_slug(text) else dck_default_slug(text)
+    doc_slug(text)
 end dck_heading_id
 
 // The site builder gives a repeated id a numeric suffix, the way GitHub does -- the first `Buf` keeps
@@ -847,32 +800,68 @@ end dck_deduped
 // Every id a page's headings carry, which is the whole set an anchor may name. An empty slug -- a
 // heading of punctuation alone -- gives the heading no id.
 private dck_heading_ids(lines: Buf[string]) -> Buf[string]
-    val style = dck_slug_style(lines)
     var ids: Buf[string] = buf()
 
     for h in dck_heading_texts(dck_body(lines)).view()
-        val id = dck_heading_id(h, style)
+        val id = dck_heading_id(h)
 
         if id != "" then ids.push(id)
 
     dck_deduped(ids)
 end dck_heading_ids
 
-// A page's prose, with the fenced blocks taken out: a program that prints `](#0)` is not a link, and
-// neither is a shell transcript. A line at the left margin opening with three backticks toggles a
-// block, the rule `tests_docs.sysl` reads fences by.
+// A page's prose, with the code taken out: a program that prints `](#0)` is not a link, and neither
+// is a shell transcript or an `xs[i](x)` quoted in a sentence. A line opening with three backticks,
+// indented or not, toggles a block, and a code span ends within its paragraph.
 private dck_prose(lines: Buf[string]) -> string
     var kept: Buf[string] = buf()
     var open = false
 
     for line in lines.view()
-        if line.starts_with("```")
+        if line.trim().starts_with("```")
             open = !open
         elif !open
             kept.push(line)
 
-    join(kept.view(), "\n")
+    var out: Buf[string] = buf()
+
+    for paragraph in split(join(kept.view(), "\n"), "\n\n")
+        out.push(dck_uncoded(paragraph))
+
+    join(out.view(), "\n\n")
 end dck_prose
+
+// A paragraph with each code span made one space. A backtick run nothing closes is ordinary text, and
+// so is a backtick a backslash escapes.
+private dck_uncoded(text: string) -> string
+    val b = text.bytes
+    var out = str_builder()
+    var i: usize = 0
+
+    while i < b.len
+        if b[i] == u8('\\') && i + 1 < b.len && dck_ascii_punct(b[i + 1])
+            out.push(text[i..<(i + 2)])
+            i += 2
+        elif b[i] == u8('`')
+            val n = dck_run(b, i, u8('`'))
+
+            dck_closing_ticks(b, i + n, n) match
+                Some(k) ->
+                    out.push(" ")
+                    i = k + n
+                None ->
+                    out.push(text[i..<(i + n)])
+                    i += n
+        else
+            val n = dck_char_len(b[i])
+
+            out.push(text[i..<(i + n)])
+            i += n
+        end if
+    end while
+
+    out.finish()
+end dck_uncoded
 
 // Every destination a page's prose links to: `\]\(\s*([^)\s]+)`.
 private dck_destinations(prose: string) -> Buf[string]
@@ -923,6 +912,17 @@ private dck_published(root: string) -> Buf[DckPage]
 
         out.push(DckPage(dck_url_of(page), page, dck_heading_ids(lines), dck_destinations(dck_prose(lines))))
 
+    // What the site copies as it stands, beside the pages' directory: a link may name one of these.
+    val static = root + "/../static"
+
+    if metadata(static).is_ok()
+        for file in dck_files(static, "").view()
+            val name = dck_relative(static, file)
+
+            out.push(DckPage(dck_target("/", name), name, buf(), buf()))
+        end for
+    end if
+
     out
 end dck_published
 
@@ -950,24 +950,25 @@ end dck_target
 
 private dck_dashless(s: string) -> string = dck_without(s, u8('-'))
 
-// What is wrong with one link, if anything. **Only a link carrying a `#` is checked**: whether every
-// page a link names exists is a wider sweep and a different job, while an anchor is free to check,
-// the page it names being read for its headings anyway.
+// What is wrong with one link, if anything. A link to another site is not looked at; one written with
+// this site's own address is read as the path it is.
 private dck_complaint(from: DckPage, dest: string, pages: Buf[DckPage]) -> Option[string]
-    val hash = dest.index_of("#")
+    val own = "https://sysl.sh/"
+    val local = if dest.starts_with(own) then dest[(own.len - 1)..] else dest
 
-    if hash.is_none() then return None
+    if local.contains("://") || local.starts_with("mailto:") then return None
 
-    val anchor = dest[(hash.unwrap() + 1)..]
+    val hash = local.index_of("#")
+    val anchor = if hash.is_some() then local[(hash.unwrap() + 1)..] else ""
     val shown = s"${from.page}: [..]($dest)"
 
-    if anchor == "" then return Some(s"$shown names no heading at all")
+    if hash.is_some() && anchor == "" then return Some(s"$shown names no heading at all")
 
-    val target = dck_target(from.url, dest)
+    val target = dck_target(from.url, local)
 
     for p in pages.view()
         if p.url == target
-            if dck_has(p.ids, anchor) then return None
+            if anchor == "" || dck_has(p.ids, anchor) then return None
 
             var near: Buf[string] = buf()
             val a = dck_dashless(anchor)
@@ -1002,7 +1003,7 @@ private dck_broken(pages: Buf[DckPage]) -> Buf[string]
     out
 end dck_broken
 
-@test("every anchor a page links to is a heading on the page it names")
+@test("every link a page makes lands on the site, and every anchor on a heading")
 dck_every_anchor_lands()
     val docs = dck_docs_root()
 
@@ -1014,7 +1015,7 @@ dck_every_anchor_lands()
     val broken = dck_broken(dck_published(docs))
 
     assert(broken.is_empty(),
-           s"${broken.len()} anchors land nowhere:\n\n    " + join(broken.view(), "\n    ") + "\n")
+           s"${broken.len()} links land nowhere:\n\n    " + join(broken.view(), "\n    ") + "\n")
 end dck_every_anchor_lands
 
 // The other half, and the reason the half above means anything: a check over links alone passes on a
@@ -1047,20 +1048,19 @@ dck_the_pages_carry_links_and_headings()
     assert(headings >= 600, s"headings found: $headings")
 end dck_the_pages_carry_links_and_headings
 
-@test("a heading's id is its text slugged the way its page asks, smart punctuation first")
+@test("a heading's id is its text slugged by GitHub's rule, smart punctuation first")
 dck_a_heading_id()
-    assert_eq(dck_heading_id("Checking a C struct's layout", ""), "checking-a-c-struct-s-layout")
-    assert_eq(dck_heading_id("Platform selection — `__<machines>__`", ""), "platform-selection-machines")
-    assert_eq(dck_heading_id("A block comment **nests**", ""), "a-block-comment-nests")
-    assert_eq(dck_heading_id("a -- b", ""), "a-b")
-    // GitHub's rule keeps an underscore and a hyphen and deletes the rest, so a `--` the renderer has
-    // made a dash is gone where a `--` it left alone would be two hyphens.
-    assert_eq(dck_heading_id("`parse_int`", "github"), "parse_int")
-    assert_eq(dck_heading_id("a -- b", "github"), "a--b")
-    assert_eq(dck_heading_id("`a--b`", "github"), "a--b")
-    assert_eq(dck_heading_id("`Buf[T]`", "github"), "buft")
-    assert_eq(dck_heading_id("See [the guide](/x/) \\*now\\*", ""), "see-the-guide-now")
-    assert_eq(dck_heading_id("Odd {#explicit}", ""), "explicit")
+    assert_eq(dck_heading_id("Checking a C struct's layout"), "checking-a-c-structs-layout")
+    assert_eq(dck_heading_id("Platform selection — `__<machines>__`"), "platform-selection--__machines__")
+    assert_eq(dck_heading_id("A block comment **nests**"), "a-block-comment-nests")
+    // The rule keeps an underscore and a hyphen and deletes the rest, so a `--` the renderer has made
+    // a dash is gone where a `--` it left alone is two hyphens.
+    assert_eq(dck_heading_id("`parse_int`"), "parse_int")
+    assert_eq(dck_heading_id("a -- b"), "a--b")
+    assert_eq(dck_heading_id("`a--b`"), "a--b")
+    assert_eq(dck_heading_id("`Buf[T]`"), "buft")
+    assert_eq(dck_heading_id("See [the guide](/x/) \\*now\\*"), "see-the-guide-now")
+    assert_eq(dck_heading_id("Odd {#explicit}"), "explicit")
 
 // The `buf-1` comes FIRST: only then is the second `buf` walked past a taken candidate rather than
 // handed the counter's answer, which would be `buf-1` a second time.
@@ -1097,22 +1097,28 @@ dck_a_destination_folds()
     assert_eq(dck_target("/tour/", "/#a"), "/")
 
 // The check broken on purpose, over a site of two pages: a reworded heading's link is named with the
-// heading it nearly matches, a link to a page that is not there says so, and neither a link without a
-// `#` nor one inside a fenced block is looked at.
+// heading it nearly matches, a link to a page that is not there says so with or without a `#`, and
+// nothing inside code is looked at.
 @test("a link to a reworded heading is named, with the heading it nearly matches")
 dck_a_broken_anchor_is_named()
     val dir = make_temp_dir("sysl-dck").unwrap()
 
-    make_dir_all(dir + "/reference").unwrap()
-    make_dir_all(dir + "/tour").unwrap()
-    write_text(dir + "/reference/errors.md",
+    make_dir_all(dir + "/content/reference").unwrap()
+    make_dir_all(dir + "/content/tour").unwrap()
+    make_dir_all(dir + "/static").unwrap()
+    write_text(dir + "/static/mark.svg", "<svg/>").unwrap()
+    write_text(dir + "/content/reference/errors.md",
                "---\ntitle: Errors\n---\n## Guarded arms\n\n## Other\n").unwrap()
-    write_text(dir + "/tour/_index.md",
+    write_text(dir + "/content/tour/_index.md",
                "See [arms](/reference/errors/#guarded-arm), [other](../reference/errors/#other),\n" +
                "[gone](/reference/gone/#x), [plain](/reference/nowhere/) and [top](#).\n\n" +
-               "```\n[fenced](#nowhere)\n```\n").unwrap()
+               "[here](/reference/errors/), ![mark](/mark.svg), [out](https://example.com/x),\n" +
+               "[own](https://sysl.sh/reference/errors/#other), [stale](https://sysl.sh/reference/old/),\n" +
+               "`xs[i](x)` and ``a ` [b](c)`` are code.\n\n" +
+               "```\n[fenced](#nowhere)\n```\n\n" +
+               "- an item\n\n  ```\n  [indented](#nowhere)\n  ```\n").unwrap()
 
-    val broken = dck_broken(dck_published(dir))
+    val broken = dck_broken(dck_published(dir + "/content"))
 
     remove_dir_all(dir).unwrap()
 
@@ -1120,5 +1126,7 @@ dck_a_broken_anchor_is_named()
               "tour/_index.md: [..](/reference/errors/#guarded-arm) names no heading on /reference/errors/" +
               " — did you mean guarded-arms?\n" +
               "tour/_index.md: [..](/reference/gone/#x) is on no page — /reference/gone/ is not published\n" +
-              "tour/_index.md: [..](#) names no heading at all")
+              "tour/_index.md: [..](/reference/nowhere/) is on no page — /reference/nowhere/ is not published\n" +
+              "tour/_index.md: [..](#) names no heading at all\n" +
+              "tour/_index.md: [..](https://sysl.sh/reference/old/) is on no page — /reference/old/ is not published")
 end dck_a_broken_anchor_is_named
