@@ -5,8 +5,8 @@ module sysl.posix.tty
 import sysl.buf.{Buf, buf}
 import sysl.fs.{File, IoError, NotOpen, NotPermitted}
 import sysl.io.{Reader, fd_reader}
-import sysl.process.{AtMost, Group, Session, Spawned, Status, Stdio, pipe, raise_open_file_limit,
-                     set_open_file_limit, spawn}
+import sysl.process.{AtMost, Group, Session, Spawned, Status, Stdio, foreground_group, pipe,
+                     raise_open_file_limit, set_open_file_limit, spawn}
 import sysl.text.{Search, Text, from_utf8_lossy}
 
 // A pseudo-terminal, its size, and a program hosted on it as a session's leader, asserted against
@@ -389,3 +389,70 @@ ptp_closing_the_controller_hangs_up()
 
     assert_eq(shell.wait(), Ok(Status.Signalled(1)))
 end ptp_closing_the_controller_hangs_up
+
+// The word after `marker` on the line of `text` that begins with it, as a number.
+private ptp_number_after(text: string, marker: string) -> int
+    var n = 0
+
+    for line in text.lines()
+        if line.starts_with(marker) then
+            for b in line.bytes
+                if b >= u8('0') && b <= u8('9') then n = n * 10 + int(b - u8('0'))
+
+    n
+end ptp_number_after
+
+// With job control on (`set -m`) the shell gives each command it runs in front a group of its own,
+// numbered by that command's pid, and takes the terminal back when the command ends.
+@test("foreground_group of the controller is the shell at its prompt and the command it runs in front")
+ptp_foreground_group_follows_the_shell()
+    val p = ptp_sized(24, 80)
+    val at = p.controller.fd().unwrap()
+    var shell = ptp_shell(p, "set -m; echo up $$; read x; sh -c 'echo in $$; read y'; echo back; read z")
+
+    val up = ptp_until(p.controller, "up " + s"${shell.pid()}" + "\n")
+
+    assert(up.ends_with("\n"), up)
+    assert_eq(foreground_group(at), Ok(shell.pid()))
+
+    ptp_put(p.controller, "\n")
+
+    var inner = ptp_until(p.controller, "in ")
+
+    inner += ptp_until(p.controller, "\n")
+
+    val job = ptp_number_after(inner, "in ")
+
+    assert(job > 0 && job != shell.pid(), s"the command's pid in '$inner'")
+    assert_eq(foreground_group(at), Ok(job))
+
+    ptp_put(p.controller, "\n")
+
+    val back = ptp_until(p.controller, "back\n")
+
+    assert(back.ends_with("back\n"), back)
+    assert_eq(foreground_group(at), Ok(shell.pid()))
+
+    ptp_put(p.controller, "\n")
+
+    // The line's echo is read before the wait, which macOS would otherwise hold.
+    ptp_all(p.controller)
+
+    assert_eq(shell.wait(), Ok(Status.Exited(0)))
+end ptp_foreground_group_follows_the_shell
+
+// A pipe is no terminal, a pseudo-terminal's own side is another session's, and a descriptor nothing
+// holds is no descriptor at all.
+@test("foreground_group of a descriptor that is no terminal of this program's is the system's error")
+ptp_foreground_group_of_no_terminal()
+    val (r, w) = pipe().unwrap()
+
+    assert_eq(foreground_group(r.fd().unwrap()), Err(IoError.Other(25)))
+    assert_eq(foreground_group(w.fd().unwrap()), Err(IoError.Other(25)))
+
+    val p = open_pty().unwrap()
+
+    assert_eq(foreground_group(p.secondary.fd().unwrap()), Err(IoError.Other(25)))
+    assert_eq(foreground_group(-1), Err(NotOpen))
+    assert_eq(foreground_group(100_000), Err(NotOpen))
+end ptp_foreground_group_of_no_terminal

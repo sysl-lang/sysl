@@ -3587,6 +3587,16 @@ private function_call(cx: &Analyzer, span: Span, callee_at: Span, written: strin
 
     if keys.len() == 1 then return call_key(cx, span, written, keys[0], args, expected, true)
 
+    among_overloads(cx, span, written, keys, args,
+                    (key, report) -> call_key(cx, span, written, key, args, expected, report))
+end function_call
+
+// **Which of several declarations of one name a call means, and the call read against it**
+// (`reference/declarations.md § Overloading`). `read` reads the call against one declaration,
+// reporting as it goes: each is tried and put back, and the one the arguments pick is read again.
+// A call writing its type arguments and a call leaving them to be solved are decided alike.
+among_overloads(cx: &Analyzer, span: Span, written: string, keys: Buf[string], args: Buf[Expr],
+                read: (string, bool) -> TExpr) -> TExpr
     var fitting: Buf[string] = buf()
     var fitted: Buf[Buf[Type]] = buf()
     // The first thing each refused candidate said, so a refusal no candidate is the cause of -- an
@@ -3600,7 +3610,7 @@ private function_call(cx: &Analyzer, span: Span, callee_at: Span, written: strin
         // from scratch. So the whole trial is rewound, not only what it had to say: a name a
         // discarded reading registered is a body the program never calls.
         val tried = begin_trial(cx)
-        val trial = call_key(cx, span, written, keys[i], args, expected, false)
+        val trial = read(keys[i], false)
         val said = refused_since(cx, tried)
 
         // The signature the fit arrived at is read before the instantiation it made is dropped:
@@ -3623,7 +3633,7 @@ private function_call(cx: &Analyzer, span: Span, callee_at: Span, written: strin
     val tie = position_tie(cx, fitting, args)
     val chosen = if tie.is_empty() then narrowed(cx, fitting, fitted, args) else tie
 
-    if chosen.len() == 1 then return call_key(cx, span, written, chosen[0], args, expected, true)
+    if chosen.len() == 1 then return read(chosen[0], true)
 
     // **Several fit, and the language does not guess.** A literal is the usual cause: `0` is an
     // `int` and an `i64`, so a name declared at both is ambiguous at a bare `0` and is not at `0i64`.
@@ -3649,18 +3659,18 @@ private function_call(cx: &Analyzer, span: Span, callee_at: Span, written: strin
         if args.len() <= takes || (d.variadic && args.len() >= takes)
             plausible.push(keys[i])
 
-    if plausible.len() == 1 then return call_key(cx, span, written, plausible[0], args, expected, true)
+    if plausible.len() == 1 then return read(plausible[0], true)
 
     // **Every candidate refused for one and the same reason, so the reason is not which one was
     // meant** -- an argument that cannot be read at all, whatever it is passed to -- and that reason
     // is the message. Read again with reporting on, it says exactly what each trial said.
     if same_refusal(first_said, keys.len(), args)
-        return call_key(cx, span, written, keys[0], args, expected, true)
+        return read(keys[0], true)
 
     // No candidate is the one meant, so what the arguments name is read with nothing to be passed to.
     read_beside_refused(cx, cx.err(span, s"no '${qualified_callee(keys[0], written)}' takes these " +
                                    s"arguments — the declarations of that name are:\n${signature_list(cx, keys)}"), args)
-end function_call
+end among_overloads
 
 // Whether every one of `count` candidates was refused, each first saying the same thing at the same
 // place **inside one of the arguments** -- a complaint at the call itself (a count no declaration
@@ -4952,16 +4962,25 @@ variadic_extra(cx: &Analyzer, a: Expr, foreign: bool) -> TExpr
     val t = type_expr_bare(cx, a)
     val ty = texpr_type(t)
 
+    if foreign && !mentions_unknown(ty)
+        c_too_wide(ty, cx.an.tables.target) match
+            Some(wide) ->
+                return cx.err(t.span, "an argument for '...' is " +
+                              c_too_wide_reason(ty, wide, cx.an.tables.target))
+            None -> ()
+
     ty match
         Integer(bits, signed, _, _) ->
             if bits < 32 then return TExpr(a.span, TCast(t, Integer(32, signed, false, None)))
 
+            // C passes a `_BitInt(N)` in a tail as it does to a declared parameter, at its own width.
+            if bits > 64 && foreign then return t
             if bits > 64 && bits < 128 then return TExpr(a.span, TCast(t, Integer(128, signed, false, None)))
 
             if bits > 128
-                return cx.err(t.span, s"a ${type_show(ty)} cannot be passed to '...' — C passes an integer " +
-                              "wider than 128 bits by address, and a variadic tail carries nothing wider " +
-                              "than a register pair")
+                return cx.err(t.span, s"a ${type_show(ty)} cannot be passed to a sysl function's '...' — " +
+                              "C passes an integer wider than 128 bits by address, and a walk over the " +
+                              "tail reads back nothing wider than a register pair")
 
             t
         Floating(bits, _, _) -> if bits < 64 then TExpr(a.span, TCast(t, real_type())) else t

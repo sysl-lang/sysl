@@ -8,7 +8,7 @@ module: sysl.process.sys
 
 ## Index
 
-[`changed_continued`](#changed_continued) [`changed_stopped`](#changed_stopped) [`ended_exited`](#ended_exited) [`ended_signalled`](#ended_signalled) [`ended_timed_out`](#ended_timed_out) [`files_unlimited`](#files_unlimited) [`group_inherit`](#group_inherit) [`group_new`](#group_new) [`id_group`](#id_group) [`id_process`](#id_process) [`id_real_group`](#id_real_group) [`id_real_user`](#id_real_user) [`id_user`](#id_user) [`list_group`](#list_group) [`list_children`](#list_children) [`Text`](#text) [`Usage`](#usage)
+[`changed_continued`](#changed_continued) [`changed_stopped`](#changed_stopped) [`ended_exited`](#ended_exited) [`ended_signalled`](#ended_signalled) [`ended_timed_out`](#ended_timed_out) [`files_unlimited`](#files_unlimited) [`group_inherit`](#group_inherit) [`group_new`](#group_new) [`id_group`](#id_group) [`id_process`](#id_process) [`id_real_group`](#id_real_group) [`id_real_user`](#id_real_user) [`id_user`](#id_user) [`list_group`](#list_group) [`list_children`](#list_children) [`Text`](#text) [`Usage`](#usage) [`UserEntry`](#userentry)
 
 ## Constants
 
@@ -164,3 +164,17 @@ running its own code (`user_us`) and the kernel's on its behalf (`system_us`), i
 counting every descendant it reaped itself -- what POSIX's `wait4` answers in its `rusage` -- and
 the most memory it held at once (`peak_resident`), in bytes. Laid out as C lays out two `int64_t`s
 and a `uint64_t`. A supplier that cannot measure one writes zero there.
+
+### `UserEntry`
+
+```sysl
+struct UserEntry
+    id: u32
+    group: u32
+    name: usize
+    home: usize
+    shell: usize
+```
+
+A user database entry, beside the bytes of its strings: the two ids, and how long the name, the
+home directory and the login shell are. Laid out as C lays out two `uint32_t` and three `size_t`.
