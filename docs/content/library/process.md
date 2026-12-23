@@ -92,6 +92,54 @@ one; two three four
 
 A filename with a space in it is one argument, and one with a `;` in it is not a second command.
 
+### An argument that is not text
+
+What a child is handed is bytes, and a file name on Linux may be bytes no `string` holds. **The program,
+the arguments, the directory and the variables are each text or bytes**, as [a path](/library/fs/#a-path-is-text-or-it-is-bytes)
+is, so a name `entry_bytes` listed goes to a child as it is:
+
+```sysl
+import sysl.process.{capture, Var}
+
+// `a`, a byte no UTF-8 holds, `b`.
+val name: []u8 = [97, 255, 98]
+
+// One list holds one type, so the text beside a byte name gives its bytes.
+val out = capture("printf", ["%s".bytes, name]).unwrap()
+
+println(out.bytes == name, out.text == "a\u{FFFD}b")
+
+// The variables are a list of their own: these are bytes, and the argument beside them is text.
+val shown = capture("printenv", ["SYSL_DOCS_FILE"], env = [Var("SYSL_DOCS_FILE".bytes, name)]).unwrap()
+
+println(shown.bytes[0..<3] == name)
+```
+
+```output
+true true
+true
+```
+
+`Var` holds two texts or two byte strings; written alone it is the text one. A child written in sysl
+reads such a variable with [`get("SYSL_DOCS_FILE".bytes)`](/library/env/#unset-empty-and-not-text-are-three-different-answers).
+Its `main(args: []string)` holds text, and [stops](/library/args/#what-the-conversion-actually-does) at
+an argument that is not.
+
+**A zero byte in any of them is refused**, `Other(22)`, before anything is started, as one in a path is. A
+child reads each up to its first zero byte, so it would be told something this program never said:
+
+```sysl
+import sysl.process.{run, Var}
+
+println(run("true", ["report\0.txt"]).is_err())
+println(run("true", env = [Var("NAME", "a\0b")]).is_err())
+```
+
+```output
+true
+true
+```
+
 ## How a child ended
 
 `Status` keeps its cases apart, because they are not the same kind of answer: an exit status is
@@ -223,8 +271,9 @@ hands over a file this program already has open, opened with `create` to start i
 to add to it, and stays this program's to close.
 
 A program, and the `dir` it starts in, may each be a `string` or
-[a path's bytes](/library/fs/#a-path-is-text-or-it-is-bytes). `ToPath` and `FromPath` hold a `string`;
-a path that is only bytes is opened first, `ToFile(create(path)?)`. Arguments are `string`s.
+[a path's bytes](/library/fs/#a-path-is-text-or-it-is-bytes), as
+[the arguments and the variables](#an-argument-that-is-not-text) may. `ToPath` and `FromPath` hold a
+`string`; a path that is only bytes is opened first, `ToFile(create(path)?)`.
 
 ```sysl
 import sysl.fs.{append, read_text, remove_file}

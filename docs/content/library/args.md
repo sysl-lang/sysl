@@ -635,9 +635,9 @@ prog --verbose file.txt
 9 true
 ```
 
-The second is that **this is the only surface on which an argument vector's failure can be reached at
-all**, since a well-formed one is all a real process will ever hand over. That failure is the next
-section.
+The second is that **a program can reach the conversion's failure here without starting another one**. A
+process may be handed an argument that is not text — [`sysl.process`](/library/process/#an-argument-that-is-not-text)
+hands one over, and so does a shell completing a file name — and what happens then is the next section.
 
 ## What the conversion actually does
 

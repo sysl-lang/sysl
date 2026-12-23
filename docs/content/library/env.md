@@ -66,7 +66,8 @@ kernel answering the two hooks lists its own environment with no POSIX and no C 
 
 **The value is everything after the first `=`**, so `A=b=c` is `("A", "b=c")`; `VAR=` is kept as
 `("VAR", "")`, a set-to-empty variable being set. An entry with no `=` names nothing and is passed
-over, and so is one that is not UTF-8 — `get`'s answer to the same bytes. Both halves are copied out of
+over, and so is one that is not UTF-8 — `get`'s answer to the same bytes — unless it is asked for as
+[bytes](#unset-empty-and-not-text-are-three-different-answers), `vars[[]u8]()`. Both halves are copied out of
 what the environment lends, whose storage a later `setenv` from C may move.
 
 ## Where the running program is
@@ -106,6 +107,24 @@ contains, so `NO_COLOR=0` means no colour and a caller asking `get` would get th
 the honest thing for a function whose result is a `string`: the bytes are somebody's environment
 rather than the program's input, so there is no encoding to negotiate and nothing useful to report. A
 caller that must tell *unset* from *not text* asks `is_set` as well.
+
+**A name given as bytes is answered with bytes**, exactly as the environment holds them — a variable
+holding a file name, most often, which on Linux need not be text. `get_or` answers the same way, and
+`vars[[]u8]()` lists every variable as two byte strings, those no `string` holds among them.
+
+```sysl
+import sysl.env.{get, get_or, vars}
+
+println(get("PATH".bytes).unwrap() == get("PATH").unwrap().bytes)
+println(get_or("SYSL_DOCS_NOT_SET".bytes, "none".bytes).len)
+println(vars[[]u8]().len() >= vars().len())
+```
+
+```output
+true
+4
+true
+```
 
 ## Reading only
 

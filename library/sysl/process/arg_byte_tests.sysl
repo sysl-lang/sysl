@@ -1,0 +1,175 @@
+module sysl.process
+@requires(posix)
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{IoError, make_temp_dir, remove_dir_all, write_text}
+import sysl.path.join
+import sysl.testing.compiler
+
+// Arguments and environment variables that are bytes, handed to real children and read back. Every
+// host takes any byte but zero in both, whatever its filesystem thinks of a name, so these hold 255 on
+// macOS as well.
+//
+// The cells: bytes and text for the arguments, the program, the directory and the variables, each
+// beside the other; `run`, `capture`, `start`, `spawn` and `exec`; a list written out, held in a `Buf`
+// and empty; a zero byte in each place one can be; and a sysl child, which reads its variables as text
+// and as bytes and stops at an argument its `main` cannot hold.
+
+private val odd: [4]u8 = [255, u8('a'), 0xC3, u8('b')]
+
+private name() -> []u8
+    var b: []u8 = [0; 4]
+
+    for i in 0..<b.len do b[i] = odd[i]
+
+    b
+
+private show(args: []const []const u8, env: []const Var = []) -> []u8 =
+    capture("sh", args, env = env).unwrap().bytes
+
+@test("abt_ an argument that is not UTF-8 reaches a child as the bytes it is")
+abt_round_trip()
+    assert(capture("printf", ["%s".bytes, name()]).unwrap().bytes == name(), "the argument was changed")
+    assert(capture("printf".bytes, ["%s".bytes, name()]).unwrap().bytes == name(), "with a byte program")
+    assert(capture("printf", ["%s".bytes, name()], "/").unwrap().bytes == name(), "with a text directory")
+    assert(show(["-c".bytes, "printf %s \"$2$1\"".bytes, "sh".bytes, "x".bytes, name()])[0..<4] == name(),
+           "after other arguments")
+end abt_round_trip
+
+@test("abt_ every call that starts a program takes them")
+abt_every_call()
+    val check = "[ \"$1\" = \"$(printf '\\377a\\303b')\" ]".bytes
+    val args = ["-c".bytes, check, "sh".bytes, name()]
+
+    assert_eq(run("sh", args).unwrap(), Status.Exited(0))
+    assert_eq(spawn("sh", args).unwrap().wait().unwrap(), Status.Exited(0))
+    assert_eq(start("sh", args).unwrap().wait().unwrap().status, Status.Exited(0))
+
+    // The check can fail: text that is not those bytes.
+    assert_eq(run("sh", ["-c".bytes, check, "sh".bytes, "a".bytes]).unwrap(), Status.Exited(1))
+
+    fork().unwrap() match
+        InChild ->
+            exec("sh", args)
+            exit_now(99)
+        InParent(child) -> assert_eq(child.wait().unwrap(), Status.Exited(0))
+end abt_every_call
+
+@test("abt_ a list built up is bytes as one written out is")
+abt_built_up()
+    var args: Buf[[]u8] = buf()
+
+    assert_eq(run("true", args.view()).unwrap(), Status.Exited(0))
+    args.push(name())
+    args.push(name())
+    assert(capture("echo", args.view()).unwrap().bytes.len == 10, "two names, a space and a newline")
+end abt_built_up
+
+private words(args: []const string) -> string = capture("echo", args).unwrap().text
+
+@test("abt_ text arguments and variables are written as they were")
+abt_text_unchanged()
+    var held: Buf[string] = buf()
+    val fixed = ["a", "b c"]
+    var vars: Buf[Var] = buf()
+
+    held.push("héllo")
+    vars.push(Var("SYSL_ABT", "é"))
+    assert_eq(words(["a", "", "b"]), "a  b\n")
+    assert_eq(words(held.view()), "héllo\n")
+    assert_eq(capture("echo", fixed).unwrap().text, "a b c\n")
+    assert_eq(capture("echo", held[..]).unwrap().text, "héllo\n")
+    assert_eq(capture("echo", []).unwrap().text, "\n")
+    assert_eq(capture("echo", if held.len() > 1 then ["x"] else []).unwrap().text, "\n")
+    assert_eq(capture("printenv", ["SYSL_ABT"], env = vars.view()).unwrap().text, "é\n")
+end abt_text_unchanged
+
+@test("abt_ a variable that is not UTF-8 reaches a child as the bytes it is, beside text arguments or byte ones")
+abt_variables()
+    val vars = [Var("SYSL_ABT".bytes, name())]
+    val want = capture("printf", ["%s\n".bytes, name()]).unwrap().bytes
+
+    assert(capture("printenv", ["SYSL_ABT"], env = vars).unwrap().bytes == want, "beside text")
+    assert(capture("printenv", ["SYSL_ABT".bytes], env = vars).unwrap().bytes == want, "beside bytes")
+    assert_eq(capture("/usr/bin/env", env = vars, inherit_env = false).unwrap().bytes.len, 14)
+
+    // A byte argument beside a text variable.
+    assert(show(["-c".bytes, "printf %s \"$1$SYSL_ABT\"".bytes, "sh".bytes, name()],
+                [Var("SYSL_ABT", "z")])[4..] == "z".bytes, "a text variable beside a byte argument")
+end abt_variables
+
+@test("abt_ a zero byte is refused before anything starts, wherever it is")
+abt_zero_byte()
+    val bad = IoError.Other(22)
+
+    assert_eq(run("true", ["a\0b"]).unwrap_err(), bad)
+    assert_eq(run("true", ["ok", "\0"]).unwrap_err(), bad)
+    assert_eq(run("true", ["a\0b".bytes]).unwrap_err(), bad)
+    assert_eq(run("true\0x").unwrap_err(), bad)
+    assert_eq(run("true", dir = "/\0x").unwrap_err(), bad)
+    assert_eq(run("true", env = [Var("A\0B", "x")]).unwrap_err(), bad)
+    assert_eq(run("true", env = [Var("A", "x\0y")]).unwrap_err(), bad)
+    assert_eq(run("true", env = [Var("A".bytes, "x\0y".bytes)]).unwrap_err(), bad)
+    assert_eq(capture("true", ["a\0b"]).unwrap_err(), bad)
+    assert_eq(start("true", ["a\0b"]).unwrap_err(), bad)
+    assert_eq(spawn("true", ["a\0b"]).unwrap_err(), bad)
+    assert_eq(exec("true", ["a\0b"]), bad)
+    assert_eq(exec("true", env = [Var("A", "\0")]), bad)
+end abt_zero_byte
+
+private val abt_reader = raw"""
+    import sysl.env.{get, get_or, is_set, vars}
+
+    val b = get("SYSL_ABT".bytes).unwrap()
+
+    println(b.len, b[0], b[3], get("SYSL_ABT").is_none(), is_set("SYSL_ABT"), is_set("SYSL_ABT".bytes))
+    println(get_or("SYSL_ABT", "text"), get_or("SYSL_ABT".bytes, "none".bytes).len, get("SYSL_NOT".bytes).is_none())
+
+    var text = 0
+    var bytes = 0
+
+    for (n, v) in vars() do if n == "SYSL_ABT" then text += 1
+
+    for (n, v) in vars[[]u8]() do if n == "SYSL_ABT".bytes && v == b then bytes += 1
+
+    println(text, bytes)
+    """
+
+private val abt_main = raw"""
+    main(args: []string)
+        println(args.len, args[1])
+    """
+
+private built(root: string, name: string, source: string) -> string
+    val prog = join(root, name)
+
+    write_text(prog + ".sysl", source).unwrap()
+
+    val made = capture(compiler(), ["build", "-o", prog, prog + ".sysl"], stderr = true).unwrap()
+
+    assert_eq(made.status, Status.Exited(0), made.err.unwrap_or(""))
+    prog
+end built
+
+@test("abt_ a sysl child reads a variable's bytes, and as text it is not there")
+abt_child_reads()
+    val root = make_temp_dir("sysl-abt-").unwrap()
+    val prog = built(root, "reader", abt_reader)
+
+    assert_eq(capture(prog, env = [Var("SYSL_ABT".bytes, name())]).unwrap().text,
+              "4 255 98 true true true\ntext 4 true\n0 1\n")
+    remove_dir_all(root).unwrap()
+end abt_child_reads
+
+@test("abt_ a main that takes text stops at an argument that is not, naming it and the byte")
+abt_text_main_stops()
+    val root = make_temp_dir("sysl-abt-").unwrap()
+    val prog = built(root, "texts", abt_main)
+    val o = capture(prog, ["ok".bytes, name()], stderr = true).unwrap()
+
+    assert_eq(o.status, Status.Signalled(6))
+    assert(o.err.unwrap().starts_with("panic: command-line argument 2 is not UTF-8 at byte 0"), o.err.unwrap())
+    assert_eq(capture(prog, ["é"]).unwrap().text, "2 é\n")
+    remove_dir_all(root).unwrap()
+end abt_text_main_stops

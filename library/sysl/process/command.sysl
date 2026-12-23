@@ -1,0 +1,65 @@
+module sysl.process
+@requires(posix)
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.IoError
+import sysl.path.{PathLike, path_copy}
+import sysl.process.sys.Text
+import sysl.slices.as_ptr
+
+/** `EINVAL`: what a text holding a zero byte is refused with, as a path holding one is. */
+private const zero_byte: int = 22
+
+/** What a program is started with, as the bytes the hooks take: copies of the caller's texts, whichever
+ * type each was given in, so they outlive every text lent from them.
+ */
+private[process] struct Command
+    /** The child's whole argument vector, the program's own name first. */
+    argv: Buf[[]u8]
+
+    /** The variables, each as `NAME=VALUE`. */
+    envp: Buf[[]u8]
+
+    dir: []u8
+
+    program(self) -> []u8 = self.argv[0]
+end Command
+
+/** The command `program` run with `args` and `env` in `dir`, or `Other(22)` where any of them holds a
+ * zero byte: the system reads each up to its first one, so the child would be handed something else
+ * than what was asked for.
+ */
+private[process] command[P: PathLike, A: PathLike, D: PathLike, E: PathLike](program: P,
+        args: []const A, dir: D, env: []const Var[E]) -> Result[Command, IoError]
+    var argv: Buf[[]u8] = buf()
+    var envp: Buf[[]u8] = buf()
+
+    argv.push(checked(program)?)
+
+    for a in args do argv.push(checked(a)?)
+
+    for v in env do envp.push(checked(E.path_concat([v.name, E.from_path_text("="), v.value]))?)
+
+    Ok(Command(argv, envp, checked(dir)?))
+end command
+
+/** A copy of a text's bytes, none of which may be zero. */
+private checked[P: PathLike](text: P) -> Result[[]u8, IoError]
+    val bytes = path_copy(text)
+
+    for b in bytes
+        if b == 0 then return Err(IoError.Other(zero_byte))
+
+    Ok(bytes)
+end checked
+
+/** The texts the hooks take, one lent from each of `held`. A pointer counts nothing, so it is the bytes
+ * in `held` that keep a text alive, and `held` must outlive the call the texts are lent to.
+ */
+private[process] lent(held: Buf[[]u8]) -> Buf[Text]
+    var out: Buf[Text] = buf()
+
+    for b in held do out.push(Text(as_ptr(b), b.len))
+
+    out
+end lent
