@@ -1274,6 +1274,302 @@ cul_partial_run()
 cul_partial_under_asan()
     cul_asan(cul_partial, cul_in_turn(7))
 
+// -- a 'var' that is written to after the closure is made ------------------------------------------------
+
+// A `var` written to later is the capture that is worth holding by its address, and a number in it leaves
+// nothing behind for a count to keep. The error a `?` passes on, the conversion it is handed to and the
+// name an `errdefer` binds each hand the closure on as the answer itself does.
+private const cul_vars: string = raw"""
+    type F = &Fn() -> int
+
+    struct Bad
+        f: F
+
+    struct Told
+        n: int
+
+    struct Pair
+        f: F
+        n: int
+
+    struct Num
+        n: int
+
+    var kept: F = () -> 0
+
+    impl From[Bad] for Told
+        from(e: Bad) -> Told
+            kept = e.f
+            Told(1)
+
+    impl Mul[F, int] for Num
+        mul(self, rhs: F) -> int
+            kept = rhs
+            self.n
+
+    same(f: F) -> Result[F, Bad] = Ok(f)
+    some(f: F) -> Option[F] = Some(f)
+    fails(f: F) -> Result[int, Bad] = Err(Bad(f))
+
+    undone(f: F) -> Result[int, Bad]
+        errdefer e -> kept = e.f
+
+        Err(Bad(f))
+
+    v_local(n: int) -> Result[F, Bad]
+        var v = n
+        val f = same(() -> v)?
+
+        v += 0
+        Ok(f)
+
+    v_direct(n: int) -> Result[F, Bad]
+        var v = n
+
+        v += 0
+        Ok(same(() -> v)?)
+
+    v_global(n: int) -> Result[int, Bad]
+        var v = n
+
+        v += 0
+        kept = same(() -> v)?
+        Ok(1)
+
+    v_option(n: int) -> Option[F]
+        var v = n
+        val f = some(() -> v)?
+
+        v += 0
+        Some(f)
+
+    v_struct(n: int) -> Result[Pair, Bad]
+        var v = n
+        val f = same(() -> v)?
+
+        v += 0
+        Ok(Pair(f, n))
+
+    v_match(n: int) -> Result[F, Bad]
+        var v = n
+
+        v += 0
+
+        same(() -> v) match
+            Ok(f) -> Ok(f)
+            Err(e) -> Err(e)
+
+    v_failure(n: int) -> Result[int, Bad]
+        var v = n
+        val r = fails(() -> v)?
+
+        v += 0
+        Ok(r)
+
+    v_returned(n: int) -> Result[int, Bad]
+        var v = n
+
+        v += 0
+        fails(() -> v)
+
+    v_converted(n: int) -> Result[int, Told]
+        var v = n
+        val r = fails(() -> v)?
+
+        v += 0
+        Ok(r)
+
+    v_errdefer(n: int)
+        var v = n
+        val r = undone(() -> v)
+
+        v += 0
+
+    v_operator(n: int)
+        var v = n
+        val f: F = () -> v
+        val k = Num(1) * f
+
+        v += 0
+
+    v_is(n: int) -> F
+        var v = n
+
+        if some(() -> v) is Some(g) then return g
+
+        v += 0
+        kept
+
+    v_for(n: int) -> F
+        var v = n
+        val f: F = () -> v
+
+        v += 0
+
+        for x in [f, f]
+            return x
+
+        kept
+
+    v_block(n: int) -> F
+        var f: F = () -> 0
+
+        for i in 0..<3
+            var v = n + i
+
+            if some(() -> v) is Some(g) && i == 0 then f = g
+
+            v += 0
+
+        f
+
+    failed(r: Result[int, Bad]) -> F = r match
+        Err(e) -> e.f
+        Ok(_) -> () -> 0
+
+    // What is read lies under frames written since.
+    noise(n: int) -> int
+        var a: [512]int = [0; 512]
+
+        for i in 0..<512
+            a[i] = -n
+
+        a[usize(n) % 512]
+
+    tell(cell: int, f: F)
+        val under = noise(cell)
+
+        println(cell, f())
+
+    all(n: int)
+        tell(1, v_local(n).unwrap())
+        tell(2, v_direct(n).unwrap())
+
+        val global = v_global(n)
+
+        tell(3, kept)
+        tell(4, v_option(n).unwrap())
+        tell(5, v_struct(n).unwrap().f)
+        tell(6, v_match(n).unwrap())
+        tell(7, failed(v_failure(n)))
+        tell(8, failed(v_returned(n)))
+        kept = () -> 0
+
+        val converted = v_converted(n)
+
+        tell(9, kept)
+        kept = () -> 0
+        v_errdefer(n)
+        tell(10, kept)
+        kept = () -> 0
+        v_operator(n)
+        tell(11, kept)
+        tell(12, v_is(n))
+        tell(13, v_for(n))
+        tell(14, v_block(n))
+        kept = () -> 0
+    end all
+
+    main()
+        all(71)
+        all(82)
+    """
+
+private cul_vars_said() -> string
+    var out = ""
+
+    for n in [71, 82]
+        for cell in 1..14
+            out = out + s"$cell $n\n"
+
+    out
+end cul_vars_said
+
+@test("a 'var' written to after the closure is made is read as it was, by every way '?' and 'errdefer' hand it on")
+cul_vars_run()
+    cul_prints(cul_vars, cul_vars_said())
+
+@test("and under AddressSanitizer")
+cul_vars_under_asan()
+    cul_asan(cul_vars, cul_vars_said())
+
+// -- a 'become' ends the frame before its callee runs ---------------------------------------------------
+
+// **The callee keeps nothing here, and only calls what it is handed** -- yet the frame the closure was
+// written in is gone by then, so a closure handed on by a `become` holds by value whoever it is for.
+private const cul_becomes: string = raw"""
+    type F = &Fn(string) -> string
+
+    struct Runs
+        n: int
+
+        on(self, f: F, x: string) -> string = f(x)
+
+        by_method(self, f: F, x: string) -> string
+            val at = f("/p")
+            val me = self
+
+            become me.on(p -> at + p, x)
+    end Runs
+
+    noise(n: int) -> int
+        var a: [256]int = [0; 256]
+
+        for i in 0..<256
+            a[i] = -n
+
+        a[usize(n) % 256]
+
+    applied(f: F, x: string) -> string
+        val under = noise(int(x.bytes.len))
+
+        f(x)
+
+    used(f: F, x: string) -> string
+        val at = f("/p")
+
+        become applied(p -> at + p, x)
+
+    number(f: F, x: string) -> string
+        var n = int(f("/p").bytes.len)
+
+        n += 6
+        become applied(p -> s"$n$p", x)
+
+    named(f: F, x: string) -> string
+        val at = f("/p")
+        val g: F = p -> at + p
+
+        become applied(g, x)
+
+    // Goes round, each time over this round's own string.
+    round(f: F, x: string) -> string
+        if x.bytes.len > 4 then return f(x)
+
+        val at = f(".")
+
+        become round(p -> at + p, x + "x")
+
+    main()
+        for s in ["a", "bb"]
+            println("1", used(p -> s + p, "/x"))
+            println("2", Runs(1).by_method(p -> s + p, "/x"))
+            println("3", number(p -> s + p, "/x"))
+            println("4", named(p -> s + p, "/x"))
+            println("5", round(p -> s + p, "/x"))
+    """
+
+private const cul_becomes_said: string =
+    "1 a/p/x\n2 a/p/x\n3 9/x\n4 a/p/x\n5 a.../xxxx\n1 bb/p/x\n2 bb/p/x\n3 10/x\n4 bb/p/x\n5 bb.../xxxx\n"
+
+@test("a closure a 'become' hands on answers its own capture, though the callee only calls it")
+cul_becomes_run()
+    cul_prints(cul_becomes, cul_becomes_said)
+
+@test("and under AddressSanitizer")
+cul_becomes_under_asan()
+    cul_asan(cul_becomes, cul_becomes_said)
+
 // -- each capture is given back once, and only when the closure is ------------------------------------------
 
 private const cul_frees: string = raw"""
