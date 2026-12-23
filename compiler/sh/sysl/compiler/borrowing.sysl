@@ -782,6 +782,10 @@ private struct CallSink
 
     add(*self, name: string)
         self.names.push(name)
+
+    // The `where` predicate a check runs, where it runs one (`predicate_of`).
+    check(*self, predicate: Option[string])
+        if predicate.is_some() then self.names.push(predicate.unwrap())
 end CallSink
 
 // The names whose slots are this body's own: every `var`/`val` it declares, less any spelling a
@@ -836,13 +840,17 @@ private inert_node(v: &Verdict, calls: &CallSink, exits: &CallSink, q: &QuietSin
             q.site(site)
 
         TStore(place, _, _, _) -> write_at(v, q, b, place)
-        TIncDec(place, _, _, _, _) -> write_at(v, q, b, place)
-        TUpdate(place, _, _, _, dispatch, _, _) ->
+        TIncDec(place, _, _, _, check) ->
+            write_at(v, q, b, place)
+            inert_check(calls, q, checked_with(check))
+        TUpdate(place, _, _, _, dispatch, check, _) ->
             write_at(v, q, b, place)
 
             if dispatch.is_some()
                 calls.add(dispatch.unwrap().name)
                 q.site(Site(dispatch.unwrap().name, buf(), buf()))
+
+            inert_check(calls, q, checked_with(check))
 
         // A comparison may be a trait method rather than an instruction, and then it is a call.
         TCompare(_, cmps) ->
@@ -852,6 +860,13 @@ private inert_node(v: &Verdict, calls: &CallSink, exits: &CallSink, q: &QuietSin
                     q.site(Site(cmp.dispatch.unwrap().name, buf(), buf()))
 
         _ -> if !inert_leaf(x) then both_refuse(v, q)
+
+// The `where` predicate a compound assignment or a `++` checks its answer with: a call as any other.
+private inert_check(calls: &CallSink, q: &QuietSink, predicate: Option[string])
+    calls.check(predicate)
+
+    if predicate.is_some() then q.site(Site(predicate.unwrap(), buf(), buf()))
+end inert_check
 
 // The place a write lands in, where that is one of `locals` reached without a dereference.
 private own_place(place: TExpr, locals: Set[string]) -> bool = *place.kind match
@@ -1062,6 +1077,8 @@ private note_load(into: &NameSink, x: TExpr) = *x.kind match
 private lent_write(v: &Verdict, calls: &CallSink, locals: Set[string], w: TWrite)
     if !own_place(w.place, locals) || !w.check.is_empty() then v.refuse()
     if w.dispatch.is_some() then calls.add(w.dispatch.unwrap().name)
+
+    calls.check(checked_with(w.constraint))
 
 // The statements a lent loop's body may hold: an inert function body's, and an assignment, whose write
 // is judged on its own (`lent_write`).
@@ -1936,11 +1953,20 @@ private touch_node(v: &Verdict, calls: &CallSink, exits: &CallSink, ending: &Kin
             None -> hidden(v, reach, "a call through a trait object's table")
 
         TStore(place, _, _, _) -> touch_place(v, roots, gives, locals, place)
-        TIncDec(place, _, _, _, _) -> touch_place(v, roots, gives, locals, place)
-        TUpdate(place, _, _, _, dispatch, _, _) ->
+        TIncDec(place, _, _, _, check) ->
+            touch_place(v, roots, gives, locals, place)
+            calls.check(checked_with(check))
+        TUpdate(place, _, _, _, dispatch, check, _) ->
             touch_place(v, roots, gives, locals, place)
 
             if dispatch.is_some() then calls.add(dispatch.unwrap().name)
+
+            calls.check(checked_with(check))
+
+        // A subtype's check is a call of its `where` predicate, or two comparisons with a range's ends.
+        TConstrainedCheck(_, target) ->
+            calls.check(predicate_of(target))
+            v.refuse()
 
         TCompare(_, cmps) ->
             for cmp in cmps
@@ -2035,6 +2061,11 @@ private touch_write(v: &Verdict, calls: &CallSink, roots: &TypeSink, gives: &Typ
     if w.op != "=" || !relocation(fills, w.place, w.value) then note_store(reach.writes, aliases, w.place)
 
     if w.dispatch.is_some() then calls.add(w.dispatch.unwrap().name)
+
+    for item in w.check
+        calls.add(item.inv_fn)
+
+    calls.check(checked_with(w.constraint))
 end touch_write
 
 // One write: nothing to note where it lands in a local of the body's own; otherwise the object it
@@ -3364,7 +3395,36 @@ private edge_node(reach: &ReachSink, aliases: Set[string], fills: Fills, closed:
     TVCall(recv, _, _, _, _) -> if !closed && closure_table(texpr_type(recv)) then reach.writes.hide("a call through a closure")
     TCast(_, _) -> note_wcast(reach.wcasts, x)
     TViewAs(_, _) -> note_wcast(reach.wcasts, x)
-    _ -> ()
+
+    // **The code a node runs writes what that code writes**: the functions one names -- a call, an
+    // operator's `impl`, a conversion, an invariant, a `where` predicate -- are the body's callees, joined
+    // to its answer as those are, and hidden code makes the answer opaque (`touch_node`).
+    TCall(_, _, _, _) | TCallPtr(_, _, _, _) | TCompare(_, _) | TTry(_, _, _, _, _, _, _) | TRecheck(_, _, _, _) |
+    TStructInvCheck(_, _, _) | TConstrainedCheck(_, _) | TConstrainedValid(_, _) | TConstrainedStep(_, _, _, _) |
+    TAwait(_, _) | TBlockOn(_, _) | TStep(_, _) | TPark(_) | TYieldNow -> ()
+
+    // C moves its own walk along and writes the place it is handed for one.
+    TVaStart(_) | TVaEnd(_) | TVaArg(_, _) | TVaCopy(_, _) | TVaPass(_) -> ()
+
+    // **Every other node is named, and there is no arm for the rest**, as in `event_node`: these write no
+    // storage themselves, and what is inside one is walked as nodes of its own. Letting go of a value is
+    // the walk's own question (`ReachSink.release`).
+    TIntLit(_, _) | TFloatLit(_, _) | TQuadLit(_, _, _) | TStrLit(_) | TBoolLit(_) | TUnitLit | TNullLit(_) |
+    TCStrLit(_) | TZero(_) | TEmbed(_, _, _) | TGlobal(_, _, _) | TFuncAddr(_, _, _) | TResult(_) | TOld(_, _) |
+    TBox(_, _) | TDowngrade(_, _) | TUpgrade(_, _, _, _) | TDowncast(_, _, _, _, _, _) | TIntoRaw(_, _) |
+    TFromRaw(_, _) | TArrayLit(_, _) | TArrayFill(_, _) | TVectorLit(_, _) | TSplat(_, _) | TLanesAs(_, _) |
+    TLane(_, _, _) | TVecCompare(_, _, _, _) | TSelect(_, _, _, _) | TShuffle(_, _, _, _) |
+    TLaneSet(_, _, _, _) | TReduce(_, _, _) | TVecOp(_, _, _) | TVecLoad(_, _, _) | TBufLit(_, _) |
+    TBufFill(_, _, _) | TIndex(_, _, _) | TLen(_, _) | TBytes(_) | TSlice(_, _, _, _, _) | TFloorCast(_, _) |
+    TLoad(_, _) | TField(_, _, _) | TDeref(_, _) | TTypeId(_, _) | TAddrOf(_, _) | TTempAddr(_, _) |
+    TBinary(_, _, _, _) | TUnary(_, _, _) | TIntOp(_, _, _, _, _) | TCarryOp(_, _, _, _) | TFence(_) |
+    TSysOp(_, _, _) | TVariantFail(_, _) | TVariantFailHeld(_, _) | TFieldUnset(_, _) | TLogical(_, _, _) |
+    TSeq(_) | TStr(_) | TFromBytes(_) | TStrView(_) | TConstView(_, _) | TCrossCopy(_, _, _, _) |
+    TErase(_, _, _) | TStructNew(_, _) | TEnumNew(_, _, _) | TEnumFromInt(_, _) | TEnumTry(_, _, _, _, _) |
+    TDecode(_, _, _, _, _) | TEncode(_, _) | TEnumAttr(_, _, _, _) | TIf(_, _, _, _) | TMatch(_, _, _) |
+    TBlockExpr(_) | TUnreachable | TFallthrough | TWhile(_, _, _, _) | TDoWhile(_, _, _, _) | TLoop(_, _) |
+    TFor(_, _, _, _, _, _, _, _) | TCFor(_, _, _, _, _, _) | TForEach(_, _, _, _, _, _) |
+    TIterate(_, _, _, _, _, _, _, _) | TQuantifier(_, _, _, _, _, _, _) | TCheckedLoop(_, _, _) -> ()
 
 // -- filling and relocating a buffer's storage ------------------------------------------------------
 

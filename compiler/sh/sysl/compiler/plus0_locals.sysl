@@ -1279,7 +1279,13 @@ private event_write(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string]
 
     for item in w.check
         event_call(e, sink, item.inv_fn, w.place.span)
+
+    event_check(e, sink, checked_with(w.constraint), w.place.span)
 end event_write
+
+// A `where` predicate run on a value about to be bound or stored: a call of its function.
+private event_check(e: *Emit, sink: &EventSink, predicate: Option[string], at: Span) =
+    if predicate.is_some() then event_call(e, sink, predicate.unwrap(), at)
 
 // A store: to a local of the frame's own it writes no edge, but it writes that local -- a root's
 // death where the local is one. Anywhere else, the edges `note_store` names.
@@ -1347,11 +1353,18 @@ private event_node(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string],
                 sink.events.push(Event(edge_writes_none(), name, false, sink.def_of(x.kind),
                                        s"'${shown(name)}' is used where its count may move", x.span, ""))
         TStore(place, value, _, _) -> event_store(e, g, sink, aliases, params, tops, place, value)
-        TIncDec(place, _, _, _, _) -> event_store(e, g, sink, aliases, params, tops, place, place)
-        TUpdate(place, _, _, _, dispatch, _, _) ->
+        TIncDec(place, _, _, _, check) ->
+            event_store(e, g, sink, aliases, params, tops, place, place)
+            event_check(e, sink, checked_with(check), x.span)
+        TUpdate(place, _, _, _, dispatch, check, _) ->
             event_store(e, g, sink, aliases, params, tops, place, place)
 
             if dispatch.is_some() then event_call(e, sink, dispatch.unwrap().name, x.span)
+
+            event_check(e, sink, checked_with(check), x.span)
+        TConstrainedCheck(_, target) -> event_check(e, sink, predicate_of(target), x.span)
+        TConstrainedValid(_, target) -> event_check(e, sink, predicate_of(target), x.span)
+        TConstrainedStep(_, target, _, _) -> event_check(e, sink, predicate_of(target), x.span)
         TCall(name, _, _, _) -> event_call(e, sink, name, x.span)
         TCompare(_, cmps) ->
             for cmp in cmps
@@ -1399,7 +1412,30 @@ private event_node(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string],
         TStep(_, _) -> hidden_event(sink, "a suspension", x.span)
         TPark(_) -> hidden_event(sink, "a fiber switch", x.span)
         TYieldNow -> hidden_event(sink, "a fiber switch", x.span)
-        _ -> ()
+
+        // C moves its own walk along and writes the place it is handed for one.
+        TVaStart(_) | TVaEnd(_) | TVaArg(_, _) | TVaCopy(_, _) | TVaPass(_) -> ()
+
+        // **Every other node is named, and there is no arm for the rest**: a node added to the tree says
+        // here whether it runs code or writes storage before the compiler builds. These do neither
+        // themselves; what is inside one is walked as nodes of its own, and a destructor is asked of
+        // every node above.
+        TIntLit(_, _) | TFloatLit(_, _) | TQuadLit(_, _, _) | TStrLit(_) | TBoolLit(_) | TUnitLit | TNullLit(_) |
+        TCStrLit(_) | TZero(_) | TEmbed(_, _, _) | TGlobal(_, _, _) | TFuncAddr(_, _, _) | TResult(_) | TOld(_, _) |
+        TBox(_, _) | TDowngrade(_, _) | TUpgrade(_, _, _, _) | TDowncast(_, _, _, _, _, _) | TIntoRaw(_, _) |
+        TFromRaw(_, _) | TArrayLit(_, _) | TArrayFill(_, _) | TVectorLit(_, _) | TSplat(_, _) | TLanesAs(_, _) |
+        TLane(_, _, _) | TVecCompare(_, _, _, _) | TSelect(_, _, _, _) | TShuffle(_, _, _, _) |
+        TLaneSet(_, _, _, _) | TReduce(_, _, _) | TVecOp(_, _, _) | TVecLoad(_, _, _) | TBufLit(_, _) |
+        TBufFill(_, _, _) | TIndex(_, _, _) | TLen(_, _) | TBytes(_) | TSlice(_, _, _, _, _) | TCast(_, _) |
+        TFloorCast(_, _) | TTypeId(_, _) | TAddrOf(_, _) | TTempAddr(_, _) | TBinary(_, _, _, _) |
+        TUnary(_, _, _) | TIntOp(_, _, _, _, _) | TCarryOp(_, _, _, _) | TFence(_) | TSysOp(_, _, _) |
+        TVariantFail(_, _) | TVariantFailHeld(_, _) | TFieldUnset(_, _) | TLogical(_, _, _) | TSeq(_) | TStr(_) |
+        TFromBytes(_) | TStrView(_) | TConstView(_, _) | TViewAs(_, _) | TCrossCopy(_, _, _, _) |
+        TErase(_, _, _) | TStructNew(_, _) | TEnumNew(_, _, _) | TEnumFromInt(_, _) | TEnumTry(_, _, _, _, _) |
+        TDecode(_, _, _, _, _) | TEncode(_, _) | TEnumAttr(_, _, _, _) | TIf(_, _, _, _) | TMatch(_, _, _) |
+        TBlockExpr(_) | TUnreachable | TFallthrough | TWhile(_, _, _, _) | TDoWhile(_, _, _, _) | TLoop(_, _) |
+        TFor(_, _, _, _, _, _, _, _) | TCFor(_, _, _, _, _, _) | TForEach(_, _, _, _, _, _) |
+        TIterate(_, _, _, _, _, _, _, _) | TQuantifier(_, _, _, _, _, _, _) | TCheckedLoop(_, _, _) -> ()
 end event_node
 
 // A root read through keeps its count where it is. One matched on is not marked: an owned local's
