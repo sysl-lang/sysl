@@ -1696,7 +1696,7 @@ private lent_by_rule(cx: &KeepsCx, f: TFunc, i: usize) -> bool
     // An object -- a callback among them -- is not an address anyone lent, so a body that stores one
     // says so to a call that sees it, whatever reaches it besides. A closure's body is no exception:
     // the closure handed to it may live in the caller's frame, or hold its variables' addresses.
-    if !holds_raw_pointer(f.params[i].1, 0) then return false
+    if !holds_raw_pointer(f.params[i].1) then return false
     if is_closure_body(f) then return true
 
     // **A task cannot keep a trait's promise to borrow**: an async method's body runs after the call
@@ -4627,33 +4627,43 @@ private is_opaque_struct(t: Type) -> bool = t match
 // Whether a value of this type can BE, or hold in place, an address somebody lent -- as against an
 // object behind a reference, which holds only what was captured or stored into it when it was made,
 // and is checked there.
-private holds_raw_pointer(t: Type, depth: int) -> bool
-    if depth > 6 then return false
+private holds_raw_pointer(t: Type) -> bool
+    var seen: Buf[string] = buf()
 
+    holds_raw_within(t, &seen)
+end holds_raw_pointer
+
+// The same, with the structs and enums already being asked about: one that reaches itself through a
+// view answers nothing new for the second asking.
+private holds_raw_within(t: Type, seen: *Buf[string]) -> bool
     t match
         Ptr(inner, _, _) -> !is_opaque_struct(*inner)
-        Volatile(inner) -> holds_raw_pointer(*inner, depth + 1)
-        Array(_, elem, _) -> holds_raw_pointer(*elem, depth + 1)
-        Slice(elem, _) -> holds_raw_pointer(*elem, depth + 1)
+        Volatile(inner) -> holds_raw_within(*inner, seen)
+        Array(_, elem, _) -> holds_raw_within(*elem, seen)
+        Slice(elem, _) -> holds_raw_within(*elem, seen)
+        Results(d) -> holds_raw_within(Struct(d), seen)
+        Constrained(d) -> holds_raw_within(d.base, seen)
         Struct(d) ->
-            if is_closure_literal(t) then return false
+            if is_closure_literal(t) || !first_visit(t, seen) then return false
 
             frozen_element(t) match
-                Some(elem) -> return holds_raw_pointer(elem, depth + 1)
+                Some(elem) -> return holds_raw_within(elem, seen)
                 None -> ()
 
             for item in d.fields
-                if holds_raw_pointer(item.1, depth + 1) then return true
+                if holds_raw_within(item.1, seen) then return true
 
             false
         Enum(d) ->
+            if !first_visit(t, seen) then return false
+
             for v in d.variants
                 for item in v.fields
-                    if holds_raw_pointer(item.1, depth + 1) then return true
+                    if holds_raw_within(item.1, seen) then return true
 
             false
         _ -> false
-end holds_raw_pointer
+end holds_raw_within
 
 // **A frozen buffer holds an address only where its elements do** (`library/sysl/buf/frozen.sysl`),
 // as a view does: its `*T` names the storage `freeze()` took out of a buffer, which is the heap's and
@@ -4930,7 +4940,7 @@ private probe_become(ft: &FrameTrack, call: TExpr)
         TCall(_, args, _, _) -> handed = args
         TVCall(recv, _, args, _, _) -> handed = with_receiver(recv, args)
         TCallPtr(_, args, _, _) -> handed = args
-        _ -> ()
+        _ -> handed = value_parts(call)
 
     for arg in handed
         val core = frame_core(ft, arg)
@@ -7506,7 +7516,7 @@ private refuse_promised(cx: &KeepsCx, faults: &KeepFaults, f: TFunc)
         // A trait method declared `@keeps(p)` may keep `p`: every call through an object is held to
         // the declaration instead (`declared_kept`), and a call that sees the body, to what it keeps.
         val declared = trait_declares(cx, f, i, true)
-        val raw = holds_raw_pointer(f.params[i].1, 0)
+        val raw = holds_raw_pointer(f.params[i].1)
 
         // **A closure made at a callable type that marks the parameter `@keeps` may keep it**: every
         // call through that type is held to the mark instead (`object_marks_kept`), and a call that
