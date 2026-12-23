@@ -371,11 +371,9 @@ gen_borrowed_into(e: *Emit, dest: Val, x: TExpr)
 
                         if !zero_sized(decl.fields[i].1) then vals.push(v)
 
-                    val c = reordered(e, container_reversal(decl, e.target.little_endian()),
-                                      build_bits(e, ranges, vals))
+                    val c = ordered_container(e, decl, build_bits(e, ranges, vals))
 
-                    emit(e, InStore(container_lty(ranges), c, dest,
-                                    AccPlain, None))
+                    emit(e, InStore(container_lty(ranges), c, dest, AccPlain, None))
                 None ->
                     for i in 0..<args.len()
                         if !zero_sized(decl.fields[i].1)
@@ -470,9 +468,10 @@ gen_borrowed_into(e: *Emit, dest: Val, x: TExpr)
             if !(is_zeroed(e, dest) && is_zero_const(v)) then fill_at(e, dest, array_ty, v)
 
         // A copy from one place to another is a copy of bytes. Reading the value out first would
-        // make a first-class aggregate of it for the length of one instruction, which is the cost.
+        // make a first-class aggregate of it for the length of one instruction, which is the cost. A
+        // place whose bytes are not its value is read as one all the same (`bytes_are_value`).
         _ ->
-            if has_address(x)
+            if has_address(x) && bytes_are_value(e, x)
                 emit_memcpy(e, dest, address(e, x), int(e.layout.size(ty)),
                             int(e.layout.claim(ty)))
             else store_through_value(e, dest, x, ty)
@@ -1162,7 +1161,7 @@ emit_inv_check(e: *Emit, v: Val, d: &StructType, inv_fn: string, site: Span)
             val rs = ranges.unwrap()
             val c = extract_held(e, struct_lty(d), v, 0, container_lty(rs), container_held_bytes(rs))
 
-            reordered(e, container_reversal(d, e.target.little_endian()), c)
+            ordered_container(e, d, c)
 
     var args: Buf[IrArg] = buf()
 
@@ -1177,7 +1176,7 @@ emit_inv_check(e: *Emit, v: Val, d: &StructType, inv_fn: string, site: Span)
                     val t = extract_held(e, struct_lty(d), v, struct_field_index(e.layout, d, d.slot(i)), lty(e, ft),
                                          field_held_bytes(d, ft))
 
-                    reordered(e, reversed_width(d, ft, e.target.little_endian()), t)
+                    ordered_field_value(e, d, ft, t)
 
             // A field the boundary takes by address -- a union, a large aggregate -- crosses as a
             // slot holding it, which is how the clause function receives it.

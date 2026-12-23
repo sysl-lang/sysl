@@ -561,6 +561,48 @@ place_reversal(e: *Emit, place: TExpr) -> int = *place.kind match
 // inverse, so the one function turns storage into a value and a value into storage.
 reordered(e: *Emit, bits: int, v: Val) -> Val = if bits == 0 then v else swap_bytes_of(e, bits, v)
 
+// A field of `d` of type `ft` between its value and its storage, either way: every lowering that takes
+// a field out of a struct or puts one in goes through here, or through `ordered_container` for a
+// bitfield struct, so a struct's stated order is asked in one place.
+ordered_field_value(e: *Emit, d: &StructType, ft: Type, v: Val) -> Val =
+    reordered(e, reversed_width(d, ft, e.target.little_endian()), v)
+
+// The container of a bitfield struct `d` between the integer its ranges are taken from and its
+// storage, either way.
+ordered_container(e: *Emit, d: &StructType, c: Val) -> Val =
+    reordered(e, container_reversal(d, e.target.little_endian()), c)
+
+// Whether **the bytes at the place `x` are its value**: an ordinary load of its type at its address, or
+// a copy of the bytes there, is exactly what reading `x` does. Every lowering that hands a place on by
+// its address, or copies one byte for byte, asks this first and goes through `gen_expr` otherwise --
+// whoever reads the address knows nothing of what the read owed on the way:
+//
+// - a field that is bits of a container (`bitfield_ranges`, `c_bit`),
+// - a field kept in its struct's stated byte order (`field_reversal`),
+// - `volatile` storage, whose read has to reach the device,
+// - a union's field whose bytes the read checks (`checked_union_place`).
+//
+// It is asked of `x` alone. What `x` is reached through is a place too, but only its address is wanted,
+// and none of these moves that. Whether the address is on the type's boundary is `on_boundary`'s
+// question, which a caller that copies the bytes need not ask.
+bytes_are_value(e: *Emit, x: TExpr) -> bool
+    if checked_union_place(x) then return false
+    if volatile_in(place_ty(x)) && !in_with_copy(x) then return false
+
+    *x.kind match
+        TField(receiver, index, _) ->
+            val rty = texpr_type(receiver)
+
+            bitfield_ranges_of(rty).is_none() && !c_bit_field(rty, index) && place_reversal(e, x) == 0
+        _ -> true
+end bytes_are_value
+
+// Whether the `index`th field of a receiver of type `rty` that is on its own boundary is on its own
+// too: a `@packed` struct sits on any byte, and so does each field of it.
+on_boundary(e: *Emit, rty: Type, index: int) -> bool = underlying(rty) match
+    Struct(d) if index >= 0 -> !d.packed || e.layout.align(d.fields[usize(index)].1) <= 1
+    _ -> true
+
 // The container a bitfield's receiver is, where `addr` is the outermost container's address: loaded
 // from there, or, where the receiver is itself a field of a bitfield struct, read out of its own
 // container first.
@@ -960,14 +1002,13 @@ whole_packed_of(t: Type) -> Option[&StructType] = underlying(t) match
 whole_bits(e: *Emit, t: Type, d: &StructType, v: Val) -> Val
     val ranges = integer_ranges(d).unwrap()
     val agg = lty(e, t)
-    val little = e.target.little_endian()
     var vals: Buf[Val] = buf()
 
     for i in 0..<ranges.len()
         val r = ranges[i]
         val f = extract_held(e, agg, v, int(i), lty(e, r.ty), field_held_bytes(d, r.ty))
 
-        vals.push(reordered(e, reversed_width(d, r.ty, little), f))
+        vals.push(ordered_field_value(e, d, r.ty, f))
 
     build_bits(e, ranges, vals)
 end whole_bits
@@ -977,12 +1018,11 @@ end whole_bits
 whole_from_bits(e: *Emit, t: Type, d: &StructType, c: Val) -> Val
     val ranges = integer_ranges(d).unwrap()
     val agg = lty(e, t)
-    val little = e.target.little_endian()
     var out = VUndef
 
     for i in 0..<ranges.len()
         val r = ranges[i]
-        val f = reordered(e, reversed_width(d, r.ty, little), read_bits(e, ranges, r, c))
+        val f = ordered_field_value(e, d, r.ty, read_bits(e, ranges, r, c))
 
         out = insert_held(e, agg, out, lty(e, r.ty), f, int(i), field_held_bytes(d, r.ty))
 
