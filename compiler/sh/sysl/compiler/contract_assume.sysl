@@ -17,7 +17,10 @@ import sysl.text.Search
 //
 //  - The callee checks the same condition **before every return**, and the two ways a function can
 //    leave without reaching one -- a tail call and a `become` -- are both refused on a function that
-//    has an `ensures`. So control arriving after the call is control that passed the check.
+//    has an `ensures`. So control arriving after the call is control that passed the check, but for a
+//    body a `?` can leave and an `async` one's call, and neither says anything. And the check is not
+//    the last thing a function does: a clause that a `defer` or a destructor running after it could
+//    have made false is not repeated (`contract_late.sysl`).
 //  - Nothing strips that check. The only clause that does not run is one naming a `@ghost` function
 //    (`ghostly`), and those are skipped here by the same test rather than by a second one that could
 //    drift from it.
@@ -35,8 +38,8 @@ import sysl.text.Search
 //      that would not even lower in a caller's frame: `old(e)`, whose snapshot slot belongs to the
 //      callee, and `result` where the call left no register to bind it to.
 //   2. An argument may not read the same thing twice -- `f(next())` passes one value and would compute
-//      a second one here, and `f(&n, n)` passes a value the call is then free to overwrite. So an
-//      argument is substituted only where it is `stable`.
+//      a second one here, `f(&n, n)` passes a value the call is then free to overwrite, and `f(n, n++)`
+//      one a later argument does. So an argument is substituted only where it is `stable`.
 //   3. **The callee may have changed its own copy of a parameter before the check ran.** Where the
 //      body assigns to a parameter, or to a field or element of one, or takes its address, the two
 //      readings are different values; `rebound_body` finds those and they are left alone. Writing
@@ -55,15 +58,40 @@ llvm_assume() -> string = llvm_assume_entry().base
 // per function rather than once per call site, the library having call sites in the hundreds -- and
 // every struct's synthesised `invariant` function by the name it is emitted under.
 //
-// A `@ghost` function is not in the first because nothing executable calls one.
+// A `@ghost` function is not in the first because nothing executable calls one, and a clause that may no
+// longer hold when the caller goes on is not in it either (`contract_late.sysl`).
 record_contracts(e: *Emit, p: TProgram)
+    var viewed: Option[bool] = None
+
     for i in 0..<p.funcs.len()
         val f = p.funcs[i]
 
-        if !f.ensures.is_empty() && !f.ghost then e.contracted.put(f.name, (f, rebound_body(f.body)))
+        if !f.ensures.is_empty() && !f.ghost
+            if viewed.is_none() then viewed = Some(views_run_code(e, p))
+
+            val written = rebound_body(f.body)
+            var clauses: Buf[TExpr] = buf()
+
+            for item in f.ensures
+                clauses.push(item.cond)
+
+            for name in written_by(clauses)
+                written.add(name)
+
+            told_clauses(e, f, written, viewed.unwrap()) match
+                Some(told) -> e.contracted.put(f.name, ToldContract(f, written, told))
+                None -> ()
+        end if
 
         if f.name.contains("$inv") then e.inv_funcs.put(f.name, f)
 end record_contracts
+
+// A function whose postconditions a call site may repeat: the parameters its body or its clauses may
+// have rebound, and which of its clauses still hold once it has returned.
+struct ToldContract
+    f: TFunc
+    written: Set[string]
+    told: Buf[bool]
 
 // **What a caller is told a call established** -- an `llvm.assume` per postcondition of `name`, laid
 // down after the call has returned. `result` is the register the call answered with, where it left
@@ -73,14 +101,18 @@ assume_ensures(e: *Emit, name: string, args: Buf[TExpr], result: Option[Val])
 
     if found.is_none() then return
 
-    val f = found.unwrap().0
-    val written = found.unwrap().1
+    val promised = found.unwrap()
+    val f = promised.f
 
-    for item in f.ensures
-        val clause = item.cond
+    // An export answering out of memory can come back without the check, its answer standing for the
+    // refusal (`oom_boundary.sysl`).
+    if oom_entry_here(e, f) then return
 
-        if !ghostly(e, clause)
-            val ported = at_call(e, clause, f.params, args, written, result.is_some())
+    val sub = at_call(e, promised, args)
+
+    for i in 0..<f.ensures.len()
+        if promised.told[i]
+            val ported = port(f.ensures[i].cond, sub, result.is_some(), true)
 
             if ported.is_some()
                 val saved = e.result_ssa
@@ -403,13 +435,17 @@ private storage_of_len(e: *Emit, x: TExpr) -> Option[Val] = *x.kind match
 // **Integer division and remainder are excluded although LLVM calls them side-effect free**, because a
 // zero divisor is undefined behaviour: emitting one at a call site introduces a way for the program to
 // be wrong that the source never wrote. Every other arithmetic instruction sysl emits is total.
+//
+// **A load is one only where it is a plain one.** A `volatile` read is something the program does -- a
+// status register may clear itself on being read -- so a clause over one is checked where it was
+// written and read nowhere else; nor does a second read of an atomic answer what the first did.
 private effect_free(i: Inst) -> bool = i match
     InBin(_, op, _, _, _) -> op != OpSDiv && op != OpUDiv && op != OpSRem && op != OpURem
     InNeg(_, _, _) -> true
     InIntCmp(_, _, _, _, _) -> true
     InFloatCmp(_, _, _, _, _) -> true
     InCast(_, _, _, _, _) -> true
-    InLoad(_, _, _, _, _) -> true
+    InLoad(_, _, _, access, _) -> is_plain_access(access)
     InGep(_, _, _, _) -> true
     InGepInBounds(_, _, _, _) -> true
     InExtract(_, _, _, _) -> true
@@ -422,22 +458,31 @@ private effect_free(i: Inst) -> bool = i match
 
 // -- the clause in the caller's terms ------------------------------------------------------------------
 
-// One clause of a function taking `params`, rewritten for a caller that passed `args`, or nothing where
-// it cannot be. `written` is what the callee's body may have rebound, and `has_result` whether the call
-// left a register for `result` to name.
-private at_call(e: *Emit, clause: TExpr, params: Buf[(string, Type)], args: Buf[TExpr],
-                written: Set[string], has_result: bool) -> Option[TExpr]
-    if written.has(OPAQUE) then return None
-
+// The argument that filled each parameter of a call, where reading it again answers what the callee was
+// handed. A parameter left out is one no clause can name here.
+//
+// **An argument handed over with its count is left out**: the callee gave that count back on its way
+// out, so what the caller's slot still points at may be freed.
+private at_call(e: *Emit, promised: ToldContract, args: Buf[TExpr]) -> Buf[(string, TExpr)]
+    val f = promised.f
+    val written = promised.written
     var sub: Buf[(string, TExpr)] = buf()
-    val n = if params.len() < args.len() then params.len() else args.len()
+
+    if written.has(OPAQUE) then return sub
+
+    val n = if f.params.len() < args.len() then f.params.len() else args.len()
+
+    // The arguments are worked out in order and the call is made after the last, so a local one of them
+    // assigns no longer holds what an earlier one read out of it.
+    val assigned = written_by(args)
 
     for i in 0..<n
-        val name = params[i].0
+        val (name, ty) = f.params[i]
+        val handed = e.owned_params.has(owned_key(f.name, i)) && owns_value(e, ty)
 
-        if !written.has(name) && stable(e, args[i]) then sub.push((name, args[i]))
+        if !written.has(name) && !handed && stable(e, args[i], assigned) then sub.push((name, args[i]))
 
-    port(clause, sub, has_result, true)
+    sub
 end at_call
 
 // The clause over `sub`'s values, or nothing. A name the substitution has no entry for is one whose
@@ -465,7 +510,11 @@ private port(x: TExpr, sub: Buf[(string, TExpr)], has_result: bool, globals: boo
         TLen(r, ty) -> rebuilt(x.span, port(r, sub, has_result, globals), p -> TLen(p, ty))
         TCast(o, ty) -> rebuilt(x.span, port(o, sub, has_result, globals), p -> TCast(p, ty))
         TFloorCast(o, ty) -> rebuilt(x.span, port(o, sub, has_result, globals), p -> TFloorCast(p, ty))
-        TAddrOf(p, ty) -> rebuilt(x.span, port(p, sub, has_result, globals), q -> TAddrOf(q, ty))
+
+        // The address of a parameter is a slot of the callee's, which is nowhere in the caller.
+        TAddrOf(p, ty) ->
+            if outside_frame(p) then rebuilt(x.span, port(p, sub, has_result, globals), q -> TAddrOf(q, ty))
+            else None
         TUnary(op, o, ty) -> rebuilt(x.span, port(o, sub, has_result, globals), p -> TUnary(op, p, ty))
         TBinary(op, l, r, ty) ->
             both(x.span, port(l, sub, has_result, globals), port(r, sub, has_result, globals),
@@ -475,6 +524,13 @@ private port(x: TExpr, sub: Buf[(string, TExpr)], has_result: bool, globals: boo
                  (a, b) -> TLogical(op, a, b))
         TCompare(operands, cmps) -> port_compare(x.span, operands, cmps, sub, has_result, globals)
         _ -> None
+
+// Whether a place lies in storage both frames reach: a module's, or what a pointer points at.
+private outside_frame(place: TExpr) -> bool = *place.kind match
+    TGlobal(_, _, _) -> true
+    TDeref(_, _) -> true
+    TField(r, _, _) -> outside_frame(r)
+    _ -> false
 
 private port_compare(at: Span, operands: Buf[TExpr], cmps: Buf[TCmp], sub: Buf[(string, TExpr)],
                      has_result: bool, globals: bool) -> Option[TExpr]
@@ -516,9 +572,11 @@ end both
 // ordinary-looking one.** `f(&n, n)` hands over a pointer and a value, and the callee is free to write
 // through the pointer before it returns -- so re-reading `n` here yields a number the promise was
 // never made about. The same is true of a global, which any call may write, and of a `ref`, which is
-// somebody else's storage wearing a local's name. What is left is a constant, a local whose address
-// the caller never let out, the address of a slot, and arithmetic over those.
-private stable(e: *Emit, x: TExpr) -> bool = *x.kind match
+// somebody else's storage wearing a local's name. `f(n, n++)` is the same with no callee in it: the
+// later argument writes the local before the call is made, and `assigned` is every local the arguments
+// write. What is left is a constant, a local whose address the caller never let out and no argument
+// assigns, the address of a slot, and arithmetic over those.
+private stable(e: *Emit, x: TExpr, assigned: Set[string]) -> bool = *x.kind match
     TIntLit(_, _) -> true
     TFloatLit(_, _) -> true
     TQuadLit(_, _, _) -> true
@@ -528,22 +586,23 @@ private stable(e: *Emit, x: TExpr) -> bool = *x.kind match
     TStrLit(_) -> true
     TEmbed(_, _, _) -> true
     TLoad(name, _) ->
-        !e.caller_exposed.has(OPAQUE) && !e.caller_exposed.has(name) && !is_promoted(e, name)
+        !e.caller_exposed.has(OPAQUE) && !e.caller_exposed.has(name) && !is_promoted(e, name) &&
+            !assigned.has(OPAQUE) && !assigned.has(name)
     TAddrOf(p, _) -> *p.kind match
         TLoad(_, _) -> true
         TGlobal(_, _, _) -> true
         _ -> false
-    TCast(o, _) -> stable(e, o)
-    TFloorCast(o, _) -> stable(e, o)
-    TUnary(_, o, _) -> stable(e, o)
-    TBinary(_, l, r, _) -> stable(e, l) && stable(e, r)
-    TLogical(_, l, r) -> stable(e, l) && stable(e, r)
-    TCompare(operands, _) -> all_stable(e, operands)
+    TCast(o, _) -> stable(e, o, assigned)
+    TFloorCast(o, _) -> stable(e, o, assigned)
+    TUnary(_, o, _) -> stable(e, o, assigned)
+    TBinary(_, l, r, _) -> stable(e, l, assigned) && stable(e, r, assigned)
+    TLogical(_, l, r) -> stable(e, l, assigned) && stable(e, r, assigned)
+    TCompare(operands, _) -> all_stable(e, operands, assigned)
     _ -> false
 
-private all_stable(e: *Emit, xs: Buf[TExpr]) -> bool
+private all_stable(e: *Emit, xs: Buf[TExpr], assigned: Set[string]) -> bool
     for item in xs
-        if !stable(e, item) then return false
+        if !stable(e, item, assigned) then return false
 
     true
 end all_stable
