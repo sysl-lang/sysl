@@ -75,18 +75,47 @@ private val Mirror = raw"""
 @test("the sysroot is unpacked from its pinned packages, and a second run needs no mirror")
 lxt_the_sysroot_is_made_once()
     holds(Mirror + raw"""
-    made=$(sh $s/linux_sysroot.sh $1/pins)
+    made=$(sh $s/linux_sysroot.sh arm64 $1/pins)
     test "$(cat $made/usr/include/here.h)" = 'int here;'
     test "$(ls $1/cache)" = "$(basename $made)"
     rm -r $1/mirror
-    test "$(sh $s/linux_sysroot.sh $1/pins)" = "$made"
+    test "$(sh $s/linux_sysroot.sh arm64 $1/pins)" = "$made"
+    """)
+
+@test("the sysroots of two processors stand side by side, though their pins read alike")
+lxt_a_sysroot_for_each_processor()
+    holds(Mirror + raw"""
+    arm=$(sh $s/linux_sysroot.sh arm64 $1/pins)
+    intel=$(sh $s/linux_sysroot.sh x86_64 $1/pins)
+    test "$arm" != "$intel"
+    test -f $arm/usr/include/here.h
+    test -f $intel/usr/include/here.h
+    """)
+
+@test("a sysroot is made for a processor that is named, and only for one a release ships")
+lxt_a_sysroot_names_its_processor()
+    for named in ["", "riscv64", "$1/pins"]
+        val answer = scripted(Mirror + "\nif sh $s/linux_sysroot.sh " + named + "; then echo made; fi\nls -A $1/cache 2>/dev/null || :\n")
+
+        assert(answer.err.unwrap_or("").contains("usage: linux_sysroot.sh arm64|x86_64"), answer.err.unwrap_or(""))
+        assert_eq(answer.text, "")
+end lxt_a_sysroot_names_its_processor
+
+// A package pinned for one processor and forgotten, or left at another version, for the other would give
+// the two binaries different sysroots.
+@test("the two processors' pins name the same packages at the same versions")
+lxt_the_pins_agree()
+    holds(raw"""
+    named() { grep -v '^#' $s/linux_sysroot.$1.pins | sed -e 's/^[0-9a-f]\{64\}  //' -e "s/_$2\.deb\$//"; }
+    test "$(named arm64 arm64 | wc -l)" -eq 5
+    test "$(named arm64 arm64)" = "$(named x86_64 amd64)"
     """)
 
 @test("a package that is not the pinned one is refused, and leaves no sysroot")
 lxt_a_changed_package_is_refused()
     val answer = scripted(Mirror + raw"""
     echo more >> $1/mirror/pool/one.deb
-    if sh $s/linux_sysroot.sh $1/pins; then echo made; fi
+    if sh $s/linux_sysroot.sh x86_64 $1/pins; then echo made; fi
     ls -A $1/cache
     """)
 
@@ -98,7 +127,7 @@ end lxt_a_changed_package_is_refused
 lxt_a_missing_package_is_refused()
     val answer = scripted(Mirror + raw"""
     echo "0000  pool/two.deb" >> $1/pins
-    if sh $s/linux_sysroot.sh $1/pins; then echo made; fi
+    if sh $s/linux_sysroot.sh arm64 $1/pins; then echo made; fi
     ls -A $1/cache
     """)
 
@@ -108,35 +137,46 @@ end lxt_a_missing_package_is_refused
 
 // The sysroot is the real one here, and is not fetched for a test: where no release has cached it on this
 // machine the test skips.
-@test("the library's C compiles against the headers of the oldest glibc supported")
+@test("the library's C compiles against the headers of the oldest glibc supported, on each processor")
 lxt_the_librarys_c_compiles_on_the_oldest_glibc()
-    val answer = scripted(raw"""
-    if ! root=$(SYSL_SYSROOT_MIRROR=file:///nowhere sh $s/linux_sysroot.sh 2>/dev/null); then echo none; exit 0; fi
+    for (cpu, arch) in Processors
+        val answer = scripted(s"cpu=$cpu arch=$arch\n" + raw"""
+    if ! root=$(SYSL_SYSROOT_MIRROR=file:///nowhere sh $s/linux_sysroot.sh $cpu 2>/dev/null); then echo none; exit 0; fi
     find ../library -name '*.c' | while read -r file; do
-        clang --target=aarch64-linux-gnu --sysroot=$root -fsyntax-only -w "$file" || echo "$file"
+        clang --target=$arch-linux-gnu --sysroot=$root -fsyntax-only -w "$file" || echo "$file"
     done
     """)
 
-    if answer.text == "none\n" then skip("scripts/linux_sysroot.sh has not been run on this machine")
+        if answer.text == "none\n" then skip(s"scripts/linux_sysroot.sh $cpu has not been run on this machine")
 
-    assert(answer.status.ok() && answer.text == "", answer.text + answer.err.unwrap_or(""))
+        assert(answer.status.ok() && answer.text == "", answer.text + answer.err.unwrap_or(""))
 end lxt_the_librarys_c_compiles_on_the_oldest_glibc
 
-// Everything `linux_tarball.sh` asks for, faked under `$1`: a compiler that writes the header of an
-// aarch64 ELF file where `-o` says, a readelf, a linker's name on the PATH, and a sysroot's landmarks.
-// A tarball an earlier run left stands in `$1/out`.
-private val Leg = raw"""
-    mkdir -p $1/bin $1/out $1/root/usr/include/linux $1/root/usr/lib/aarch64-linux-gnu
-    mkdir -p $1/root/lib/aarch64-linux-gnu $1/root/usr/lib/gcc/aarch64-linux-gnu
+// Each processor a Linux tarball is made for, as the tarball names it and as its target does.
+private val Processors = [("arm64", "aarch64"), ("x86_64", "x86_64")]
+
+// Everything `linux_tarball.sh` asks for, faked under `$1` for the processor `$cpu`, `$arch` to a target:
+// a compiler that writes where `-o` says the header of an ELF file for the machine `--target` named, a
+// readelf, a linker's name on the PATH, and a sysroot's landmarks. A tarball an earlier run left stands
+// in `$1/out`.
+private leg(cpu: string, arch: string) -> string = s"cpu=$cpu arch=$arch\n" + raw"""
+    mkdir -p $1/bin $1/out $1/root/usr/include/linux $1/root/usr/lib/$arch-linux-gnu
+    mkdir -p $1/root/lib/$arch-linux-gnu $1/root/usr/lib/gcc/$arch-linux-gnu
     : > $1/root/usr/include/stdio.h
     : > $1/root/usr/include/linux/version.h
-    : > $1/root/usr/lib/aarch64-linux-gnu/crt1.o
-    : > $1/root/lib/aarch64-linux-gnu/libc.so.6
+    : > $1/root/usr/lib/$arch-linux-gnu/crt1.o
+    : > $1/root/lib/$arch-linux-gnu/libc.so.6
     cat > $1/bin/fake-sysl <<'EOF'
     #!/bin/sh
     echo "$SYSL_EXTRA_CFLAGS" > "$(dirname "$0")/cflags"
-    while [ "$1" != -o ]; do shift; done
-    { printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\003\000\267\000\001\000\000\000'
+    while [ "$1" != -o ]; do
+        case "$1" in
+            aarch64-linux) machine='\267' ;;
+            x86_64-linux) machine='\076' ;;
+        esac
+        shift
+    done
+    { printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\003\000'"$machine"'\000\001\000\000\000'
       head -c 40 /dev/zero; } > "$2"
     EOF
     printf '#!/bin/sh\necho GLIBC_2.34\n' > $1/bin/readelf
@@ -144,32 +184,62 @@ private val Leg = raw"""
     chmod +x $1/bin/*
     export PATH=$1/bin:$PATH SYSL_READELF=$1/bin/readelf SYSL_RELEASE_SYSROOT=$1/root
     unset SYSL_RELEASE_SLOT
-    echo old > $1/out/sysl-9.9.9-linux-arm64.tar.gz
-    echo old > $1/out/sysl-9.9.9-linux-arm64.tar.gz.sha256
+    echo old > $1/out/sysl-9.9.9-linux-$cpu.tar.gz
+    echo old > $1/out/sysl-9.9.9-linux-$cpu.tar.gz.sha256
     """
 
-// Runs the leg after `change`, which breaks one thing; it has to fail saying `said`, with nothing of a
-// finished tarball's name left behind, the earlier run's included.
+// Runs the leg for each processor after `change`, which breaks one thing; it has to fail saying `said`,
+// `$cpu` and `$arch` in it being that processor's, with nothing of a finished tarball's name left behind,
+// the earlier run's included.
 private refused(change: string, said: string)
-    val answer = scripted(Leg + change + raw"""
-    if sh $s/linux_tarball.sh 9.9.9 $1/bin/fake-sysl $1/out > $1/log; then echo finished; fi
+    for (cpu, arch) in Processors
+        val answer = scripted(leg(cpu, arch) + change + raw"""
+    if sh $s/linux_tarball.sh $cpu 9.9.9 $1/bin/fake-sysl $1/out > $1/log; then echo finished; fi
     find $1/out -name '*.tar.gz' -o -name '*.sha256'
     """)
 
-    assert(answer.err.unwrap_or("").contains(said), answer.err.unwrap_or(""))
-    assert_eq(answer.text, "")
+        assert(answer.err.unwrap_or("").contains(said.replace("$cpu", cpu).replace("$arch", arch)), answer.err.unwrap_or(""))
+        assert_eq(answer.text, "")
 end refused
 
 @test("a sysroot that is missing, or is not one, fails the Linux leg")
 lxt_no_sysroot_no_tarball()
-    refused("\nrm -r $1/root\n", "is not a linux-arm64 sysroot")
-    refused("\nrm $1/root/lib/aarch64-linux-gnu/libc.so.6\n", "it has no lib/aarch64-linux-gnu/libc.so.6")
+    refused("\nrm -r $1/root\n", "is not a linux-$cpu sysroot")
+    refused("\nrm $1/root/lib/$arch-linux-gnu/libc.so.6\n", "it has no lib/$arch-linux-gnu/libc.so.6")
 
-@test("a build that fails, or is not an aarch64 Linux binary, fails the Linux leg")
+@test("a build that fails, or is not a Linux binary, fails the Linux leg")
 lxt_a_bad_build_no_tarball()
     refused("\nprintf '#!/bin/sh\\nexit 1\\n' > $1/bin/fake-sysl\n", "the Linux build failed")
     refused("\nprintf '#!/bin/sh\\nexit 0\\n' > $1/bin/fake-sysl\n", "wrote no binary")
-    refused("\nprintf '#!/bin/sh\\necho text > \"$6\"\\n' > $1/bin/fake-sysl\n", "not an aarch64 Linux binary")
+    refused("\nprintf '#!/bin/sh\\necho text > \"$6\"\\n' > $1/bin/fake-sysl\n", "not a Linux binary for $cpu")
+
+// The compiler here answers for the other processor whatever `--target` it is given, which a tarball's
+// name would then belie.
+@test("a Linux binary for the other processor fails the Linux leg")
+lxt_the_other_processor_no_tarball()
+    for ((cpu, arch), other) in [(("arm64", "aarch64"), "x86_64"), (("x86_64", "x86_64"), "aarch64")]
+        val answer = scripted(leg(cpu, arch) + s"other=$other\n" + raw"""
+    printf '#!/bin/sh\nexec sh "%s" --target %s-linux -o "$6"\n' $1/bin/fake-sysl $other > $1/bin/wrong-sysl
+    chmod +x $1/bin/wrong-sysl
+    if sh $s/linux_tarball.sh $cpu 9.9.9 $1/bin/wrong-sysl $1/out > $1/log; then echo finished; fi
+    grep -c ELF $1/log
+    find $1/out -name '*.tar.gz' -o -name '*.sha256'
+    """)
+
+        assert(answer.err.unwrap_or("").contains(s"not a Linux binary for $cpu: ELF 64-bit"), answer.err.unwrap_or(""))
+        assert_eq(answer.text, "1\n")
+end lxt_the_other_processor_no_tarball
+
+@test("a processor no release ships fails the Linux leg before it touches anything")
+lxt_an_unknown_processor_no_tarball()
+    val answer = scripted(leg("arm64", "aarch64") + raw"""
+    if sh $s/linux_tarball.sh riscv64 9.9.9 $1/bin/fake-sysl $1/out; then echo finished; fi
+    cat $1/out/sysl-9.9.9-linux-arm64.tar.gz
+    """)
+
+    assert(answer.err.unwrap_or("").contains("'riscv64' is not a processor a Linux tarball is made for"), answer.err.unwrap_or(""))
+    assert_eq(answer.text, "old\n")
+end lxt_an_unknown_processor_no_tarball
 
 @test("a binary that needs a newer glibc than 2.35 fails the Linux leg")
 lxt_a_new_glibc_no_tarball() =
@@ -179,10 +249,10 @@ lxt_a_new_glibc_no_tarball() =
 // The macOS `tar` alone has the flags that keep a Mac's attributes out of the archive.
 @test("the Linux tarball is laid out as the macOS one, owned by root, and named only when finished")
 lxt_the_tarball_is_a_prefix()
-    holds(Leg + raw"""
-    sh $s/linux_tarball.sh 9.9.9 $1/bin/fake-sysl $1/out
+    for (cpu, arch) in Processors do holds(leg(cpu, arch) + raw"""
+    sh $s/linux_tarball.sh $cpu 9.9.9 $1/bin/fake-sysl $1/out
     test "$(cat $1/bin/cflags)" = "--sysroot=$1/root -fuse-ld=lld"
-    test "$(ls $1/out)" = "$(printf 'sysl-9.9.9-linux-arm64.tar.gz\nsysl-9.9.9-linux-arm64.tar.gz.sha256')"
+    test "$(ls $1/out)" = "$(printf 'sysl-9.9.9-linux-%s.tar.gz\nsysl-9.9.9-linux-%s.tar.gz.sha256' $cpu $cpu)"
     (cd $1/out && shasum -a 256 -c *.sha256)
     mkdir $1/prefix
     tar -xzf $1/out/*.tar.gz -C $1/prefix
