@@ -1,0 +1,485 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Status}
+
+// **A field whose bytes are not its value is read as a value wherever it goes** (`bytes_are_value`,
+// `emit_place.sysl`). A lowering that hands a place on by its address, or copies one byte for byte,
+// skips whatever the read owes: the reversal of a `@byte_order` field, the load a `volatile` register
+// is, the check of a union's field, the alignment of a `@packed` one. Two did -- the place entry of a
+// function whose answer is a field of its parameter (`place_entry.sysl`), and a value built in place
+// out of one (`gen_borrowed_into`) -- and the check of a union's field read the bytes unreversed.
+//
+// The axes: how the struct is held (a parameter, `self`, a field, an element, a payload, a tuple, a
+// reference, a pointer, a default, a generic, an object, a capture, an `async` frame, a constant,
+// module storage, an instance C passes); what the field is (an integer, an enum, a subtype, a bitfield
+// container); read and written; -O0 and -O2. The oracle is the numbers the program wrote and the bytes
+// in memory. Skipped: a big-endian machine, which no target is; an atomic on a field, a `ref` to one
+// and a float, pointer or array of wider integers in a `@byte_order` struct, each refused
+// (`tests_bor_byte_order.sysl`).
+
+private fbv_ready() -> bool = std_root().is_ok() && clang_available()
+
+// The program built at `level` with `c` beside it and run: how it ended, what it printed, and what it
+// or the build said on standard error.
+private fbv_run(text: string, c: string, level: string) -> (Status, string, string)
+    val root = make_temp_dir("sysl-fbv").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+    if c != "" then write_text(s"$root/probe.c", c).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (Status.Exited(-1), "", failure_text(why))
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> (Status.Exited(-1), "", "the program that was built could not be run")
+        Ok(out) -> (out.status, out.text, out.err.unwrap_or(""))
+end fbv_run
+
+private fbv_prints(text: string, printed: string, c: string = "")
+    if !fbv_ready() then return
+
+    for level in ["0", "2"]
+        val (state, out, err) = fbv_run(text, c, level)
+
+        assert_eq(err, "")
+        assert_eq(out, printed)
+        assert(state == Status.Exited(0), s"-O$level stopped with $state")
+end fbv_prints
+
+// The program's IR for this machine, which has every function the program defines.
+private fbv_ir(text: string) -> string
+    val root = make_temp_dir("sysl-fbv").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val ir = emit_llvm_text(root, None) match
+        Err(why) -> s"did not compile: ${failure_text(why)}"
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    assert(ir.contains("define i32 @main("), ir)
+    ir
+end fbv_ir
+
+private val fbv_wire: string = raw"""
+    import sysl.raw.ptr_cast
+
+    enum Kind: u16 derives Hash
+        One = 1
+        Two = 2
+
+    @byte_order(big)
+    struct Wire derives Eq, Hash
+        n: u16
+        k: Kind
+        w: u32
+
+        own(self) -> u16 = self.n
+        lent(*self) -> u32 = self.w
+
+    n_of(w: Wire) -> u16 = w.n
+    k_of(w: Wire) -> Kind = w.k
+    w_of(w: Wire) -> u32 = w.w
+    same(x: u16) -> u16 = x
+    wide(x: u32) -> u32 = x
+
+    var w = Wire(1, Two, 3)
+
+    """
+
+@test("a '@byte_order(big)' field read through a by-value parameter is the value, not the bytes")
+fbv_shortest()
+    fbv_prints(raw"""
+        @byte_order(big)
+        struct Wire
+            n: u16
+
+        read(w: Wire) -> u16 = w.n
+
+        var w = Wire(1)
+        println(w.n, read(w))
+        """, "1 1\n")
+end fbv_shortest
+
+@test("through a parameter, a receiver, a call of a call, and a field handed on as an argument")
+fbv_parameters()
+    fbv_prints(fbv_wire + raw"""
+        struct Outer
+            w: Wire
+
+            inner(self) -> u32 = self.w.w
+
+        again(w: Wire) -> u32 = w_of(w)
+        same_kind(k: Kind) -> Kind = k
+        outer_of(o: Outer) -> u32 = o.w.w
+
+        var o = Outer(w)
+
+        println(n_of(w), k_of(w) == Two, w_of(w), again(w))
+        println(same(w.n), same_kind(w.k) == Two, wide(w.w))
+        println(w.own(), w.lent(), Outer(w).inner())
+        println(outer_of(o), o.inner(), w_of(o.w), wide(o.w.w), o.w.own())
+        """, "1 true 3 3\n1 true 3\n1 3 3\n3 3 3 3 1\n")
+end fbv_parameters
+
+@test("out of an element, a payload, a tuple, a reference, a pointer, a default, a generic and an object")
+fbv_holders()
+    fbv_prints(fbv_wire + raw"""
+        trait Reads
+            word(self) -> u32
+
+        impl Reads for Wire
+            word(self) -> u32 = self.w
+
+        second(ws: [2]Wire) -> u32 = ws[1].w
+        paid(o: Option[Wire]) -> u16 = o match
+            Some(w) -> w.n
+            None -> panic("none")
+        paired(p: (bool, Wire)) -> u32 = p.1.w
+        part[T](p: (T, Wire)) -> u16 = p.1.n
+        boxed(w: &Wire) -> u32 = w.w
+        pointed(w: *Wire) -> u32 = w.w
+        defaulted(w: Wire = Wire(1, Two, 3)) -> u32 = w.w
+        gen[T: Reads](t: T) -> u32 = t.word()
+
+        var two = [w, w]
+        var some = Some(w)
+        var pair = (true, w)
+        val r: &Wire = Wire(1, Two, 3)
+        val object: &Reads = Wire(1, Two, 3)
+
+        println(second(two), w_of(two[1]), paid(some), paired(pair), part(pair))
+        println(boxed(r), pointed(&w), w_of(*r), wide(r.w))
+        println(defaulted(), defaulted(w), gen(w), w.word(), object.word())
+        """, "3 3 1 3 1\n3 3 3 3\n3 3 3 3 3\n")
+end fbv_holders
+
+@test("out of a pattern, a constant, module storage, a capture, an async frame, and equal and hashed as itself")
+fbv_other_reads()
+    fbv_prints(fbv_wire + raw"""
+        split(w: Wire) -> u32
+            val Wire(n, k, x) = w
+
+            u32(n) + x
+        on_kind(w: Wire) -> int = w.k match
+            One -> 1
+            Two -> 2
+        const folded(w: Wire) -> u32 = w.w
+
+        async tick() -> u32 = 0
+        async soon(w: Wire) -> u32 = w.w
+        async later(w: Wire) -> u32
+            val x = await tick()
+
+            w.w + x
+
+        const fixed: u32 = folded(Wire(1, Two, 3))
+        static val stored: Wire = Wire(1, Two, 3)
+
+        val f = () -> w.w
+        val g = () -> w_of(w)
+
+        println(split(w), on_kind(w))
+        println(fixed, w_of(stored), wide(stored.w), folded(w))
+        println(f(), g(), block_on(later(w)), block_on(soon(w)))
+        println(w == Wire(1, Two, 3), w == Wire(1, Two, 4), w.hash() == Wire(1, Two, 3).hash())
+        """, "4 2\n3 3 3 3\n3 3 3 3\ntrue false true\n")
+end fbv_other_reads
+
+@test("what is written is kept most significant byte first and read back through a parameter")
+fbv_writes()
+    fbv_prints(fbv_wire + raw"""
+        w.w += 1
+        w.n = same(w.n) + 0x0201
+
+        val raw: *u8 = ptr_cast(&w)
+
+        println(w_of(w), n_of(w))
+        println(raw[0], raw[1], raw[2], raw[3], raw[4], raw[7])
+
+        raw[4] = 1
+
+        println(w_of(w), wide(w.w))
+        """, "4 514\n2 2 0 2 0 4\n16777220 16777220\n")
+end fbv_writes
+
+@test("a '@byte_order(little)' struct, a u24, a packed one and a bitfield container through a parameter")
+fbv_other_layouts()
+    fbv_prints(raw"""
+        @byte_order(little)
+        struct Le
+            v: u32
+
+        @packed
+        @byte_order(big)
+        struct Tight
+            tag: u8
+            mid: u24
+            far: u64
+
+        @packed
+        @byte_order(big)
+        struct Frag
+            offset: u13
+            flags: u3
+
+        @byte_order(big)
+        struct Holds
+            f: Frag
+
+        le_of(x: Le) -> u32 = x.v
+        mid_of(t: Tight) -> u24 = t.mid
+        far_of(t: Tight) -> u64 = t.far
+        offset_of(f: Frag) -> u13 = f.offset
+        held_of(h: Holds) -> u3 = h.f.flags
+        frag_of(h: Holds) -> Frag = h.f
+        same24(x: u24) -> u24 = x
+
+        var x = Le(3)
+        var t = Tight(9, 0x010203, 5)
+        var h = Holds(Frag(258, 2))
+
+        println(le_of(x), mid_of(t), same24(t.mid), far_of(t))
+        println(offset_of(h.f), held_of(h), frag_of(h).offset)
+        """, "3 66051 66051 5\n258 2 258\n")
+end fbv_other_layouts
+
+@test("a large value built in place out of ordered fields holds their values")
+fbv_built_in_place()
+    fbv_prints(fbv_wire + raw"""
+        struct Big
+            a: u32
+            pad: [40]u32
+            n: u16
+            k: Kind
+
+        big_of(w: Wire) -> Big = Big(w.w, [w.w; 40], w.n, w.k)
+
+        var big = Big(w.w, [w.w; 40], w.n, w.k)
+        val r: &Big = Big(w.w, [w.w; 40], w.n, w.k)
+        val some = Some(Big(w.w, [0; 40], w.n, w.k))
+        val made = big_of(w)
+        var many: [40]u32 = [w.w, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+                             21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, w.w]
+
+        println(big.a, big.pad[39], big.n, big.k == Two)
+        println(r.a, r.n, r.k == Two, made.a, made.n)
+        println(many[0], many[39])
+
+        some match
+            Some(b) -> println(b.a, b.n, b.k == Two)
+            None -> ()
+        """, "3 3 1 true\n3 1 true 3 1\n3 3\n3 1 true\n")
+end fbv_built_in_place
+
+@test("a union's ordered field is checked as the value it is read as")
+fbv_union_checks()
+    fbv_prints(raw"""
+        enum Kind: u16
+            One = 1
+            Two = 2
+
+        type Small = u16 within 0..100
+
+        @byte_order(big)
+        union Word
+            raw: u16
+            small: Small
+
+        @byte_order(big)
+        union Tagged
+            raw: u16
+            kind: Kind
+
+        @byte_order(big)
+        struct Inner
+            k: Kind
+            s: Small
+
+        union Holds
+            raw: [4]u8
+            inner: Inner
+
+        struct Large
+            k: Kind
+            pad: [40]u32
+
+        var u = Word(raw = 2)
+        var t = Tagged(raw = 2)
+        var h = Holds(raw = [0, 2, 0, 9])
+
+        println(u.small, t.kind == Two, h.inner.k == Two, h.inner.s)
+
+        val whole = h.inner
+        val l = Large(t.kind, [0; 40])
+
+        println(whole.k == Two, whole.s, l.k == Two)
+        """, "2 true true 9\ntrue 9 true\n")
+end fbv_union_checks
+
+@test("and bytes that are no value of it stop the program, in place as well")
+fbv_union_refuses()
+    if !fbv_ready() then return
+
+    // 512 is the number whose bytes, read in the machine's order, are the variant 2.
+    val head = raw"""
+        enum Kind: u16
+            One = 1
+            Two = 2
+
+        @byte_order(big)
+        union Tagged
+            raw: u16
+            kind: Kind
+
+        struct Large
+            k: Kind
+            pad: [40]u32
+
+        var t = Tagged(raw = 512)
+
+        """
+
+    for use in ["println(t.kind == Two)", "println(Large(t.kind, [0; 40]).k == Two)"]
+        for level in ["0", "2"]
+            val (state, out, err) = fbv_run(head + use + "\n", "", level)
+
+            assert_eq(out, "")
+            assert(state != Status.Exited(0), s"-O$level ran on past '$use'")
+            assert(err.contains("512"), err)
+end fbv_union_refuses
+
+@test("an ordered struct crosses to C and back by value as the bytes of the format")
+fbv_through_c()
+    fbv_prints(raw"""
+        @byte_order(big)
+        struct Wire
+            n: u16
+            m: u16
+            w: u32
+
+        extern c_first(w: Wire) -> int
+        extern c_bump(w: Wire) -> Wire
+
+        w_of(w: Wire) -> u32 = w.w
+        wide(x: u32) -> u32 = x
+
+        @export("s_w")
+        s_w(w: Wire) -> u32 = w.w
+
+        extern c_asks(w: Wire) -> u32
+
+        var w = Wire(0x0102, 0, 3)
+
+        println(c_first(w), c_asks(w))
+
+        val back = c_bump(w)
+
+        println(back.w, w_of(back), wide(back.w), w_of(c_bump(back)))
+        """, "102 3\n4 4 4 5\n", raw"""
+        typedef struct { unsigned char n[2]; unsigned char m[2]; unsigned int w; } Wire;
+
+        unsigned int s_w(Wire w);
+
+        int c_first(Wire w) { return w.n[0] * 100 + w.n[1]; }
+        unsigned int c_asks(Wire w) { return s_w(w); }
+        Wire c_bump(Wire w) { ((unsigned char *)&w.w)[3] += 1; return w; }
+        """)
+end fbv_through_c
+
+@test("a 'volatile' register is loaded as one, however its read is handed on")
+fbv_volatile()
+    if !fbv_ready() then return
+
+    val ir = fbv_ir(raw"""
+        struct Regs
+            status: volatile u32
+            data: volatile u32
+
+        struct Dev
+            regs: *Regs
+
+        struct Many
+            a: u32
+            pad: [40]u32
+
+        struct Plain
+            n: u32
+
+        status_of(p: *Regs) -> u32 = p.status
+        whole_of(p: *volatile u32) -> u32 = *p
+        through(d: Dev) -> u32 = d.regs.status
+        word(x: u32) -> u32 = x
+        plain_of(p: Plain) -> u32 = p.n
+
+        var r = Regs(1, 2)
+        var p = &r
+        var d = Dev(p)
+        var q = &r.data
+        var n = Plain(4)
+
+        println(status_of(p), through(d), word(p.status), word(r.data), whole_of(q))
+
+        val m = Many(p.status, [0; 40])
+
+        println(m.a, plain_of(n))
+        """)
+
+    for name in ["status_of", "whole_of", "through", "word"]
+        assert(!ir.contains(s"@$name$$$$sysl-place"), s"'$name' answers the address of a register\n$ir")
+
+    // One in each of the three bodies, two at the arguments of 'word', and one for 'm'. AArch64 writes
+    // its volatile loads as the instruction itself (`AccVolatileA64`).
+    assert_eq(ir.count_of("load volatile i32") + ir.count_of("= call i32 asm sideeffect \"ldr"), 6)
+
+    // What is read plainly is still read where it lies.
+    assert(ir.contains("@plain_of$$sysl-place"), ir)
+end fbv_volatile
+
+@test("a field a '@packed' struct put off its boundary is not handed on by its address")
+fbv_packed()
+    if !fbv_ready() then return
+
+    val text = raw"""
+        @packed
+        struct Tight
+            tag: u8
+            n: u32
+            f: f64
+
+        struct Loose
+            a: u32
+            t: Tight
+
+        n_of(t: Tight) -> u32 = t.n
+        f_of(t: Tight) -> f64 = t.f
+        tag_of(t: Tight) -> u8 = t.tag
+        inner_of(l: Loose) -> u32 = l.t.n
+        word(x: u32) -> u32 = x
+
+        var t = Tight(1, 2, 3.5)
+        var l = Loose(7, t)
+
+        println(tag_of(t), n_of(t), f_of(t), inner_of(l), word(t.n), word(l.t.n))
+        """
+
+    fbv_prints(text, "1 2 3.5 2 2 2\n")
+
+    val ir = fbv_ir(text)
+
+    for name in ["n_of", "f_of", "inner_of"]
+        assert(!ir.contains(s"@$name$$$$sysl-place"), s"'$name' answers an address off its boundary\n$ir")
+
+    assert(ir.contains("@tag_of$$sysl-place"), ir)
+end fbv_packed

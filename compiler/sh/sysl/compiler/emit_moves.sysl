@@ -19,7 +19,8 @@ import sysl.container.{Map, map, Set, set}
 //
 // A struct or enum built on the spot is neither: building one takes no count, so what it holds is
 // whatever its parts were. It is taken over **field by field**, each part taken where it can be and
-// retained where it cannot -- which is exactly the walk the type's copy helper would have made.
+// retained where it cannot -- which is exactly the walk the type's copy helper would have made. A
+// struct with an `invariant` is the same construction with a check around it (`checked_value`).
 //
 // **Nothing observable changes, which is what bounds every rule here.** Copying is always correct,
 // so each question that cannot be answered for certain is answered "copy":
@@ -267,6 +268,22 @@ retain_moving(e: *Emit, x: TExpr, ty: Type, v: Val, lasting: bool = true)
     else retain_value(e, ty, v)
 end retain_moving
 
+// The count a destination that may turn out not to be there needs for `v`, where it can be taken over,
+// and whether it was: the caller, about to branch, then holds one count of everything `v` holds on
+// both ways on. Where nothing is there to take over, nothing is done, and the way that keeps `v`
+// copies it.
+hand_over_ahead(e: *Emit, x: TExpr, ty: Type, v: Val) -> bool
+    if value_drops(e, ty)
+        take_unique(e, x, ty, v)
+        return true
+    end if
+
+    if !e.moves.ready || e.layout.indirect(ty) || texpr_type(x) != ty || !takes_any(e, x, ty, v, false) then return false
+
+    take_over(e, x, ty, v, false)
+    true
+end hand_over_ahead
+
 // The same for a store, whose value `gen_write` named before the store was emitted. A `@unique` value
 // with no source named was made a temporary of the statement where it was worked out
 // (`gen_multi_assign`), and is taken from there.
@@ -286,7 +303,9 @@ end retain_stored
 // **Nothing at all to take over is one copy**, through the type's own helper, so a value built only
 // of things the frame does not hold costs exactly what it cost before; anything to take is taken,
 // and the rest of the value retained beside it.
-private take_over(e: *Emit, x: TExpr, ty: Type, v: Val, lasting: bool)
+private take_over(e: *Emit, given: TExpr, ty: Type, v: Val, lasting: bool)
+    val x = checked_value(given)
+
     if !contains_counted(ty) || holds_nothing(x, ty) then return
 
     if !takes_any(e, x, ty, v, lasting)
@@ -324,6 +343,13 @@ end forget_slot
 private forget_temp(e: *Emit, at: usize)
     e.temps.remove(at)
 
+// The value a struct's `invariant` was checked on, which the check hands back as it was: it reads the
+// fields of the value and takes no count of any, so what the value was built from is still there to
+// take over once it has passed.
+private checked_value(x: TExpr) -> TExpr = *x.kind match
+    TStructInvCheck(value, _, _) -> checked_value(value)
+    _ -> x
+
 // Whether `x` is a variant or struct built here with no counted field at all -- `None` of an
 // `Option[&T]` -- whose copy is known to retain nothing, so none is emitted.
 private holds_nothing(x: TExpr, ty: Type) -> bool
@@ -338,8 +364,10 @@ private holds_nothing(x: TExpr, ty: Type) -> bool
 end holds_nothing
 
 // Whether taking over `x` would take anything, asked before any of it is done.
-private takes_any(e: *Emit, x: TExpr, ty: Type, v: Val, lasting: bool) -> bool
+private takes_any(e: *Emit, given: TExpr, ty: Type, v: Val, lasting: bool) -> bool
     if !contains_counted(ty) then return false
+
+    val x = checked_value(given)
 
     *x.kind match
         TLoad(name, _) -> local_at(e, name, ty, lasting).is_some()
@@ -437,7 +465,8 @@ end temp_at
 
 // An erased temporary stays the statement's under the type it now has (`gen_erase`): the object and
 // its count are the same, and it is let go of the same way, so a destination taking the erased value
-// finds the temporary to take.
+// finds the temporary to take. So does a view that gave up writing, and what `?` reads out of a
+// result (`gen_try`).
 retype_temp(e: *Emit, from: Val, from_ty: Type, to: Val, to_ty: Type)
     temp_at(e, from, from_ty) match
         Some(j) -> e.temps[j] = (to, to_ty)
@@ -466,6 +495,12 @@ hands_count_over(e: *Emit, x: TExpr) -> bool
         TStr(_) -> true
         TBox(_, _) -> true
         TBlockExpr(_) -> true
+        TStructInvCheck(value, _, _) -> hands_count_over(e, value)
+        TTry(operand, _, _, _, _, _, _) -> *operand.kind match
+            TCall(_, _, _, _) -> true
+            TCallPtr(_, _, _, _) -> true
+            TVCall(_, _, _, _, _) -> true
+            _ -> false
         _ -> false
 end hands_count_over
 

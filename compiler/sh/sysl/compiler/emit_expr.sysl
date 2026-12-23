@@ -73,7 +73,11 @@ private gen_expr_kind(e: *Emit, x: TExpr) -> Val = *x.kind match
     // all -- the guarantee that was given up is the analyzer's business, not the machine's. Dropping
     // the ability to write is a fact about the type in exactly the same way.
     TBytes(receiver) -> gen_bytes(e, x, receiver)
-    TConstView(arg, _) -> gen_expr(e, arg)
+    TConstView(arg, ty) ->
+        val v = gen_expr(e, arg)
+
+        retype_temp(e, v, texpr_type(arg), v, ty)
+        v
     // The element type changed, and a view's pointer carries none; where the sizes or the boundaries
     // differ, the length is counted again and the address checked (`view_as.sysl`).
     TViewAs(arg, ty) -> gen_view_as(e, arg, ty)
@@ -183,7 +187,7 @@ private gen_expr_kind(e: *Emit, x: TExpr) -> Val = *x.kind match
 
         val r = fresh_reg(e)
 
-        if read_under_union(x) then emit_union_check(e, p, ty, x.span)
+        if read_under_union(x) then emit_union_check(e, p, ty, place_reversal(e, x), x.span)
 
         emit(e, InLoad(r, lty(e, ty), p, load_access(e, x), None))
         r
@@ -597,7 +601,7 @@ private gen_field(e: *Emit, x: TExpr, receiver: TExpr, index: int, ty: Type) -> 
         val p = address(e, x)
         val r = fresh_reg(e)
 
-        if read_under_union(x) then emit_union_check(e, p, ty, x.span)
+        if read_under_union(x) then emit_union_check(e, p, ty, place_reversal(e, x), x.span)
 
         emit(e, InLoad(r, lty(e, ty), p, AccVolatile, None))
         return r
@@ -609,7 +613,7 @@ private gen_field(e: *Emit, x: TExpr, receiver: TExpr, index: int, ty: Type) -> 
         val p = address(e, x)
         val r = fresh_reg(e)
 
-        emit_union_check(e, p, ty, x.span)
+        emit_union_check(e, p, ty, place_reversal(e, x), x.span)
         emit(e, InLoad(r, lty(e, ty), p, AccPlain, None))
         return r
     end if
@@ -1630,8 +1634,7 @@ private gen_struct_new(e: *Emit, at: Span, decl: &StructType, args: Buf[TExpr]) 
 
                 if !zero_sized(decl.fields[i].1) then vals.push(v)
 
-            val c = reordered(e, container_reversal(decl, e.target.little_endian()),
-                              build_bits(e, ranges, vals))
+            val c = ordered_container(e, decl, build_bits(e, ranges, vals))
 
             return insert_held(e, struct_lty(decl), VUndef, container_lty(ranges), c, 0, container_held_bytes(ranges))
         None -> ()
@@ -1651,13 +1654,13 @@ private gen_struct_new(e: *Emit, at: Span, decl: &StructType, args: Buf[TExpr]) 
 
             if held == 0
                 val r = fresh_reg(e)
-                val stored = reordered(e, reversed_width(decl, ft, e.target.little_endian()), vals[i])
+                val stored = ordered_field_value(e, decl, ft, vals[i])
 
                 emit(e, InInsert(r, struct_lty(decl), acc, lty(e, ft), stored,
                                  index_list(struct_field_index(e.layout, decl, decl.slot(i)))))
                 acc = r
             else
-                val stored = reordered(e, reversed_width(decl, ft, e.target.little_endian()), vals[i])
+                val stored = ordered_field_value(e, decl, ft, vals[i])
 
                 acc = insert_held(e, struct_lty(decl), acc, lty(e, ft), stored,
                                   struct_field_index(e.layout, decl, decl.slot(i)), held)
@@ -2559,6 +2562,12 @@ private gen_try(e: *Emit, operand: TExpr, ok: EnumVariant, fail: EnumVariant, re
     emit_label(e, ok_l)
 
     val got = payload_values(e, en, ok, v)
+
+    // Past the failure's edge the operand is known to be its success, whose one payload is all it
+    // holds: the count the statement has of a call's answer is the payload's, for whatever it lands in
+    // to take over.
+    if got.len() == 1 && !value_drops(e, texpr_type(operand)) then
+        retype_temp(e, v, texpr_type(operand), got[0], ok.fields[0].1)
 
     if got.is_empty() then VNothing else got[0]
 end gen_try
