@@ -99,6 +99,10 @@ struct KnownFix
 
 // Reads a run of statements -- a block, a loop's body, an arm's -- once, and again for as long as a
 // reading finds a binding the run declares fixed by a use at something other than its default.
+//
+// **Every round but the last fixes a binding no earlier one had**, so there are at most as many as the
+// run declares: a fix found again for a binding already read at one is no reason to go on
+// (`fixes_of`), and the reading stands with whatever it was refused for.
 first_use_read[T](cx: &Analyzer, stmts: Buf[Stmt], read: () -> T) -> T
     if !declares_open(cx, stmts) then return read()
 
@@ -109,7 +113,7 @@ first_use_read[T](cx: &Analyzer, stmts: Buf[Stmt], read: () -> T) -> T
         val tried = begin_trial(cx)
         val scope = cx.scope_mark()
         val got = read()
-        val found = fixes_of(cx, stmts, tried.var_fixes)
+        val found = fixes_of(cx, stmts, tried.var_fixes, known_mark)
 
         cx.cut_open(open_mark)
 
@@ -162,13 +166,31 @@ private declares_open(cx: &Analyzer, stmts: Buf[Stmt]) -> bool
 end declares_open
 
 // Whether a value may be a generic form whose type arguments nothing in it settles: a name that is
-// no local (a nullary variant), a path, a call of one, or one with some type arguments written.
+// no local (a nullary variant), a path, a call of one, or one with some type arguments written; or a
+// value made of others that may hold one -- a loop's `break` values and `else`, an array's elements, a
+// tuple's parts. A branch's are `may_open`'s.
 private may_leave_open(cx: &Analyzer, e: Expr) -> bool = *e.kind match
     Ident(name) -> cx.lookup(name).is_none()
     Field(_, _, _) -> true
     TypeArgs(_, _, _) -> true
     Call(callee, _) -> may_leave_open(cx, callee)
+    While(_, _, _, else_body) -> else_body.is_some()
+    DoWhile(_, _, _, else_body) -> else_body.is_some()
+    For(_, _, _, _, else_body) -> else_body.is_some()
+    CFor(_, _, _, _, _, else_body) -> else_body.is_some()
+    Loop(_, _) -> true
+    ArrayLit(elements) -> any_may_leave_open(cx, elements)
+    ArrayFill(value, _) -> may_leave_open(cx, value)
+    Tuple(elements) -> any_may_leave_open(cx, elements)
+    Index(receiver, _, _) -> may_leave_open(cx, receiver)
+    Unary(_, operand) -> may_leave_open(cx, operand)
     _ -> false
+
+private any_may_leave_open(cx: &Analyzer, es: Buf[Expr]) -> bool
+    for e in es
+        if may_leave_open(cx, e) then return true
+
+    false
 
 // Whether a value may leave its binding's type to a use: a bare literal, a name that may be an
 // untyped constant, or `-`, `~`, a shift or arithmetic over nothing else.
@@ -222,8 +244,9 @@ private declared_const(e: Expr, stmts: Buf[Stmt]) -> bool
 end declared_const
 
 // The fixes a reading logged since `from` for bindings the run declares, at a type other than the
-// binding's fallback -- one fixed at its fallback reads the same either way.
-private fixes_of(cx: &Analyzer, stmts: Buf[Stmt], from: usize) -> Buf[KnownFix]
+// binding's fallback -- one fixed at its fallback reads the same either way -- and that no earlier
+// round of this reading had, whose own begin at `known` in `var_fixes`.
+private fixes_of(cx: &Analyzer, stmts: Buf[Stmt], from: usize, known: usize) -> Buf[KnownFix]
     var out: Buf[KnownFix] = buf()
 
     for k in from..<cx.var_fix_log.len()
@@ -234,9 +257,17 @@ private fixes_of(cx: &Analyzer, stmts: Buf[Stmt], from: usize) -> Buf[KnownFix]
         for s in stmts
             val name = declared_at(s, f.at)
 
-            if name.is_some() then out.push(KnownFix(name.unwrap(), f.at, f.ty, f.note))
+            if name.is_some() && !already_fixed(cx, known, f.at, name.unwrap()) then
+                out.push(KnownFix(name.unwrap(), f.at, f.ty, f.note))
     out
 end fixes_of
+
+private already_fixed(cx: &Analyzer, known: usize, at: usize, name: string) -> bool
+    for k in known..<cx.var_fixes.len()
+        if cx.var_fixes[k].at == at && cx.var_fixes[k].name == name then return true
+
+    false
+end already_fixed
 
 // **A refusal at a use that could not hold an open binding's value says why the binding stayed at
 // its default**: every complaint since the `said`th at the start of such a use, filed since the
@@ -298,16 +329,14 @@ private declared_at(s: Stmt, at: usize) -> Option[string] = *s.kind match
     _ -> None
 
 // The type a declaration is read at where an earlier reading found it fixed, and nothing where it is
-// not one whose type a use fixes or no use has fixed it yet. Only an open binding is ever fixed, so
-// for a value that may be one -- a literal, or a name that may be an untyped constant's -- a fix
-// filed under the declaration is the answer.
-fixed_type(cx: &Analyzer, span: Span, name: string, typ: Option[TypeRef], init: Expr) -> Option[Type] =
-    if typ.is_some() then None else fixed_at(cx, span.start, name, init)
+// not one whose type a use fixes or no use has fixed it yet. Only an open binding is ever fixed, so a
+// fix filed under the declaration is the answer whatever its value's shape: one passed over here
+// would leave the binding open, to be fixed again by every reading after.
+fixed_type(cx: &Analyzer, span: Span, name: string, typ: Option[TypeRef]) -> Option[Type] =
+    if typ.is_some() then None else fixed_at(cx, span.start, name)
 
 // The same for a binding filed under `at`, one name of several.
-fixed_at(cx: &Analyzer, at: usize, name: string, init: Expr) -> Option[Type]
-    if cx.var_fixes.is_empty() || !open_shaped(init) then return None
-
+fixed_at(cx: &Analyzer, at: usize, name: string) -> Option[Type]
     for f in cx.var_fixes
         if f.at == at && f.name == name then return Some(f.ty)
 
@@ -322,19 +351,6 @@ fixed_note(cx: &Analyzer, at: usize, name: string) -> string
 
     ""
 end fixed_note
-
-private open_shaped(e: Expr) -> bool = *e.kind match
-    IntLit(_, _, _) -> true
-    FloatLit(_, _) -> true
-    Ident(_) -> true
-    Field(_, _, _) -> true
-    Unary(_, _) -> true
-    Binary(_, _, _) -> true
-    Call(_, _) -> true
-    TypeArgs(_, _, _) -> true
-    IfExpr(_, _, _, _) -> true
-    MatchExpr(_, _) -> true
-    _ -> false
 
 // Records a binding just made as one waiting for its first use, where it is one: its value a bare
 // literal, an untyped constant, arithmetic over nothing else, or an `if` or a `match` guessing on

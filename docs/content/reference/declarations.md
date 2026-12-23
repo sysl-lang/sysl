@@ -552,7 +552,8 @@ at the limit
 
 A local `val` or `var` with no type written whose value is a generic form that nothing in it settles
 — a bare `None`, a call such as `fail(at, msg)` whose `Result[T, E]` names a `T` no argument
-decides, a `mk()` whose result is its type parameter, a generic struct built from `None`s — takes
+decides, a `mk()` whose result is its type parameter, a generic struct built from `None`s, a loop, an
+`if`, a `match`, an array or a tuple that yields or holds one — takes
 its type from its **first use that fixes one**, by the rule a literal binding follows: a `return` or
 the body's result, an argument (at a generic parameter, the type the call solves it as), a typed binding or place it is assigned to, a comparison with an
 operand of a type of its own, a value assigned to it, a use inside a closure or a nested function.

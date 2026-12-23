@@ -1,0 +1,362 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A binding whose value leaves a type argument open takes its type from its first fixing use whatever
+// the value's shape: a loop's `break` values and `else`, a `match`, an array, a tuple, as much as a
+// bare `None` (`tests_uvb_unsettled_val_binding.sysl`). A block is read again for each binding a
+// reading found fixed, and each round has to fix one no earlier round had, so the reading ends
+// (`var_first_use.sysl`). A round thrown away takes with it what its `break`s told the loops around it
+// and the measure it declared (`trial.sysl`).
+//
+// A failure of the first kind is a compiler that never finishes, which the runner's timeout reports.
+
+private uvl_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end uvl_ready
+
+private uvl_fns() -> string = raw"""
+    f(n: int) -> Option[int] = Some(n)
+    r(n: int) -> Result[int, string] = Ok(n)
+    g[T](v: T) -> Option[T] = Some(v)
+    take(o: Option[int]) -> int = o.unwrap_or(-1)
+    take_b(o: Option[u8]) -> int = int(o.unwrap_or(9))
+    take_r(o: Result[int, string]) -> int = o.unwrap_or(-1)
+    small(b: u8) -> int = int(b)
+
+    """
+
+private uvl_ran(text: string) -> string
+    val root = make_temp_dir("sysl-uvl").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", uvl_fns() + text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end uvl_ran
+
+// Everything a source has to say for itself.
+private uvl_err(text: string) -> string
+    val root = make_temp_dir("sysl-uvl").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, uvl_fns() + text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end uvl_err
+
+private uvl_count(report: string, what: string) -> int
+    var seen: int = 0
+    var rest = report
+
+    loop
+        rest.index_of(what) match
+            None -> break
+            Some(at) ->
+                seen += 1
+                rest = rest[(at + what.bytes.len)..<rest.bytes.len]
+
+    seen
+end uvl_count
+
+@test("a while's None is fixed by the binding's use, beside another open binding and alone, on either side")
+uvl_while()
+    if !uvl_ready() then return
+
+    assert_eq(uvl_ran(raw"""
+        beside() -> Option[int]
+            var n = 0
+            val i = while n < 5
+                n += 1
+                if n == 3 then break f(n)
+            else
+                None
+            i
+
+        alone(m: int) -> Option[int]
+            var n: int = 0
+            val i = while n < m
+                n += 1
+                if n == 3 then break f(n)
+            else
+                None
+            i
+
+        reversed(m: int) -> Option[int]
+            var n = 0
+            val i = while n < m
+                n += 1
+                if n == 3 then break None
+            else
+                f(40)
+            i
+
+        neither() -> Option[int]
+            var n = 0
+            val i = while n < 5
+                n += 1
+                if n == 3 then break None
+            else
+                None
+            i
+
+        main()
+            println(beside(), alone(5), alone(2), reversed(5), reversed(2), neither())
+        """), "Some(3) Some(3) None None Some(40) None\n")
+
+@test("every other loop's None, a generic call's Some, and a var's are fixed the same way")
+uvl_other_loops()
+    if !uvl_ready() then return
+
+    assert_eq(uvl_ran(raw"""
+        main()
+            var n = 0
+            val a = for k in 0..<5
+                if k == 3 then break g(k)
+            else
+                None
+            println(take(a))
+            val b = for k in 0..<5
+                if k == 3 then break g(7)
+            else
+                None
+            println(take_b(b))
+            val c = loop
+                n += 1
+                if n == 9 then break None
+                if n == 3 then break f(n)
+            println(take(c))
+            val d = do
+                n += 1
+                if n == 5 then break f(n)
+            while n < 9
+            else
+                None
+            println(take(d))
+            var e = for k in 0..<5
+                if k == 4 then break f(k)
+            else
+                None
+            println(take(e))
+            e = None
+            println(take(e))
+            val p, q = None, for k in 0..<3
+                if k == 1 then break f(k)
+            else
+                None
+            println(take(p), take(q))
+        """), "3\n7\n3\n5\n4\n-1\n-1 1\n")
+
+@test("a loop's Ok and Err are fixed on either side")
+uvl_results()
+    if !uvl_ready() then return
+
+    assert_eq(uvl_ran(raw"""
+        main()
+            var n = 0
+            val a = while n < 5
+                n += 1
+                if n == 3 then break Ok(n)
+            else
+                Err("no")
+            println(take_r(a))
+            val b = while n < 9
+                n += 1
+                if n == 5 then break Err("no")
+            else
+                Ok(n)
+            println(take_r(b))
+            val c = while n < 9
+                n += 1
+                if n == 7 then break r(n)
+            else
+                Err("no")
+            println(take_r(c))
+        """), "3\n-1\n7\n")
+
+@test("a loop in a loop, one in an if's arm, and one in a closure are fixed")
+uvl_nested()
+    if !uvl_ready() then return
+
+    // The inner binding's use is the outer loop's `break`, so the outer body is read again for it and
+    // its `break` must count once.
+    assert_eq(uvl_ran(raw"""
+        main()
+            var n = 0
+            val a = while n < 5
+                n += 1
+                val j = for k in 0..<3
+                    if k == 1 then break f(k + n)
+                else
+                    None
+                if n == 3 then break j
+            else
+                None
+            println(take(a))
+            val b = if n == 3
+                while n < 9
+                    n += 1
+                    if n == 6 then break f(n)
+                else
+                    None
+            else
+                None
+            println(take(b))
+            val h: &Fn() -> Option[int] = () ->
+                var m = 0
+                val i = while m < 5
+                    m += 1
+                    if m == 2 then break f(m)
+                else
+                    None
+                i
+            println(take(h()))
+        """), "4\n6\n2\n")
+
+@test("a match of nothing but None, and an array or a tuple holding one, are fixed")
+uvl_other_shapes()
+    if !uvl_ready() then return
+
+    assert_eq(uvl_ran(raw"""
+        main()
+            var n = 0
+            val a = n match
+                0 -> None
+                _ -> None
+            println(take(a))
+            val b = [None, None]
+            val bs: [2]Option[int] = b
+            println(take(bs[1]))
+            val c = [None; 2]
+            val cs: [2]Option[int] = c
+            println(take(cs[1]))
+            val d = (None, 1)
+            val ds: (Option[int], int) = d
+            println(take(ds.0), ds.1)
+        """), "-1\n-1\n-1\n-1 1\n")
+
+@test("a loop's value nothing settles is refused where it stands, and a second use that disagrees is told")
+uvl_refused()
+    if !uvl_ready() then return
+
+    val none = "error: cannot infer the type argument 'T' of 'None' here — annotate the expected type"
+
+    // A method call fixes nothing.
+    val unused = uvl_err(raw"""
+        main()
+            var n = 0
+            val i = while n < 5
+                n += 1
+                if n == 3 then break None
+            else
+                None
+            println(i.is_some())
+        """)
+
+    assert_eq(uvl_count(unused, none), 2)
+    assert_eq(uvl_count(unused, "error: "), 2)
+
+    val empty = uvl_err(raw"""
+        main()
+            var n = 0
+            val i = while n < 5
+                n += 1
+                if n == 3 then break [n]
+            else
+                []
+            println(i.len)
+        """)
+
+    assert(empty.contains("an empty array literal takes its element type from its context"), empty)
+    assert_eq(uvl_count(empty, "error: "), 1)
+
+    // Read at the type its use gave it, an element taken straight out of an array still has none.
+    val indexed = uvl_err(raw"""
+        main()
+            var n = 0
+            val i = [None, None][n]
+            println(take(i))
+        """)
+
+    assert(indexed.contains(none), indexed)
+
+    val second = uvl_err(raw"""
+        main()
+            var n = 0
+            val i = while n < 5
+                n += 1
+                if n == 3 then break None
+            else
+                None
+            println(take(i))
+            println(take_b(i))
+        """)
+
+    assert(second.contains("'o' of 'take_b' is Option[u8], but Option[int] was given"), second)
+    assert_eq(uvl_count(second, "error: "), 1)
+
+@test("a loop's body read again for a binding in it gives the loop each break, and its variant, once")
+uvl_body_read_again()
+    if !uvl_ready() then return
+
+    assert_eq(uvl_ran(raw"""
+        annotated(m: int) -> Option[int]
+            var k: int = 0
+            val i: Option[int] = while k < m
+                k += 1
+                val j = None
+                if k == 3 then break j
+            else
+                f(m)
+            i
+
+        main()
+            var n: int = 0
+            val a = loop
+                val x = 7
+                n += small(x)
+                if n > 20 then break x
+            println(a, n)
+            println(annotated(5), annotated(2))
+            val b: u8 = 'outer loop
+                loop
+                    val y = 8
+                    n += small(y)
+                    if n > 40 then break 'outer y
+            println(b, n)
+            while n > 0
+                variant n
+                val z = 1
+                n -= small(z)
+            println(n)
+        """), "7 21\nNone Some(2)\n8 45\n0\n")
