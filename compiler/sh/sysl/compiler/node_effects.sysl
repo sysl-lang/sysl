@@ -124,6 +124,62 @@ node_effects(drops: Map[string, string], e: TExpr) -> Buf[NodeEffect]
     out
 end node_effects
 
+// **The calls a node makes that the tree does not show, each with the operator the program wrote for
+// it** -- `==`, `+=`, `?`, or nothing for a check no operator names -- without the destructors, which a
+// caller that asks when a count goes asks for itself.
+hidden_calls(e: TExpr) -> Buf[(TExpr, string)]
+    var out: Buf[(TExpr, string)] = buf()
+
+    *e.kind match
+        TCompare(operands, cmps) ->
+            for i in 0..<cmps.len()
+                val c = cmps[i]
+
+                if c.dispatch.is_some() then
+                    out.push((dispatched_call(c.dispatch.unwrap(), referent(operands[i], c.through),
+                                              referent(operands[i + 1], c.through), Bool), c.op))
+        TUpdate(place, op, v, _, dispatch, check, _) ->
+            return hidden_write_calls(TWrite(place, op, v, dispatch, buf(), check))
+        TIncDec(place, op, _, _, check) -> return hidden_write_calls(TWrite(place, op, place, None, buf(), check))
+        TTry(_, _, _, _, _, _, _) | TStructInvCheck(_, _, _) | TRecheck(_, _, _, _) | TConstrainedCheck(_, _) |
+        TConstrainedValid(_, _) ->
+            val said = *e.kind match
+                TTry(_, _, _, _, _, _, _) -> "?"
+                _ -> ""
+
+            for x in node_effects(map(), e)
+                x match
+                    ERuns(call) -> out.push((call, said))
+                    EWrites(_) -> ()
+        _ -> ()
+
+    out
+end hidden_calls
+
+// The same for a write: its operator's member, the predicate of the type it writes, and each invariant
+// it re-establishes.
+hidden_write_calls(w: TWrite) -> Buf[(TExpr, string)]
+    var out: Buf[(TExpr, string)] = buf()
+
+    if w.dispatch.is_some() then out.push((updated_value(w), if w.op.ends_with("=") then w.op else s"${w.op}="))
+
+    if w.constraint.is_some()
+        var checks: Buf[NodeEffect] = buf()
+
+        note_predicate(&checks, w.place, w.constraint.unwrap())
+
+        for x in checks
+            x match
+                ERuns(call) -> out.push((call, ""))
+                EWrites(_) -> ()
+    end if
+
+    for c in w.check
+        out.push((checking_call(c.inv_fn, c.value), ""))
+
+    out
+end hidden_write_calls
+
 private checking_call(name: string, v: TExpr) -> TExpr = TExpr(v.span, TCall(name, one_texpr(v), Bool, false))
 
 private note_predicate(out: *Buf[NodeEffect], v: TExpr, ty: Type)
