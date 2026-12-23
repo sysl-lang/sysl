@@ -602,8 +602,8 @@ trait VectorFloat
 **The two `Float` methods a SIMD kernel reaches for most, for a whole vector at once.** It is
 implemented for `<N>f32` and `<N>f64` at every width `N`, one `impl` each, and its bodies are sysl
 rather than libm: there is no C entry point that takes a register, and calling `expf` once per lane
-would take the vector apart. Each lane is within one ulp of the scalar method, and exact at the zeros,
-the infinities and a NaN; a loop over them compiles to vector instructions with no call in it.
+would take the vector apart. Each lane is within one ulp of the correctly rounded answer, and exact at
+the zeros, the infinities and a NaN; a loop over them compiles to vector instructions with no call in it.
 [Vectors § The exponential and the hyperbolic
 tangent](/reference/vectors/#the-exponential-and-the-hyperbolic-tangent) has the edges and an example.
 
@@ -618,7 +618,8 @@ println(x.exp()[0], x.tanh()[1])
 ```
 
 The `exp` lane is one ulp above `1.0.exp()`, which is `2.718281828459045` — the bound in practice,
-and why a program that must match the scalar bit for bit calls the scalar.
+and why a program that must match the scalar bit for bit calls the scalar. The scalar is the system's
+libm, an ulp or two out itself, so a lane and the scalar may differ by more than that one.
 
 ## `min`, `max` and `clamp` are not `Float`'s
 

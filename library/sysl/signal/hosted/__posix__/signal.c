@@ -3,9 +3,10 @@
  * (`sysl_sig_posix_arrivals` a count), and the hook beside it negates that.
  *
  * It is C because a signal handler has to be: it runs between two instructions of whatever the
- * program was doing, and the one thing it does -- add one to a count with a lock-free atomic -- is the
- * one thing C promises is safe there. `struct sigaction`'s layout and `SA_RESTART` differ between the
- * C libraries too, and are named once here rather than transcribed.
+ * program was doing, and all it does -- add one to a count with a lock-free atomic and, on Linux,
+ * `write` to the descriptors listening for the signal -- is what C and POSIX promise is safe there.
+ * `struct sigaction`'s layout and `SA_RESTART` differ between the C libraries too, and are named once
+ * here rather than transcribed.
  *
  * It sits under `__posix__` so that it is absent on a target with no signals, which is what lets the
  * module go on being compiled for every target.
@@ -24,10 +25,15 @@ static atomic_long sysl_sig_counts[SYSL_SIG_LIMIT];
 static struct sigaction sysl_sig_before[SYSL_SIG_LIMIT];
 static int sysl_sig_kept[SYSL_SIG_LIMIT];
 
+/* Called by the handler, so async-signal-safe: wakes the signal's listeners where nothing else does. */
+static void sysl_sig_listen_heard(int sig);
+
 /* The whole of what runs when a watched signal arrives. */
 static void sysl_sig_count(int sig) {
-    if (sig > 0 && sig < SYSL_SIG_LIMIT)
+    if (sig > 0 && sig < SYSL_SIG_LIMIT) {
         atomic_fetch_add_explicit(&sysl_sig_counts[sig], 1, memory_order_relaxed);
+        sysl_sig_listen_heard(sig);
+    }
 }
 
 int sysl_sig_posix_watch(int sig) {
@@ -116,12 +122,11 @@ int sysl_sig_posix_raise(int sig) {
  * the count moving for it later is not reported again. The count is read before the descriptor is
  * emptied: an arrival the count shows has always reached the filter by then.
  *
- * **On Linux it is a `signalfd`**, which only sees a signal that is blocked, so the signal is blocked in
- * the calling thread -- and in every thread it starts afterwards, which inherit its mask -- for as long
- * as a listener of it lives. A take reads the records out and adds each to the count the handler keeps,
- * so a `Watch` of the same signal sees what the listener took, and then answers whether the count moved
- * since the listener's `seen` -- which also catches a delivery to a thread that never blocked it, whose
- * handler counted it. */
+ * **On Linux it is an `eventfd` the counting handler writes to**, one for each listener, so an arrival
+ * is heard whichever thread it is delivered to and no thread's signal mask is touched. (A `signalfd`
+ * sees only a signal every thread has blocked, which a library cannot arrange for a whole program.)
+ * The descriptor's own counter is the arrivals not yet taken: a take reads it, which empties it in the
+ * same step, so `seen` is not used. */
 
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || \
     defined(__DragonFly__)
@@ -137,6 +142,11 @@ static int *sysl_sig_listen_fds;
 static int *sysl_sig_listen_sigs;
 static size_t sysl_sig_listen_n;
 static size_t sysl_sig_listen_cap;
+
+/* The filter hears the signal itself. */
+static void sysl_sig_listen_heard(int sig) {
+    (void) sig;
+}
 
 static int sysl_kq_apply(int kq, struct kevent *ch, int n) {
     for (;;) {
@@ -242,88 +252,141 @@ int sysl_sig_posix_listen_close(int fd, int sig) {
 
 #elif defined(__linux__)
 
-#include <pthread.h>
-#include <sys/signalfd.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <sys/eventfd.h>
+#include <time.h>
 #include <unistd.h>
 
-/* How many listeners each signal has: the first blocks it in the calling thread, the last one closed
- * unblocks it. `sysl.signal` calls these under its own lock. */
-static int sysl_sig_listeners[SYSL_SIG_LIMIT];
+/* A live listener. The handler walks these lists with no lock, on any thread, at any moment -- so a node
+ * is linked in whole, and one unlinked is freed, and its descriptor closed, only once no handler can
+ * still be holding it: `sysl_sig_handling` counts the handlers now inside a walk. Without that wait a
+ * handler could write its eight bytes to whatever file was given the number next. The lists change only
+ * under `sysl.signal`'s lock.
+ *
+ * A listener is the process's that made it, `owner`: a `fork`ed child has its parent's descriptors, and a
+ * signal to the child is not an arrival in the parent. */
+struct sysl_sig_listener {
+    int fd;
+    pid_t owner;
+    struct sysl_sig_listener *_Atomic next;
+};
 
-/* A raised signal is pending on the raising thread, which a `signalfd` read from that thread sees. */
-static void sysl_sig_listen_raised(int sig) {
-    (void) sig;
+static struct sysl_sig_listener *_Atomic sysl_sig_listeners[SYSL_SIG_LIMIT];
+static atomic_int sysl_sig_handling;
+
+/* The process `sysl_sig_handling` counts for. A forked child's copy may include a handler on a thread the
+ * child does not have, which would never leave: the count starts again there. */
+static pid_t sysl_sig_counted;
+
+static void sysl_sig_count_here(void) {
+    pid_t self = getpid();
+
+    if (sysl_sig_counted == self) return;
+
+    atomic_store(&sysl_sig_handling, 0);
+    sysl_sig_counted = self;
 }
 
-static int sysl_sig_mask(int how, int sig) {
-    sigset_t one;
+/* Every call here is async-signal-safe, and `errno` is left as the interrupted code had it. The write
+ * cannot block, and fails only at a full counter, which is readable already. */
+static void sysl_sig_listen_heard(int sig) {
+    int before = errno;
 
-    sigemptyset(&one);
-    sigaddset(&one, sig);
-    return pthread_sigmask(how, &one, NULL);
+    atomic_fetch_add(&sysl_sig_handling, 1);
+
+    struct sysl_sig_listener *l = atomic_load(&sysl_sig_listeners[sig]);
+
+    if (l != NULL) {
+        const uint64_t one = 1;
+        pid_t self = getpid();
+
+        for (; l != NULL; l = atomic_load(&l->next)) {
+            if (l->owner != self) continue;
+
+            ssize_t n = write(l->fd, &one, sizeof one);
+
+            (void) n;
+        }
+    }
+
+    atomic_fetch_sub(&sysl_sig_handling, 1);
+    errno = before;
+}
+
+/* The handler has run in the raising thread, and written, before `raise` returns. */
+static void sysl_sig_listen_raised(int sig) {
+    (void) sig;
 }
 
 int sysl_sig_posix_listen(int sig) {
     if (sig <= 0 || sig >= SYSL_SIG_LIMIT) return -EINVAL;
 
-    int e = sysl_sig_mask(SIG_BLOCK, sig);
+    sysl_sig_count_here();
 
-    if (e != 0) return -e;
+    struct sysl_sig_listener *l = malloc(sizeof *l);
 
-    sigset_t one;
+    if (l == NULL) return -ENOMEM;
 
-    sigemptyset(&one);
-    sigaddset(&one, sig);
-
-    int fd = signalfd(-1, &one, SFD_NONBLOCK | SFD_CLOEXEC);
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 
     if (fd < 0) {
-        e = errno;
-        if (sysl_sig_listeners[sig] == 0) (void) sysl_sig_mask(SIG_UNBLOCK, sig);
+        int e = errno;
+
+        free(l);
         return -e;
     }
 
-    sysl_sig_listeners[sig]++;
+    l->fd = fd;
+    l->owner = getpid();
+    atomic_init(&l->next, atomic_load(&sysl_sig_listeners[sig]));
+    atomic_store(&sysl_sig_listeners[sig], l);
     return fd;
 }
 
 long sysl_sig_posix_listen_take(int fd, int sig, long long *seen) {
+    (void) seen;
+
     if (sig <= 0 || sig >= SYSL_SIG_LIMIT) return -EINVAL;
 
-    struct signalfd_siginfo si;
+    uint64_t arrivals;
 
     for (;;) {
-        ssize_t n = read(fd, &si, sizeof si);
-
-        if (n == (ssize_t) sizeof si) {
-            if (si.ssi_signo > 0 && si.ssi_signo < SYSL_SIG_LIMIT)
-                atomic_fetch_add_explicit(&sysl_sig_counts[si.ssi_signo], 1, memory_order_relaxed);
-            continue;
-        }
-
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return -errno;
-        break;
+        if (read(fd, &arrivals, sizeof arrivals) == (ssize_t) sizeof arrivals) return 1;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        if (errno != EINTR) return -errno;
     }
-
-    long long now = atomic_load_explicit(&sysl_sig_counts[sig], memory_order_acquire);
-
-    if (now == *seen) return 0;
-
-    *seen = now;
-    return 1;
 }
 
 int sysl_sig_posix_listen_close(int fd, int sig) {
-    int e = close(fd) == 0 ? 0 : errno;
+    if (sig <= 0 || sig >= SYSL_SIG_LIMIT) return -EINVAL;
 
-    if (sig > 0 && sig < SYSL_SIG_LIMIT && sysl_sig_listeners[sig] > 0 && --sysl_sig_listeners[sig] == 0)
-        (void) sysl_sig_mask(SIG_UNBLOCK, sig);
+    sysl_sig_count_here();
 
-    return -e;
+    struct sysl_sig_listener *_Atomic *at = &sysl_sig_listeners[sig];
+    struct sysl_sig_listener *l;
+
+    while ((l = atomic_load(at)) != NULL && l->fd != fd) at = &l->next;
+
+    if (l == NULL) return -EBADF;
+
+    atomic_store(at, atomic_load(&l->next));
+
+    while (atomic_load(&sysl_sig_handling) > 0) {
+        struct timespec pause = {0, 20000};
+
+        (void) nanosleep(&pause, NULL);
+    }
+
+    free(l);
+    return close(fd) == 0 ? 0 : -errno;
 }
 
 #else
+
+static void sysl_sig_listen_heard(int sig) {
+    (void) sig;
+}
 
 static void sysl_sig_listen_raised(int sig) {
     (void) sig;

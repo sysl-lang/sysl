@@ -1,0 +1,64 @@
+#!/bin/sh
+# The linux-arm64 sysroot a release is cross-built against: glibc 2.35 and its headers, the kernel's
+# headers, and gcc's startup files, unpacked from Ubuntu 22.04's own packages.
+#
+#   scripts/linux_sysroot.sh [<pins file>]
+#
+# Prints the sysroot's directory, and nothing else, on stdout.
+#
+# Every package is named in `linux_sysroot.pins` by its exact version and SHA-256, and one whose hash
+# differs is refused. The sysroot goes in a cache outside the repository, under a name that holds the
+# hash of the pins, so changing a pin makes a new one. It is unpacked beside its final name and renamed
+# into place last: a directory of that name is always a whole sysroot.
+#
+#   SYSL_SYSROOT_CACHE    the cache directory; `$XDG_CACHE_HOME/sysl-release` or `~/.cache/sysl-release`
+#   SYSL_SYSROOT_MIRROR   where the packages come from; `https://ports.ubuntu.com/ubuntu-ports`
+
+set -eu
+
+die() { echo "linux_sysroot.sh: $*" >&2; exit 1; }
+
+root=$(cd "$(dirname "$0")" && pwd)
+pins=${1:-$root/linux_sysroot.pins}
+cache=${SYSL_SYSROOT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/sysl-release}
+mirror=${SYSL_SYSROOT_MIRROR:-https://ports.ubuntu.com/ubuntu-ports}
+
+[ -f "$pins" ] || die "no pins file at '$pins'"
+
+listed=$(grep -vE '^[[:space:]]*(#|$)' "$pins") || die "'$pins' names no package"
+key=$(printf '%s\n' "$listed" | shasum -a 256 | cut -c1-12)
+sysroot=$cache/ubuntu-22.04-arm64-$key
+
+if [ -d "$sysroot" ]; then
+    echo "$sysroot"
+    exit 0
+fi
+
+mkdir -p "$cache"
+work=$(mktemp -d "$cache/partial.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$work/root"
+
+printf '%s\n' "$listed" | while read -r want file; do
+    deb=$work/$(basename "$file")
+
+    echo "fetching $mirror/$file" >&2
+    curl -fsSL --retry 3 -o "$deb" "$mirror/$file" || die "cannot fetch $mirror/$file"
+
+    have=$(shasum -a 256 "$deb" | cut -d' ' -f1)
+    [ "$have" = "$want" ] || die "$file has sha256 $have, and the pin says $want"
+
+    # A `.deb` is an `ar` archive, and what it installs is the member `data.tar.<compression>`.
+    data=$(ar t "$deb" | grep '^data\.tar') || die "$file holds no data.tar"
+    ar p "$deb" "$data" > "$work/data.tar" || die "cannot read $data in $file"
+    tar -xf "$work/data.tar" -C "$work/root" || die "cannot unpack $file"
+    rm -f "$deb" "$work/data.tar"
+done
+
+# Two runs at once each unpack their own; the loser of the rename uses the winner's.
+if ! mv "$work/root" "$sysroot" 2>/dev/null; then
+    [ -d "$sysroot" ] || die "cannot move the sysroot to $sysroot"
+fi
+
+echo "$sysroot"

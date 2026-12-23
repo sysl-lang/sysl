@@ -1,7 +1,7 @@
 module sysl.process
 @requires(posix)
 
-import sysl.fs.{IoError, from_status}
+import sysl.fs.{File, IoError, from_status}
 import sysl.sys.UNSUPPORTED
 import sysl.process.sys as psys
 
@@ -32,6 +32,43 @@ enum Group
 
 /** `EINVAL`: what a group request that names no group is refused with, before anything starts. */
 private const no_group: int = 22
+
+/** Which session a child is started in, and so which terminal is its controlling one.
+ *
+ * `Inherit`, the default, leaves it in this program's session, on this program's terminal. `New` makes
+ * it the leader of a session of its own whose controlling terminal is `terminal` -- the session's one
+ * process group is the child's, numbered by its pid, and is that terminal's foreground, so the keys
+ * typed into the terminal reach it and a resize sends it `WINCH`. It is what a terminal emulator does
+ * for the shell it hosts, with the secondary side of a pseudo-terminal (`sysl.posix.tty.open_pty`).
+ *
+ * **Each standard stream left at `Inherit` is the terminal**, read and written as a login on it
+ * would: a stream given explicitly goes where it says. **Close this program's copy of the terminal
+ * once the child has started** -- as with a pipe's end, the controller side reads end-of-file only
+ * when nobody holds the terminal open any more.
+ *
+ * The child leads its own group, so a `spawn` that also asks `group = Join(..)` or `foreground =
+ * true` is refused before anything starts, `Other(22)`; `group = New` says what happens anyway and is
+ * allowed. A terminal that is already another session's is `NotPermitted`.
+ */
+enum Session
+    Inherit
+    New(terminal: File)
+
+/** The descriptor the `spawn` hook is handed as `terminal` for `session` -- `-1` for none -- or the
+ * refusal of a request that contradicts it.
+ */
+private[process] session_terminal(session: Session, group: Group, foreground: bool) -> Result[int, IoError]
+    session match
+        Inherit -> Ok(-1)
+        New(t) ->
+            val joins = group match
+                Join(_) -> true
+                _ -> false
+
+            if foreground || joins then return Err(IoError.Other(no_group))
+
+            t.fd()
+end session_terminal
 
 /** What the `spawn` hook is handed for `group` and `foreground`, or the refusal of a request that
  * cannot be made: the terminal given to a child that stays in this program's group would be given to

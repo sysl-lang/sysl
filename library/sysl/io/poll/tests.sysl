@@ -7,7 +7,7 @@ import sysl.fs.{AlreadyExists, File, IoError, NotFound, NotOpen}
 import sysl.io.sys.{fd_read, fd_write}
 import sysl.io.wait.{Readable, Writable, ready}
 import sysl.net.{Address, Socket, resolve, socket, would_block}
-import sysl.process.pipe
+import sysl.process.{AtMost, pipe, raise_open_file_limit, set_open_file_limit}
 import sysl.threads.{ScopeSlot, scope, scope_in}
 import sysl.time.{millis, monotonic, sleep, whole_millis}
 
@@ -460,35 +460,10 @@ iop_register_twice_epoll()
 
 // ## Many descriptors, and the poller's own
 
-private struct IopLimit
-    cur: u64
-    max: u64
-
-private extern "getrlimit" iop_getrlimit(which: int, into: *IopLimit) -> int
-private extern "setrlimit" iop_setrlimit(which: int, from: *const IopLimit) -> int
-
-#if bsd
-private iop_nofile() -> int = 8
-#else
-private iop_nofile() -> int = 7
-#endif
-
-/** The descriptor limit raised to at least `n`, where the hard limit allows it; answers whether it is. */
-private iop_at_least(n: u64) -> bool
-    var l = IopLimit(0, 0)
-
-    assert_eq(iop_getrlimit(iop_nofile(), &l), 0)
-
-    if l.cur >= n then return true
-    if l.max < n then return false
-
-    l.cur = n
-    iop_setrlimit(iop_nofile(), &l) == 0
-end iop_at_least
-
 @test("iop more than 1024 descriptors, past what select can hold, come back from one wait")
 iop_many_descriptors()
-    assert(iop_at_least(4096), "the descriptor limit could not be raised to 4096")
+    assert(raise_open_file_limit(AtMost(4096)).unwrap() >= AtMost(4096),
+           "the descriptor limit could not be raised to 4096")
 
     val p = opened()
     var ends = buf[File]()
@@ -531,6 +506,28 @@ iop_fewer_slots_than_ready()
     assert_eq(waited(p, got[..], 1000), 3)
     assert_eq(waited(p, got[..], 1000), 2)
     assert_eq(waited(p, got[..], 30), 0)
+
+// A kernel record smaller than an `Event` (epoll's is 16 bytes) once let the kernel be asked for
+// twice the room, and the events written past the slice into whatever followed it.
+@test("iop a wait writes no event past the slice it was handed, however many are ready")
+iop_no_event_past_the_slice()
+    val p = opened()
+    var ends = buf[File]()
+    var got = [Event.none; 8]
+
+    for i in 0..<6
+        val (r, w) = pipe().unwrap()
+
+        p.register(fd_of(w), [Writable], u64(i + 1), OneShot).unwrap()
+        ends.push(r)
+        ends.push(w)
+
+    assert_eq(waited(p, got[0..<1], 1000), 1)
+    assert_eq(waited(p, got[0..<2], 1000), 2)
+
+    for e in got[2..]
+        assert_eq(e.token, Event.none.token)
+        assert(!e.writable)
 
 private poller_fd() -> int
     val p = opened()
@@ -765,14 +762,11 @@ iwf_not_open()
  * answers the ones it took.
  */
 private iwf_leave_free(free: int) -> Buf[int]
-    var l = IopLimit(0, 0)
     var taken: Buf[int] = buf()
     val src = iwf_raw_fd()
 
     taken.push(src)
-    assert_eq(iop_getrlimit(iop_nofile(), &l), 0)
-    l.cur = 256
-    assert_eq(iop_setrlimit(iop_nofile(), &l), 0)
+    set_open_file_limit(AtMost(256)).unwrap()
 
     loop
         val d = iop_dup(src)

@@ -46,7 +46,7 @@ the answer cannot change under a running program in any way that matters:
 
 ## Index
 
-[`tty_sink`](#tty_sink) [`color`](#color) [`color_err`](#color_err) [`color_on`](#color_on) [`color_wanted`](#color_wanted) [`cooked`](#cooked) [`flush`](#flush) [`hidden`](#hidden) [`is_tty`](#is_tty) [`raw`](#raw) [`size`](#size) [`tty_writer`](#tty_writer) [`window_size`](#window_size) [`TtyWriter`](#ttywriter) [`WindowSize`](#windowsize) [Fallible for TtyWriter](#fallible-for-ttywriter) [Writer for TtyWriter](#writer-for-ttywriter)
+[`tty_sink`](#tty_sink) [`color`](#color) [`color_err`](#color_err) [`color_on`](#color_on) [`color_wanted`](#color_wanted) [`cooked`](#cooked) [`flush`](#flush) [`hidden`](#hidden) [`is_tty`](#is_tty) [`open_pty`](#open_pty) [`raw`](#raw) [`set_window_size`](#set_window_size) [`size`](#size) [`tty_writer`](#tty_writer) [`window_size`](#window_size) [`Pty`](#pty) [`TtyWriter`](#ttywriter) [`WindowSize`](#windowsize) [Fallible for TtyWriter](#fallible-for-ttywriter) [Writer for TtyWriter](#writer-for-ttywriter)
 
 ## Values
 
@@ -140,6 +140,19 @@ This is the whole of what C answers, and it is separate from the colour question
 can want it on its own: a progress bar, a spinner, a prompt, and a full-screen redraw are all worth
 suppressing when output is a pipe, and none of them is about colour.
 
+### `open_pty`
+
+```sysl
+open_pty() -> Result[Pty, IoError]
+```
+
+A new pseudo-terminal pair (`Pty`), unsized: `set_window_size` before starting a program on it, or
+a full-screen program starts out drawing into zero rows and zero columns.
+
+Its failures are the system's: `TooManyOpenFiles`, or `Other` with the code for a system out of
+pseudo-terminals (`EAGAIN`, 35 on macOS and 11 on Linux); **a target with no pseudo-terminals**
+fails with `UNSUPPORTED`. Nothing is left open by a failure.
+
 ### `raw`
 
 ```sysl
@@ -153,6 +166,24 @@ Put the terminal into cbreak mode: keystrokes arrive as they are typed and nothi
         var ed = editor(&input, &output)
         for line in ed do ...
         cooked()
+
+### `set_window_size`
+
+```sysl
+set_window_size(fd: int, size: WindowSize) -> Result[unit, IoError]
+```
+
+The terminal at a descriptor told it is `size` -- `window_size`'s counterpart.
+
+**It is how a terminal emulator tells the program it hosts that its window changed**: set on either
+side of a pseudo-terminal, it is what `window_size` then reads on both, and when the size is new the
+kernel sends `WINCH` to the terminal's foreground process group. The pixel size the terminal
+holds is kept.
+
+Rows from 1 to 32767 and columns from 1 to 65535 are set -- the sizes `window_size` reads back --
+and any other is refused as `Other(22)` before the terminal is touched. A descriptor that is not a
+terminal is the system's `ENOTTY`, `Other(25)`; **a target with no terminals to size** fails with
+`UNSUPPORTED`.
 
 ### `size`
 
@@ -186,6 +217,44 @@ with `WINCH`: a full-screen program watches it (`sysl.signal.watch(WINCH)`) and 
 its next redraw, rather than asking once at the start.
 
 ## Types
+
+### `Pty`
+
+```sysl
+struct Pty
+    controller: File
+    secondary: File
+    name: string
+```
+
+A pseudo-terminal: a terminal with no screen and no keyboard, whose screen and keyboard are another
+program -- a terminal emulator, a test driving a full-screen program, `script` or `ssh`.
+
+**Two open files and the terminal's name.** `secondary` is the terminal: a program run on it (a
+shell, given it by `sysl.process.spawn(.., session = Session.New(pty.secondary))`) sees a
+terminal like any other, `is_tty` and all. `controller` is the other side: what that program writes is read from it,
+and what is written to it reaches the program as if typed -- through the terminal's line
+discipline, so a written `\r` is the Enter key and a `^C` byte is an interrupt. `name` is the
+secondary's path (`/dev/ttys004`, `/dev/pts/3`), what `tty` prints inside it.
+
+**When the program on the secondary ends, reading the controller says so** -- end-of-file, or the
+system's `EIO` -- but only once nothing holds the secondary open, this program's copy included: close
+`secondary` once the program has its own, as with a pipe's end.
+
+**Read the controller to its end, or close it, before waiting for the program.** macOS holds a
+program in its exit until what it wrote to the terminal has been read, so a `wait` -- or a dropped
+`Spawned`, which waits -- with output unread and the controller open does not return, and no
+signal ends it. Closing the controller hangs the terminal up: the output is discarded and the
+session is sent `HUP`.
+
+**A `File`'s `read` waits until the slice it is given is full** or the input ends, so a program
+taking a shell's output as it comes reads the controller through `sysl.io.fd_reader(fd)`, whose
+`read` answers what one system call does -- up to a sliceful, as soon as there is anything. A
+program with a loop of its own puts the controller in non-blocking mode instead
+(`File.non_blocking`) and types with `File.write_some`, so neither direction can stop it.
+
+Neither file is inherited by a child that is not handed it, and opening one made neither this
+program's controlling terminal.
 
 ### `TtyWriter`
 

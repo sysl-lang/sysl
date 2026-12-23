@@ -121,67 +121,112 @@ question needs: it neither looks for the longest nor walks back for the start.
 Every match, left to right and non-overlapping. The next search starts where the last match ended,
 except after an **empty** match, which would otherwise be found again forever at the same place; there
 the search resumes one character on. That is the rule every engine settles on, and it is why `a*`
-against `"bb"` finds three matches -- before each `b`, and after the last.
+against `"bb"` finds three matches -- before each `b`, and after the last -- and why `$` against
+`"ab"` finds one.
 
         find_all(self, s: string) -> &Buf[Match]
             var out: &Buf[Match] = buf()
             var at: usize = 0
-            var src = s.bytes
-            var going = true
 
-            while going
+            while at <= s.len
                 self.find_at(s, at) match
-                    None -> going = false
+                    None -> break
                     Some(m) ->
                         out.push(m)
-
-                        if m.end() > at then
-                            at = m.end()
-                        else
-                            at = next_boundary(src, m.end())
-
-                        if at > src.len then going = false
+                        at = resume_after(s.bytes, m.start(), m.end())
             out
         end find_all
+
+Where a match lies and nothing more, for the walks that need no groups. It is `find_at`'s answer
+without a `Match` to carry it: the DFA's span where it gives one, and the VM's where it sends the
+search there. The pair is `no_match` twice when there is none.
+
+        private span_at(self, s: string, from: usize) -> (int, int)
+            val sp = dfa_span(self.fwd, self.rev, s.bytes, from)
+
+            if sp.0 != ask_the_vm then return sp
+
+            exec_from(self.prog, s, from) match
+                Some(slots) -> (slots[0], slots[1])
+                None -> (no_match, no_match)
+        end span_at
 
 Every match replaced. The replacement text is not a pattern, but it may name the groups the match
 found: `\1` through `\9` stand for those groups, `\0` for the whole match, and `\\` for a backslash.
 A group that took no part contributes nothing rather than the two characters that named it.
 
-        replace_all(self, s: string, with: string) -> string
-            var ms = self.find_all(s)
+The walk is `find_all`'s, gathering as it goes rather than listing the matches first. Only a
+replacement that names a group the pattern has needs the groups, and only then is a `Match` built
+for each match; otherwise its span is all a match contributes, and a replacement holding no
+backslash is copied as it stands.
 
-            if ms.is_empty() then return s
+        replace_all(self, s: string, with: string) -> string
+            val escapes = replacement_escapes(with)
+            val grouped = self.prog.groups > 0 && escapes == names_a_group
+            var next = self.next_match(s, 0, grouped)
+
+            if next.0 < 0 then return s
 
             var out = str_builder_with_capacity(s.len)
-            var at: usize = 0
+            var copied: usize = 0
 
-            for i in 0..<ms.len()
-                var m = ms[i]
+            loop
+                val lo = usize(next.0)
+                val hi = usize(next.1)
 
-                out.push(s[at..<m.start()])
-                expand_replacement(&out, m, with)
-                at = m.end()
+                out.push(s[copied..<lo])
 
-            out.push(s[at..<s.len])
+                if escapes == no_escape then out.push(with) else expand_replacement(&out, s[lo..<hi], next.2, with)
+
+                copied = hi
+
+                val at = resume_after(s.bytes, lo, hi)
+
+                if at > s.len then break
+
+                next = self.next_match(s, at, grouped)
+
+                if next.0 < 0 then break
+
+            out.push(s[copied..<s.len])
             out.finish()
         end replace_all
 
+The next match's span, and the `Match` itself only when the groups were asked for.
+
+        private next_match(self, s: string, at: usize, grouped: bool) -> (int, int, Option[Match])
+            if !grouped
+                val sp = self.span_at(s, at)
+
+                return (sp.0, sp.1, None)
+
+            self.find_at(s, at) match
+                Some(m) -> (int(m.start()), int(m.end()), Some(m))
+                None -> (no_match, no_match, None)
+        end next_match
+
 The pieces between the matches. A pattern that matches the empty string splits between every
-character, which is the same rule `find_all` follows and the reason both are written in terms of it.
+character, which is the same rule `find_all` follows: the walk is the same, and it needs only where
+each match lies, never its groups.
 
         split(self, s: string) -> &Buf[string]
             var out: &Buf[string] = buf()
+            var copied: usize = 0
             var at: usize = 0
-            var ms = self.find_all(s)
 
-            for i in 0..<ms.len()
-                var m = ms[i]
+            while at <= s.len
+                val sp = self.span_at(s, at)
 
-                out.push(s[at..<m.start()])
-                at = m.end()
+                if sp.0 < 0 then break
 
-            out.push(s[at..<s.len])
+                val lo = usize(sp.0)
+                val hi = usize(sp.1)
+
+                out.push(s[copied..<lo])
+                copied = hi
+                at = resume_after(s.bytes, lo, hi)
+
+            out.push(s[copied..<s.len])
             out
         end split
     end Regex
@@ -205,8 +250,8 @@ the program, the caches and the capture slots behind them are the engine's.
     end regex
 
 
-The two helpers
----------------
+The helpers
+-----------
 
 Where the next character starts, for stepping past an empty match. It reads the boundary out of the
 bytes rather than decoding, because all it needs to know is where a character begins and UTF-8 says
@@ -221,7 +266,46 @@ that in the top two bits of every byte.
         k
     end next_boundary
 
-    private expand_replacement(out: *StrBuilder, m: Match, with: string)
+Where the next search of a walk begins, after a match from `lo` to `hi`: where the match ended, or
+one character on from there if the match was empty. It is the match's own width that decides, not
+how far the search came: an empty match found some way past where the search began — `$` against
+`"ab"` from 0 is found at 2 — would otherwise be found again by the search starting at its own
+position, and reported twice.
+
+    private resume_after(src: []const u8, lo: usize, hi: usize) -> usize =
+        if hi > lo then hi else next_boundary(src, hi)
+
+What a replacement asks of a match, read once before the walk rather than at every match: nothing
+but itself (no backslash at all), escapes that need only the whole match, or a group by number.
+
+    private const no_escape: int = 0
+    private const whole_only: int = 1
+    private const names_a_group: int = 2
+
+    private replacement_escapes(with: string) -> int
+        val b = with.bytes
+        var i: usize = 0
+        var found = no_escape
+
+        while i < b.len
+            if b[i] == u8('\\') && i + 1 < b.len then
+                val d = b[i + 1]
+
+                if d >= u8('1') && d <= u8('9') then return names_a_group
+
+                found = whole_only
+                i = next_boundary(b, i + 1)
+            else
+                i += 1
+
+        found
+    end replacement_escapes
+
+The replacement written out for one match: `whole` is the text it matched, and `m` the match itself
+where its groups were asked for. Without it a group by number contributes nothing, which is what a
+pattern with no groups would give it anyway.
+
+    private expand_replacement(out: *StrBuilder, whole: string, m: Option[Match], with: string)
         var b = with.bytes
         var i: usize = 0
         var run: usize = 0
@@ -232,9 +316,13 @@ that in the top two bits of every byte.
 
                 var d = b[i + 1]
 
-                if d >= u8('0') && d <= u8('9') then
-                    m.group(usize(d - u8('0'))) match
-                        Some(g) -> out.push(g)
+                if d == u8('0') then
+                    out.push(whole)
+                elif d >= u8('1') && d <= u8('9') then
+                    m match
+                        Some(mm) -> mm.group(usize(d - u8('0'))) match
+                            Some(g) -> out.push(g)
+                            None -> ()
                         None -> ()
                 else
                     out.push(with[i + 1..<next_boundary(b, i + 1)])

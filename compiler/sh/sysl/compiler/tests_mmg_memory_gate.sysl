@@ -1,0 +1,454 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.process.{capture, pid, resident_bytes}
+import sysl.text.{cstring, Search}
+
+// **How many children a build or test run has out at once under a memory budget** (`mem_gate.sysl`).
+// Nothing here depends on the machine's memory or on timing: a case pins the budget and the estimate,
+// and reads how many children were out together off the pool's own count (`most_units_at_once`). The
+// children are `sh -c 'sleep …'`, so no clang is needed and each one is out long enough to be counted
+// beside the next.
+//
+// The axes: the budget's source (flag, `MARSHAL_MEM_BYTES`, none) and their order; the budget against
+// one child (under, equal, several, more than all); the processor cap against the budget; the estimate
+// before and after children end; what this process holds itself; the share each child is handed
+// (memory-held, processor-held, one child over the budget, none) and how a test child and a shard's
+// child see it; the size's spelling. Not crossed here: the test
+// runner's and the shard builder's pools, which ask the same `mem_room` the clangs' pool asks -- their
+// wiring is the gate suites' (`tests_trn_runner`, `tests_shd_test_shards`) to keep green.
+
+private extern "setenv" mmg_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" mmg_c_unsetenv(name: *u8) -> int
+
+private mmg_marshal(value: string)
+    val k = cstring(MarshalMemVariable)
+    val v = cstring(value)
+
+    mmg_c_setenv(k.ptr, v.ptr, 1)
+
+private mmg_no_marshal()
+    val k = cstring(MarshalMemVariable)
+
+    mmg_c_unsetenv(k.ptr)
+
+// `n` children that each sleep a fifth of a second, as `units_ran` takes command lines.
+private mmg_sleepers(n: usize) -> Buf[Buf[string]]
+    var lines: Buf[Buf[string]] = buf()
+
+    for _ in 0..<n
+        var line: Buf[string] = buf()
+
+        line.push("-c")
+        line.push("sleep 0.2")
+        lines.push(line)
+
+    lines
+end mmg_sleepers
+
+// Six sleepers run under `budget` with every child pinned at `each`, and no processor cap: whether
+// every one ran, and the most that were out at once.
+private mmg_ran_under(budget: Option[u64], each: Option[u64]) -> (bool, usize)
+    reset_mem_gate()
+    force_mem_budget(budget)
+    pin_mem_estimate(each)
+    limit_unit_jobs(0)
+
+    val ran = units_ran("sh", mmg_sleepers(6))
+
+    force_mem_budget(None)
+    pin_mem_estimate(None)
+
+    var all = ran.len() == 6
+
+    for r in ran
+        if r.is_err() then all = false
+
+    (all, most_units_at_once())
+end mmg_ran_under
+
+// -- the gate, on real children ---------------------------------------------------------------------
+
+@test("mmg: a budget that admits one child runs the children one at a time, and every one runs")
+mmg_one_at_a_time()
+    val got = mmg_ran_under(Some(1073741824), Some(1073741824))
+
+    assert(got.0, "a child did not run")
+    assert_eq(got.1, 1)
+
+@test("mmg: a budget smaller than one child still runs everything, one at a time")
+mmg_under_one_child_still_runs()
+    val got = mmg_ran_under(Some(1), Some(1073741824))
+
+    assert(got.0, "a child did not run")
+    assert_eq(got.1, 1)
+
+@test("mmg: a budget that fits three runs three at once")
+mmg_three_fit()
+    val got = mmg_ran_under(Some(3758096384), Some(1073741824))
+
+    assert(got.0, "a child did not run")
+    assert_eq(got.1, 3)
+
+@test("mmg: a budget larger than all the children changes nothing")
+mmg_large_budget_changes_nothing()
+    val got = mmg_ran_under(Some(1099511627776), Some(1073741824))
+
+    assert(got.0, "a child did not run")
+    assert_eq(got.1, 6)
+
+@test("mmg: no budget changes nothing")
+mmg_no_budget_changes_nothing()
+    mmg_no_marshal()
+
+    val got = mmg_ran_under(None, Some(1073741824))
+
+    assert(got.0, "a child did not run")
+    assert_eq(got.1, 6)
+
+@test("mmg: the processor cap still holds under a budget that would fit more")
+mmg_cpu_cap_still_holds()
+    reset_mem_gate()
+    force_mem_budget(Some(1099511627776))
+    pin_mem_estimate(Some(1))
+    limit_unit_jobs(2)
+
+    val ran = units_ran("sh", mmg_sleepers(6))
+
+    limit_unit_jobs(0)
+    force_mem_budget(None)
+    pin_mem_estimate(None)
+    assert_eq(ran.len(), 6)
+    assert_eq(most_units_at_once(), 2)
+end mmg_cpu_cap_still_holds
+
+@test("mmg: the estimate comes down from its seed to what the children were seen to hold")
+mmg_estimate_learns_from_children()
+    reset_mem_gate()
+    force_mem_budget(Some(1099511627776))
+    limit_unit_jobs(0)
+
+    assert_eq(mem_estimate(Clangs), ClangSeedBytes)
+
+    val ran = units_ran("sh", mmg_sleepers(3))
+
+    force_mem_budget(None)
+    assert_eq(ran.len(), 3)
+    assert(mem_seen(Clangs) >= 1, "no child's peak was seen")
+    assert(mem_estimate(Clangs) < ClangSeedBytes, "the estimate did not come down")
+    assert(mem_estimate(Clangs) > 0, "the estimate fell to nothing")
+end mmg_estimate_learns_from_children
+
+@test("mmg: with no budget nothing is sampled, so the estimate stays at its seed")
+mmg_no_budget_samples_nothing()
+    mmg_no_marshal()
+    reset_mem_gate()
+    limit_unit_jobs(0)
+
+    val ran = units_ran("sh", mmg_sleepers(2))
+
+    assert_eq(ran.len(), 2)
+    assert_eq(mem_seen(Clangs), 0)
+    assert_eq(mem_estimate(Clangs), ClangSeedBytes)
+
+@test("mmg: --verbose says once that the budget holds children back, and not when it does not")
+mmg_held_said_once()
+    var said: Buf[string] = buf()
+    val sink = &said
+
+    reset_search_paths()
+    set_explain_sink((line) -> sink.push(line))
+    took_search_flag(["-v"], 0)
+
+    val held = mmg_ran_under(Some(2147483648), Some(1073741824))
+    var lines = 0
+
+    for line in said
+        if line.contains("memory budget") then lines += 1
+
+    assert(held.0, "a child did not run")
+    assert_eq(lines, 1)
+    assert_eq(said[0], "sysl: the 2.0G memory budget holds clangs to 2 at once of 6, each estimated at 1.0G")
+
+    val before = said.len()
+
+    mmg_ran_under(Some(1099511627776), Some(1073741824))
+    close_explain_sink()
+    reset_search_paths()
+    assert_eq(said.len(), before)
+end mmg_held_said_once
+
+// -- the gate's arithmetic ---------------------------------------------------------------------------
+
+@test("mmg: room is the processor cap held to the budget over one child, and never under one")
+mmg_room_arithmetic()
+    val g = MemGate(1024, 0, 0, false)
+
+    assert_eq(g.room(8, 0, 1024), 8)
+    assert_eq(g.room(8, 1024, 1024), 1)
+    assert_eq(g.room(8, 1023, 1024), 1)
+    assert_eq(g.room(8, 1, 1024), 1)
+    assert_eq(g.room(8, 3583, 1024), 3)
+    assert_eq(g.room(8, 1048576, 1024), 8)
+    assert_eq(g.room(1, 1048576, 1024), 1)
+    assert_eq(g.room(8, 1024, 0), 8)
+end mmg_room_arithmetic
+
+@test("mmg: what this process holds comes out of the budget before the children are fitted to it")
+mmg_room_less_held()
+    val g = MemGate(1024, 0, 0, false)
+
+    assert_eq(g.room(8, 4096, 1024, 0), 4)
+    assert_eq(g.room(8, 4096, 1024, 2048), 2)
+    assert_eq(g.room(8, 4096, 1024, 3072), 1)
+    assert_eq(g.room(8, 4096, 1024, 4096), 1)
+    assert_eq(g.room(8, 4096, 1024, 1048576), 1)
+    assert_eq(g.room(8, 0, 1024, 1048576), 8)
+    assert_eq(mem_left(4096, 1024), 3072)
+    assert_eq(mem_left(4096, 4096), 0)
+    assert_eq(mem_left(4096, 8192), 0)
+end mmg_room_less_held
+
+@test("mmg: the budget a run reads, unpinned, has this process's own resident set taken out of it")
+mmg_room_takes_own_resident()
+    val own = resident_bytes(int(pid())).unwrap()
+
+    mmg_marshal(s"${own / 2}")
+    reset_mem_gate()
+    pin_mem_estimate(Some(1))
+
+    val held_back = mem_room(Clangs, 8)
+
+    mmg_marshal(s"${own * 4}")
+    reset_mem_gate()
+
+    val room_left = mem_room(Clangs, 8)
+
+    pin_mem_estimate(None)
+    mmg_no_marshal()
+    reset_mem_gate()
+    assert_eq(held_back, 1)
+    assert_eq(room_left, 8)
+end mmg_room_takes_own_resident
+
+@test("mmg: the estimate is the seed until a peak is seen, then the mean of the peaks; a zero teaches nothing")
+mmg_estimate_mean()
+    var g = MemGate(3000, 0, 0, false)
+
+    assert_eq(g.estimate(), 3000)
+
+    g.observe(0)
+    assert_eq(g.estimate(), 3000)
+    assert_eq(g.seen, 0)
+
+    g.observe(1000)
+    assert_eq(g.estimate(), 1000)
+
+    g.observe(0)
+    assert_eq(g.estimate(), 1000)
+    assert_eq(g.seen, 1)
+
+    g.observe(2000)
+    assert_eq(g.estimate(), 1500)
+    assert_eq(g.seen, 2)
+end mmg_estimate_mean
+
+@test("mmg: four shard builds near half the seed run two at once once the first has ended")
+mmg_few_children_leave_the_seed_behind()
+    var g = MemGate(ShardSeedBytes, 0, 0, false)
+    val budget: u64 = 8589934592
+
+    assert_eq(g.room(18, budget, g.estimate()), 1)
+
+    g.observe(3221225472)
+    assert_eq(g.room(18, budget, g.estimate()), 2)
+end mmg_few_children_leave_the_seed_behind
+
+@test("mmg: each pool learns on its own")
+mmg_pools_apart()
+    reset_mem_gate()
+    mem_observed(Tests, 1048576)
+
+    assert_eq(mem_seen(Tests), 1)
+    assert_eq(mem_seen(Clangs), 0)
+    assert_eq(mem_seen(Shards), 0)
+    assert_eq(mem_estimate(Clangs), ClangSeedBytes)
+    assert_eq(mem_estimate(Tests), 1048576)
+    assert_eq(mem_estimate(Shards), ShardSeedBytes)
+    reset_mem_gate()
+    assert_eq(mem_seen(Tests), 0)
+end mmg_pools_apart
+
+// -- the budget's sources ----------------------------------------------------------------------------
+
+@test("mmg: the flag beats MARSHAL_MEM_BYTES, which beats nothing")
+mmg_budget_order()
+    assert_eq(mem_budget_of(Some(1073741824), Some("2048")), 1073741824)
+    assert_eq(mem_budget_of(Some(1073741824), None), 1073741824)
+    assert_eq(mem_budget_of(None, Some("2048")), 2048)
+    assert_eq(mem_budget_of(None, None), 0)
+
+@test("mmg: a MARSHAL_MEM_BYTES that is not decimal bytes is no budget, and no mistake")
+mmg_marshal_junk_is_skipped()
+    assert_eq(mem_budget_of(None, Some("")), 0)
+    assert_eq(mem_budget_of(None, Some("0")), 0)
+    assert_eq(mem_budget_of(None, Some("8G")), 0)
+    assert_eq(mem_budget_of(None, Some("-5")), 0)
+    assert_eq(mem_budget_of(None, Some(" 2048")), 0)
+    assert_eq(mem_budget_of(None, Some("99999999999999999999999")), 0)
+
+@test("mmg: the command line's --max-mem beats the environment's, and the environment answers alone")
+mmg_flag_beats_environment()
+    mmg_marshal("4096")
+    reset_mem_gate()
+    took_search_flag(["--max-mem", "1G"], 0)
+
+    val with_flag = mem_budget()
+
+    reset_mem_gate()
+
+    val without = mem_budget()
+
+    reset_mem_gate()
+    took_search_flag(["--max-mem=2M"], 0)
+
+    val joined = mem_budget()
+
+    mmg_no_marshal()
+    reset_mem_gate()
+
+    val neither = mem_budget()
+
+    assert_eq(with_flag, 1073741824)
+    assert_eq(without, 4096)
+    assert_eq(joined, 2097152)
+    assert_eq(neither, 0)
+end mmg_flag_beats_environment
+
+@test("mmg: a shard's child takes the share handed it over the --max-mem it repeats, and none for none")
+mmg_shard_takes_handed_share()
+    mmg_marshal("2147483648")
+    reset_mem_gate()
+    took_search_flag(["--max-mem", "8G"], 0)
+    take_handed_mem_budget()
+
+    val handed = mem_budget()
+
+    mmg_no_marshal()
+    reset_mem_gate()
+    took_search_flag(["--max-mem", "8G"], 0)
+    take_handed_mem_budget()
+
+    val none_handed = mem_budget()
+
+    reset_mem_gate()
+    assert_eq(handed, 2147483648)
+    assert_eq(none_handed, 0)
+end mmg_shard_takes_handed_share
+
+// -- the share a child is handed ----------------------------------------------------------------------
+
+// `pool`'s share under a pinned `budget` and estimate `each`, of `most` the processors allow.
+private mmg_share(budget: Option[u64], each: u64, most: usize) -> Option[u64]
+    mmg_no_marshal()
+    reset_mem_gate()
+    force_mem_budget(budget)
+    pin_mem_estimate(Some(each))
+
+    val share = mem_share(Tests, most)
+
+    force_mem_budget(None)
+    pin_mem_estimate(None)
+    share
+end mmg_share
+
+@test("mmg: each child is handed the budget over the children out at once, never the whole budget again")
+mmg_share_is_budget_over_room()
+    val g: u64 = 1073741824
+
+    // Held by memory: 8G at 1G a test lets eight out, each handed 1G.
+    assert_eq(mmg_share(Some(8 * g), g, 18), Some(g))
+    // Held by the processors: four out of an 8G budget, each handed 2G -- the budget is used, not left.
+    assert_eq(mmg_share(Some(8 * g), g, 4), Some(2 * g))
+    // One child larger than the budget runs alone, handed all of it.
+    assert_eq(mmg_share(Some(g), 4 * g, 18), Some(g))
+    // One processor: the one child is handed the whole budget.
+    assert_eq(mmg_share(Some(8 * g), g, 1), Some(8 * g))
+    // No budget hands nothing down.
+    assert_eq(mmg_share(None, g, 18), None)
+end mmg_share_is_budget_over_room
+
+@test("mmg: a share is carried as MARSHAL_MEM_BYTES in decimal bytes, and no share carries nothing")
+mmg_share_variable()
+    val some = mem_vars(Some(1073741824))
+
+    assert_eq(some.len(), 1)
+    assert_eq(some[0].name, MarshalMemVariable)
+    assert_eq(some[0].value, "1073741824")
+    assert_eq(mem_vars(None).len(), 0)
+    assert_eq(mem_budget_of(None, Some(some[0].value)), 1073741824)
+
+@test("mmg: a test child sees its share in place of the whole budget its runner was given")
+mmg_test_child_sees_its_share()
+    mmg_marshal("8589934592")
+
+    val shared = capture("sh", ["-c", "echo \"[$MARSHAL_MEM_BYTES]\""], "",
+                         test_child_env(Some(1073741824)).view(), true)
+
+    mmg_no_marshal()
+
+    val unshared = capture("sh", ["-c", "echo \"[$MARSHAL_MEM_BYTES]\""], "",
+                           test_child_env(None).view(), true)
+
+    assert_eq(shared.unwrap().text, "[1073741824]\n")
+    assert_eq(unshared.unwrap().text, "[]\n")
+end mmg_test_child_sees_its_share
+
+// -- the flag's spelling -----------------------------------------------------------------------------
+
+@test("mmg: a size is a whole number and a binary unit, in either case")
+mmg_sizes()
+    assert_eq(mem_size("512M"), Some(536870912))
+    assert_eq(mem_size("8G"), Some(8589934592))
+    assert_eq(mem_size("8g"), Some(8589934592))
+    assert_eq(mem_size("64K"), Some(65536))
+    assert_eq(mem_size("1T"), Some(1099511627776))
+    assert_eq(mem_size("1m"), Some(1048576))
+
+@test("mmg: no unit, a fraction, a sign, zero, a word, or a size past 4 EiB is no size")
+mmg_not_sizes()
+    assert(mem_size("").is_none(), "empty")
+    assert(mem_size("G").is_none(), "a unit alone")
+    assert(mem_size("8").is_none(), "no unit")
+    assert(mem_size("8GB").is_none(), "two letters")
+    assert(mem_size("1.5G").is_none(), "a fraction")
+    assert(mem_size("-1G").is_none(), "a sign")
+    assert(mem_size("0G").is_none(), "zero")
+    assert(mem_size("0M").is_none(), "zero")
+    assert(mem_size("8X").is_none(), "an unknown unit")
+    assert(mem_size("lots").is_none(), "a word")
+    assert(mem_size("4194305T").is_none(), "past 4 EiB")
+    assert(mem_size("99999999999999999999T").is_none(), "past every u64")
+    assert(mem_size("4194304T").is_some(), "4 EiB itself")
+end mmg_not_sizes
+
+@test("mmg: a --max-mem that names no size is refused in so many words, joined or apart")
+mmg_refusal()
+    val want = "'--max-mem' takes how much memory the children a build or test run starts may hold " +
+        "at once, a whole number from 1 up with a unit K, M, G or T (512M, 8G), and '8X' is not one"
+
+    assert_eq(mem_flag_refusal(["test", ".", "--max-mem", "8X"]), Some(want))
+    assert_eq(mem_flag_refusal(["build", "--max-mem=8X", "."]), Some(want))
+    assert(mem_flag_refusal(["build", "--max-mem", "0"]).unwrap().contains("'0' is not one"), "zero")
+    assert(mem_flag_refusal(["build", "--max-mem", "8G", "."]).is_none(), "a size")
+    assert(mem_flag_refusal(["run", "p.sysl", "--", "--max-mem", "8X"]).is_none(), "the program's own")
+    assert(mem_flag_refusal(["build", "--max-mem"]).is_none(), "the missing value is the command's")
+end mmg_refusal
+
+@test("mmg: a size reads back as a person reads it")
+mmg_shown()
+    assert_eq(mem_shown(536870912), "512M")
+    assert_eq(mem_shown(1073741824), "1.0G")
+    assert_eq(mem_shown(8589934592), "8.0G")
+    assert_eq(mem_shown(1610612736), "1.5G")

@@ -1,4 +1,6 @@
-#include <stdio.h>
+// The library's own flush of `stdout`, which waits where the descriptor is full rather than losing
+// what does not fit (`library/sysl/__hosted__/stdout.c`).
+int sysl_stdout_flush(void);
 
 // Push out what the C library is holding for standard output, and nothing else.
 //
@@ -13,5 +15,5 @@
 // `fflush(NULL)` -- every open stream, on every keystroke, to flush the one the terminal reads.
 // Changing the terminal's mode is `sysl.tty`'s, over the hooks `sysl.tty.hosted` answers.
 void sysl_tty_flush_out(void) {
-    fflush(stdout);
+    sysl_stdout_flush();
 }

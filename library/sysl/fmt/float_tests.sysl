@@ -52,7 +52,8 @@ end signed_nan
 private conforming(text: string, spec: string) -> string
     val conv = spec.bytes[spec.bytes.len - 1] | 0x20
 
-    if conv != u8('g') || spec.index_of("#").is_some() then return text
+    if conv != u8('g') then return text
+    if spec.index_of("#").is_some() then return zeros_kept(text, spec)
 
     val body = text.trim()
     val e = body.index_of("e").or_else(() -> body.index_of("E")).unwrap_or(body.bytes.len)
@@ -72,6 +73,44 @@ private conforming(text: string, spec: string) -> string
     elif spec.index_of("-").is_some() then shown + repeat(" ", pad)
     else repeat(" ", pad) + shown
 end conforming
+
+// **glibc has the opposite defect under `#`, and it is corrected the same way.** Where `%#g`'s
+// rounding carries into a new leading digit, it drops the trailing zeros `#` keeps --
+// `printf("%#g", 999999.5)` is `1.e+06` where C requires `1.00000e+06`, as macOS prints. So C's answer
+// to a `%#g` with fewer significant digits than its precision has its zeros put back, and its width
+// taken back. A C library that conforms is never changed by this.
+private zeros_kept(text: string, spec: string) -> string
+    val body = text.trim()
+    val e = body.index_of("e").or_else(() -> body.index_of("E")).unwrap_or(body.bytes.len)
+    val mantissa = body[0..<e]
+    val dot = spec.index_of(".")
+    var want = 6
+
+    if dot.is_some()
+        want = 0
+        for b in spec.bytes[dot.unwrap() + 1..<spec.bytes.len - 1]
+            want = want * 10 + int(b - u8('0'))
+    end if
+
+    if want == 0 then want = 1
+
+    // Significant digits: every digit from the first that is not zero.
+    var have = 0
+    var begun = false
+
+    for b in mantissa.bytes
+        if b >= u8('1') && b <= u8('9') then begun = true
+        if begun && b >= u8('0') && b <= u8('9') then have += 1
+
+    if !begun || have >= want then return text
+
+    val shown = mantissa + repeat("0", usize(want - have)) + body[e..]
+    val spare = if text.bytes.len > shown.bytes.len then text.bytes.len - shown.bytes.len else 0
+    val padded = if spare == 0 then shown elif spec.index_of("-").is_some() then shown + repeat(" ", spare)
+                 else repeat(" ", spare) + shown
+
+    padded
+end zeros_kept
 
 // A deterministic stream of 64-bit patterns (xorshift64*).
 private struct Bits
@@ -152,6 +191,17 @@ ties_go_to_even()
 
     assert(r.0 == 0, s"${r.0} disagreements: ${r.1}")
 end ties_go_to_even
+
+// What `zeros_kept` corrects glibc for, pinned without an oracle: a carry into a new leading digit
+// keeps every zero `#` asks for.
+@test("%#g keeps its trailing zeros where rounding carries into a new leading digit")
+alternate_g_keeps_zeros_through_a_carry()
+    assert_eq(format_real(999999.5, "%#g", 0, -1), "1.00000e+06")
+    assert_eq(format_real(99.95, "%#.3g", 0, -1), "100.")
+    assert_eq(format_real(9.96, "%#.2g", 0, -1), "10.")
+    assert_eq(format_real(9.5, "%#.1g", 0, -1), "1.e+01")
+    assert_eq(format_real(0.0009999996, "%#g", 0, -1), "0.00100000")
+    assert_eq(format_real(0.0, "%#g", 0, -1), "0.00000")
 
 @test("the extremes, the subnormals, both zeros and the non-finite values render as C renders them")
 extremes_match_c()

@@ -6,6 +6,7 @@ import sysl.process.sys.{Text, Usage, changed_continued, changed_stopped, ended_
                          id_real_user, id_user}
 import sysl.slices.as_mut_ptr
 import sysl.sys.host_status
+import sysl.text.from_utf8
 
 // `sysl.process.sys`'s hooks answered over a POSIX host -- `posix_spawn`, or `fork` and `exec` where
 // the C library is too old for a child's directory to be given to `posix_spawn`. **Call
@@ -41,7 +42,7 @@ private extern "sysl_proc_posix_start" c_start(program: *const u8, program_len: 
                                                argc: usize, envp: *const Text, envc: usize, inherit: int,
                                                dir: *const u8, dir_len: usize, in_fd: int, out_fd: int,
                                                err_fd: int, pid: *i32, started_ms: *i64,
-                                               pgid: i32, foreground: int) -> int
+                                               pgid: i32, foreground: int, terminal: int) -> int
 
 private extern "sysl_proc_posix_wait" c_wait(pid: i32, started_ms: i64, timeout_ms: i64,
                                              code: *i32, sig: *i32, timed_out: *i32,
@@ -56,10 +57,10 @@ private extern "strlen" c_strlen(s: *const u8) -> usize
 @export("sysl_proc_spawn")
 proc_spawn(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize,
            inherit_env: int, dir: *const u8, dir_len: usize, stdin_fd: int, stdout_fd: int, stderr_fd: int,
-           started: *i64, pgid: i64, foreground: int) -> i64
+           started: *i64, pgid: i64, foreground: int, terminal: int) -> i64
     var pid: i32 = 0
     val e = c_start(path, path_len, argv, argc, envp, envc, inherit_env, dir, dir_len, stdin_fd,
-                    stdout_fd, stderr_fd, &pid, started, i32(pgid), foreground)
+                    stdout_fd, stderr_fd, &pid, started, i32(pgid), foreground, terminal)
 
     if e != 0 then i64(host_status(int(e))) else i64(pid)
 end proc_spawn
@@ -231,24 +232,28 @@ proc_exec(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp
 
     if e != 0 then host_status(int(e)) else -5
 
-// `fflush(NULL)` writes out every output stream, the parent's before the copy and the child's own
-// before it ends -- standard output and error being separately buffered. `pid_t` is 32 bits on every
+// This writes out every output stream, the parent's before the copy and the child's own before it ends
+// -- standard output and error being separately buffered. It is `fflush(NULL)`, waiting where standard
+// output is full (`library/sysl/__hosted__/stdout.c`). `pid_t` is 32 bits on every
 // C library this builds for.
-private extern "fflush" c_fflush(stream: *u8) -> int
+private extern "sysl_flush_all" c_flush_all() -> int
 private extern "fork" c_fork() -> i32
+private extern "sysl_proc_posix_forked" c_forked() -> unit
 private extern "_exit" c_exit_now(code: int) -> never
 
 @export("sysl_proc_fork")
 proc_fork() -> i64
-    c_fflush(null)
+    c_flush_all()
 
     val pid = c_fork()
+
+    if pid == 0 then c_forked()
 
     if pid >= 0 then i64(pid) else i64(host_status(errno_location()[0]))
 
 @export("sysl_proc_exit_now")
 proc_exit_now(code: int) -> never
-    c_fflush(null)
+    c_flush_all()
     c_exit_now(code)
 
 // `getpgrp` cannot fail. The two terminal calls are C's because the controlling terminal is opened by
@@ -373,9 +378,133 @@ proc_total_memory(bytes: *u64) -> int
 
     if e != 0 then host_status(e) else 0
 
+private extern "sysl_proc_posix_page_counts" c_page_counts(out: *u64) -> int
+private extern "sysl_proc_posix_read_meminfo" c_read_meminfo(into: *u8, room: u64, len: *u64) -> int
+
+/** The value of the `/proc/meminfo` line `name` (`MemFree`, say) in bytes: the line reads
+ * `Name:   <n> kB`, and the count is in kibibytes. `None` where no line has that name or its number is
+ * missing or does not fit.
+ */
+meminfo_field(text: string, name: string) -> Option[u64]
+    var at: usize = 0
+
+    loop
+        if at >= text.len then return None
+
+        var eol = at
+
+        loop
+            if eol >= text.len || text[eol] == u8('\n') then break
+            eol += 1
+        end loop
+
+        val line = text[at..<eol]
+
+        if line.len > name.len && line.starts_with(name) && line[name.len] == u8(':') then
+            var i = name.len + 1
+
+            loop
+                if i >= line.len || (line[i] != u8(' ') && line[i] != u8('\t')) then break
+                i += 1
+            end loop
+
+            var n: u64 = 0
+            var digits = 0
+
+            loop
+                if i >= line.len || line[i] < u8('0') || line[i] > u8('9') then break
+                if n > 4503599627370495 then return None
+                n = n * 10 + u64(line[i] - u8('0'))
+                digits += 1
+                i += 1
+            end loop
+
+            return if digits == 0 then None else Some(n * 1024)
+        end if
+
+        at = eol + 1
+    end loop
+end meminfo_field
+
+/** What `/proc/meminfo`'s text says is available, in bytes: `MemAvailable`, or `MemFree + Buffers +
+ * Cached` where the kernel (before 3.14) has no such line. `None` where neither can be had.
+ */
+meminfo_available(text: string) -> Option[u64]
+    meminfo_field(text, "MemAvailable") match
+        Some(n) -> return Some(n)
+        None -> ()
+
+    meminfo_field(text, "MemFree") match
+        None -> None
+        Some(free) -> Some(free + meminfo_field(text, "Buffers").unwrap_or(0) + meminfo_field(text, "Cached").unwrap_or(0))
+end meminfo_available
+
+/** The pages macOS has free or can drop, from its own counts of pages: the free ones, the file-backed
+ * ones and the purgeable ones. `free` and `file_backed` both count the `speculative` pages (read from
+ * a file ahead of need), so they are taken off once.
+ */
+vm_available(free: u64, speculative: u64, file_backed: u64, purgeable: u64) -> u64
+    val unused = if free > speculative then free - speculative else 0
+
+    unused + file_backed + purgeable
+
+#if bsd
+@export("sysl_proc_available_memory")
+proc_available_memory(bytes: *u64) -> int
+    var counts: []u64 = [0; 5]
+    val e = c_page_counts(as_mut_ptr(counts))
+
+    if e != 0 then return host_status(e)
+
+    bytes[0] = vm_available(counts[1], counts[2], counts[3], counts[4]) * counts[0]
+    0
+end proc_available_memory
+#else
+@export("sysl_proc_available_memory")
+proc_available_memory(bytes: *u64) -> int
+    var raw: []u8 = [0; 16384]
+    var len: u64 = 0
+    val e = c_read_meminfo(as_mut_ptr(raw), 16384, &len)
+
+    if e != 0 then return host_status(e)
+
+    from_utf8(raw[0..<usize(len)]) match
+        Err(_) -> host_status(5)
+        Ok(text) -> meminfo_available(text) match
+            Some(n) ->
+                bytes[0] = n
+                0
+            None -> host_status(5)
+end proc_available_memory
+#endif
+
 @export("sysl_proc_resident")
 proc_resident(pid: i64, bytes: *u64) -> int
     val e = c_resident(pid, bytes)
+
+    if e != 0 then host_status(e) else 0
+
+// The shim's, `struct rlimit` and `RLIMIT_NOFILE` being the C library's, and the limit from before a
+// raise being kept beside the code that starts a child with it. Each answers an `errno` or zero.
+private extern "sysl_proc_posix_get_open_files" c_get_open_files(soft: *u64, hard: *u64) -> int
+private extern "sysl_proc_posix_set_open_files" c_set_open_files(to: u64) -> int
+private extern "sysl_proc_posix_raise_open_files" c_raise_open_files(to: u64, now: *u64) -> int
+
+@export("sysl_proc_get_open_files")
+proc_get_open_files(soft: *u64, hard: *u64) -> int
+    val e = c_get_open_files(soft, hard)
+
+    if e != 0 then host_status(e) else 0
+
+@export("sysl_proc_set_open_files")
+proc_set_open_files(to: u64) -> int
+    val e = c_set_open_files(to)
+
+    if e != 0 then host_status(e) else 0
+
+@export("sysl_proc_raise_open_files")
+proc_raise_open_files(to: u64, now: *u64) -> int
+    val e = c_raise_open_files(to, now)
 
     if e != 0 then host_status(e) else 0
 

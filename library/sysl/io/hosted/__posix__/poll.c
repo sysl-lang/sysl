@@ -46,10 +46,14 @@ static long long sysl_poll_now_us(void) {
     return (long long) t.tv_sec * 1000000LL + t.tv_nsec / 1000;
 }
 
-// How many kernel records of `size` bytes fit in `room` events, at most `INT_MAX`.
+// How many kernel records of `size` bytes the kernel may be handed for `room` events, at most
+// `INT_MAX`: as many as fit in the room's bytes, and **never more than `room`**, since every record
+// becomes one 32-byte event in the same storage. A 16-byte `epoll_event` fits twice over, and asking
+// for that many let a wait answer twice the room and write its events past the end.
 static int sysl_poll_capacity(size_t room, size_t size) {
     size_t cap = room * sizeof(struct sysl_poll_event) / size;
 
+    if (cap > room) cap = room;
     if (cap > INT_MAX) cap = INT_MAX;
     return (int) cap;
 }
@@ -319,7 +323,9 @@ long long sysl_io_posix_poll_wait(int ep, int wake, void *into, size_t room, lon
             continue;
         }
 
-        sysl_poll_set(&out[i], k.data.u64, (k.events & EPOLLIN) != 0 || (k.events & EPOLLRDHUP) != 0,
+        // A hang-up is readable as kqueue's `EV_EOF` is: a read answers the end at once. A pipe whose
+        // writer has gone reports `EPOLLHUP` alone -- no `EPOLLIN`, and `EPOLLRDHUP` is a socket's.
+        sysl_poll_set(&out[i], k.data.u64, (k.events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0,
                       (k.events & EPOLLOUT) != 0, (k.events & (EPOLLHUP | EPOLLRDHUP)) != 0,
                       (k.events & EPOLLERR) != 0);
     }

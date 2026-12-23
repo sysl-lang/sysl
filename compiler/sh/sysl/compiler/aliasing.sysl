@@ -494,23 +494,107 @@ refuse_c_bit_place(cx: &Analyzer, span: Span, place: TExpr, form: string) -> boo
 //
 // **Reading and writing the field are untouched**, because those go through the struct and the back
 // end knows the offset is unaligned; it is only the escaped address that loses that.
+//
+// The field itself has no address whatever its type; a place further in -- an element of a packed array,
+// a field of a struct held in a packed one -- is refused where its type asks for a boundary
+// (`packed_holder`).
 private check_packed_field(cx: &Analyzer, span: Span, place: TExpr)
-    *place.kind match
-        TField(receiver, _, ty) ->
-            underlying(texpr_type(receiver)) match
-                Struct(s) ->
-                    if s.packed
-                        val shown = type_show(ty)
-                        val owner = type_show(Struct(s))
+    val direct = *place.kind match
+        TField(receiver, _, _) -> packed_struct(texpr_type(receiver))
+        _ -> None
+    val held = if direct.is_some() then direct else packed_holder(cx, place)
 
-                        cx.fault(span, s"'&' here makes a '*$shown' into $owner, which is " +
-                                 s"'@packed' — its fields sit at their declared offsets, so this " +
-                                 s"one need not be on a '$shown' boundary, and every use of a " +
-                                 s"'*$shown' is entitled to assume that it is. Read or write the " +
-                                 "field through the struct, which is where the offset is known, " +
-                                 s"or take the address of the $owner itself")
-                _ -> ()
-        _ -> ()
+    if held.is_none() then return
+
+    val shown = type_show(place_type(place))
+    val owner = type_show(Struct(held.unwrap()))
+
+    cx.fault(span, s"'&' here makes a '*$shown' into $owner, which is " +
+             s"'@packed' — its fields sit at their declared offsets, so this " +
+             s"one need not be on a '$shown' boundary, and every use of a " +
+             s"'*$shown' is entitled to assume that it is. Read or write the " +
+             "field through the struct, which is where the offset is known, " +
+             s"or take the address of the $owner itself")
+end check_packed_field
+
+private packed_struct(t: Type) -> Option[&StructType] = underlying(unqualified(t)) match
+    Struct(s) if s.packed -> Some(s)
+    _ -> None
+
+// The `@packed` struct a place lies inside by value, where the place's type asks for a boundary: what
+// makes a pointer to it, or a view of it, a promise the storage does not keep. A type on any byte
+// (`u8`, `[8]u8`, a `@packed` struct) is on its boundary wherever it sits.
+//
+// Only what is held by value is inside: a dereference, or an element of a view, is storage of its own.
+// A `ref` is the place it stands for.
+packed_holder(cx: &Analyzer, place: TExpr) -> Option[&StructType] =
+    packed_around(cx, place) match
+        Some(s) if cx.an.tables.layout.align(unqualified(place_type(place))) > 1 -> Some(s)
+        _ -> None
+
+private packed_around(cx: &Analyzer, place: TExpr) -> Option[&StructType] = *place.kind match
+    TField(receiver, _, _) -> packed_struct(texpr_type(receiver)) match
+        Some(s) -> Some(s)
+        None -> packed_around(cx, receiver)
+    TIndex(receiver, _, _) -> underlying(unqualified(texpr_type(receiver))) match
+        Array(_, _, _) -> packed_around(cx, receiver)
+        _ -> None
+    TConstView(inner, _) -> packed_around(cx, inner)
+    TLoad(name, _) -> ref_place(cx, name) match
+        Some(stood) -> packed_around(cx, stood)
+        None -> None
+    _ -> None
+
+// A member that takes the address of what it is called on -- a `*self` or a `*const self` one -- called
+// on a place `&` could not be written of, refused for the reasons `&` is: its `self` is a `*T`. A C
+// bitfield and a field of a bitfield struct are bits, with no address; a `@byte_order` field holds its
+// bytes in an order the member does not know; and a place inside a `@packed` struct is on no boundary.
+check_receiver_address(cx: &Analyzer, span: Span, place: TExpr, member: string, form: string)
+    if refuse_c_bit_place(cx, span, place, s"'$member', which takes '$form',") then return
+
+    if ordered_field(place).is_some()
+        refuse_ordered_field(cx, span, place, s"'$member', which takes '$form',")
+        return
+    end if
+
+    val held = if in_bitfield(place) then packed_around(cx, place) else packed_holder(cx, place)
+
+    if held.is_none() then return
+
+    val shown = type_show(place_type(place))
+    val owner = type_show(Struct(held.unwrap()))
+
+    cx.fault(span, s"'$member' takes '$form', so calling it here makes a '*$shown' into $owner, which is " +
+             s"'@packed' — its fields sit at their declared offsets, so this one need not be on a " +
+             s"'$shown' boundary, and every use of a '*$shown' is entitled to assume that it is. Copy " +
+             s"the $shown into a 'var', call the method on that, and store it back if it changed")
+end check_receiver_address
+
+// Whether a place is a field of a bitfield struct, which is a range of its container's bits whatever its
+// type's boundary.
+private in_bitfield(place: TExpr) -> bool = *place.kind match
+    TField(receiver, _, _) -> packed_struct(texpr_type(receiver)) match
+        Some(s) -> bitfield_ranges(s).is_some()
+        None -> false
+    _ -> false
+
+// A view of an array inside a `@packed` struct, refused for the same reason: a `[]T` is a `*T` and a
+// count, whether or not it may be written.
+private check_packed_view(cx: &Analyzer, span: Span, base: TExpr, view: Type) -> bool
+    val held = packed_holder(cx, base)
+
+    if held.is_none() then return false
+
+    val shown = type_show(view)
+    val elem = type_show(element(view).unwrap_or(Unknown))
+    val owner = type_show(Struct(held.unwrap()))
+
+    cx.fault(span, s"this makes a '$shown' into $owner, which is '@packed' — its fields sit at their " +
+             s"declared offsets, so these elements need not be on a '$elem' boundary, and every use of a " +
+             s"'$shown' is entitled to assume that they are. Read or write the elements through the struct, " +
+             "or copy the array into a variable and view that")
+    true
+end check_packed_view
 
 // The same refusal for the other way to reach storage that outlives the expression: a view of it
 // that may be written. A `[]const T` is left alone, since giving up the write is exactly what makes
@@ -518,7 +602,7 @@ private check_packed_field(cx: &Analyzer, span: Span, place: TExpr)
 check_sliceable(cx: &Analyzer, span: Span, base: TExpr, view: Type)
     // Slicing a view makes a view of **its** storage, which is on the far side and no clause's to
     // read -- `self.elems[..<self.count]` shares the buffer's elements and leaves its length alone.
-    if read_only_view(view) || far_side(texpr_type(base)) then return
+    if far_side(texpr_type(base)) || check_packed_view(cx, span, base, view) || read_only_view(view) then return
 
     val cut = severed(cx, base)
 

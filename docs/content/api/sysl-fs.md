@@ -21,7 +21,7 @@ handling away from every program with no operating system to ask. Deciding what 
 
 ## Index
 
-[`unchanged`](#unchanged) [`append`](#append) [`append_bytes`](#append_bytes) [`append_text`](#append_text) [`cache_dir`](#cache_dir) [`canonicalize`](#canonicalize) [`config_dir`](#config_dir) [`copy_dir_all`](#copy_dir_all) [`copy_file`](#copy_file) [`create`](#create) [`create_update`](#create_update) [`current_dir`](#current_dir) [`data_dir`](#data_dir) [`entries`](#entries) [`entry_bytes`](#entry_bytes) [`executable`](#executable) [`exists`](#exists) [`from_errno`](#from_errno) [`get_xattr`](#get_xattr) [`hard_link`](#hard_link) [`home_dir`](#home_dir) [`is_dir`](#is_dir) [`is_file`](#is_file) [`is_link`](#is_link) [`link_get_xattr`](#link_get_xattr) [`link_list_xattrs`](#link_list_xattrs) [`link_metadata`](#link_metadata) [`link_remove_xattr`](#link_remove_xattr) [`link_set_times`](#link_set_times) [`link_set_xattr`](#link_set_xattr) [`list_xattrs`](#list_xattrs) [`make_dir`](#make_dir) [`make_dir_all`](#make_dir_all) [`make_temp_dir`](#make_temp_dir) [`map_file`](#map_file) [`metadata`](#metadata) [`open`](#open) [`open_dir`](#open_dir) [`open_options`](#open_options) [`open_uncached`](#open_uncached) [`open_update`](#open_update) [`open_with`](#open_with) [`page_size`](#page_size) [`pending_name`](#pending_name) [`publish_dir`](#publish_dir) [`publish_file`](#publish_file) [`read_bytes`](#read_bytes) [`read_link`](#read_link) [`read_text`](#read_text) [`readable`](#readable) [`remove_dir`](#remove_dir) [`remove_dir_all`](#remove_dir_all) [`remove_file`](#remove_file) [`remove_xattr`](#remove_xattr) [`rename`](#rename) [`rename_no_replace`](#rename_no_replace) [`set_current_dir`](#set_current_dir) [`set_link_owner`](#set_link_owner) [`set_modified`](#set_modified) [`set_owner`](#set_owner) [`set_permissions`](#set_permissions) [`set_times`](#set_times) [`set_xattr`](#set_xattr) [`size_of`](#size_of) [`space`](#space) [`symlink`](#symlink) [`temp_dir`](#temp_dir) [`temp_file`](#temp_file) [`temp_root`](#temp_root) [`truncate`](#truncate) [`walk`](#walk) [`writable`](#writable) [`write_bytes`](#write_bytes) [`write_bytes_atomic`](#write_bytes_atomic) [`write_text`](#write_text) [`write_text_atomic`](#write_text_atomic) [`Advice`](#advice) [`Dir`](#dir) [`Entry`](#entry) [`File`](#file) [`FileState`](#filestate) [`IoError`](#ioerror) [`Kind`](#kind) [`LockKind`](#lockkind) [`Mapped`](#mapped) [`MappedMut`](#mappedmut) [`Matching`](#matching) [`Meta`](#meta) [`OpenOptions`](#openoptions) [`Space`](#space-1) [`Walk`](#walk-1) [Display for Dir](#display-for-dir) [Display for File](#display-for-file) [Display for FileState](#display-for-filestate) [Display for IoError](#display-for-ioerror) [Display for Kind](#display-for-kind) [Display for Mapped](#display-for-mapped) [Display for MappedMut](#display-for-mappedmut) [Display for Matching](#display-for-matching) [Display for Walk](#display-for-walk) [Drop for Dir](#drop-for-dir) [Drop for FileState](#drop-for-filestate) [Drop for Mapped](#drop-for-mapped) [Drop for MappedMut](#drop-for-mappedmut) [Eq for IoError](#eq-for-ioerror) [Eq for Kind](#eq-for-kind) [Fallible for File](#fallible-for-file) [Iterate for Matching](#iterate-for-matching) [Iterate for Walk](#iterate-for-walk) [Positioned for File](#positioned-for-file) [ReadAt for File](#readat-for-file) [Reader for File](#reader-for-file) [WriteAt for File](#writeat-for-file) [Writer for File](#writer-for-file)
+[`unchanged`](#unchanged) [`append`](#append) [`append_bytes`](#append_bytes) [`append_text`](#append_text) [`cache_dir`](#cache_dir) [`canonicalize`](#canonicalize) [`config_dir`](#config_dir) [`copy_dir_all`](#copy_dir_all) [`copy_file`](#copy_file) [`create`](#create) [`create_update`](#create_update) [`current_dir`](#current_dir) [`data_dir`](#data_dir) [`entries`](#entries) [`entry_bytes`](#entry_bytes) [`executable`](#executable) [`exists`](#exists) [`from_errno`](#from_errno) [`get_xattr`](#get_xattr) [`hard_link`](#hard_link) [`home_dir`](#home_dir) [`is_dir`](#is_dir) [`is_file`](#is_file) [`is_link`](#is_link) [`link_get_xattr`](#link_get_xattr) [`link_list_xattrs`](#link_list_xattrs) [`link_metadata`](#link_metadata) [`link_remove_xattr`](#link_remove_xattr) [`link_set_times`](#link_set_times) [`link_set_xattr`](#link_set_xattr) [`list_xattrs`](#list_xattrs) [`make_dir`](#make_dir) [`make_dir_all`](#make_dir_all) [`make_temp_dir`](#make_temp_dir) [`map_file`](#map_file) [`metadata`](#metadata) [`open`](#open) [`open_dir`](#open_dir) [`open_options`](#open_options) [`open_uncached`](#open_uncached) [`open_update`](#open_update) [`open_with`](#open_with) [`page_size`](#page_size) [`pending_name`](#pending_name) [`publish_dir`](#publish_dir) [`publish_file`](#publish_file) [`read_bytes`](#read_bytes) [`read_link`](#read_link) [`read_text`](#read_text) [`readable`](#readable) [`remove_dir`](#remove_dir) [`remove_dir_all`](#remove_dir_all) [`remove_file`](#remove_file) [`remove_xattr`](#remove_xattr) [`rename`](#rename) [`rename_no_replace`](#rename_no_replace) [`set_current_dir`](#set_current_dir) [`set_link_owner`](#set_link_owner) [`set_modified`](#set_modified) [`set_owner`](#set_owner) [`set_permissions`](#set_permissions) [`set_times`](#set_times) [`set_xattr`](#set_xattr) [`size_of`](#size_of) [`space`](#space) [`symlink`](#symlink) [`temp_dir`](#temp_dir) [`temp_file`](#temp_file) [`temp_root`](#temp_root) [`truncate`](#truncate) [`walk`](#walk) [`writable`](#writable) [`write_bytes`](#write_bytes) [`write_bytes_atomic`](#write_bytes_atomic) [`write_text`](#write_text) [`write_text_atomic`](#write_text_atomic) [`Advice`](#advice) [`Dir`](#dir) [`Entry`](#entry) [`File`](#file) [`FileState`](#filestate) [`IoError`](#ioerror) [`Kind`](#kind) [`LockKind`](#lockkind) [`Mapped`](#mapped) [`MappedMut`](#mappedmut) [`Matching`](#matching) [`Meta`](#meta) [`OpenOptions`](#openoptions) [`Space`](#space-1) [`Walk`](#walk-1) [`ReadFailure`](#readfailure) [Display for Dir](#display-for-dir) [Display for File](#display-for-file) [Display for FileState](#display-for-filestate) [Display for IoError](#display-for-ioerror) [Display for Kind](#display-for-kind) [Display for Mapped](#display-for-mapped) [Display for MappedMut](#display-for-mappedmut) [Display for Matching](#display-for-matching) [Display for Walk](#display-for-walk) [Drop for Dir](#drop-for-dir) [Drop for FileState](#drop-for-filestate) [Drop for Mapped](#drop-for-mapped) [Drop for MappedMut](#drop-for-mappedmut) [Eq for IoError](#eq-for-ioerror) [Eq for Kind](#eq-for-kind) [Fallible for File](#fallible-for-file) [Iterate for Matching](#iterate-for-matching) [Iterate for Walk](#iterate-for-walk) [Positioned for File](#positioned-for-file) [ReadAt for File](#readat-for-file) [Reader for File](#reader-for-file) [ReadFailure for FdReader](#readfailure-for-fdreader) [WriteAt for File](#writeat-for-file) [Writer for File](#writer-for-file)
 
 ## Constants
 
@@ -1161,6 +1161,8 @@ easy. While any copy lives the descriptor stays open.
 | `lock` | `lock(self, kind: LockKind) -> Result[unit, IoError]` | Takes an advisory lock on the whole file, waiting until no other open file holds one that conflicts: a `Shared` lock waits out an `Exclusive` one, and an `Exclusive` lock waits out both. |
 | `try_lock` | `try_lock(self, kind: LockKind) -> Result[unit, IoError]` | `lock` without the wait: the lock is taken now, or the answer is an `IoError` whose `would_block()` says another open file holds one that conflicts, and nothing new is held. |
 | `unlock` | `unlock(self) -> Result[unit, IoError]` | Gives up the lock this file holds, of either kind, **handing over what is buffered first**, as `close` does: bytes written under the lock are in the file before anybody waiting for it gets in. |
+| `non_blocking` | `non_blocking(self, on: bool = true) -> Result[unit, IoError]` | Put this file in non-blocking mode, or take it out again: a read with nothing to read, or a write with no room, then says so instead of waiting. |
+| `write_some` | `write_some(self, bytes: []const u8) -> Result[usize, IoError]` | Write some of `bytes`, and say how many: one call to the system, past the buffer, so what is counted has left the program. |
 | `flush` | `flush(*self) -> Result[unit, IoError]` | Hands over what is buffered. |
 | `close` | `close(*self) -> Result[unit, IoError]` | Releases the descriptor, handing over what is still buffered. |
 | `tell` | `tell(*self) -> Result[long, IoError]` | Where the next read or write will happen, in bytes from the start. |
@@ -1181,9 +1183,12 @@ struct FileState
     fault: int
     ended: bool
     erred: bool
+    waited: bool
     held: []u8
     at: usize
     filled: usize
+    kept: []u8
+    sent: usize
     pending: usize
 ```
 
@@ -1197,11 +1202,17 @@ was buffered. Every copy sharing **one** `FileState` is what makes `close` answe
 written once, and every copy sees it. It is also what gives the descriptor one point of death: the
 last copy going is the state's last reference going, and its destructor closes what nobody closed.
 
-The buffer holds one direction at a time. Reading, `held[at..<filled]` is what arrived and has not
-been handed out; writing, `held[0..<pending]` is what was written and has not been handed over.
+There is a buffer for each direction, made the first time that direction needs it. Reading,
+`held[at..<filled]` is what arrived and has not been handed out; writing, the `pending` bytes of
+`kept` from `sent` on are what was written and has not been handed over. They are apart because a
+non-blocking terminal can have both at once: output nobody has taken yet, and input to be read
+meanwhile. `kept` grows past `buffer_bytes` only for a non-blocking descriptor that is not taking
+what is written to it.
+
 `fault` is the status of the last thing that went wrong (a code, negated, as a hook answers it),
-zero while nothing has, and `ended` says a
-read has run off the end since the position was last set.
+zero while nothing has, and `ended` says a read has run off the end since the position was last
+set. `waited` says the last read came back empty because nothing had arrived yet, which is not a
+failure and is forgotten by the next read or write.
 
 ### `IoError`
 
@@ -1483,6 +1494,32 @@ is still an `Err`, since that is a path the caller named rather than one the wal
 | `skip_dir` | `skip_dir(*self) -> unit` | Do not descend into the directory just reported. |
 | `matching` | `matching(self, pattern: string) -> Matching` | The same walk, reporting only the entries whose path matches a glob. |
 
+## Traits
+
+### `ReadFailure`
+
+```sysl
+trait ReadFailure
+    read_failure(self) -> Option[IoError]
+```
+
+Asking a descriptor's reader why its read came back empty, as `File.read_failure` answers for a
+file:
+
+    import sysl.fs.ReadFailure
+
+    var input = stdin()
+    val got = input.read(window)
+
+    if got.len == 0
+        input.read_failure() match
+            None -> done()
+            Some(e) -> if e.would_block() then later() else give_up(e)
+
+| Member | Signature | Description |
+|---|---|---|
+| `read_failure` | `read_failure(self) -> Option[IoError]` | What `failed` is true about, or `None` while it is false, which includes a clean read to the end. |
+
 ## Implementations
 
 ### Display for Dir
@@ -1576,7 +1613,8 @@ impl Drop for FileState
 The descriptor closed when the last `File` sharing it goes, unless `close` or `into_raw_fd` already
 gave it up. What is still buffered is handed over first, and a failure doing either is not
 reported: a destructor has nobody to report it to (`sysl.Drop`), so a program that cares whether
-its output arrived calls `close` and reads the answer.
+its output arrived calls `close` and reads the answer. A non-blocking descriptor is not waited for
+here: what it does not take at once is discarded.
 
 ### Drop for Mapped
 
@@ -1688,7 +1726,16 @@ what `failed` reports, and the two are separate questions because a caller that 
 should not have to ask -- the same split `FdReader` makes.
 
 **It fills `into` unless the file ends first**, as C's `fread` did, so a short answer is the end of
-the file or a failure and never merely a slow device.
+the file or a failure and never merely a slow device. A `non_blocking` file is the exception: it
+answers what has arrived, and an empty answer with `failed` true and `read_failure` saying
+`would_block()` is "nothing yet". A cursor such as `lines` takes any empty read for the end, so it
+belongs over a file that waits.
+
+### ReadFailure for FdReader
+
+```sysl
+impl ReadFailure for FdReader
+```
 
 ### WriteAt for File
 

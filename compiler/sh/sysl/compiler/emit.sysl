@@ -583,6 +583,9 @@ struct Emit
     // need not be on their type's boundary (`packed_aligned`).
     packed_ptrs: Set[string]
 
+    // Whether any struct of the program is `@packed`, without which no address is.
+    holds_packed: bool
+
     // What the fiber-switch check asks of the lowering (`abandons.sysl`'s `check_switch_kept`): the
     // functions this module defines a body of, and every parameter (`<function>|<position>`) one of
     // their bodies -- an entry, a peel's owned half, a +0 entry -- keeps a count of its own for after
@@ -911,7 +914,7 @@ emitter_for(t: Target, destructors: Buf[(string, string, bool)]) -> Emit
           "", set(), false, None, None, set(), None, map(), buf(), buf(), buf(), false, set(), None,
           buf(), buf(), false, false, false, false, buf(), map(), map(), set(), map(), buf(), map(), buf(), map(),
           held_args_none(), PeelNone, set(), false, false, map(), map(), map(), no_stack_boxes(), buf(), buf(),
-          None, buf(), set(), set(), buf(), map(), set(), map(), map(), set(), set(), set(),
+          None, buf(), set(), set(), buf(), map(), set(), map(), map(), set(), false, set(), set(),
           set(), false, false, 0, false, false, false, false, buf(), set(), set(), set(), false, buf(), set(), false)
 end emitter_for
 
@@ -1051,17 +1054,86 @@ end emit
 // (`reference/attributes.md § @packed`), so a `u32` field is very often not on a word -- and LLVM, told
 // nothing, assumes it is, which an ARMv6-M core (an M0+) faults on. An address is such storage where it
 // was reached by stepping into a packed struct, or from such an address; one loaded from memory (a
-// `*T`) is not. A volatile access keeps its own width (`emit_plain_access`).
-private packed_aligned(e: *Emit, i: Inst) -> Inst = i match
+// `*T`) is not. A volatile access keeps its own width (`emit_plain_access`). A block copy, move or fill
+// is judged at each of its ends.
+//
+// **No other function is handed such an address**, since its body reads what it is given at the type's
+// boundary: an argument that crosses by address is staged (`aligned_at`), an ownership walk is written
+// in line (`emit_arc.sysl`'s `walk_at`), and a `*T` into packed storage is refused where it would be
+// made (`aliasing.sysl`'s `packed_holder`).
+packed_aligned(e: *Emit, i: Inst) -> Inst = i match
     InGep(d, ty, p, _) ->
         if packed_step(e, ty, p) then note_packed(e, d)
         i
     InGepInBounds(d, ty, p, _) ->
         if packed_step(e, ty, p) then note_packed(e, d)
         i
-    InLoad(d, ty, p, acc, None) if is_plain_access(acc) && in_packed(e, p) -> InLoad(d, ty, p, acc, Some(1))
-    InStore(ty, v, p, acc, None) if is_plain_access(acc) && in_packed(e, p) -> InStore(ty, v, p, acc, Some(1))
+    InLoad(d, ty, p, acc, _) if is_plain_access(acc) && in_packed(e, p) -> InLoad(d, ty, p, acc, Some(1))
+    InStore(ty, v, p, acc, _) if is_plain_access(acc) && in_packed(e, p) -> InStore(ty, v, p, acc, Some(1))
+    InCall(d, ret, VGlobal(h), args, attrs, fty, fast, must) if h.starts_with("llvm.mem") && any_packed(e, args) ->
+        InCall(d, ret, VGlobal(h), unaligned_ends(e, args), attrs, fty, fast, must)
     _ -> i
+
+private any_packed(e: *Emit, args: Buf[IrArg]) -> bool
+    for a in args
+        if in_packed(e, a.value) then return true
+
+    false
+end any_packed
+
+// The arguments of a block copy, move or fill, each end that is inside packed storage claiming no
+// boundary. The other end keeps the boundary it was given.
+private unaligned_ends(e: *Emit, args: Buf[IrArg]) -> Buf[IrArg]
+    var out: Buf[IrArg] = buf()
+
+    for a in args
+        if in_packed(e, a.value)
+            var attrs: Buf[IrAttr] = buf()
+
+            for at in a.attrs
+                at match
+                    AttrAlign(_) -> attrs.push(AttrAlign(1))
+                    _ -> attrs.push(at)
+
+            out.push(IrArg(a.ty, a.value, attrs))
+        else out.push(a)
+
+    out
+end unaligned_ends
+
+// The same over a finished function, for what a pass wrote after the body was emitted: the large-value
+// lowering's copies and member reads (`emit_large.sysl`) step into storage a load named whole.
+private packed_claims(e: *Emit, blocks: Buf[IrBlock]) -> Buf[IrBlock]
+    if !e.holds_packed then return blocks
+
+    var out: Buf[IrBlock] = buf()
+
+    for b in blocks
+        var instrs: Buf[Inst] = buf()
+
+        for i in b.instrs
+            instrs.push(packed_aligned(e, i))
+
+        out.push(IrBlock(b.label, instrs, b.terminator))
+
+    out
+end packed_claims
+
+// The address of a `ty` for code that is entitled to its boundary -- a callee reading an argument where
+// it lies, a destructor, an out-pointer: `p` itself, or, where `p` is inside packed storage, a slot of
+// this frame's holding the same bytes. No count is taken for the slot: it stands for `p` only while
+// what holds the value at `p` still does.
+aligned_at(e: *Emit, ty: Type, p: Val) -> Val
+    if !off_boundary(e, ty, p) then return p
+
+    val slot = alloca(e, fresh_reg(e), lty(e, ty))
+
+    emit_memcpy(e, slot, p, int(e.layout.size(ty)), int(e.layout.claim(ty)))
+    slot
+end aligned_at
+
+// Whether `p` may be off the boundary a `ty` asks for.
+off_boundary(e: *Emit, ty: Type, p: Val) -> bool = in_packed(e, p) && e.layout.align(ty) > 1
 
 // Whether a step from `p` over `ty` lands inside a packed struct's storage.
 private packed_step(e: *Emit, ty: LType, p: Val) -> bool
@@ -1081,7 +1153,7 @@ private note_packed(e: *Emit, d: Val) = d match
         ()
     _ -> ()
 
-private in_packed(e: *Emit, p: Val) -> bool = p match
+in_packed(e: *Emit, p: Val) -> bool = p match
     VReg(n) -> e.packed_ptrs.has(n)
     _ -> false
 
@@ -1309,6 +1381,9 @@ note_struct_decls(e: *Emit, p: TProgram)
         item match
             Struct(d) ->
                 e.struct_decls.put(l_render(struct_lty(d)), d)
+
+                if d.packed then e.holds_packed = true
+
                 e.clause_names.add(inv_key(d.base))
             _ -> ()
 
@@ -1425,7 +1500,11 @@ memset_symbol(e: *Emit) -> string = llvm_memset_entry().at([LPtr, word_lty(e)])
 
 // `bytes` bytes at `dst` set to `byte`, at a boundary `dst` is known to satisfy. One call is what
 // LLVM lowers to the target's own fill, and what a fill of zeros on fresh pages ought to cost.
-emit_memset(e: *Emit, dst: Val, byte: int, bytes: Val, align: int)
+emit_memset(e: *Emit, dst: Val, byte: int, bytes: Val, align: int) =
+    emit(e, memset_inst(e, dst, byte, bytes, align))
+
+// The fill itself, for a pass that places it rather than emitting it where the body is.
+memset_inst(e: *Emit, dst: Val, byte: int, bytes: Val, align: int) -> Inst
     e.uses_memset = true
 
     var args: Buf[IrArg] = buf()
@@ -1437,8 +1516,8 @@ emit_memset(e: *Emit, dst: Val, byte: int, bytes: Val, align: int)
     args.push(ir_arg(LInt(8), VInt(from_int(long(if byte > 127 then byte - 256 else byte)))))
     args.push(ir_arg(word_lty(e), bytes))
     args.push(ir_arg(LInt(1), VBool(false)))
-    emit(e, InCall(None, LVoid, VGlobal(memset_symbol(e)), args, no_ir_attrs(), None, no_fast_math(), false))
-end emit_memset
+    InCall(None, LVoid, VGlobal(memset_symbol(e)), args, no_ir_attrs(), None, no_fast_math(), false)
+end memset_inst
 
 // The byte every byte of `v` is, where it is one value repeated -- which is what lets a fill of it be
 // one `memset`. Zero bits in any shape are byte 0; an integer whose width is a whole number of bytes,
@@ -1585,7 +1664,9 @@ finish_func(e: *Emit, sig: IrFuncSig) -> IrFunc
     //
     // The `ret`s of an aggregate answer are joined into one last (`emit_ret_join.sysl`), over blocks
     // every other pass has finished with.
-    ir_func(sig, join_returns(e, bound_slot_lives(e, guard_enum_walks(e, lower_large_values(e, elided)), before)))
+    val lowered = packed_claims(e, guard_enum_walks(e, lower_large_values(e, elided)))
+
+    ir_func(sig, join_returns(e, bound_slot_lives(e, lowered, before)))
 end finish_func
 
 // -- the constants a body folds against ------------------------------------------------------------
