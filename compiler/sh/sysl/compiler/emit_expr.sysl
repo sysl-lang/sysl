@@ -2054,6 +2054,10 @@ end arg_value
 // of this frame's first: the snapshot `self` promises, with a count taken for what it refers to and
 // given back, at its address, with the scope.
 //
+// **A place inside a `@packed` struct is on no boundary, and the callee reads its parameter on the
+// type's**, so one that is `still` is copied to a slot all the same -- with no count taken, since the
+// place holds the value for as long as the call reads it (`emit.sysl`'s `aligned_at`).
+//
 // **A snapshot of a value lent below the indirect boundary (`read_by_address`) is a temporary**, given
 // back with the statement's others exactly as the copy it replaces was: whether a parameter crosses in
 // registers or by address must not move a destructor.
@@ -2068,7 +2072,7 @@ indirect_arg(e: *Emit, a: TExpr, still: bool, lent: bool = false) -> Val
         return VNothing
     end if
 
-    if still then return address(e, a)
+    if still then return aligned_at(e, ty, address(e, a))
 
     val slot = alloca(e, fresh_reg(e), lty(e, ty))
 
@@ -2192,7 +2196,10 @@ gen_sysl_call_into(e: *Emit, callee: Val, arg_vals: Buf[IrArg], ty: Type, dest: 
     oom_call_direct(e, callee)
 
     if sysl_indirect(e, ty)
-        val slot = if dest.is_some() then dest.unwrap() else alloca(e, fresh_reg(e), lty(e, ty))
+        // A destination inside packed storage is no out-pointer: the callee writes on the type's
+        // boundary, so the answer lands in a slot and its bytes are moved.
+        val direct = dest.is_some() && !off_boundary(e, ty, dest.unwrap())
+        val slot = if direct then dest.unwrap() else alloca(e, fresh_reg(e), lty(e, ty))
 
         var all: Buf[IrArg] = buf()
 
@@ -2204,7 +2211,11 @@ gen_sysl_call_into(e: *Emit, callee: Val, arg_vals: Buf[IrArg], ty: Type, dest: 
         emit(e, InCall(None, LVoid, callee, all, no_ir_attrs(), fnty, no_fast_math(), false))
         oom_after_indirect(e, callee)
 
-        if dest.is_some() then return VNothing
+        if dest.is_some()
+            if !direct then emit_memcpy(e, dest.unwrap(), slot, int(e.layout.size(ty)), int(e.layout.claim(ty)))
+
+            return VNothing
+        end if
 
         val r = fresh_reg(e)
 

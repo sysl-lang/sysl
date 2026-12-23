@@ -51,13 +51,9 @@ private copy_large_values(e: *Emit, whole: Buf[IrBlock]) -> Buf[IrBlock]
                     if is_plain_access(acc)
                         large_shape(e, ty) match
                             Some(shape) ->
-                                val a = align match
-                                    Some(given) -> if given < shape.1 then given else shape.1
-                                    None -> shape.1
-
                                 by_name.put(n, cands.len())
-                                cands.push(LargeLoad(n, ty, src, shape.0, a, bi, ii, false, ii, false, src,
-                                                     false, false))
+                                cands.push(LargeLoad(n, ty, src, shape.0, boundary_at(e, src, align, shape.1), bi,
+                                                     ii, false, ii, false, src, false, false, false))
                             None -> ()
                 _ -> ()
 
@@ -81,7 +77,9 @@ private copy_large_values(e: *Emit, whole: Buf[IrBlock]) -> Buf[IrBlock]
         val c = cands[ci]
 
         if c.used
-            var stable = !c.far
+            // A walk is a call to a helper that reads on the type's boundary, so it takes the address
+            // of no storage inside a `@packed` struct.
+            var stable = !c.far && !(c.walked && in_packed(e, c.src))
 
             if stable
                 val sealed = v_is_reg(c.src) && private_slots.has(v_name(c.src))
@@ -259,9 +257,9 @@ private members_read_in_place(e: *Emit, blocks: Buf[IrBlock]) -> Buf[IrBlock]
                                         if untouched
                                             val at = fresh_reg(e)
 
-                                            instrs.push(InGep(at, ty, found.0, member_steps(idx)))
+                                            instrs.push(packed_aligned(e, InGep(at, ty, found.0, member_steps(idx))))
                                             loads.put(v_name(d), (at, instrs.len()))
-                                            instrs.push(InLoad(d, f, at, AccPlain, None))
+                                            instrs.push(packed_aligned(e, InLoad(d, f, at, AccPlain, None)))
                                             done = true
                                 None -> ()
                         None -> ()
@@ -299,6 +297,8 @@ private note_uses(e: *Emit, inst: Inst, bi: usize, ii: usize, cands: *Buf[LargeL
                         if rewritten_use(e, inst, n)
                             c.used = true
 
+                            if value_walk(inst).is_some() then c.walked = true
+
                             if bi != c.block then c.far = true
                             else if ii > c.last then c.last = ii
                         else c.keep = true
@@ -325,7 +325,16 @@ private struct LargeLoad
     backing: Val
     copied: bool
     far: bool
+    // Some use is an ownership walk.
+    walked: bool
 end LargeLoad
+
+// The boundary a copy at `p` may claim, where the access it stands for stated `stated` and the type's
+// own is `own`. An address inside packed storage claims the type's here: each end of the copy is judged
+// by itself once it is written (`emit.sysl`'s `packed_claims`), and the other end is on its boundary.
+private boundary_at(e: *Emit, p: Val, stated: Option[int], own: int) -> int = stated match
+    Some(given) if given < own && !in_packed(e, p) -> given
+    _ -> own
 
 private v_is_reg(v: Val) -> bool = v match
     VReg(_) -> true
@@ -583,11 +592,8 @@ private rewrite_inst(e: *Emit, inst: Inst, cands: Buf[LargeLoad], by_name: Map[s
             backing_for(cands, by_name, n) match
                 Some(c) ->
                     if rewritten_use(e, inst, n)
-                        // The copy claims one boundary for both its ends, so it is the lesser: a store
-                        // into a packed struct's field states less than the type's own.
-                        val given = stated.unwrap_or(c.align)
-
-                        out.push(memcpy_inst(e, p, c.backing, c.bytes, if given < c.align then given else c.align))
+                        // The copy claims one boundary for both its ends, so it is the lesser.
+                        out.push(memcpy_inst(e, p, c.backing, c.bytes, boundary_at(e, p, stated, c.align)))
                     else out.push(inst)
                 None -> out.push(inst)
         InExtract(d, ty, VReg(n), idx) ->
