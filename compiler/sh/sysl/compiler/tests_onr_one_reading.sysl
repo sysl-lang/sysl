@@ -143,9 +143,44 @@ onr_source_after_key()
 
     val removed = onr_seam(root, () -> remove_file(s"$root/m/m.sysl").unwrap())
 
-    assert(removed.contains("onr new text"), "a file removed")
+    assert(removed.contains("onr new text"), removed)
+
+    // And its directory with it, a file no import names among what goes.
+    onr_put(root, "m/m.sysl", "module m\n\nsaid() -> string = \"onr third text\"\n")
+    onr_put(root, "m/deep/deep.sysl", "module m.deep\n\n@export(\"onr_deep\")\ndeep() -> int = 3\n")
+
+    val gone = onr_seam(root, () -> remove_dir_all(s"$root/m").unwrap())
+
+    assert(gone.contains("onr third text") && gone.contains("onr_deep"), gone)
     onr_drop([root])
 end onr_source_after_key
+
+@test("onr: the root's manifest, or a binary under bin/, removed between the key and the compile is still the build's")
+onr_places_after_key()
+    val root = onr_dir()
+
+    onr_put(root, "sysl.hocon", "package { name = \"onr\", version = \"0.1.0\" }\n")
+    onr_put(root, "bin/tool.sysl", "println(1)\n")
+    begin_build_reads()
+
+    val names = () -> manifest_at(root).unwrap().name
+
+    assert_eq(names(), "onr")
+    build_text(s"$root/sysl.hocon").unwrap()
+    build_names(s"$root/bin").unwrap()
+    build_text(s"$root/bin/tool.sysl").unwrap()
+    remove_dir_all(s"$root/bin").unwrap()
+    remove_file(s"$root/sysl.hocon").unwrap()
+
+    assert(is_directory(s"$root/bin"), "the directory")
+    assert(is_build_file(s"$root/bin/tool.sysl") && !is_directory(s"$root/bin/tool.sysl"), "the file")
+    assert_eq(names(), "onr")
+
+    // The next build sees the disk.
+    begin_build_reads()
+    assert(!is_directory(s"$root/bin") && !is_build_file(s"$root/bin/tool.sysl"), "read from the last build")
+    onr_drop([root])
+end onr_places_after_key
 
 @test("onr: an edit between the key and the compile is of the next build -- embed, embed_dir's bytes and its listing")
 onr_embed_after_key()
@@ -287,10 +322,14 @@ onr_program_moved_under_probe()
             line.push(s"$dir/lib")
 
         clear_run_cache_counts()
+        clear_root_artifact_counts()
 
         val first = onr_cli(line.view())
 
-        assert_eq(first.0, 4)
+        // A root is measured on its own first, so the edit falls between its probe and the program's: its
+        // half is not made, and the root is compiled from source with what the program's probe read.
+        assert_eq(first.0, if rooted then 5 else 4, first.1)
+        if rooted then assert_eq(root_artifact_counts(), (0, 0, 1))
         assert_eq(onr_cli(line.view()).0, 5)
         assert_eq(run_cache_counts().0, 0)
 
