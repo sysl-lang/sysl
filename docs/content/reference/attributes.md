@@ -1,6 +1,6 @@
 ---
 title: Attributes, annotations, and compile time
-summary: `::` attributes a type answers, the nineteen annotations a function takes, the three that lay out or place what they mark, the six a file's header takes, `@assert` which stands on its own, and the `#if` directive that gates lines before the lexer sees them.
+summary: '`::` attributes a type answers, the nineteen annotations a function takes, the three that lay out or place what they mark, the six a file''s header takes, `@assert` which stands on its own, and the `#if` directive that gates lines before the lexer sees them.'
 weight: 130
 ---
 

@@ -1,0 +1,171 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.remove_dir_all
+import sysl.text.{replace_all, Search}
+
+// **A refusal that waits for a lowering is said only of a program with nothing else wrong**
+// (`emit_checks.sysl`'s `after_lowering`, `library/fiber.md § A count held across a switch is
+// refused`). Each claim goes through the command line, since the rule is the driver's: a test seam
+// that stops before lowering at the first error cannot tell whether a build does.
+
+private lrf_head() -> string = raw"""
+    import sysl.fiber.{Context, switch}
+
+    struct Node
+        v: int
+
+    static var home = Context.new()
+    static var away = Context.new()
+
+    wait()
+        switch(&away, &home)
+
+    """
+
+// A parameter the lowering keeps with a count of its own.
+private lrf_kept() -> string = raw"""
+    grow(s: string)
+        s = s + "x"
+        wait()
+        println(s)
+
+    """
+
+// A local held where a parameter may be held as well, whose refusal waits for the lowering with the
+// parameter's.
+private lrf_local() -> string = raw"""
+    total(s: string) -> int
+        val mine: &Node = Node(5)
+
+        wait()
+        mine.v + int(s.len)
+
+    """
+
+// A local in a function with no counted parameter: refused by the walk before any lowering.
+private lrf_plain() -> string = raw"""
+    alone() -> int
+        val mine: &Node = Node(5)
+
+        wait()
+        mine.v
+
+    """
+
+private lrf_wrong() -> string = "wrong() -> int = \"no\"\n\n"
+
+private lrf_uses(body: string) -> string =
+    if body.contains("grow(") then "grow(\"a\")\n"
+    else if body.contains("total(") then "println(total(\"a\"))\n"
+    else "println(alone())\n"
+
+private lrf_times(text: string, what: string) -> usize
+    var n: usize = 0
+    var from: usize = 0
+
+    while from + what.len <= text.len
+        if text.bytes[from..<(from + what.len)] == what.bytes then n += 1
+
+        from += 1
+
+    n
+end lrf_times
+
+// What a command says of a project holding this `main.sysl`, and its status. `output` names where
+// a command that writes a file is to write it.
+private lrf_said(command: []const string, text: string, output: string = "") -> (int, string)
+    val root = lbr_project(lbr_one("main.sysl", text))
+    val out = lbr_temp("sysl-lrf-out")
+    var args: Buf[string] = buf()
+
+    args.push("sysl")
+
+    for word in command
+        args.push(word)
+
+    if output != ""
+        args.push("-o")
+        args.push(s"$out/$output")
+
+    args.push(root)
+
+    val got = lbr_cli(args.view())
+
+    remove_dir_all(root).unwrap_or(())
+    remove_dir_all(out).unwrap_or(())
+    got
+end lrf_said
+
+// Refused for the type error and nothing else.
+private lrf_only_the_type_error(got: (int, string))
+    assert(got.0 != 0, got.1)
+    assert(got.1.contains("should return int"), got.1)
+    assert_eq(lrf_times(got.1, "error: "), 1)
+
+private lrf_only(got: (int, string), held: string)
+    assert(got.0 != 0, got.1)
+    assert(got.1.contains(held), got.1)
+    assert_eq(lrf_times(got.1, "error: "), 1)
+
+private lrf_program(body: string, extra: string = "") -> string = lrf_head() + body + extra + lrf_uses(body)
+
+@test("build holds a kept parameter's refusal back from a program with a type error")
+lrf_build_kept()
+    if !lbr_ready() then return
+
+    lrf_only_the_type_error(lrf_said(["build"], lrf_program(lrf_kept(), lrf_wrong()), "p"))
+    lrf_only(lrf_said(["build"], lrf_program(lrf_kept()), "p"), "holds the parameter 's'")
+
+@test("build holds back a local held where a parameter may be, and says it of a sound program")
+lrf_build_local()
+    if !lbr_ready() then return
+
+    lrf_only_the_type_error(lrf_said(["build"], lrf_program(lrf_local(), lrf_wrong()), "p"))
+
+    val alone = lrf_said(["build"], lrf_program(lrf_local()), "p")
+
+    assert(alone.0 != 0, alone.1)
+    assert(alone.1.contains("holds the parameter 's'") || alone.1.contains("holds 'mine'"), alone.1)
+
+@test("a local the walk itself refuses is said beside a type error, waiting for no lowering")
+lrf_build_plain_local()
+    if !lbr_ready() then return
+
+    val got = lrf_said(["build"], lrf_program(lrf_plain(), lrf_wrong()), "p")
+
+    assert(got.0 != 0, got.1)
+    assert(got.1.contains("holds 'mine' across the call"), got.1)
+    assert(got.1.contains("should return int"), got.1)
+    assert_eq(lrf_times(got.1, "error: "), 2)
+
+@test("run, test, emit-llvm and build-c hold the refusal back as build does")
+lrf_every_driver()
+    if !lbr_ready() then return
+
+    val tested = "@test(\"grows\")\ngrows()\n    grow(\"a\")\n\n"
+    val exported = "@export(\"go\")\ngo() = grow(\"a\")\n\n"
+
+    // A library has no entry body, so nothing in one is marked 'static'.
+    val c = replace_all(lrf_head(), "static var", "var") + lrf_kept() + exported
+
+    lrf_only_the_type_error(lrf_said(["run"], lrf_program(lrf_kept(), lrf_wrong())))
+    lrf_only_the_type_error(lrf_said(["test"], lrf_program(lrf_kept(), tested + lrf_wrong())))
+    lrf_only_the_type_error(lrf_said(["emit-llvm"], lrf_program(lrf_kept(), lrf_wrong())))
+    lrf_only_the_type_error(lrf_said(["build-c"], c + lrf_wrong(), "p.a"))
+
+    lrf_only(lrf_said(["run"], lrf_program(lrf_kept())), "holds the parameter 's'")
+    lrf_only(lrf_said(["test"], lrf_program(lrf_kept(), tested)), "holds the parameter 's'")
+    lrf_only(lrf_said(["emit-llvm"], lrf_program(lrf_kept())), "holds the parameter 's'")
+    lrf_only(lrf_said(["build-c"], c, "p.a"), "holds the parameter 's'")
+
+@test("a '@stack' bound is not checked in a program with a type error")
+lrf_stack_bound()
+    if !lbr_ready() then return
+
+    val deep = "@stack(16)\ndeep(n: int) -> int\n    var a: [64]int\n    a[usize(n)] = n\n    a[usize(n)]\n\n"
+    val used = "println(deep(1))\n"
+
+    lrf_only_the_type_error(lrf_said(["build"], deep + lrf_wrong() + used, "p"))
+    lrf_only(lrf_said(["build"], deep + used, "p"), "declared '@stack(16)'")
