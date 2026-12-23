@@ -189,6 +189,22 @@ end hcf_real_failure_is_not_repeated
 
 // --- a kept program ---------------------------------------------------------------------------------
 
+// How many times a kept program was about to be used, and how many of those find it removed first.
+private var hcf_used: int = 0
+private var hcf_removals: int = 0
+
+private hcf_removing(exe: string)
+    hcf_used += 1
+
+    if hcf_used <= hcf_removals then remove_file(exe).unwrap()
+end hcf_removing
+
+private hcf_remove_first(times: int)
+    hcf_used = 0
+    hcf_removals = times
+    set_program_hook(Some((exe) -> hcf_removing(exe)))
+end hcf_remove_first
+
 @test("hcf: a program 'sysl run' found or just made is built again where it goes before it is started")
 hcf_program_removed_before_start()
     if !hcf_ready() then return
@@ -198,25 +214,20 @@ hcf_program_removed_before_start()
     hcf_put(dir, "a.sysl", "exit(7)\n")
 
     val line: []const string = ["sysl", "run", s"$dir/a.sysl"]
-    var starts = 0
-    val seen = &starts
 
     // Just made, then found: the first start of each command finds nothing to start.
     for kept in [false, true]
-        starts = 0
         clear_run_cache_counts()
-        set_program_hook(Some((exe) ->
-            *seen += 1
-            if *seen == 1 then remove_file(exe).unwrap()))
+        hcf_remove_first(1)
 
         val said = hcf_cli(line)
 
         assert_eq(said.0, 7, said.1)
-        assert_eq(starts, 2)
+        assert_eq(hcf_used, 2)
         assert_eq(run_cache_counts().0, if kept then 1 else 0)
 
     // And one that goes every time is an error that says what is happening, not a loop.
-    set_program_hook(Some((exe) -> remove_file(exe).unwrap()))
+    hcf_remove_first(1000)
 
     val said = hcf_cli(line)
 
@@ -240,17 +251,12 @@ hcf_suite_removed()
 
     // Made and removed before it is held, then found and removed before it is held.
     for _ in 0..<2
-        var held = 0
-        val seen = &held
-
-        set_program_hook(Some((exe) ->
-            *seen += 1
-            if *seen == 1 then remove_file(exe).unwrap()))
+        hcf_remove_first(1)
 
         val said = hcf_cli(line)
 
         assert_eq(said.0, 0, said.1)
-        assert_eq(held, 2)
+        assert_eq(hcf_used, 2)
 
     set_program_hook(None)
 
