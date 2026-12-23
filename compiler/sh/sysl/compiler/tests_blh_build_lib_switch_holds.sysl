@@ -1,0 +1,284 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+
+// **`build-lib` says of a library what every program over it would be told** (`abandons.sysl`'s
+// `check_library_switch_holds`, `library/fiber.md § A count held across a switch is refused`): a local's
+// count held across a call that can reach the switch is refused at the function that holds it, where
+// the library is built. The other half of each claim is a program over the same root, so the two are
+// held to one answer: what `build-lib` refuses is refused of a program that calls none of it, and what
+// it accepts that program builds with. A parameter's count is the one that waits for a caller, so
+// `build-lib` accepts a body only a caller would be refused for.
+
+private blh_rt(extra: string) -> string = raw"""
+    module rt
+
+    import sysl.fiber.{Context, switch}
+
+    struct Pair
+        home: Context
+        away: Context
+
+    struct Node
+        v: int
+        next: Option[&Node]
+
+    wait(q: *Pair)
+        switch(&q.away, &q.home)
+
+    plain(n: int) -> int = n * 3
+
+    """ + extra
+
+private blh_local(name: string = "local") -> string = name + raw"""
+    (q: *Pair, p: Option[&Node]) -> int
+        val mine = Node(5, p)
+
+        wait(q)
+        mine.v
+
+    """
+
+private blh_grow() -> string = raw"""
+    grow(q: *Pair, s: string) -> usize
+        s = s + "x"
+        wait(q)
+        s.len
+
+    """
+
+private blh_lib(root: string, libs: []string) -> string
+    lbr_hand(libs)
+
+    val said = build_library_of(root, None) match
+        Err(why) -> failure_text(why)
+        Ok(_) -> "checked"
+
+    reset_search_paths()
+    said
+end blh_lib
+
+// What `build-lib` says of the library, and what a program that only calls `rt.plain` gets.
+private blh_both(extra: string) -> (string, string)
+    val lib = lbr_tree(lbr_one("rt/rt.sysl", blh_rt(extra)))
+    val prog = lbr_program("import rt\n\nprintln(rt.plain(4))\n")
+    val built = blh_lib(lib, [])
+    val ran = lbr_run(prog, [lib])
+
+    lbr_drop([lib, prog])
+    (built, ran)
+end blh_both
+
+private blh_times(text: string, what: string) -> usize
+    var n: usize = 0
+    var from: usize = 0
+
+    while from + what.len <= text.len
+        if text.bytes[from..<(from + what.len)] == what.bytes then n += 1
+
+        from += 1
+
+    n
+end blh_times
+
+// Refused by both in one text, `held` named `times` times and nothing else said.
+private blh_refused(extra: string, held: string, times: usize = 1)
+    val got = blh_both(extra)
+
+    assert(got.0.contains("can reach 'sysl.fiber.switch'"), got.0)
+    assert_eq(blh_times(got.0, s"this frame holds '$held' across the call"), times)
+    assert_eq(blh_times(got.0, "error: "), times)
+    assert(got.1.contains(got.0.trim()), s"build-lib: ${got.0}\nprogram: ${got.1}")
+end blh_refused
+
+private blh_accepted(extra: string)
+    val got = blh_both(extra)
+
+    assert_eq(got.0, "checked")
+    assert_eq(got.1, "12\n")
+
+@test("build-lib refuses a local held across a switch in a function with a counted parameter, at the function")
+blh_held_local()
+    if !lbr_ready() then return
+
+    blh_refused(blh_local(), "mine")
+
+@test("a function with no counted parameter is refused the same way")
+blh_no_counted_parameter()
+    if !lbr_ready() then return
+
+    blh_refused("local(q: *Pair) -> int\n    val mine = Node(5, None)\n\n    wait(q)\n    mine.v\n", "mine")
+
+@test("two functions holding a local are each refused once, whatever else the library holds")
+blh_two_functions()
+    if !lbr_ready() then return
+
+    blh_refused(blh_local() + blh_grow() + blh_local("other"), "mine", 2)
+
+@test("a body holding a local and keeping its parameter is refused for the local")
+blh_both_in_one_body()
+    if !lbr_ready() then return
+
+    blh_refused(raw"""
+        twice(q: *Pair, s: string) -> usize
+            val mine = Node(5, None)
+
+            s = s + "x"
+            wait(q)
+            s.len + usize(mine.v)
+        """, "mine")
+
+@test("a private function is refused, called by a public one or by nothing")
+blh_private()
+    if !lbr_ready() then return
+
+    blh_refused("private " + blh_local(), "mine")
+    blh_refused("private " + blh_local() + "calls(q: *Pair, p: Option[&Node]) -> int = local(q, p) + 1\n", "mine")
+
+@test("a method, a trait's implementation and a closure are refused as a function is")
+blh_members()
+    if !lbr_ready() then return
+
+    blh_refused(raw"""
+        struct Task
+            q: *Pair
+
+            run(self, p: Option[&Node]) -> int
+                val mine = Node(5, p)
+
+                wait(self.q)
+                mine.v
+        """, "mine")
+    blh_refused(raw"""
+        trait Runs
+            run(self, p: Option[&Node]) -> int
+
+        struct Task
+            q: *Pair
+
+        impl Runs for Task
+            run(self, p: Option[&Node]) -> int
+                val mine = Node(5, p)
+
+                wait(self.q)
+                mine.v
+        """, "mine")
+    blh_refused(raw"""
+        maker(q: *Pair) -> &Fn(Option[&Node]) -> int
+            (p: Option[&Node]) ->
+                val mine = Node(5, p)
+
+                wait(q)
+                mine.v
+        """, "mine")
+end blh_members
+
+@test("a generic is refused where the library makes an instance of it, and not where nothing does")
+blh_generic()
+    if !lbr_ready() then return
+
+    val held = raw"""
+        local[T](q: *Pair, p: Option[&Node], t: T) -> int
+            val mine = Node(5, p)
+
+            wait(q)
+            mine.v
+
+        """
+
+    blh_accepted(held)
+    blh_refused(held + "calls(q: *Pair, p: Option[&Node]) -> int = local(q, p, 3)\n", "mine")
+
+// Only a program that calls `grow` is refused for it, so the library is not.
+@test("a parameter the lowering keeps is left to the program that calls the function")
+blh_kept_parameter()
+    if !lbr_ready() then return
+
+    blh_accepted(blh_grow())
+
+    val lib = lbr_tree(lbr_one("rt/rt.sysl", blh_rt(blh_grow())))
+    val prog = lbr_program("import rt\nimport sysl.fiber.Context\n\nheld(q: *rt.Pair) -> usize = rt.grow(q, \"a\")\n\n" +
+                           "main()\n    var pair = rt.Pair(Context.new(), Context.new())\n\n    println(held(&pair))\n")
+    val said = lbr_run(prog, [lib])
+
+    lbr_drop([lib, prog])
+    assert(said.contains("holds the parameter 's'"), said)
+end blh_kept_parameter
+
+@test("what a program may hold across a switch build-lib accepts too")
+blh_nothing_held()
+    if !lbr_ready() then return
+
+    blh_accepted(raw"""
+        walk(q: *Pair, p: Option[&Node]) -> int
+            var sum = 0
+
+            while p is Some(n)
+                sum += n.v
+                p = n.next
+
+            wait(q)
+            sum
+        """)
+    blh_accepted("@pinned(thread)\n" + blh_local())
+    blh_accepted(raw"""
+        ended(q: *Pair, p: Option[&Node]) -> int
+            var v = 0
+
+            if v == 0
+                val mine = Node(5, p)
+
+                v = mine.v
+
+            wait(q)
+            v
+        """)
+end blh_nothing_held
+
+@test("a test in the library that holds a local is no part of the library")
+blh_scaffolding()
+    if !lbr_ready() then return
+
+    blh_accepted("@test(\"holds\")\nholds()\n    var pair = Pair(Context.new(), Context.new())\n" +
+                 "    val mine = Node(5, None)\n\n    if mine.v == 6 then wait(&pair)\n")
+
+@test("a held local is said only once the library has no other error")
+blh_other_error()
+    if !lbr_ready() then return
+
+    val got = blh_both(blh_local() + "wrong() -> int = \"text\"\n")
+
+    assert(!got.0.contains("sysl.fiber.switch"), got.0)
+    assert(!got.1.contains("sysl.fiber.switch"), got.1)
+    assert_eq(blh_times(got.0, "error: "), 1)
+
+// A program over the good library is handed both roots, so it is refused for the other one too.
+@test("a library built against a root that holds a local is refused at that root's function")
+blh_through_a_root()
+    if !lbr_ready() then return
+
+    val bad = lbr_tree(lbr_one("rt/rt.sysl", blh_rt(blh_local())))
+    val good = lbr_tree(lbr_one("top/top.sysl", "module top\n\nimport rt\n\nnine() -> int = rt.plain(3)\n"))
+    val prog = lbr_program("import top\n\nprintln(top.nine())\n")
+    val built = blh_lib(good, [bad])
+    val ran = lbr_run(prog, [good, bad])
+
+    lbr_drop([bad, good, prog])
+    assert(built.contains("holds 'mine' across the call"), built)
+    assert(built.contains("rt.sysl"), built)
+    assert(ran.contains(built.trim()), ran)
+end blh_through_a_root
+
+@test("the command fails, and prints the place and the line")
+blh_command()
+    if !lbr_ready() then return
+
+    val lib = lbr_tree(lbr_one("rt/rt.sysl", blh_rt(blh_local())))
+    val got = lbr_cli(["sysl", "build-lib", lib])
+
+    lbr_drop([lib])
+    assert(got.0 != 0, got.1)
+    assert(got.1.contains("rt/rt.sysl:"), got.1)
+    assert(got.1.contains("wait(q)"), got.1)
+    assert(!got.1.contains("checked"), got.1)
