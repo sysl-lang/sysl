@@ -202,11 +202,9 @@ check_no_alloc(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
     var seeds: Buf[string] = buf()
     var made: Buf[(string, string)] = buf()
 
-    // A body that lets go of a `@unique` value reaches its destructor, which the drop glue calls
-    // without a word in the body (`unique_moves.sysl`'s `with_value_drops`).
-    val bodies = with_value_drops(a, funcs)
     val ghosts = ghost_names(a, funcs)
-    val graph = with_clauses(with_abstract_callees(a, bodies), ghosts)
+    val called = with_abstract_callees(a, funcs)
+    val graph = with_clauses(called, ghosts)
 
     for item in graph
         first_allocation(a, item.body) match
@@ -215,26 +213,28 @@ check_no_alloc(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
                 made.push((item.name, what))
             None -> ()
 
-    var walk = reaches_over(graph, vtables, seeds)
+    val first = reaches_over(graph, vtables, seeds)
 
     // **A body holding an interpolation that renders onto the heap makes that string itself**, as it
     // did when the compiler built it: a caller's refusal names that body as where the string is made,
     // not the library's buffer three calls further on. Which literal renders onto the heap is a
     // question of what its builder reaches, so it is asked of the first walk.
-    var renderers = 0
+    var renderers: Buf[string] = buf()
 
     for item in graph
-        if holds_string(seeds, item.name) then continue
+        if !holds_string(seeds, item.name) && renders_onto_heap(a, first, item.body) then renderers.push(item.name)
 
-        if renders_onto_heap(a, walk, item.body)
-            seeds.push(item.name)
-            made.push((item.name, RendersAs))
-            renderers += 1
+    for name in renderers
+        seeds.push(name)
+        made.push((name, RendersAs))
 
-    if renderers > 0 then walk = reaches_over(graph, vtables, seeds)
+    // And with what each body lets go of: a destructor runs there without a word in the body.
+    val released = let_goes(a, with_written_bodies(a, called), graph, vals, vtables, seeds)
+    val walk = released.walk
+    val hidden: &Hidden = Hidden(ghosts, released.points)
 
-    for i in 0..<bodies.len()
-        val f = bodies[i]
+    for i in 0..<funcs.len()
+        val f = funcs[i]
 
         // **A GENERIC IS ANSWERED FOR BY THE BODY IT WAS WRITTEN AS, AND AN INSTANTIATION OF ONE BY
         // NOBODY** (`reference/modules.md § A generic answers for what it wrote, not for what its
@@ -276,7 +276,7 @@ check_no_alloc(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
             Some(held) ->
                 scan_allocations(a, scope, f.body, held.why)
                 blame_block(a, walk, scope, f.body, held)
-                blame_clauses(a, walk, scope, f, ghosts, held)
+                blame_hidden(a, walk, scope, f, hidden, held)
             None -> ()
 
     // **And the generic declarations, by the body each was written as.** The loop above passed every
@@ -305,10 +305,10 @@ check_no_alloc(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
             Some(held) ->
                 scan_allocations(a, scope, f.body, held.why)
                 blame_block(a, walk, scope, f.body, held)
-                blame_clauses(a, walk, scope, f, ghosts, held)
+                blame_hidden(a, walk, scope, named, hidden, held)
             None -> ()
 
-    check_instances(a, walk, funcs, ghosts, from, NoAllocWord, made, false)
+    check_instances(a, walk, funcs, hidden, from, NoAllocWord, made, false)
 
     // The module storage is code like any other: an initializer that makes heap storage makes it in
     // the module that wrote the declaration.
@@ -334,6 +334,7 @@ check_no_alloc(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
         walk_texpr(v.init.unwrap(), expr_walk(false, e -> scan_one(a, scope, skip, kept, e, why)))
         walk_texpr(v.init.unwrap(), TWalk(false, e -> blame_one(a, walk, scope, e, held, said),
                                           w -> blame_write(a, walk, scope, w, held, said), st -> ()))
+        blame_let_goes(a, walk, scope, v, hidden, held)
 end check_no_alloc
 
 // The word `@no_alloc` is recorded under on a function's marks: what follows `no_`.
@@ -440,7 +441,7 @@ end unchosen
 // in the declaration's file is skipped, so a `str(42)` in the body is one refusal, not one per type.
 // A module's clause is not followed here -- an instance of a generic answers to nobody's module
 // (`reference/modules.md § A generic answers for what it wrote`); only the declaration's own word is.
-check_instances(a: &Analysis, walk: &Reaches, funcs: Buf[TFunc], ghosts: Buf[string], from: usize, word: string,
+check_instances(a: &Analysis, walk: &Reaches, funcs: Buf[TFunc], hidden: &Hidden, from: usize, word: string,
                 made: Buf[(string, string)], blocking: bool)
     for i in 0..<funcs.len()
         val f = funcs[i]
@@ -458,8 +459,8 @@ check_instances(a: &Analysis, walk: &Reaches, funcs: Buf[TFunc], ghosts: Buf[str
 
         blame_instance(a, walk, scope, f.body, skip, held)
 
-        for c in clauses_run(f, ghosts)
-            blame_instance(a, walk, scope, c.body, skip, held with { why = clause_why(why, c.word) })
+        for run in hidden_runs(hidden, f)
+            blame_instance(a, walk, scope, run.body, skip, held with { why = why + run.said })
 end check_instances
 
 private blame_instance(a: &Analysis, walk: &Reaches, scope: Scope, b: TBlock, skip: &Skipped, held: Promised)
@@ -473,15 +474,22 @@ private blame_instance(a: &Analysis, walk: &Reaches, scope: Scope, b: TBlock, sk
                               st -> ()))
 end blame_instance
 
-// Holds the clauses a body runs to the promise it made, each as a block of its own.
-blame_clauses(a: &Analysis, walk: &Reaches, scope: Scope, f: TFunc, ghosts: Buf[string], held: Promised)
-    for c in clauses_run(f, ghosts)
-        val why = clause_why(held.why, c.word)
+// Holds the hidden calls of a body -- the clauses it runs, the destructors -- to the promise it made, each
+// as a block of its own.
+blame_hidden(a: &Analysis, walk: &Reaches, scope: Scope, f: TFunc, hidden: &Hidden, held: Promised)
+    for run in hidden_runs(hidden, f)
+        val why = held.why + run.said
 
-        if !held.blocking then scan_allocations(a, scope, c.body, why)
+        if !held.blocking then scan_allocations(a, scope, run.body, why)
 
-        blame_block(a, walk, scope, c.body, held with { why = why })
-end blame_clauses
+        blame_block(a, walk, scope, run.body, held with { why = why })
+end blame_hidden
+
+// The same of the destructors an initializer of module storage runs.
+blame_let_goes(a: &Analysis, walk: &Reaches, scope: Scope, v: TVal, hidden: &Hidden, held: Promised)
+    for run in let_go_runs(hidden, initializer_key(v.symbol), TBlock(buf(), None, Unit, None))
+        blame_block(a, walk, scope, run.body, held with { why = held.why + run.said })
+end blame_let_goes
 
 // The spans of the errors reported in one file since the `from`th.
 private reported_since(a: &Analysis, from: usize, file: string) -> Buf[(usize, usize)]
@@ -535,6 +543,19 @@ with_abstract_callees(a: &Analysis, funcs: Buf[TFunc]) -> Buf[TFunc]
 
     out
 end with_abstract_callees
+
+// The bodies of the call graph, and beside them every generic by the body it was written as, under its key.
+with_written_bodies(a: &Analysis, funcs: Buf[TFunc]) -> Buf[TFunc]
+    var out: Buf[TFunc] = buf()
+
+    for f in funcs
+        out.push(f)
+
+    for f in a.tables.abstracts
+        out.push(f with { name = abstract_key(a, f) })
+
+    out
+end with_written_bodies
 
 // The key a generic body is called by, and the one its instances name as their origin: it is filed
 // under its bare name in its own file (`free`), where every call to it says the module (`thing$free`).

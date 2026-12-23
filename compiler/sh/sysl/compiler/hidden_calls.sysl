@@ -1,6 +1,7 @@
 module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
+import sysl.container.Map
 
 // The calls a body makes that its statements do not hold, as `@no_alloc`, `@needs` and `@no_block` are
 // held to them.
@@ -19,6 +20,47 @@ import sysl.buf.{Buf, buf}
 struct ClauseRun
     word: string
     body: TBlock
+
+// One call a body runs that its statements do not hold, as a block to ask about, and what a refusal of it
+// says after the promise.
+struct HiddenRun
+    said: string
+    body: TBlock
+
+// What the checks know of the hidden calls of a program: which functions are `@ghost`, and where each body
+// lets go of a value whose destructor arrives at a seed (`let_goes.sysl`).
+struct Hidden
+    ghosts: Buf[string]
+    points: Map[string, Buf[LetGo]]
+
+// Every hidden call of `f`: the clauses it runs, and the destructors. `f` carries the name the call graph
+// files it under.
+hidden_runs(h: &Hidden, f: TFunc) -> Buf[HiddenRun]
+    var out: Buf[HiddenRun] = buf()
+
+    for c in clauses_run(f, h.ghosts)
+        out.push(HiddenRun(s", and a '${c.word}' clause runs with its function unless it names a '@ghost' one", c.body))
+
+    for item in let_go_runs(h, f.name, f.body)
+        out.push(item)
+
+    out
+end hidden_runs
+
+// The destructors run by what is filed under `key`; `like` is any block of the same body.
+let_go_runs(h: &Hidden, key: string, like: TBlock) -> Buf[HiddenRun]
+    var out: Buf[HiddenRun] = buf()
+
+    for p in h.points.get(key).unwrap_or(buf())
+        var stmts: Buf[TStmt] = buf()
+
+        stmts.push(TExprStmt(destructor_call(p)))
+        out.push(HiddenRun(s", and the '${type_show(p.ty)}' here is let go of in this body",
+                           like with { stmts = stmts, result = None, interp = None }))
+    end for
+
+    out
+end let_go_runs
 
 // The `@ghost` functions of a program, by the names a call carries: a clause naming one is a proof
 // obligation and is not laid down (`emit_stmt.sysl`'s `ghostly`).
@@ -112,10 +154,6 @@ with_clauses(funcs: Buf[TFunc], ghosts: Buf[string]) -> Buf[TFunc]
     out
 end with_clauses
 
-// The reason a refusal gives, said of a clause.
-clause_why(why: string, word: string) -> string =
-    s"$why, and a '$word' clause runs with its function unless it names a '@ghost' one"
-
 // What a refusal says is reached, where the function is one the compiler wrote from a declaration: the
 // `where` predicate of a constrained type, or a struct's `invariant`. Nothing for a function anybody
 // calls by name.
@@ -142,6 +180,10 @@ reached_phrase(a: &Analysis, who: string, shown: string) -> string = hidden_body
 
 // The way out a refusal adds where the call is one no line of the body makes.
 hidden_way_out(a: &Analysis, who: string) -> string
+    for item in destructors_of(a)
+        if item.1 == who then
+            return "; a destructor runs where the last holder lets go, so hand the value back to the caller"
+
     if hidden_body(a, who).is_none() then return ""
 
     if a.tables.members.func_origin.get(who).unwrap_or(who).ends_with(pred_key("")) then

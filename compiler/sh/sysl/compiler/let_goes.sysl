@@ -1,0 +1,362 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map, Set, set}
+
+// Where each body lets go of a value whose destructor arrives at what a promise is about, for
+// `@no_alloc`, `@needs` and `@no_block`.
+//
+// A destructor runs where a value is let go of and no node names it, so the walk that knows those places
+// (`abandons.sysl`) is asked for them, and each is handed to the checks as a block of its own holding the
+// call (`hidden_calls.sysl`).
+//
+// **Letting go of a share runs nothing while something else holds the value**, and most of what a body
+// lets go of is such a share: `val c = self.conn` counts the object once more and gives that count back.
+// The object can die there only if whatever else held it let go in between, and that is a place of its
+// own, asked about where it is. So a value read out of a place is passed over, and one a call or a
+// construction made is not. It holds only for a count no other thread changes, and never for a
+// `@unique` value, which has one owner (`lendable`).
+
+// One place a value is let go of: the destructor it runs, what is let go of, and where.
+struct LetGo
+    name: string
+    ty: Type
+    at: Span
+end LetGo
+
+// What the walk collects of one body, and what it knows not to be let go of there.
+struct Watched
+    points: Buf[LetGo]
+
+    // The functions that answer only shares, by name (`share_answers`).
+    answers: Set[string]
+
+    // The locals of the body that never hold more than a share, by their unique names; and the places
+    // `excuse` found to let go of nothing.
+    lent: Set[string]
+    passed: Buf[Span]
+
+    begin(*self)
+        self.points = buf()
+        self.lent = set()
+        self.passed = buf()
+
+    note(*self, name: string, ty: Type, at: Span)
+        for item in self.points
+            if item.name == name && item.at == at then return
+
+        self.points.push(LetGo(name, ty, at))
+    end note
+
+    // Whether writing to `place` lets go of nothing but a share.
+    keeps(*self, place: TExpr) -> bool = *place.kind match
+        TLoad(name, _) -> self.lent.has(name)
+        _ -> self.moved(place.span)
+
+    moved(*self, at: Span) -> bool
+        for item in self.passed
+            if item == at then return true
+
+        false
+    end moved
+
+    // The two things a container of the library does with its slots that the types do not show:
+    //
+    // - storage replaced by storage its elements were just copied into (`slot_drain.sysl`) is let go of
+    //   with each of them held by the new one;
+    // - a slot vacated after its element was read into a local gives back a share the local still has.
+    //
+    // Asked of the library alone, which keeps every live slot in the run it copies or vacates.
+    excuse(*self, xs: Buf[TStmt], tail: Option[TExpr])
+        for k in 0..<xs.len()
+            drain_copy(xs, k, tail) match
+                Some(found) ->
+                    self.lent.add(found.1)
+
+                    if k + 1 < xs.len() then self.pass_write(xs[k + 1]) else self.passed.push(found.0.source.span)
+                None -> ()
+
+            vacated(xs[k]) match
+                Some((storage, n)) -> if read_before(xs, k, storage, n) then self.passed.push(stmt_expr_span(xs[k]))
+                None -> ()
+    end excuse
+
+    pass_write(*self, s: TStmt) = s match
+        TWriteStmt(w) -> self.passed.push(w.place.span)
+        TExprStmt(e) -> self.pass_store(e)
+        _ -> ()
+
+    pass_store(*self, e: TExpr) = *e.kind match
+        TStore(place, _, _, _) -> self.passed.push(place.span)
+        TRecheck(after, _, _, _) -> self.pass_store(after)
+        _ -> ()
+end Watched
+
+// The storage and the slot of a `slot_vacate(xs, n)` standing as a statement.
+private vacated(s: TStmt) -> Option[(TExpr, TExpr)] = s match
+    TExprStmt(e) -> *e.kind match
+        TSlots(op, args, _, _) if op == "slot_vacate" && args.len() == 2 -> Some((args[0], args[1]))
+        _ -> None
+    _ -> None
+
+private stmt_expr_span(s: TStmt) -> Span = s match
+    TExprStmt(e) -> e.span
+    _ -> Span(0, 0)
+
+// Whether a statement before the `k`th reads slot `n` of `storage` into a local.
+private read_before(xs: Buf[TStmt], k: usize, storage: TExpr, n: TExpr) -> bool
+    for i in 0..<k
+        val read = xs[i] match
+            TVarDecl(_, _, init, _) -> *init.kind match
+                TIndex(base, index, _) -> same_path(base, storage) && same_path(index, n)
+                _ -> false
+            _ -> false
+
+        if read then return true
+
+    false
+end read_before
+
+// -- what answers only a share -----------------------------------------------------------------------
+
+// Whether a value of `t` may be held twice, so that letting go of one share leaves the other: nothing in
+// it is a `@unique` value with a destructor, or a count another thread may give back meanwhile.
+lendable(a: &Analysis, t: Type) -> bool = unique_drop_held(a, t).is_none() && !holds_sync(t)
+
+private holds_sync(t: Type) -> bool = t match
+    Ref(_, sync, _) -> sync
+    Array(_, elem, _) -> holds_sync(*elem)
+    Constrained(d) -> holds_sync(d.base)
+    Volatile(inner) -> holds_sync(*inner)
+    Results(parts) -> fields_sync(parts.fields)
+    Pack(elems) ->
+        for item in elems
+            if holds_sync(item) then return true
+
+        false
+    Struct(d) -> fields_sync(d.fields)
+    Enum(d) ->
+        for v in d.variants
+            if fields_sync(v.fields) then return true
+
+        false
+    _ -> false
+
+private fields_sync(fields: Buf[(string, Type)]) -> bool
+    for item in fields
+        if holds_sync(item.1) then return true
+
+    false
+end fields_sync
+
+// Whether `x`, let go of where it stands, gives back no more than a share: what is read out of a place, a
+// call of a function that answers nothing else, and a value made of those.
+only_share(w: &Watched, x: TExpr) -> bool = *x.kind match
+    TLoad(_, _) -> true
+    TIf(_, _, _, _) -> share_of(w, declared_in_expr(x), x)
+    TMatch(_, _, _) -> share_of(w, declared_in_expr(x), x)
+    TBlockExpr(_) -> share_of(w, declared_in_expr(x), x)
+    _ -> share_of(w, set(), x)
+
+// The same of what a block or a function hands on. **A local it declared is not one**: handed on, it is
+// let go of nowhere in the block, so what it was given goes with it. `own` names those.
+private share_of(w: &Watched, own: Set[string], x: TExpr) -> bool
+    if !contains_counted(texpr_type(x)) then return true
+
+    *x.kind match
+        TLoad(name, _) -> !own.has(name)
+        TStrLit(_) -> true
+        TNullLit(_) -> true
+        TGlobal(_, _, _) -> true
+        TDeref(_, _) -> true
+        TIndex(_, _, _) -> true
+
+        // Read out of a value made on the spot, it is a share of that value, which is let go of itself.
+        TField(_, _, _) -> true
+        TSlice(base, _, _, _, _) -> share_of(w, own, base)
+        TConstView(arg, _) -> share_of(w, own, arg)
+        TViewAs(arg, _) -> share_of(w, own, arg)
+        TErase(value, _, _) -> share_of(w, own, value)
+        TStructNew(_, args) -> all_shares(w, own, args)
+        TEnumNew(_, _, args) -> all_shares(w, own, args)
+        TCall(name, _, _, _) -> w.answers.has(name)
+        TBlockExpr(b) -> block_shares(w, own, b)
+        TIf(_, yes, no, _) -> block_shares(w, own, yes) && (no.is_none() || block_shares(w, own, no.unwrap()))
+        TMatch(_, arms, _) ->
+            for arm in arms
+                if !block_shares(w, own, arm.body) then return false
+
+            true
+        _ -> texpr_type(x) == Never
+end share_of
+
+private all_shares(w: &Watched, own: Set[string], xs: Buf[TExpr]) -> bool
+    for x in xs
+        if !share_of(w, own, x) then return false
+
+    true
+end all_shares
+
+// A block with no answer is left before it would give one.
+private block_shares(w: &Watched, own: Set[string], b: TBlock) -> bool =
+    b.result.is_none() || share_of(w, own, b.result.unwrap())
+
+private declared_in_expr(x: TExpr) -> Set[string]
+    val own: Set[string] = set()
+
+    walk_texpr(x, stmt_walk(false, s -> note_declared(own, s)))
+    own
+end declared_in_expr
+
+private note_declared(own: Set[string], s: TStmt) = s match
+    TVarDecl(name, _, _, _) -> own.add(name)
+    _ -> false
+
+// What a function answers with, everywhere it does.
+private struct Answers
+    name: string
+    own: Set[string]
+    values: Buf[TExpr]
+    hidden: bool
+end Answers
+
+// The functions that answer only shares: the least set in which each one's every answer is a share, so a
+// function answering through itself alone is none. One that answers from a `?` or a `become` is left out.
+private share_answers(funcs: Buf[TFunc], w: &Watched)
+    var asked: Buf[&Answers] = buf()
+
+    for f in funcs
+        if !contains_counted(f.ret_ty) then continue
+
+        val found: &Answers = Answers(f.name, set(), buf(), false)
+
+        walk_block_stmts(f.body, TWalk(false, e -> note_try(found, e), w -> (), s -> note_answer(found, s)))
+
+        if f.body.result.is_some() then found.values.push(f.body.result.unwrap())
+        if !found.hidden && !found.values.is_empty() then asked.push(found)
+    end for
+
+    var growing = true
+
+    while growing
+        growing = false
+
+        for item in asked
+            if !w.answers.has(item.name) && all_shares(w, item.own, item.values)
+                w.answers.add(item.name)
+                growing = true
+    end while
+end share_answers
+
+private note_try(found: &Answers, e: TExpr) = *e.kind match
+    TTry(_, _, _, _, _, _, _) -> found.hidden = true
+    _ -> ()
+
+private note_answer(found: &Answers, s: TStmt) = s match
+    TVarDecl(name, _, _, _) ->
+        val _ = found.own.add(name)
+    TReturn(Some(value)) -> found.values.push(value)
+    TBecome(_) -> found.hidden = true
+    _ -> ()
+
+// -- the bodies of a program -------------------------------------------------------------------------
+
+// The call graph with every destructor a body runs in it, and where each body runs one, by the name the
+// graph files the body under; an initializer of module storage is under its symbol (`initializer_key`).
+struct LetGoes
+    walk: &Reaches
+    points: Map[string, Buf[LetGo]]
+end LetGoes
+
+// No function is filed under a name with a space in it.
+initializer_key(symbol: string) -> string = s"val $symbol"
+
+// Follows what each body lets go of until nothing new arrives at a seed. `bodies` are the functions as
+// they are written, and `graph` the same with what else they run beside their statements
+// (`with_clauses`). A program none of whose destructors arrives at a seed -- almost every one -- is
+// walked no further.
+let_goes(a: &Analysis, bodies: Buf[TFunc], graph: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TVtable],
+         seeds: Buf[string]) -> &LetGoes
+    val out: &LetGoes = LetGoes(reaches_over(graph, vtables, seeds), map())
+    val dtors = destructors_of(a)
+
+    if dtors.is_empty() || seeds.is_empty() then return out
+
+    var reach: Set[string] = set()
+    var cx: Option[&Abandoning] = None
+
+    loop
+        var grew = false
+
+        for item in dtors
+            if reach.has(item.1) then continue
+
+            val one = no_refs()
+
+            one.call(item.1)
+
+            if reaches_a_seed(out.walk, one)
+                reach.add(item.1)
+                grew = true
+        end for
+
+        if !grew then return out
+
+        // Made once, on the first round that has anything to look for.
+        if cx.is_none()
+            val watched: &Watched = Watched(buf(), set(), set(), buf())
+
+            share_answers(bodies, watched)
+            cx = Some(watching_releases(a, bodies, reach, vtables, watched))
+        end if
+
+        collect(a, cx.unwrap(), bodies, vals, out)
+        out.walk = reaches_over(with_points(graph, out.points), vtables, seeds)
+    end loop
+end let_goes
+
+private collect(a: &Analysis, cx: &Abandoning, bodies: Buf[TFunc], vals: Buf[TVal], out: &LetGoes)
+    val watched = cx.watched.unwrap()
+
+    // What a type's release may run was answered for a smaller set of destructors.
+    cx.releases.known = map()
+    out.points = map()
+
+    for f in bodies
+        watch_body(a, cx, f)
+
+        if !watched.points.is_empty() then out.points.put(f.name, watched.points)
+    end for
+
+    for v in vals
+        if v.init.is_none() then continue
+
+        watch_initializer(a, cx, v.init.unwrap())
+
+        if !watched.points.is_empty() then out.points.put(initializer_key(v.symbol), watched.points)
+    end for
+end collect
+
+private with_points(graph: Buf[TFunc], points: Map[string, Buf[LetGo]]) -> Buf[TFunc]
+    var out: Buf[TFunc] = buf()
+
+    for f in graph
+        points.get(f.name) match
+            Some(found) ->
+                var stmts: Buf[TStmt] = buf()
+
+                for s in f.body.stmts
+                    stmts.push(s)
+
+                for p in found
+                    stmts.push(TExprStmt(destructor_call(p)))
+
+                out.push(f with { body = f.body with { stmts = stmts } })
+            None -> out.push(f)
+
+    out
+end with_points
+
+// The call a place lets go of a value by, as the checks are shown it.
+destructor_call(p: LetGo) -> TExpr = TExpr(p.at, TCall(p.name, buf(), Unit, false))

@@ -31,10 +31,12 @@ check_no_block(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
     if !any_no_block(a, funcs) then return
 
     val ghosts = ghost_names(a, funcs)
-    val graph = with_clauses(with_abstract_callees(a, funcs), ghosts)
+    val called = with_abstract_callees(a, funcs)
+    val graph = with_clauses(called, ghosts)
     val seeds = blocking_seeds(a, graph)
-
-    val walk = reaches_over(graph, vtables, seeds)
+    val released = let_goes(a, with_written_bodies(a, called), graph, vals, vtables, seeds)
+    val walk = released.walk
+    val hidden: &Hidden = Hidden(ghosts, released.points)
 
     for i in 0..<funcs.len()
         val f = funcs[i]
@@ -50,7 +52,7 @@ check_no_block(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
         block_held_to(scope, module_name, scaffolding, a, f) match
             Some(held) ->
                 blame_block(a, walk, scope, f.body, held)
-                blame_clauses(a, walk, scope, f, ghosts, held)
+                blame_hidden(a, walk, scope, f, hidden, held)
             None -> ()
 
     val from = a.found.len()
@@ -64,12 +66,12 @@ check_no_block(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
         block_held_to(scope, scope.module_name, is_scaffold(scope), a, named) match
             Some(held) ->
                 blame_block(a, walk, scope, f.body, held)
-                blame_clauses(a, walk, scope, f, ghosts, held)
+                blame_hidden(a, walk, scope, named, hidden, held)
             None -> ()
 
     // A generic that promised for itself keeps the promise at every instance, as `no_alloc.sysl`
     // holds it: a call through a bound reaches the waiting only once a type is chosen.
-    check_instances(a, walk, funcs, ghosts, from, NoBlockWord, buf(), true)
+    check_instances(a, walk, funcs, hidden, from, NoBlockWord, buf(), true)
 
     // A module's storage is filled by code the module wrote, so an initializer of a module that
     // promised not to block is held to the promise like any of its bodies.
@@ -89,6 +91,7 @@ check_no_block(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
 
         walk_texpr(v.init.unwrap(), TWalk(false, e -> blame_one(a, walk, scope, e, held, said),
                                           w -> blame_write(a, walk, scope, w, held, said), st -> ()))
+        blame_let_goes(a, walk, scope, v, hidden, held)
 end check_no_block
 
 // Whether anything in the program promised not to block. **Almost no compilation does**, and the walk

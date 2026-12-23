@@ -816,7 +816,9 @@ check_decl_capabilities(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtable
             graph = with_clauses(funcs, ghosts)
         end if
 
-        val walk = reaches_over(graph, vtables, seeds)
+        val released = let_goes(a, funcs, graph, vals, vtables, seeds)
+        val walk = released.walk
+        val hidden: &Hidden = Hidden(ghosts, released.points)
 
         for i in 0..<funcs.len()
             val f = funcs[i]
@@ -846,8 +848,8 @@ check_decl_capabilities(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtable
 
             blame_needs(a, walk, scope, f.body, cap, why)
 
-            for c in clauses_run(f, ghosts)
-                blame_needs(a, walk, scope, c.body, cap, clause_why(why, c.word))
+            for run in hidden_runs(hidden, f)
+                blame_needs(a, walk, scope, run.body, cap, why + run.said)
 
         for i in 0..<vals.len()
             val v = vals[i]
@@ -861,8 +863,12 @@ check_decl_capabilities(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtable
 
             if !lacks(a, scope, module_name, cap, scaffolding) then continue
 
-            blame_needs_expr(a, walk, scope, v.init.unwrap(), cap,
-                             why_lacking(a, scope, module_name, cap, scaffolding))
+            val why = why_lacking(a, scope, module_name, cap, scaffolding)
+
+            blame_needs_expr(a, walk, scope, v.init.unwrap(), cap, why)
+
+            for run in let_go_runs(hidden, initializer_key(v.symbol), TBlock(buf(), None, Unit, None))
+                blame_needs(a, walk, scope, run.body, cap, why + run.said)
 end check_decl_capabilities
 
 // Each node is asked with the tables its whole body erases into (`reaches.sysl`'s `reached_tables`),

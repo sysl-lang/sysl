@@ -307,6 +307,141 @@ hcp_generic_clause()
     hcp_fine(bound + "println(f(B(1)))\n")
 end hcp_generic_clause
 
+// A type whose destructor calls `passes`, and one whose destructor calls `calm`; a holder of each.
+private hcp_conn() -> string = raw"""
+    struct Conn
+        n: int
+
+    impl Drop for Conn
+        drop(self)
+            val _ = passes(self.n)
+
+    struct Still
+        n: int
+
+    impl Drop for Still
+        drop(self)
+            val _ = calm(self.n)
+
+    struct Box
+        c: &Conn
+
+    struct StillBox
+        c: &Still
+
+    open(n: int) -> &Conn = Conn(n)
+    still(n: int) -> &Still = Still(n)
+
+    """
+
+// The same program over the type whose destructor reaches nothing.
+private hcp_calmly(text: string) -> string =
+    text.replace_all("StillBox", "Box").replace_all("Box", "StillBox").replace_all("Conn", "Still").replace_all("open(", "still(")
+
+// Each body here lets go of what it was handed the last share of, or may have been. `open` allocates, so
+// under `@no_alloc` what is let go of is stored by the caller first.
+private hcp_let_go_bodies() -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    out.push(("a local", "    val c = open(1)\n    println(c.n)\n"))
+    out.push(("a temporary", "    println(open(1).n)\n"))
+    out.push(("a call standing alone", "    open(1)\n"))
+    out.push(("a field written over", "    b.c = d\n"))
+    out
+end hcp_let_go_bodies
+
+@test("a destructor that waits is refused where a '@no_block' body lets go of the value")
+hcp_destructor_waits()
+    if hcp_skip() then return
+
+    for item in hcp_let_go_bodies()
+        val prog = s"@no_block\nf(b: *Box, d: &Conn)\n${item.1}\nvar b = Box(open(1))\nf(&b, open(2))\n"
+
+        hcp_refused(hcp_wait() + hcp_conn() + prog, ["Conn.drop", "is let go of in this body", "which blocks through 'pause'",
+                                                    "hand the value back to the caller"])
+        hcp_fine(hcp_wait() + hcp_conn() + hcp_calmly(prog))
+    end for
+end hcp_destructor_waits
+
+@test("and one that allocates in a '@no_alloc' body, and one that needs 'os' where that was given up")
+hcp_destructor_other_promises()
+    if hcp_skip() then return
+
+    val prog = "f(b: *Box, d: &Conn)\n    b.c = d\n\nvar b = Box(open(1))\nf(&b, open(2))\n"
+
+    hcp_refused(hcp_heap() + hcp_conn() + "@no_alloc\n" + prog, ["Conn.drop", "is let go of in this body", "'f' declared '@no_alloc'"])
+    hcp_fine(hcp_heap() + hcp_conn() + "@no_alloc\n" + hcp_calmly(prog))
+
+    hcp_refused(hcp_os() + hcp_conn() + prog, ["Conn.drop", "which needs 'os'"])
+end hcp_destructor_other_promises
+
+@test("a share of what something else still holds is let go of freely, and a value handed back is not let go of")
+hcp_destructor_not_run()
+    if hcp_skip() then return
+
+    hcp_fine(hcp_wait() + hcp_conn() + raw"""
+        held(b: *Box) -> &Conn = b.c
+        maybe(b: *Box, yes: bool) -> Option[&Conn] = if yes then Some(b.c) else None
+
+        @no_block
+        local(b: *Box) -> int
+            val c = b.c
+            c.n
+
+        @no_block
+        called(b: *Box) -> int
+            val c = held(b)
+
+            maybe(b, true) match
+                Some(d) -> d.n + c.n
+                None -> 0
+
+        @no_block
+        handed(n: int) -> &Conn
+            val c = open(n)
+            c
+
+        @no_block
+        loops(xs: []&Conn) -> int
+            var sum = 0
+
+            for c in xs
+                sum += c.n
+
+            sum
+
+        var b = Box(open(1))
+        println(local(&b), called(&b), handed(2).n, loops([open(3)]))
+        """)
+
+@test("a local given a made value later, and a made value answered by a function called, are let go of")
+hcp_destructor_made_later()
+    if hcp_skip() then return
+
+    for body in ["    var c = b.c\n    c = open(2)\n    println(c.n)\n", "    val c = made(3)\n    println(c.n)\n"]
+        val prog = "made(n: int) -> &Conn\n    val c = open(n)\n    c\n\n" +
+                   s"@no_block\nf(b: *Box)\n$body\nvar b = Box(open(1))\nf(&b)\n"
+
+        hcp_refused(hcp_wait() + hcp_conn() + prog, ["Conn.drop", "is let go of in this body"])
+        hcp_fine(hcp_wait() + hcp_conn() + hcp_calmly(prog))
+    end for
+end hcp_destructor_made_later
+
+@test("a callee that lets go of a value answers through the call, a 'Buf' among them")
+hcp_destructor_in_a_callee()
+    if hcp_skip() then return
+
+    val prog = "import sysl.buf.{Buf, buf}\n" + hcp_wait() + hcp_conn() +
+               "@no_block\nf(b: Buf[&Conn])\n    b.clear()\n\nvar b: Buf[&Conn] = buf()\nb.push(open(1))\nf(b)\n"
+
+    hcp_refused(prog, ["which blocks", "'f' declared '@no_block'"])
+
+    // Growing moves the elements and taking the last one hands it on, so neither lets go of any.
+    hcp_fine("import sysl.buf.{Buf, buf}\n" + hcp_wait() + hcp_conn() +
+             "@no_block\nf(b: Buf[&Conn], c: &Conn) -> Option[&Conn]\n    b.push(c)\n    b.pop()\n\n" +
+             "var b: Buf[&Conn] = buf()\nprintln(f(b, open(1)).is_some())\n")
+end hcp_destructor_in_a_callee
+
 @test("a compound assignment's operator is asked for what it needs")
 hcp_needs_at_a_write()
     if hcp_skip() then return
