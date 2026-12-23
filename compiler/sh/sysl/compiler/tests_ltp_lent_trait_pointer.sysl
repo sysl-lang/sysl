@@ -1,0 +1,462 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.replace_all
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A `*Trait` a scope lends **behind an erased type** (`lend_check.sysl § a pointer to an object`). One a
+// capture's own type reaches is refused where the closure is written (`tests_lnd_scoped_lend`,
+// `sharing.sysl`'s `pointer_walk`); behind a `&Fn` or a `&Trait` the type has forgotten it, so a
+// child's call through it is refused where it is made.
+//
+// The axes: what the pointer is behind (a `&Fn` captured, in a struct, in a `Buf`, in an enum, in a
+// generic, behind a `weak`, inside another closure; a `&Trait`; an opaque result); how the call through
+// it is reached (the closure's own body, a function it hands the pointer to, a function the child calls,
+// a pointer the object answers, an operator's member, the `From` of a `?`); which trait (one of the
+// program's, `Fn`); and who may still do it (the scope's body, a child with a pointer of its own, a
+// child that calls something else, a `*sync Trait`, a `&Trait`, scalars, arrays, `&sync T`, a string).
+//
+// Beside it, what the same walk was missing for writes: a call no call says (`node_effects.sysl`'s
+// `hidden_calls`), the failure a `?` answers with, and a table made for an object of other marks
+// (`borrowing.sysl`'s `trait_tables`) -- which the ownership passes read too, so that one is run.
+//
+// Skipped, and why: a `*T` to a type the program names is the raw tier, which promises nothing behind a
+// `&Fn` as anywhere else (pinned once); a library build, where a child's call through any `&Fn` is
+// refused already for a body it cannot see.
+
+private ltp_ready() -> bool = std_root().is_ok() && clang_available()
+
+private ltp_root(text: string) -> string
+    val root = replace_all(make_temp_dir("sysl-ltp").unwrap(), "//", "/")
+
+    write_text(s"$root/package.hocon", "").unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    root
+end ltp_root
+
+private ltp_prints(text: string, want: string)
+    if !ltp_ready() then return
+
+    val root = ltp_root(text)
+    val exe = s"$root/built"
+    val made = build_native_program(root, None, None, DefaultOptimization, Some(exe))
+    val out = made match
+        Err(why) -> s"did not build: ${failure_text(why)}"
+        Ok(_) -> capture(exe, [], "", [], true) match
+            Err(_) -> "the program that was built could not be run"
+            Ok(o) -> o.text
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(out, want)
+end ltp_prints
+
+private ltp_said(text: string) -> string
+    val root = ltp_root(text)
+    val out = emit_llvm_text(root, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end ltp_said
+
+// Refused once, saying each of `parts`.
+private ltp_refused(text: string, parts: []const string)
+    if !ltp_ready() then return
+
+    val said = ltp_said(text)
+
+    assert(said.count_of("error:") == 1, s"not refused once:\n$said\n--- in ---\n$text")
+
+    for part in parts
+        assert(said.contains(part), s"$part\n--- in ---\n$said")
+end ltp_refused
+
+private ltp_accepted(text: string)
+    if !ltp_ready() then return
+
+    assert_eq(ltp_said(text), "")
+
+// A trait that writes its receiver, one that reads it, and a value of both.
+private ltp_shapes() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.threads.scope
+
+    trait Bump
+        bump(*self) -> int
+
+    trait Peek
+        peek(self) -> int
+
+    struct Count
+        n: int
+
+    impl Bump for Count
+        bump(*self) -> int
+            self.n += 1
+            self.n
+
+    impl Peek for Count
+        peek(self) -> int = self.n
+
+    struct Holder
+        f: &Fn() -> int
+
+    """
+
+private ltp_of(text: string) -> string = ltp_shapes() + text
+
+// The declarations `decls`, and a `main` that makes a `*Bump` to a `c` in module storage, whose address a
+// `push` may keep, and what `made` declares, and runs `call` on a scoped thread: refused, saying each of
+// `parts`. **The same program with a `&Peek` in the pointer's place is accepted**, so the pointer is all
+// that is refused.
+private ltp_judged(decls: string, made: string, call: string, parts: []const string)
+    val text = s"${decls}var c = Count(0)\n\nmain()\n    val p: *Bump = &c\n$made\n" +
+               s"    println(scope((s) -> s.spawn(() -> $call).join()))\n"
+
+    ltp_refused(ltp_of(text), parts)
+
+    val held = replace_all(replace_all(text, "*Bump", "&Peek"), "= &c\n", "= Count(3)\n")
+
+    ltp_accepted(ltp_of(replace_all(held, ".bump()", ".peek()")))
+end ltp_judged
+
+// -- refused, behind an erased type ----------------------------------------------------------------
+
+@test("ltp_ a closure holding a '*Bump', in a lent struct's '&Fn': the refusal names the closure, the capture and what to hold")
+ltp_a_closure_in_a_struct()
+    ltp_judged("", "    val h: &Holder = Holder(() -> p.bump())", "h.f()",
+               ["'h.f' calls through a '*Bump' on a thread of this scope, and nothing asked whether two threads may " +
+                "be inside the value it points at: the closure made at ", " captures 'p', a '*Bump', and 'h', which " +
+                "is lent to the threads of this scope, reaches it. Hold a '*sync Bump' there, whose value is asked " +
+                "where '&' takes its address, or a '&Bump', which is lent with the rest; or make the call after " +
+                "the scope returns"])
+end ltp_a_closure_in_a_struct
+
+@test("ltp_ the '&Fn' itself captured, in a 'Buf', in an enum, in a generic, behind a 'weak', and inside another closure")
+ltp_every_way_to_a_closure()
+    val held = "captures 'p', a '*Bump'"
+
+    val g = "    val g: &Fn() -> int = () -> p.bump()\n"
+
+    ltp_judged("", g, "g()", [held, "'g', which is lent"])
+    ltp_judged("", "    val fs: Buf[&Fn() -> int] = buf()\n    fs.push(() -> p.bump())", "fs[0]()",
+               [held, "'fs', which is lent"])
+    ltp_judged("struct Box[T]\n    v: T\n\n", g + "    val b: &Box[&Fn() -> int] = Box(g)", "b.v()", [held])
+    ltp_judged("run(f: Option[&Fn() -> int]) -> int = f match\n    Some(g) -> g()\n    None -> 0\n\n",
+               g + "    val o: &Option[&Fn() -> int] = Some(g)", "run(*o)", [held])
+    ltp_judged("struct Watch\n    w: weak Holder\n\n",
+               "    val h: &Holder = Holder(() -> p.bump())\n    val r: &Watch = Watch(h)", "r.w.get().unwrap().f()",
+               [held])
+    ltp_judged("", g + "    val f: &Fn() -> int = () -> g() + 1", "f()", [held])
+end ltp_every_way_to_a_closure
+
+@test("ltp_ a '&Trait' whose value holds a '*Bump' is refused, naming the type and the field")
+ltp_a_trait_object()
+    ltp_judged("struct Via\n    p: *Bump\n\nimpl Peek for Via\n    peek(self) -> int = self.p.bump()\n\n",
+               "    val v: &Peek = Via(p)", "v.peek()",
+               ["'v' calls through a '*Bump'", "a 'Via' holds 'p', a '*Bump', and 'v'"])
+end ltp_a_trait_object
+
+@test("ltp_ a '*Fn' a closure captures is a pointer to an object as any '*Trait' is")
+ltp_a_function_pointer_object()
+    ltp_refused(ltp_of("main()\n    var n = 0\n    var g = () -> n + 1\n    val q: *Fn() -> int = &g\n" +
+                       "    val h: &Holder = Holder(() -> q())\n" +
+                       "    println(scope((s) -> s.spawn(() -> h.f()).join()))\n"),
+                ["captures 'q', a '*Fn() -> int'", "Hold a '*sync Fn() -> int' there"])
+end ltp_a_function_pointer_object
+
+@test("ltp_ the call is found through a function the closure hands the pointer to, one the child calls, and an object that answers it")
+ltp_through_functions()
+    val made = "    val h: &Holder = Holder(() -> run(p))"
+    val run = "run(q: *Bump) -> int = q.bump()\n\n"
+
+    ltp_judged(run, made, "h.f()", ["'h.f' calls through a '*Bump'", "captures 'p', a '*Bump'"])
+    ltp_judged(run + "ask(h: &Holder) -> int = h.f()\n\n", made, "ask(h)",
+               ["'ask' calls through a '*Bump'", "captures 'p', a '*Bump'"])
+    ltp_judged("trait Source\n    give(self) -> *Bump\n\nstruct Via\n    p: *Bump\n\n" +
+               "impl Source for Via\n    give(self) -> *Bump = self.p\n\n",
+               "    val v: &Source = Via(p)", "v.give().bump()", ["a 'Via' holds 'p', a '*Bump', and 'v'"])
+end ltp_through_functions
+
+// -- allowed ---------------------------------------------------------------------------------------
+
+@test("ltp_ a scope whose body makes the call, whose child calls something else, or whose child has a pointer of its own")
+ltp_no_child_uses_it()
+    // The closure is lent and no child calls it: the body does.
+    ltp_prints(ltp_of(raw"""
+        struct Pair
+            f: &Fn() -> int
+            g: &Fn(int) -> int
+
+        main()
+            var c = Count(0)
+            val p: *Bump = &c
+            val h: &Pair = Pair(() -> p.bump(), (n) -> n * 2)
+
+            println(scope((s) ->
+                val a = s.spawn(() -> h.g(20))
+                val k = h.f()
+
+                a.join() + k))
+            println(h.f(), c.n)
+        """), "41\n2 2\n")
+
+    // An offending closure in the program, and a child that makes one of the same shape itself.
+    ltp_prints(ltp_of(raw"""
+        main()
+            var c = Count(0)
+            val p: *Bump = &c
+            val h: &Holder = Holder(() -> p.bump())
+            val names: Buf[string] = buf()
+
+            names.push("ab")
+            println(h.f())
+            println(scope((s) -> s.spawn(() ->
+                var mine = Count(10)
+                val q: *Bump = &mine
+                val own: &Fn() -> int = () -> q.bump()
+
+                own() + int(names.len())).join()))
+        """), "1\n12\n")
+end ltp_no_child_uses_it
+
+@test("ltp_ two threads call lent closures over scalars, an array, a string, a '&sync T', a '&T' and a '*sync Trait'")
+ltp_allowed_captures_run()
+    ltp_prints(ltp_of(raw"""
+        import sysl.sync.Atomic
+
+        struct Label
+            text: string
+
+        struct Jobs
+            all: Buf[&Fn(int) -> int]
+
+        run(jobs: &Jobs, turns: int) -> int
+            var sum = 0
+
+            for i in 0..<turns
+                for f in jobs.all
+                    sum += f(i % 3)
+
+            sum
+        end run
+
+        var c = Count(5)
+
+        main()
+            val asked: *sync Peek = &c
+            val counted: &Peek = Count(7)
+            val total: &sync Atomic[int] = Atomic(0)
+            val label: &Label = Label("abc".copy())
+            val word = "de".copy()
+            val table = [1, 2, 3]
+            val k = 100
+            val jobs: &Jobs = Jobs(buf())
+
+            jobs.all.push((i) -> i + k)
+            jobs.all.push((i) -> table[usize(i) % 3])
+            jobs.all.push((i) -> int(label.text.len) + int(word.len))
+            jobs.all.push((i) -> asked.peek())
+            jobs.all.push((i) -> counted.peek())
+            jobs.all.push((i) ->
+                total.add(1)
+                0)
+
+            println(scope((s) ->
+                val a = s.spawn(() -> run(jobs, 3000))
+                val b = s.spawn(() -> run(jobs, 3000))
+
+                a.join() + b.join()))
+            println(total.load(), label.text, word)
+        """), "720000\n6000 abc de\n")
+end ltp_allowed_captures_run
+
+@test("ltp_ a pointer to a type the program names is the raw tier behind a '&Fn' too")
+ltp_a_raw_pointer()
+    ltp_accepted(ltp_of("main()\n    var c = Count(0)\n    val p: *Count = &c\n" +
+                        "    val h: &Holder = Holder(() -> p.n)\n" +
+                        "    println(scope((s) -> s.spawn(() -> h.f()).join()))\n"))
+end ltp_a_raw_pointer
+
+// -- calls no call says ----------------------------------------------------------------------------
+
+@test("ltp_ an operator's member that writes what is lent is refused as a call of it is, and one that reads is not")
+ltp_operators()
+    val shapes = "struct Key\n    c: &Count\n\nstruct Keys\n    k: Key\n\n"
+    val main = "main()\n    val h: &Keys = Keys(Key(Count(3)))\n" +
+               "    println(scope((s) -> s.spawn(() -> h.k == h.k).join()))\n"
+    val writes = "impl Eq for Key\n    eq(self, o: Key) -> bool\n        self.c.n += 1\n        self.c.n == o.c.n\n\n"
+    val reads = "impl Eq for Key\n    eq(self, o: Key) -> bool = self.c.n == o.c.n\n\n"
+
+    ltp_refused(ltp_of(shapes + writes + main), ["this '==' writes through 'h.k'", "'h' is lent to the threads"])
+    ltp_prints(ltp_of(shapes + reads + main), "true\n")
+
+    val add = "impl Add for Key\n    add(self, o: Key) -> Key\n        o.c.n += 1\n" +
+              "        Key(Count(self.c.n + o.c.n))\n\n"
+    val sum = "main()\n    val h: &Keys = Keys(Key(Count(3)))\n    println(scope((s) -> s.spawn(() ->\n" +
+              "        var mine = Key(Count(1))\n        mine += h.k\n        mine.c.n).join()))\n"
+
+    ltp_refused(ltp_of(shapes + add + sum), ["this '+=' writes through 'h.k'"])
+    ltp_prints(ltp_of(shapes + replace_all(add, "        o.c.n += 1\n", "") + sum), "4\n")
+end ltp_operators
+
+@test("ltp_ an operator that calls through a '*Bump' it holds is refused behind a '&Trait'")
+ltp_an_operator_behind_an_object()
+    ltp_refused(ltp_of(raw"""
+        struct Seen
+            p: *Bump
+
+        impl Eq for Seen
+            eq(self, o: Seen) -> bool = self.p.bump() == o.p.bump()
+
+        trait Same
+            same(self) -> bool
+
+        struct Pair
+            a: Seen
+            b: Seen
+
+        impl Same for Pair
+            same(self) -> bool = self.a == self.b
+
+        main()
+            var c = Count(0)
+            val f: &Same = Pair(Seen(&c), Seen(&c))
+
+            println(scope((s) -> s.spawn(() -> f.same()).join()))
+        """), ["'f' calls through a '*Bump'", "a 'Pair' holds 'a.p', a '*Bump'"])
+end ltp_an_operator_behind_an_object
+
+@test("ltp_ the 'From' of a '?' that writes what is lent is refused, and one that only makes the new failure is not")
+ltp_a_conversion()
+    val text = raw"""
+        struct Theirs
+            c: &Count
+
+        struct Mine
+            c: &Count
+
+        impl From[Theirs] for Mine
+            from(t: Theirs) -> Mine
+                t.c.n += 1
+                Mine(t.c)
+
+        struct Asked
+            r: Result[int, Theirs]
+
+        ask(h: &Asked) -> Result[int, Mine]
+            val v = h.r?
+
+            Ok(v + 1)
+
+        main()
+            val h: &Asked = Asked(Err(Theirs(Count(4))))
+
+            println(scope((s) -> s.spawn(() -> ask(h).is_ok()).join()))
+        """
+
+    ltp_refused(ltp_of(text), ["this 'ask' writes ", "'h' is lent to the threads of this scope"])
+    ltp_prints(ltp_of(replace_all(text, "        t.c.n += 1\n", "")), "false\n")
+end ltp_a_conversion
+
+@test("ltp_ the failure a '?' answers with is the lend's, so a child may read it and not write it")
+ltp_a_failure_handed_on()
+    val text = raw"""
+        struct Asked
+            r: Result[int, &Count]
+
+        ask(h: &Asked) -> Result[int, &Count]
+            val v = h.r?
+
+            Ok(v + 1)
+
+        main()
+            val h: &Asked = Asked(Err(Count(4)))
+
+            println(scope((s) -> s.spawn(() ->
+                ask(h) match
+                    Ok(v) -> v
+                    Err(m) ->
+                        m.n += 1
+                        m.n).join()))
+        """
+
+    ltp_refused(ltp_of(text), ["this '+=' writes 'm.n', a field of a 'Count' that 'h' reaches"])
+    ltp_prints(ltp_of(replace_all(text, "                m.n += 1\n", "")), "4\n")
+end ltp_a_failure_handed_on
+
+// -- a table made for an object of other marks -----------------------------------------------------
+
+// A `*sync Swap` handed on as a `*Swap`, in a program with a `*Swap` table of its own whose member
+// writes nothing.
+private ltp_swaps() -> string = raw"""
+    import sysl.threads.scope
+
+    trait Swap
+        swap(*self, c: &Cell) -> int
+
+    struct Item
+        n: int
+
+    struct Cell
+        item: &Item
+
+    struct A
+        n: int
+
+    struct B
+        n: int
+
+    impl Swap for A
+        swap(*self, c: &Cell) -> int
+            c.item = Item(9)
+            val o: &Item = Item(77)
+            o.n
+
+    impl Swap for B
+        swap(*self, c: &Cell) -> int = c.item.n
+
+    """
+
+@test("ltp_ a '*sync Trait' handed on as a '*Trait' keeps its table: what its member replaces is held across the call")
+ltp_marks_hold_a_value()
+    ltp_prints(ltp_swaps() + raw"""
+        @noinline
+        go(p: *Swap, c: &Cell) -> int
+            val s = c.item
+            val k = p.swap(c)
+
+            s.n * 100 + k
+
+        main()
+            val cell: &Cell = Cell(Item(5))
+            var b = B(0)
+            var a = A(1)
+            val p: *sync Swap = &a
+
+            println(go(&b, cell), go(p, cell))
+        """, "505 577\n")
+end ltp_marks_hold_a_value
+
+@test("ltp_ a '*sync Trait' handed on as a '*Trait' writes what is lent, and is refused for it")
+ltp_marks_write_a_lend()
+    val rest = raw"""
+        run(p: *Swap, c: &Cell) -> int = p.swap(c)
+
+        main()
+            val cell: &Cell = Cell(Item(5))
+            var b = B(0)
+
+            println(run(&b, cell))
+            println(scope((s) -> s.spawn(() ->
+                var a = A(1)
+                val p: *sync Swap = &a
+
+                run(p, cell)).join()))
+        """
+
+    ltp_refused(ltp_swaps() + rest, ["this 'run' writes through 'cell'"])
+    ltp_prints(ltp_swaps() + replace_all(rest, "var a = A(1)", "var a = B(1)"), "5\n5\n")
+end ltp_marks_write_a_lend
