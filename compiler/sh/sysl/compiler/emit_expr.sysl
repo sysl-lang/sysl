@@ -187,7 +187,7 @@ private gen_expr_kind(e: *Emit, x: TExpr) -> Val = *x.kind match
 
         val r = fresh_reg(e)
 
-        if read_under_union(x) then emit_union_check(e, p, ty, x.span)
+        if read_under_union(x) then emit_union_check(e, p, ty, place_reversal(e, x), x.span)
 
         emit(e, InLoad(r, lty(e, ty), p, load_access(e, x), None))
         r
@@ -601,7 +601,7 @@ private gen_field(e: *Emit, x: TExpr, receiver: TExpr, index: int, ty: Type) -> 
         val p = address(e, x)
         val r = fresh_reg(e)
 
-        if read_under_union(x) then emit_union_check(e, p, ty, x.span)
+        if read_under_union(x) then emit_union_check(e, p, ty, place_reversal(e, x), x.span)
 
         emit(e, InLoad(r, lty(e, ty), p, AccVolatile, None))
         return r
@@ -613,7 +613,7 @@ private gen_field(e: *Emit, x: TExpr, receiver: TExpr, index: int, ty: Type) -> 
         val p = address(e, x)
         val r = fresh_reg(e)
 
-        emit_union_check(e, p, ty, x.span)
+        emit_union_check(e, p, ty, place_reversal(e, x), x.span)
         emit(e, InLoad(r, lty(e, ty), p, AccPlain, None))
         return r
     end if
@@ -698,12 +698,7 @@ private gen_buf_lit(e: *Emit, elems: Buf[TExpr], slice_ty: Type) -> Val
     if elems.is_empty() then return VZero
 
     val elem = element(slice_ty).unwrap_or(int_type())
-
-    var vals: Buf[Val] = buf()
-
-    for item in elems
-        vals.push(gen_expr(e, item))
-
+    val vals = gen_parts(e, elems)
     val n = VInt(from_int(long(vals.len())))
     val made = gen_buffer(e, elem, n)
 
@@ -1634,8 +1629,7 @@ private gen_struct_new(e: *Emit, at: Span, decl: &StructType, args: Buf[TExpr]) 
 
                 if !zero_sized(decl.fields[i].1) then vals.push(v)
 
-            val c = reordered(e, container_reversal(decl, e.target.little_endian()),
-                              build_bits(e, ranges, vals))
+            val c = ordered_container(e, decl, build_bits(e, ranges, vals))
 
             return insert_held(e, struct_lty(decl), VUndef, container_lty(ranges), c, 0, container_held_bytes(ranges))
         None -> ()
@@ -1655,13 +1649,13 @@ private gen_struct_new(e: *Emit, at: Span, decl: &StructType, args: Buf[TExpr]) 
 
             if held == 0
                 val r = fresh_reg(e)
-                val stored = reordered(e, reversed_width(decl, ft, e.target.little_endian()), vals[i])
+                val stored = ordered_field_value(e, decl, ft, vals[i])
 
                 emit(e, InInsert(r, struct_lty(decl), acc, lty(e, ft), stored,
                                  index_list(struct_field_index(e.layout, decl, decl.slot(i)))))
                 acc = r
             else
-                val stored = reordered(e, reversed_width(decl, ft, e.target.little_endian()), vals[i])
+                val stored = ordered_field_value(e, decl, ft, vals[i])
 
                 acc = insert_held(e, struct_lty(decl), acc, lty(e, ft), stored,
                                   struct_field_index(e.layout, decl, decl.slot(i)), held)
@@ -1916,18 +1910,19 @@ private gen_call(e: *Emit, name: string, args: Buf[TExpr], ty: Type, span: Span)
 
     // A function answering a place of its argument is read through its place entry where it can be
     // (`place_entry.sysl`).
+    val mark = e.temps.len()
+
     gen_place_call(e, name, args, ty, span) match
-        Some(v) -> return v
+        Some(v) -> return leave_to_task(e, mark, ty, v)
         None -> ()
 
     // One answering references read out of an argument's storage is called through its +0 entry
     // (`zero_entry.sysl`).
     gen_zero_call(e, name, args, ty, span) match
-        Some(v) -> return v
+        Some(v) -> return leave_to_task(e, mark, ty, v)
         None -> ()
 
     var arg_vals: Buf[IrArg] = buf()
-    val mark = e.temps.len()
     val staged = staged_args(e, args, &arg_vals, name)
     val worked_out = e.temps.len()
 
@@ -1953,7 +1948,7 @@ private gen_call(e: *Emit, name: string, args: Buf[TExpr], ty: Type, span: Span)
     else
         gen_sysl_call(e, VGlobal(symbol), arg_vals, ty)
 
-    if e.asyncs.has(name) then move_into_task(e, mark, worked_out, args, arg_vals)
+    if e.asyncs.has(name) then move_into_task(e, mark, worked_out, args, arg_vals) else leave_to_task(e, mark, ty, r)
 
     // What the callee promised, said again where the caller's own code can be folded against it
     // (`contract_assume.sysl`). It goes after the call because a postcondition is about the state the
@@ -2108,12 +2103,19 @@ private[compiler] quiet_after(e: *Emit, args: Buf[TExpr], i: usize) -> bool
     for j in i + 1..<args.len()
         val v: &Verdict = Verdict(true)
 
-        walk_texpr(args[j], expr_walk(true, x -> if !reads_only_for(e, x, ty) then v.refuse()))
+        walk_texpr(args[j], TWalk(true, x -> if !reads_only_for(e, x, ty) then v.refuse(), w -> v.refuse(),
+                                  s -> if !quiet_stmt(e, s) then v.refuse()))
 
         if !v.ok then return false
 
     true
 end quiet_after
+
+// One statement of a block inside a later argument. A local of the block's is let go of where the block
+// ends, before the call, so one whose release runs a destructor is no quiet one.
+private quiet_stmt(e: *Emit, s: TStmt) -> bool = s match
+    TVarDecl(_, ty, _, _) -> !drops(&e.untouched, ty)
+    _ -> inert_stmt(s)
 
 // One node of a later argument, as `quiet_after` judges it.
 //
@@ -2124,15 +2126,35 @@ end quiet_after
 private reads_only_for(e: *Emit, x: TExpr, ty: Type) -> bool = *x.kind match
     TCall(name, _, _, _) -> lends_in_place(e, name, ty)
     TTry(_, _, _, _, _, _, _) -> true
+    TCompare(_, cmps) ->
+        for cmp in cmps
+            if cmp.dispatch.is_some() && !lends_in_place(e, cmp.dispatch.unwrap().name, ty) then return false
+
+        true
     _ -> inert_leaf(x)
 
-// Whether working out this expression can change nothing: no call, no write.
+// Whether working out this expression can change nothing: no call and no write, a statement's own write
+// among them, and no local of a block inside it, whose release where the block ends may run a destructor.
 changes_nothing(a: TExpr) -> bool
     val v: &Verdict = Verdict(true)
 
-    walk_texpr(a, expr_walk(true, x -> if !inert_leaf(x) then v.refuse()))
+    walk_texpr(a, TWalk(true, x -> if !still_node(x) then v.refuse(), w -> v.refuse(),
+                        s -> if !still_stmt(s) then v.refuse()))
     v.ok
 end changes_nothing
+
+// A comparison the machine makes is no call; one an `impl` makes is.
+private still_node(x: TExpr) -> bool = *x.kind match
+    TCompare(_, cmps) ->
+        for cmp in cmps
+            if cmp.dispatch.is_some() then return false
+
+        true
+    _ -> inert_leaf(x)
+
+private still_stmt(s: TStmt) -> bool = s match
+    TVarDecl(_, ty, _, _) -> !contains_counted(ty)
+    _ -> inert_stmt(s)
 
 // One argument evaluated, with the caller's side of the convention discharged (`borrowing.sysl`):
 // the callee reads it through a count somebody holds for the length of the call, and where that is

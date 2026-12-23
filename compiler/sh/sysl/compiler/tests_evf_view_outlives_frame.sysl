@@ -1,0 +1,909 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{cstring, Search}
+
+// **A view of a local array that leaves its frame moves the array to the heap, whatever it leaves
+// through** (`escape.sysl`). The walk that finds such a view once read every node it did not name as one
+// that views nothing, and `?` was such a node: `val s = pick(line[1..<3])?` and then `Ok(s)` answered a
+// view of a dead stack slot.
+//
+// The axes: **what the view passes through** (`?` on a `Result` and on an `Option`, the failure `?`
+// hands back, plain and through `From`; the name bound by `match`, `is` in an `if` and in a `while`, a
+// struct pattern, `name @ p`, a `for`; a `ref`, a pointer to the local that holds it, a pointer in an
+// `Option`, in an array, seven structs deep, in a type that points at itself; `break` out of an outer
+// loop; `slot_take`; `block_on`; `+=` joining views and through an `impl`) × **how it leaves**
+// (returned, inside a returned value, stored in a module `var`, kept by a call inside a returned value).
+// Each program reads the view after a call has written over the dead frame, at `-O0` and `-O2`, on the
+// counted heap and under AddressSanitizer.
+//
+// **A container's own bytes** have nowhere to move to, so a view of an element of one is refused, and
+// the axis is how its `index_place` and `index_view` say so: an `if`, a `match`, a local, an early
+// `return`, a helper member, a function, a chain of containers, a container inside another.
+//
+// The negative cells: the same routes, with the view read only in its frame, move nothing.
+//
+// Skipped cells, and why: bare metal has no allocator, so the same views are refused there, which is
+// `esc_`'s; a view of a counted buffer owns it, whatever it passes through (`vel_`, `vbi_`).
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private extern "setenv" evf_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" evf_c_unsetenv(name: *u8) -> int
+
+private struct EvfRun
+    out: string
+    err: string
+    hooks: usize
+end EvfRun
+
+// The program built at `level` and run: on the counted heap, or under AddressSanitizer.
+private evf_run(text: string, level: string, asan: bool) -> EvfRun
+    val root = make_temp_dir("sysl-evf").unwrap()
+
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+
+    val exe = s"$root/built"
+    val n = cstring("SYSL_EXTRA_CFLAGS")
+    val v = cstring("-fsanitize=address -g")
+
+    if asan then evf_c_setenv(n.ptr, v.ptr, 1)
+
+    force_alloc_counting(!asan)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    force_alloc_counting(false)
+
+    if asan then evf_c_unsetenv(n.ptr)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return EvfRun(failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> EvfRun("could not be started", "", hooks)
+        Ok(o) -> EvfRun(o.text, o.err.unwrap_or(""), hooks)
+end evf_run
+
+// The program prints `want` at both levels, giving back everything it took.
+private evf_prints(text: string, want: string)
+    if !enm_ready() then return
+
+    for level in ["0", "2"]
+        val got = evf_run(text, level, false)
+
+        assert_eq(got.out, want)
+        assert_eq(got.err, "")
+    end for
+end evf_prints
+
+// And under AddressSanitizer, instrumented, with nothing reported.
+private evf_asan(text: string, want: string)
+    if !enm_ready() then return
+
+    for level in ["0", "2"]
+        val got = evf_run(text, level, true)
+
+        assert(got.hooks > 0, s"not instrumented: ${got.out}")
+        assert_eq(got.out, want)
+        assert_eq(got.err, "")
+    end for
+end evf_asan
+
+// What `--explain-escapes` says of a program, one line each, and what refused it.
+private evf_explained(text: string) -> string
+    val root = make_temp_dir("sysl-evf").unwrap()
+
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+
+    var notes: Buf[string] = buf()
+    val noted = &notes
+
+    run_cli_noted(["sysl", "emit-llvm", "--explain-escapes", s"$root/main.sysl"], line -> (), line -> noted.push(line))
+    remove_dir_all(root).unwrap_or(())
+
+    var said = ""
+
+    for line in notes
+        said = said + line + "\n"
+
+    said
+end evf_explained
+
+private evf_moves_nothing(text: string)
+    if !enm_ready() then return
+
+    assert_eq(evf_explained(text), "")
+end evf_moves_nothing
+
+private evf_refused(text: string, said: string)
+    if !enm_ready() then return
+
+    val out = evf_explained(text)
+
+    assert(out.contains(said), out)
+end evf_refused
+
+// -- what every program shares --------------------------------------------------------------------
+
+private const evf_shared: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    type V = []int
+
+    struct Hold
+        v: V
+
+    struct Bad
+        v: V
+
+    var kept: V = []
+
+    good(v: V) -> Result[V, Bad] = Ok(v)
+
+    fails(v: V) -> Result[int, Bad] = Err(Bad(v))
+
+    some(v: V) -> Option[V] = Some(v)
+
+    // Writes over the frame the last call left.
+    scribble(n: int) -> int
+        var junk: [64]int = [n; 64]
+
+        for i in 0..<64
+            junk[i] = junk[i] + i
+
+        junk[n % 64]
+
+    say(cell: int, v: V)
+        val junk = scribble(cell)
+
+        println(s"$cell ${v[0]} ${v[1]}")
+
+    """
+
+// `7 8` for each cell from the first to the last, as every program below prints.
+private evf_cells(first: int, last: int) -> string
+    var out = ""
+
+    for i in first..last
+        out = out + s"$i 7 8\n"
+
+    out
+end evf_cells
+
+// -- through '?' ----------------------------------------------------------------------------------
+
+private const evf_try: string = raw"""
+    struct Wide
+        v: V
+
+    impl From[Bad] for Wide
+        from(b: Bad) -> Wide = Wide(b.v)
+
+    r_result(n: int) -> Result[V, Bad]
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        val s = good(a[1..<3])?
+
+        Ok(s)
+
+    r_option(n: int) -> Option[V]
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        val s = some(a[1..<3])?
+
+        Some(s)
+
+    r_direct(n: int) -> Result[Hold, Bad]
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+        Ok(Hold(good(a[1..<3])?))
+
+    r_global(n: int) -> Result[int, Bad]
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+        kept = good(a[1..<3])?
+        Ok(1)
+
+    r_failure(n: int) -> Result[int, Bad]
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+        Ok(fails(a[1..<3])?)
+
+    r_converted(n: int) -> Result[int, Wide]
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        val x = fails(a[1..<3])?
+
+        Ok(x)
+
+    main()
+        say(1, r_result(6).unwrap())
+        say(2, r_option(6).unwrap())
+        say(3, r_direct(6).unwrap().v)
+
+        val ok = r_global(6)
+
+        say(4, kept)
+        say(5, r_failure(6).unwrap_err().v)
+        say(6, r_converted(6).unwrap_err().v)
+        kept = []
+    """
+
+@test("a view that leaves its frame through '?' keeps the array it views, read on with or handed back")
+evf_through_try()
+    evf_prints(evf_shared + evf_try, evf_cells(1, 6))
+
+@test("a view that leaves its frame through '?' is read safely after it")
+evf_through_try_asan()
+    evf_asan(evf_shared + evf_try, evf_cells(1, 6))
+
+// -- bound by a pattern or a loop -----------------------------------------------------------------
+
+private const evf_bound: string = raw"""
+    struct Pair2
+        a: V
+        b: V
+
+    r_if(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+        if some(a[1..<3]) is Some(g) then return g
+
+        kept
+
+    r_while(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+        while some(a[1..<3]) is Some(g)
+            return g
+
+        kept
+
+    r_match(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+        some(a[1..<3]) match
+            Some(g) -> g
+            None -> kept
+
+    r_struct(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+        Pair2(a[1..<3], kept) match
+            Pair2(x, _) -> x
+
+    r_named(n: int) -> Option[V]
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+        some(a[1..<3]) match
+            w @ Some(_) -> w
+            _ -> None
+
+    r_for(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+        for x in [a[1..<3], a[0..<2]]
+            return x
+
+        kept
+
+    r_buffer(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        var b: Buf[V] = buf()
+
+        b.push(a[1..<3])
+
+        for x in b
+            return x
+
+        kept
+
+    main()
+        say(1, r_if(6))
+        say(2, r_while(6))
+        say(3, r_match(6))
+        say(4, r_struct(6))
+        say(5, r_named(6).unwrap())
+        say(6, r_for(6))
+        say(7, r_buffer(6))
+        kept = []
+    """
+
+@test("a view bound by 'is', 'match', a struct pattern, 'name @ p' or 'for' keeps the array it views")
+evf_bound_by_a_pattern()
+    evf_prints(evf_shared + evf_bound, evf_cells(1, 7))
+
+@test("a view bound by a pattern or a loop is read safely after its frame")
+evf_bound_by_a_pattern_asan()
+    evf_asan(evf_shared + evf_bound, evf_cells(1, 7))
+
+// -- through a place ------------------------------------------------------------------------------
+
+private const evf_places: string = raw"""
+    keep(v: V) -> int
+        kept = v
+        1
+
+    both(n: int, v: V) -> V = v
+
+    async later(v: V) -> V = v
+
+    r_deref(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        var out: V = a[1..<3]
+        val p = &out
+
+        *p
+
+    r_optional(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        var out: V = a[1..<3]
+        val p: Option[*V] = Some(&out)
+
+        *(p.unwrap())
+
+    r_ref(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        var out: V = kept
+        ref r = out
+
+        r = a[1..<3]
+        out
+
+    r_join(n: int) -> []V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        var xs: []V = []
+
+        xs += [a[1..<3]]
+        xs
+
+    r_taken(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        var out: V = a[1..<3]
+
+        slot_take(&out)
+
+    r_kept_on_the_way(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        var b: [2]int = [n, n]
+
+        return both(keep(a[1..<3]), b[..])
+
+    r_outer_break(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+        'outer loop
+            loop
+                if n > 0 then break 'outer a[1..<3]
+
+    r_driven(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        val s = block_on(later(a[1..<3]))
+
+        s
+
+    main()
+        say(1, r_deref(6))
+        say(2, r_optional(6))
+        say(3, r_ref(6))
+        say(4, r_join(6)[0])
+        say(5, r_taken(6))
+
+        val x = r_kept_on_the_way(6)
+
+        say(6, kept)
+        say(7, r_outer_break(6))
+        say(8, r_driven(6))
+        kept = []
+    """
+
+@test("a view read through a pointer, a 'ref', a joined buffer, a slot, a task or an outer break keeps its array")
+evf_through_a_place()
+    evf_prints(evf_shared + evf_places, evf_cells(1, 8))
+
+@test("a view that leaves its frame through a place is read safely after it")
+evf_through_a_place_asan()
+    evf_asan(evf_shared + evf_places, evf_cells(1, 8))
+
+// -- types with no limit on their depth -----------------------------------------------------------
+
+private const evf_deep: string = raw"""
+    struct P1
+        p: *V
+
+    struct P2
+        a: P1
+
+    struct P3
+        a: P2
+
+    struct P4
+        a: P3
+
+    struct P5
+        a: P4
+
+    struct P6
+        a: P5
+
+    struct P7
+        a: P6
+
+    enum Way
+        Here(p: *V)
+        Nowhere
+
+    struct Node
+        next: *Node
+        v: V
+
+    r_deep(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        var out: V = a[1..<3]
+        val d = P7(P6(P5(P4(P3(P2(P1(&out)))))))
+
+        *d.a.a.a.a.a.a.p
+
+    r_enum(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        var out: V = a[1..<3]
+        val way = Here(&out)
+
+        way match
+            Here(p) -> *p
+            Nowhere -> kept
+
+    r_array(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        var out: V = a[1..<3]
+        val ps: [2]*V = [&out, &kept]
+
+        *ps[0]
+
+    r_list(n: int) -> V
+        var a: [4]int = [n, n + 1, n + 2, n + 3]
+        var one = Node(null, a[1..<3])
+        var two = Node(&one, kept)
+
+        two.next.v
+
+    main()
+        say(1, r_deep(6))
+        say(2, r_enum(6))
+        say(3, r_array(6))
+        say(4, r_list(6))
+        kept = []
+    """
+
+@test("a view behind a pointer seven structs down, in an enum, an array or a list keeps its array")
+evf_behind_a_deep_type()
+    evf_prints(evf_shared + evf_deep, evf_cells(1, 4))
+
+@test("a view behind a deep type is read safely after its frame")
+evf_behind_a_deep_type_asan()
+    evf_asan(evf_shared + evf_deep, evf_cells(1, 4))
+
+// -- a container's own bytes ----------------------------------------------------------------------
+
+private const evf_ring: string = raw"""
+    type Cells = [2][4]int
+
+    var table: [2][4]int = [[0, 1, 2, 3], [6, 7, 8, 9]]
+
+    struct Ring
+        cells: Cells
+
+    impl IndexPlace[usize, [4]int] for Ring
+        index_place(*self, i: usize) -> *[4]int = &self.cells[i]
+        override index_view(*self, i: usize) -> [][4]int = self.cells[i..<i + 1]
+
+    cells() -> Cells = [[0, 1, 2, 3], [6, 7, 8, 9]]
+
+    """
+
+private val evf_own_why = "a container whose elements are its own bytes"
+
+// A container `Held` whose element members are written as `place` and `view`, and a function that answers
+// a view of part of an element of a local one.
+private evf_own(place: string, view: string) -> string =
+    evf_ring + "struct Held\n    cells: Cells\n\n" +
+    "    at(*self, i: usize) -> *[4]int = &self.cells[i]\n\n" +
+    "    one(*self, i: usize) -> [][4]int = self.cells[i..<i + 1]\n\n" +
+    "pick(cells: *Cells, i: usize) -> [][4]int = (*cells)[i..<i + 1]\n\n" +
+    "impl IndexPlace[usize, [4]int] for Held\n" +
+    s"    index_place(*self, i: usize) -> *[4]int$place\n\n" +
+    s"    override index_view(*self, i: usize) -> [][4]int$view\n\n" +
+    "row() -> []int\n    var r = Held(cells())\n\n    r[1][1..<3]\n\n" +
+    "main() = println(row()[0])\n"
+
+@test("a view into a container's own bytes is refused where its member branches, names a local or returns early")
+evf_own_bytes_by_any_body()
+    val place = " = &self.cells[i]"
+
+    evf_refused(evf_own(place, " = if i < 2 then self.cells[i..<i + 1] else table[0..<1]"), evf_own_why)
+    evf_refused(evf_own(place, " = i match\n        0 -> table[0..<1]\n        _ -> self.cells[1..<2]"), evf_own_why)
+    evf_refused(evf_own(place, "\n        val v = self.cells[i..<i + 1]\n\n        v"), evf_own_why)
+    evf_refused(evf_own(place, "\n        if i < 2 then return self.cells[i..<i + 1]\n\n        table[0..<1]"), evf_own_why)
+end evf_own_bytes_by_any_body
+
+@test("a view into a container's own bytes is refused where its member asks another member or a function")
+evf_own_bytes_by_a_call()
+    evf_refused(evf_own(" = self.at(i)", " = self.one(i)"), evf_own_why)
+    evf_refused(evf_own(" = self.at(i)", " = pick(&self.cells, i)"), evf_own_why)
+    evf_refused(evf_own(" = self.at(i)", " = self.index_place(i)[0..<1]"), evf_own_why)
+end evf_own_bytes_by_a_call
+
+// Twelve containers, each forwarding to the one inside it.
+@test("a view into a container's own bytes is refused through a chain of twelve containers")
+evf_own_bytes_forwarded()
+    var text = evf_ring + "type C0 = Ring\n\n"
+
+    for i in 1..12
+        text = text + s"struct C$i\n    inner: C${i - 1}\n\n" +
+               s"impl IndexPlace[usize, [4]int] for C$i\n" +
+               "    index_place(*self, i: usize) -> *[4]int = &self.inner[i]\n" +
+               "    override index_view(*self, i: usize) -> [][4]int = self.inner.index_view(i)\n\n"
+
+    var made = "Ring(cells())"
+
+    for i in 1..12
+        made = s"C$i($made)"
+
+    evf_refused(text + s"row() -> []int\n    var r = $made\n\n    r[1][1..<3]\n\nmain() = println(row()[0])\n", evf_own_why)
+end evf_own_bytes_forwarded
+
+// An inner container is the outer one's element: in the outer one's own bytes, or in a buffer's
+// storage, which a view that owns nothing does not keep.
+@test("a view into the own bytes of a container that is an element of another is refused")
+evf_own_bytes_nested()
+    evf_refused(evf_ring + raw"""
+        struct Rings
+            rings: [2]Ring
+
+        impl IndexPlace[usize, Ring] for Rings
+            index_place(*self, i: usize) -> *Ring = &self.rings[i]
+            override index_view(*self, i: usize) -> []Ring = self.rings[i..<i + 1]
+
+        row() -> []int
+            var r = Rings([Ring(cells()), Ring(cells())])
+
+            r[1][1][1..<3]
+
+        main() = println(row()[0])
+        """, evf_own_why)
+    evf_refused(evf_ring + raw"""
+        import sysl.buf.{Buf, buf}
+
+        row() -> []int
+            var b: Buf[Ring] = buf()
+
+            b.push(Ring(cells()))
+            b[0][1][1..<3]
+
+        main() = println(row()[0])
+        """, evf_own_why)
+end evf_own_bytes_nested
+
+// The same bodies over storage that is not the container's: nothing is refused, and the view outlives
+// the container.
+private val evf_elsewhere: string = evf_ring + raw"""
+        struct Static
+            base: usize
+
+        impl IndexPlace[usize, [4]int] for Static
+            index_place(*self, i: usize) -> *[4]int = if i < 2 then &table[i] else &table[0]
+            override index_view(*self, i: usize) -> [][4]int
+                if i < 2 then return table[i..<i + 1]
+
+                val v = table[0..<1]
+
+                v
+
+        struct Rows
+            items: Buf[[4]int]
+
+        impl IndexPlace[usize, [4]int] for Rows
+            index_place(*self, i: usize) -> *[4]int = self.items.index_place(i)
+            override index_view(*self, i: usize) -> [][4]int
+                if i > 9 then return self.items.index_view(0)
+
+                val v = self.items.index_view(i)
+
+                v
+
+        struct Rings
+            base: usize
+
+        var rings: [2]Ring = [Ring(cells()), Ring(cells())]
+
+        impl IndexPlace[usize, Ring] for Rings
+            index_place(*self, i: usize) -> *Ring = &rings[self.base + i]
+            override index_view(*self, i: usize) -> []Ring = rings[self.base + i..<self.base + i + 1]
+
+        r_static() -> V
+            var s = Static(0)
+
+            s[1][1..<3]
+
+        r_rows() -> V
+            var r = Rows(buf())
+
+            r.items.push([6, 7, 8, 9])
+            r[0][1..<3]
+
+        r_nested() -> V
+            var r = Rings(0)
+
+            r[1][1][1..<3]
+
+        main()
+            say(1, r_static())
+            say(2, r_rows())
+            say(3, r_nested())
+            kept = []
+        """
+
+@test("a view of an element in static storage or a buffer leaves by any body, and is read after")
+evf_other_bytes_leave()
+    evf_prints(evf_shared + evf_elsewhere, evf_cells(1, 3))
+
+@test("a view of an element in static storage or a buffer is read safely after its container is gone")
+evf_other_bytes_leave_asan()
+    evf_asan(evf_shared + evf_elsewhere, evf_cells(1, 3))
+
+// -- what the program's own members do with a view ------------------------------------------------
+
+private const evf_members: string = raw"""
+    struct Keeper
+        n: int
+
+    struct Same
+        v: V
+
+    impl Add[V, Hold] for Hold
+        add(self, rhs: V) -> Hold = Hold(rhs)
+
+    impl Add[V, Keeper] for Keeper
+        add(self, rhs: V) -> Keeper
+            kept = rhs
+            Keeper(self.n + 1)
+
+    impl Eq for Same
+        eq(self, rhs: Same) -> bool
+            kept = rhs.v
+            true
+
+    undone(v: V) -> Result[int, Bad]
+        errdefer e -> kept = e.v
+
+        Err(Bad(v))
+
+    """
+
+private val evf_hidden: string = evf_members + raw"""
+        r_answers(n: int) -> Hold
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+            var h = Hold(kept)
+
+            h += a[1..<3]
+            h
+
+        struct Letting
+            v: V
+
+        struct Wide
+            v: V
+
+        impl Drop for Letting
+            drop(self) = kept = self.v
+
+        impl From[Bad] for Wide
+            from(b: Bad) -> Wide
+                kept = b.v
+                Wide([1, 2])
+
+        by_eq(v: V) -> bool = Same([1, 2]) == Same(v)
+
+        by_add(v: V) -> int
+            var k = Keeper(0)
+
+            k += v
+            k.n
+
+        by_drop(v: V) -> int
+            val x: &Letting = Letting(v)
+
+            x.v[0]
+
+        // A slot is taken before it is put into: `slot_put` gives back nothing it writes over.
+        by_put(v: V) -> int
+            val old = slot_take(&kept)
+
+            slot_put(&kept, v)
+            1
+
+        by_from(v: V) -> Result[int, Wide]
+            val x = fails(v)?
+
+            Ok(x)
+
+        r_eq(n: int) -> bool
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            Same(kept) == Same(a[1..<3])
+
+        r_add(n: int) -> int
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+            var k = Keeper(0)
+
+            k += a[1..<3]
+            k.n
+
+        r_from(n: int) -> Result[int, Wide]
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+            val x = fails(a[1..<3])?
+
+            Ok(x)
+
+        r_undone(n: int) -> bool
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            undone(a[1..<3]).is_ok()
+
+        r_by_eq(n: int) -> bool
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            by_eq(a[1..<3])
+
+        r_by_add(n: int) -> int
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            by_add(a[1..<3])
+
+        r_by_drop(n: int) -> int
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            by_drop(a[1..<3])
+
+        r_by_put(n: int) -> int
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            by_put(a[1..<3])
+
+        r_by_from(n: int) -> bool
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            by_from(a[1..<3]).is_ok()
+
+        main()
+            say(1, r_answers(6).v)
+
+            if r_eq(6) then say(2, kept)
+            if r_add(6) == 1 then say(3, kept)
+            if r_from(6).is_err() then say(4, kept)
+            if !r_undone(6) then say(5, kept)
+            if r_by_eq(6) then say(6, kept)
+            if r_by_add(6) == 1 then say(7, kept)
+            if r_by_drop(6) == 7 then say(8, kept)
+            if r_by_put(6) == 1 then say(9, kept)
+            if !r_by_from(6) then say(10, kept)
+
+            kept = []
+        """
+
+@test("a view kept by a call the program does not write as one keeps its array, here or in a callee")
+evf_kept_by_a_hidden_call()
+    evf_prints(evf_shared + evf_hidden, evf_cells(1, 10))
+
+@test("a view kept by a call the program does not write as one is read safely after its frame")
+evf_kept_by_a_hidden_call_asan()
+    evf_asan(evf_shared + evf_hidden, evf_cells(1, 10))
+
+// -- the negative cells ---------------------------------------------------------------------------
+
+// Every route above, with the view read in its frame and only a number leaving.
+@test("a view read only in its frame moves no array, whatever it passes through")
+evf_read_in_the_frame_moves_nothing()
+    evf_moves_nothing(evf_shared + evf_members + raw"""
+        struct Worse
+            code: int
+
+        struct Wide
+            a: V
+            n: int
+
+        maybe(v: V) -> Result[V, Worse] = if v.len == 0 then Err(Worse(1)) else Ok(v)
+
+        // The view is in the success alone, so the failure `?` returns holds none of it.
+        split(v: V) -> Result[V, Bad] = if v.len == 0 then Err(Bad([])) else Ok(v)
+
+        async total(v: V) -> int = v[0] + v[1]
+
+        sum(v: V) -> int
+            var t = 0
+
+            for x in v
+                t += x
+
+            t
+
+        c_try(n: int) -> Result[int, Worse]
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+            val s = maybe(a[1..<3])?
+
+            Ok(sum(s))
+
+        c_try_failure(n: int) -> Result[int, Bad]
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+            val s = split(a[1..<3])?
+
+            Ok(sum(s))
+
+        c_bound(n: int) -> int
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+            var t = 0
+
+            if some(a[1..<3]) is Some(g) then t += sum(g)
+
+            some(a[..]) match
+                Some(g) -> t += g[0]
+                None -> ()
+
+            Wide(a[..], n) match
+                Wide(_, k) -> t += k
+
+            var rows: [2]V = [a[0..<2], a[2..]]
+
+            for r in rows
+                t += sum(r)
+
+            for x in a
+                t += x
+
+            t
+
+        c_places(n: int) -> int
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+            var out: V = a[1..<3]
+            val p = &out
+            ref r = out
+
+            r = a[..]
+            (*p)[0] + sum(out) + slot_take(&out)[0]
+
+        c_operator(n: int) -> int
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+            var h = Hold(a[..])
+
+            h += a[1..<3]
+            h.v[0]
+
+        c_element(n: int) -> int
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+            val v = a[..]
+
+            for x in v
+                if x > n then return x
+
+            0
+
+        main()
+            println(c_try(6).unwrap(), c_bound(6), c_places(6), c_operator(6), c_element(6))
+
+            c_try_failure(6) match
+                Ok(n) -> println(n)
+                Err(_) -> ()
+        """)
+end evf_read_in_the_frame_moves_nothing

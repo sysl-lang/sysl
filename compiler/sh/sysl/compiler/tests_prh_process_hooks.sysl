@@ -2,7 +2,7 @@ module sh.sysl.compiler
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.is_file
+import sysl.fs.{is_file, remove_file}
 import sysl.process.capture
 import sysl.text.Search
 import sysl.testing.skip
@@ -591,3 +591,123 @@ prh_child_drop_follows_the_type()
     assert(made.1.contains("void @sysl.process$Child.drop("), made.1)
     assert(!never.1.contains("Child.drop"), never.1)
 end prh_child_drop_follows_the_type
+
+// -- a user's entry in the database --------------------------------------------------------------------
+
+private val prh_account_program: string = raw"""
+    import sysl.process.{user_account, user_name}
+    import sysl.process.sys.UserEntry
+
+    go() -> int
+        var n = 0
+
+        if user_account(0).is_ok() then n += 1
+        if user_account("root").is_ok() then n += 2
+        if user_name(0).is_ok() then n += 4
+
+        n
+    end go
+    """
+
+// What a kernel that had answered `user_name` had before the account hooks existed.
+private val prh_account_name_hook: string = raw"""
+    @export("sysl_proc_user_name")
+    k_user_name(id: u32, into: *u8, room: usize) -> isize = -38
+    """
+
+private val prh_account_hooks: string = raw"""
+    @export("sysl_proc_user_account")
+    k_user_account(id: u32, into: *u8, room: usize, entry: *UserEntry) -> int = -38
+
+    @export("sysl_proc_user_account_named")
+    k_user_account_named(name: *const u8, len: usize, into: *u8, room: usize, entry: *UserEntry) -> int = -38
+    """
+
+@test("a freestanding program asking for accounts links with its own two hooks")
+prh_account_hooks_link()
+    if !prh_link_ready() then return
+
+    val p = prh_tree(prh_account_program + prh_runtime + prh_account_name_hook + prh_account_hooks)
+    val (said, out) = prh_build(p)
+
+    assert(said.0 == 0, said.1)
+
+    val elf = s"$out/img.elf"
+    val all = prh_symbols(elf, false)
+
+    assert_eq(prh_symbols(elf, true).trim(), "")
+    assert(all.contains(" T sysl_proc_user_account\n") && all.contains(" T sysl_proc_user_account_named"), all)
+
+    for name in ["getpwuid_r", "getpwnam_r"]
+        assert(!prh_names(all, name), s"'$name' is in the image")
+
+    lbr_drop([p, out])
+end prh_account_hooks_link
+
+@test("a freestanding program asking for accounts with no hooks for them is refused, naming the two")
+prh_account_hooks_unanswered()
+    if !lbr_ready() then return
+
+    val p = prh_tree(prh_account_program + prh_runtime + prh_account_name_hook)
+    val (said, out) = prh_build(p)
+
+    assert(said.0 != 0, "built with the account hooks unanswered")
+    assert(said.1.contains("so the program answers it: define 'sysl_proc_user_account', " +
+                           "'sysl_proc_user_account_named' with '@export'"), said.1)
+
+    lbr_drop([p, out])
+end prh_account_hooks_unanswered
+
+// A database of its own, answered in the program over the library's weak export: user 1 has an empty
+// shell, user 2 a home that is not UTF-8, user 9 is asked of a target with no database.
+private val prh_account_database: string = raw"""
+    import sysl.process.{user_account}
+    import sysl.process.sys.UserEntry
+    import sysl.fs.IoError
+
+    @export("sysl_proc_user_account")
+    k_user_account(id: u32, into: *u8, room: usize, entry: *UserEntry) -> int
+        if id == 9 then return -38
+
+        val bytes: [6]u8 = [98, 111, 47, if id == 2 then 255 else 104, 115, 104]
+        val shell: usize = if id == 1 then 0 else 2
+
+        for i in 0..<4 + shell do into[i] = bytes[i]
+
+        *entry = UserEntry(id, 20, 2, 2, shell)
+        0
+    end k_user_account
+
+    val a = user_account(1).unwrap()
+
+    println(a.name, a.id, a.group, a.home, a.shell)
+
+    val raw = user_account[[]u8](1).unwrap()
+
+    println(raw.home.len, raw.shell.len)
+    println(user_account(3).unwrap().shell)
+    println(user_account(2).err())
+
+    val bytes = user_account[[]u8](2).unwrap()
+
+    println(bytes.home.len, bytes.home[1])
+    println(user_account(9).err() == Some(IoError.Other(-38)))
+    """
+
+@test("an entry's empty shell is /bin/sh, its non-UTF-8 home is bytes only, and no database is refused")
+prh_account_answers()
+    if !lbr_ready() then return
+
+    val root = lbr_program(prh_account_database)
+    val exe = s"$root.out"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) -> assert(false, failure_text(why))
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true).unwrap()
+
+    lbr_drop([root])
+    remove_file(exe).unwrap_or(())
+    assert_eq(said.text, "bo 1 20 /h /bin/sh\n2 7\nsh\nSome(not UTF-8 at byte 1)\n2 255\ntrue\n")
+end prh_account_answers

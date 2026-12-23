@@ -38,11 +38,14 @@
 #      beside itself) -- and its sha256
 #   7. unpack it to a scratch prefix and, with that prefix's binary and no `SYSL_LIB`: `--version`;
 #      build and run a hello program; `sysl test` a small org package; `sysl test <library> --std`
-#   8. the Linux leg: stage 2 cross-builds the compiler for linux-arm64 and packages it as
-#      `sysl-<version>-linux-arm64.tar.gz` (`linux_tarball.sh`), against a sysroot of Ubuntu 22.04's own
-#      packages that step 1 fetches (`linux_sysroot.sh`); then, where `SYSL_RELEASE_LINUX_VM` names a
-#      lima instance, the tarball is unpacked and used in a fresh Ubuntu container there
-#      (`linux_smoke.sh`). A tarball that fails the smoke test is renamed `<asset>.failed`
+#   8. the Linux leg, once for arm64 and once for x86_64: stage 2 cross-builds the compiler and packages
+#      it as `sysl-<version>-linux-<processor>.tar.gz` (`linux_tarball.sh`), against a sysroot of Ubuntu
+#      22.04's own packages that step 1 fetches (`linux_sysroot.sh`); then, where
+#      `SYSL_RELEASE_LINUX_VM` names a lima instance, the tarball is unpacked and used in a fresh Ubuntu
+#      container of that processor there (`linux_smoke.sh`). The instance is an arm64 one, and runs
+#      x86_64 through Rosetta (`limactl edit <instance> --rosetta`), which step 1 checks; that run
+#      proves nothing about memory ordering, since the machine under it is not an x86_64 one. A tarball
+#      that fails the smoke test is renamed `<asset>.failed`
 #   9. write a release-notes skeleton into `<out>`, and print the manual steps that remain
 #
 # **The library** is the in-repo `library/` when this tree has one, and otherwise `--library <dir>`
@@ -121,12 +124,14 @@ slot=${SYSL_RELEASE_SLOT:-}
 
 asset=sysl-$version-darwin-arm64.tar.gz
 tarball=$out/$asset
-linux_asset=sysl-$version-linux-arm64.tar.gz
-linux_tarball=$out/$linux_asset
+linux_cpus=(arm64 x86_64)
+linux_asset() { print -r -- "sysl-$version-linux-$1.tar.gz" }
 linux_vm=${SYSL_RELEASE_LINUX_VM:-}
 
 # An earlier run's Linux tarball must not stand beside this run's macOS one if the Linux leg fails.
-rm -f $linux_tarball $linux_tarball.sha256 $linux_tarball.part $linux_tarball.failed
+for cpu in $linux_cpus; do
+    rm -f $out/$(linux_asset $cpu){,.sha256,.part,.failed}
+done
 
 say() { print -r -- "$*" | tee -a $log }
 
@@ -196,8 +201,26 @@ base_commit=$(git -C $repo rev-parse ${expect:-origin/dev})
 # What the Linux leg needs from outside, asked for before the long builds rather than after them.
 linux_ready() {
     command -v ld.lld || { print "no ld.lld on the PATH, which links the Linux binary ('brew install lld')"; return 1 }
-    sh $repo/scripts/linux_sysroot.sh || return 1
-    [[ -z $linux_vm ]] || limactl shell --workdir /tmp $linux_vm nerdctl --version
+    local cpu
+    for cpu in $linux_cpus; do
+        sh $repo/scripts/linux_sysroot.sh $cpu || return 1
+    done
+    [[ -n $linux_vm ]] || return 0
+    for cpu in $linux_cpus; do
+        limactl shell --workdir /tmp $linux_vm nerdctl run --rm --quiet --platform $(linux_platform $cpu) ubuntu:24.04 uname -m || {
+            print "the lima instance $linux_vm runs no $cpu container"
+            [[ $cpu != x86_64 ]] || print "an arm64 one needs Rosetta: 'limactl edit $linux_vm --rosetta', with the instance stopped"
+            return 1
+        }
+    done
+}
+
+# The processor as a container image's platform names it.
+linux_platform() {
+    case $1 in
+        arm64) print linux/arm64 ;;
+        x86_64) print linux/amd64 ;;
+    esac
 }
 
 step 01b-linux-ready linux_ready
@@ -441,38 +464,46 @@ step 07e-std-test std_suite
 package_summary=$(grep -E '^[0-9]+ passed' $out/package-test.out | tail -1)
 std_summary=$(grep -E '^[0-9]+ passed' $out/std-test.out | tail -1)
 
-# --- 8. the Linux tarball ------------------------------------------------------------------------
-
-step 08a-linux-package env SYSL_RELEASE_SLOT=$slot sh $repo/scripts/linux_tarball.sh $version $out/stage2 $out $opt
-linux_sha=$(cut -d' ' -f1 $linux_tarball.sha256)
-linux_size=$(stat -f %z $linux_tarball)
-linux_glibc=$(sed -n 's/^newest glibc symbol: \([^ ]*\).*/\1/p' $out/08a-linux-package.log)
+# --- 8. the Linux tarballs -----------------------------------------------------------------------
 
 # A fresh container of the distribution, so that what `apt-get` installs here is the whole list of what
 # a user needs.
 linux_smoke() {
-    COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - -C $out $linux_asset -C $repo/scripts linux_smoke.sh |
-        limactl shell --workdir /tmp $linux_vm nerdctl run --rm -i ubuntu:24.04 sh -c "
+    local cpu=$1
+    local asset=$(linux_asset $cpu)
+
+    COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - -C $out $asset -C $repo/scripts linux_smoke.sh |
+        limactl shell --workdir /tmp $linux_vm nerdctl run --rm -i --quiet --platform $(linux_platform $cpu) ubuntu:24.04 sh -c "
             set -e
             cd /root
             tar -xf -
             apt-get update -qq
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang > /dev/null
-            sh linux_smoke.sh $linux_asset $version" && return 0
+            sh linux_smoke.sh $asset $version" && return 0
 
-    mv $linux_tarball $linux_tarball.failed
-    rm -f $linux_tarball.sha256
-    print -r -- "the Linux tarball failed its smoke test, and is now $linux_tarball.failed"
+    mv $out/$asset $out/$asset.failed
+    rm -f $out/$asset.sha256
+    print -r -- "the Linux tarball failed its smoke test, and is now $out/$asset.failed"
     return 1
 }
 
-if [[ -n $linux_vm ]]; then
-    step 08b-linux-smoke linux_smoke
-    linux_smoked="passed, Ubuntu 24.04 with \`clang\` installed"
-else
-    linux_smoked="NOT RUN"
-    say "NOT RUN: the Linux tarball's smoke test -- SYSL_RELEASE_LINUX_VM names no lima instance"
-fi
+typeset -A linux_sha linux_size linux_glibc linux_smoked
+
+for cpu in $linux_cpus; do
+    step 08a-linux-package-$cpu env SYSL_RELEASE_SLOT=$slot sh $repo/scripts/linux_tarball.sh $cpu $version $out/stage2 $out $opt
+    linux_sha[$cpu]=$(cut -d' ' -f1 $out/$(linux_asset $cpu).sha256)
+    linux_size[$cpu]=$(stat -f %z $out/$(linux_asset $cpu))
+    linux_glibc[$cpu]=$(sed -n 's/^newest glibc symbol: \([^ ]*\).*/\1/p' $out/08a-linux-package-$cpu.log)
+
+    if [[ -n $linux_vm ]]; then
+        step 08b-linux-smoke-$cpu linux_smoke $cpu
+        linux_smoked[$cpu]="passed, Ubuntu 24.04 with \`clang\` installed"
+        [[ $cpu != x86_64 ]] || linux_smoked[$cpu]+=", under Rosetta"
+    else
+        linux_smoked[$cpu]="NOT RUN"
+        say "NOT RUN: the linux-$cpu tarball's smoke test -- SYSL_RELEASE_LINUX_VM names no lima instance"
+    fi
+done
 
 # --- 9. the notes, and what is left --------------------------------------------------------------
 
@@ -490,9 +521,9 @@ cat > $notes <<NOTES
 brew install sysl-lang/tap/sysl
 \`\`\`
 
-or download \`$asset\` (macOS) or \`$linux_asset\` (Linux) below and put its
-\`bin/\` on your PATH; the compiler finds \`share/sysl/library\` beside itself. On Linux it also
-needs \`clang\` 16 or newer: \`apt install clang\` on Ubuntu 24.04.
+or download \`$asset\` (macOS), \`$(linux_asset arm64)\` or
+\`$(linux_asset x86_64)\` (Linux) below and put its \`bin/\` on your PATH; the
+compiler finds \`share/sysl/library\` beside itself. On Linux it also needs \`clang\` 16 or newer: \`apt install clang\` on Ubuntu 24.04.
 
 ## Behaviour changes (read these first)
 
@@ -508,8 +539,8 @@ needs \`clang\` 16 or newer: \`apt install clang\` on Ubuntu 24.04.
 
 ## Platforms
 
-- **macOS arm64 and Linux arm64.** The Linux binary is cross-built by stage 2 and needs glibc 2.35
-  (Ubuntu 22.04) or newer. Linux x86_64 and macOS x86_64 are not built for this release.
+- **macOS arm64, Linux arm64 and Linux x86_64.** The Linux binaries are cross-built by stage 2 and need
+  glibc 2.35 (Ubuntu 22.04) or newer. macOS x86_64 is not built for this release.
 
 ## Verified, from the tarball
 
@@ -519,8 +550,10 @@ needs \`clang\` 16 or newer: \`apt install clang\` on Ubuntu 24.04.
 | hello, built and run | \`Hello, sysl!\` / \`42\` |
 | \`sysl test\` on $package_src | $package_summary |
 | \`sysl test share/sysl/library --std\` | $std_summary |
-| Linux: \`--version\`, hello, a package test | $linux_smoked |
-| Linux: newest glibc symbol needed | \`$linux_glibc\` |
+$(for cpu in $linux_cpus; do
+      print -r -- "| Linux $cpu: \`--version\`, hello, a package test | $linux_smoked[$cpu] |"
+      print -r -- "| Linux $cpu: newest glibc symbol needed | \`$linux_glibc[$cpu]\` |"
+  done)
 | stage 2 = stage 3 (\`emit-llvm .\`) | identical |
 | stage 1 vs stage 2 (report only) | $stage12 |
 
@@ -530,14 +563,18 @@ needs \`clang\` 16 or newer: \`apt install clang\` on Ubuntu 24.04.
 - seed compiler: \`$seed\` — $seed_version, against its library \`$seed_lib\`$( (( reuse_stage1 )) && print -n ' (stage 1 reused from an earlier run)')
 - library: $library_from
 - \`$asset\`: $size bytes, sha256 \`$sha\`
-- \`$linux_asset\`: $linux_size bytes, sha256 \`$linux_sha\`
+$(for cpu in $linux_cpus; do
+      print -r -- "- \`$(linux_asset $cpu)\`: $linux_size[$cpu] bytes, sha256 \`$linux_sha[$cpu]\`"
+  done)
 NOTES
 
 say ""
 say "== done: $tarball"
 say "   size $size bytes, sha256 $sha"
-say "== done: $linux_tarball"
-say "   size $linux_size bytes, sha256 $linux_sha, smoke test: $linux_smoked"
+for cpu in $linux_cpus; do
+    say "== done: $out/$(linux_asset $cpu)"
+    say "   size $linux_size[$cpu] bytes, sha256 $linux_sha[$cpu], smoke test: $linux_smoked[$cpu]"
+done
 for t in $took; say "   $t"
 say "   notes skeleton: $notes"
 
@@ -551,13 +588,13 @@ cat <<STEPS | tee -a $log
      git -C $repo push origin v$version
 
 2. The GitHub release (fill in $notes first):
-     gh release create v$version --repo sysl-lang/sysl --latest --title "sysl $version — <headline>" --notes-file $notes $tarball $linux_tarball
+     gh release create v$version --repo sysl-lang/sysl --latest --title "sysl $version — <headline>" --notes-file $notes $tarball $out/$(linux_asset arm64) $out/$(linux_asset x86_64)
 
 3. Hash the asset the release URL serves, not the local file:
      curl -sL -o $out/dl.tar.gz https://github.com/sysl-lang/sysl/releases/download/v$version/$asset
      shasum -a 256 $out/dl.tar.gz
-   It must print $sha. The same for $linux_asset, which must print
-     $linux_sha
+   It must print $sha. The same for the two Linux ones, which must print
+$(for cpu in $linux_cpus; do print -r -- "     $linux_sha[$cpu]  $(linux_asset $cpu)"; done)
 
 4. The formula, in ~/dev/sysl-lang/homebrew-tap/Formula: version "$version",
      url "https://github.com/sysl-lang/sysl/releases/download/v#{version}/$asset" (note: sysl-lang/sysl, not sysl-bootstrap)

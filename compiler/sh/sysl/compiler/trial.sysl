@@ -54,8 +54,35 @@ struct Trial
     // The calls filed as asking for an instance, and the notices said (`compile_notice.sysl`).
     edges: usize
     notices: usize
+    // How many early `return`s of the body had left their type (`Analyzer.early_tys`).
     early: usize
+    // What each loop standing around the reading had been told by its breaks, innermost first, and
+    // the measure the innermost had declared.
+    breaks: Buf[LoopTold]
+    pending_variant: Option[(string, Type)]
 end Trial
+
+// How many `break` values a loop had been given, and whether one of its breaks had been refused.
+struct LoopTold
+    given: usize
+    refused: bool
+
+private loops_told(cx: &Analyzer) -> Buf[LoopTold]
+    val out: Buf[LoopTold] = buf()
+
+    for l in cx.loops
+        out.push(LoopTold(l.break_tys.len(), l.refused_break))
+
+    out
+end loops_told
+
+// A `break` read in a reading thrown away is one the loop never had: left behind, a body read again
+// at the type a use fixed would give its loop each value twice, once at each reading's type.
+private rewind_loops(cx: &Analyzer, told: Buf[LoopTold])
+    for i in 0..<told.len()
+        cx.loops[i].break_tys.truncate(told[i].given)
+        cx.loops[i].break_soft.truncate(told[i].given)
+        cx.loops[i].refused_break = told[i].refused
 
 // Opens a trial: where everything a reading writes stands now. The borrows and the closures' copy
 // writes are the tables a reading rewrites in place rather than only adding to -- a read of a binding
@@ -75,7 +102,7 @@ begin_trial(cx: &Analyzer) -> Trial
           borrows, cx.consume_calls.len(), cx.by_name.len(), cx.refused_nested.len(), cx.nested.len(),
           cx.variant_seq, cx.reach, cx.var_fix_log.len(), cx.ptr_addrs.len(), cx.ptr_moves.len(),
           a.ptr_watches.len(), writes, a.lost_writes.len(), a.view_refusals.len(), filed_edges(),
-          filed_notices(), cx.early_tys.len())
+          filed_notices(), cx.early_tys.len(), loops_told(cx), cx.pending_variant)
 end begin_trial
 
 // Whether the reading complained since the trial opened.
@@ -121,4 +148,6 @@ discard_trial(cx: &Analyzer, t: Trial)
     a.view_refusals.truncate(t.view_refusals)
     cx.early_tys.truncate(t.early)
     rewind_notices(t.edges, t.notices)
+    rewind_loops(cx, t.breaks)
+    cx.pending_variant = t.pending_variant
 end discard_trial

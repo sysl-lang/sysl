@@ -258,6 +258,32 @@ types with `write_some`, so a program that is not taking its input cannot stop t
 pair has no size until one is set, and a full-screen program started on it would draw into zero rows:
 size it first.
 
+**Which job is in front** is `sysl.process.foreground_group(fd)` asked of the controller: the hosted
+shell's own group at a prompt, and a command's while the command runs, which is what an emulator puts
+in a tab's title or asks before closing one.
+
+```sysl
+import sysl.posix.tty.open_pty
+import sysl.process.{Session, foreground_group, spawn}
+
+var pty = open_pty().unwrap()
+var shell = spawn("sh", ["-c", "read line"], session = Session.New(pty.secondary)).unwrap()
+
+pty.secondary.close().unwrap()
+
+println(foreground_group(pty.controller.fd().unwrap()) == Ok(shell.pid()))
+
+pty.controller.close().unwrap()
+shell.wait().unwrap()
+```
+
+```output
+true
+```
+
+The shell an emulator starts for a person is their login shell, which
+[`sysl.process.user_account`](/library/process/#who-the-program-is) answers.
+
 ## Taking the terminal over — `sysl.tty`
 
 A terminal at a shell is in **cooked** mode: the kernel's line discipline echoes what is typed,

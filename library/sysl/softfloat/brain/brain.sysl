@@ -1,0 +1,86 @@
+module sysl.softfloat.brain
+
+import sysl.math.Bits
+
+// The two roundings to `bf16` that LLVM calls a runtime for, under compiler-rt's names and contracts:
+// `__truncsfbf2` and `__truncdfbf2`.
+//
+// A `bf16` operation is an `f32` one rounded back, and no processor sysl targets but AArch64 rounds
+// without a call. **What answers the call elsewhere cannot be counted on**: libgcc has the two from GCC
+// 13 on, so a Linux as recent as Ubuntu 22.04 has neither, and a freestanding image has no runtime at
+// all. So the standard module carries its own. Every one is exported weak, as every `@export` the
+// library defines is, and where the machine's runtime supplies the symbol too either answer is right.
+//
+// **Rounding is to nearest, ties to even, and once.** An `f32`'s top sixteen bits are a `bf16`, so its
+// narrowing is one addition. A double cannot go through a rounded `f32`, which would make two roundings
+// of one; it is first rounded *to odd* -- truncated, with the lowest bit set if anything was lost --
+// after which the second rounding is the only one that counts.
+
+private const SINGLE_ABS: u32 = 0x7FFF_FFFF
+private const SINGLE_INFINITY: u32 = 0x7F80_0000
+private const SINGLE_LARGEST: u32 = 0x7F7F_FFFF
+private const DOUBLE_ABS: u64 = 0x7FFF_FFFF_FFFF_FFFF
+private const DOUBLE_INFINITY: u64 = 0x7FF0_0000_0000_0000
+private const DOUBLE_FRACTION: u64 = 0x000F_FFFF_FFFF_FFFF
+private const DOUBLE_IMPLICIT: u64 = 0x0010_0000_0000_0000
+
+// The bits an `f32`'s fraction is shorter than a double's by.
+private const DROPPED: int = 29
+
+// The encoding of an `f32` as that of the nearest `bf16`. A NaN keeps the top of its payload and is made
+// quiet; adding to one could carry into its sign.
+private[brain] narrow_single(x: u32) -> u16
+    if (x & SINGLE_ABS) > SINGLE_INFINITY then return u16(x >> 16) | 0x40
+
+    // Half of the last bit kept, and one less where that bit is even: a carry out of the fraction is the
+    // next binade, or infinity.
+    u16((x + 0x7FFF + ((x >> 16) & 1)) >> 16)
+end narrow_single
+
+// The encoding of a double as that of an `f32` rounded to odd.
+private odd_single(x: u64) -> u32
+    val sign = u32(x >> 32) & 0x8000_0000
+    val abs = x & DOUBLE_ABS
+
+    if abs > DOUBLE_INFINITY then return sign | 0x7FC0_0000 | (u32((abs & DOUBLE_FRACTION) >> DROPPED) & 0x3F_FFFF)
+    if abs == DOUBLE_INFINITY then return sign | SINGLE_INFINITY
+
+    // The exponent field an `f32` of the same value has.
+    val exponent = int(abs >> 52) - 1023 + 127
+
+    if exponent >= 255 then return sign | SINGLE_LARGEST
+
+    if exponent > 0
+        val kept = (u32(exponent) << 23) | u32((abs & DOUBLE_FRACTION) >> DROPPED)
+
+        return sign | kept | lost(abs, DROPPED)
+    end if
+
+    // Subnormal as an `f32`, where the exponent is the smallest and the fraction gives up a place for each
+    // power below it. A double that is itself subnormal is below them all.
+    val shift = DROPPED + 1 - exponent
+
+    if shift > 53 then return sign | u32(abs != 0)
+
+    val sig = (abs & DOUBLE_FRACTION) | DOUBLE_IMPLICIT
+
+    sign | u32(sig >> shift) | lost(sig, shift)
+end odd_single
+
+// One where any of the low `n` bits of `x` is set.
+private lost(x: u64, n: int) -> u32 = if (x & ((u64(1) << n) - 1)) != 0 then 1 else 0
+
+// The encoding of a double as that of the nearest `bf16`.
+private[brain] narrow_double(x: u64) -> u16 = narrow_single(odd_single(x))
+
+#if !aarch64 && !wasm32 && !craft
+
+/** An `f32` rounded to a `bf16`. */
+@export("__truncsfbf2")
+truncsfbf2(x: f32) -> bf16 = bf16.from_bits(narrow_single(x.bits()))
+
+/** A double rounded to a `bf16`, once, never through an `f32`. */
+@export("__truncdfbf2")
+truncdfbf2(x: real) -> bf16 = bf16.from_bits(narrow_double(x.bits()))
+
+#endif

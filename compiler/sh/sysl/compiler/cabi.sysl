@@ -110,6 +110,126 @@ c_result(l: TargetLayout, t: Type, target: Target) -> CResult
         CsRegisters(returned, _) -> CrCoerced(returned)
 end c_result
 
+// How each parameter of one signature is passed, in order. **A parameter's answer can depend on the ones
+// before it**: two conventions hand an aggregate over in registers only where enough are left for the
+// whole of it, and the declaration has to say which it was, since LLVM would split it between a register
+// and the stack. `c_param` is the answer while registers last.
+//
+// - **System V** passes an aggregate that wants more integer or floating registers than are left whole on
+//   the stack, and leaves those registers to the parameters after it.
+// - **RISC-V's hardware-float variant** flattens an aggregate only while both kinds it wants are left, and
+//   otherwise passes it as the integers its size is.
+//
+// The others name an aggregate in a way LLVM itself keeps together -- an array of one type, or an address
+// -- so where it travels is settled there. A result returned through storage takes the first integer
+// register for its address.
+//
+// `params` may run past a variadic callee's declared parameters: C lets no aggregate into a tail.
+c_params(l: TargetLayout, ret_ty: Type, params: Buf[Type], target: Target) -> Buf[CParam]
+    val sysv = target.cpu == X86_64 && target.os != Windows
+    val riscv = target.cpu == Riscv64 || target.cpu == Riscv32
+    val stored = c_result(l, ret_ty, target) match
+        CrSret(_, _) -> 1
+        // RISC-V returns a scalar past two words through storage as well, and LLVM adds that address.
+        _ -> if riscv && l.size(ret_ty) > l.pointer_bytes() * 2 then 1 else 0
+    var left = if sysv then Registers(6 - stored, 8) else Registers(8 - stored, if target.hard_float() then 8 else 0)
+    var out: Buf[CParam] = buf()
+
+    for t in params
+        if !c_crosses(l, t, target) then out.push(CpPlain)
+        elif sysv then out.push(c_sysv_param(l, t, c_param(l, t, target), &left))
+        elif riscv then out.push(c_riscv_param(l, t, c_param(l, t, target), target, &left))
+        else out.push(c_param(l, t, target))
+
+    out
+end c_params
+
+// The argument registers no parameter has taken yet.
+private struct Registers
+    ints: int
+    floats: int
+
+// One parameter of a System V signature, `free` being how it is passed while registers last.
+private c_sysv_param(l: TargetLayout, t: Type, free: CParam, left: *Registers) -> CParam
+    var ints = 0
+    var floats = 0
+
+    free match
+        CpPlain -> c_registers(c_lty(l, t), 8, &ints, &floats)
+        CpCoerced(pieces) ->
+            for piece in pieces
+                c_registers(piece.ty, 8, &ints, &floats)
+        CpIndirect(_, _, _) -> ()
+
+    if ints <= left.ints && floats <= left.floats
+        left.ints -= ints
+        left.floats -= floats
+
+        free match
+            CpIndirect(_, _, _) -> ()
+            _ -> return free
+    end if
+
+    // A scalar takes the stack without being told, and C's nullable pointer is one.
+    if !c_aggregate(l, t) || option_of_nonnull_pointer(t) then return free
+
+    val size = int(l.size(t))
+    val align = max_int(int(l.align(t)), 8)
+
+    // **With no integer register left, an aggregate of one word or less is named as the integer it is**,
+    // which goes to the stack as itself and saves clang the copy; the bytes land where a copy's would.
+    if left.ints == 0 && align == 8 && size <= 8 then return CpCoerced(c_one_param(LInt(size * 8)))
+
+    CpIndirect(c_lty(l, t), align, true)
+end c_sysv_param
+
+// One parameter of a RISC-V signature, `free` being how it is passed while registers last.
+private c_riscv_param(l: TargetLayout, t: Type, free: CParam, target: Target, left: *Registers) -> CParam
+    val xlen = if target.cpu == Riscv64 then 8 else 4
+    val size = int(l.size(t))
+    var ints = 0
+    var floats = 0
+
+    // Only what the hardware-float variant puts in a floating register is counted here: a float no wider
+    // than one, or an aggregate flattened around one.
+    if target.hard_float()
+        free match
+            CpPlain -> if c_floating(t) && size <= 8 then floats = 1
+            CpCoerced(pieces) ->
+                for piece in pieces
+                    c_registers(piece.ty, xlen, &ints, &floats)
+            CpIndirect(_, _, _) -> ()
+
+    if floats > 0 && ints <= left.ints && floats <= left.floats
+        left.ints -= ints
+        left.floats -= floats
+        return free
+    end if
+
+    // Everything else is integers: two registers past one word, one for an address, and the last register
+    // where two are wanted and one is left -- the convention, unlike System V, does split one there.
+    val wanted = if size > xlen && size <= xlen * 2 then 2 else 1
+
+    left.ints -= min_int(wanted, left.ints)
+
+    if floats == 0 || !c_aggregate(l, t) then return free
+
+    c_riscv(l, t, size, false, xlen) match
+        CsRegisters(_, passed) -> CpCoerced(passed)
+        _ -> free
+end c_riscv_param
+
+// Adds the registers one value of `t` takes, an integer register holding `word` bytes: a wide integer
+// takes a pair, a float or a vector one floating register. What no register holds takes none.
+private c_registers(t: LType, word: int, ints: *int, floats: *int)
+    t match
+        LInt(bits) -> if bits <= word * 16 then *ints += (bits + word * 8 - 1) / (word * 8)
+        LPtr -> *ints += 1
+        LFloat(_, _) -> *floats += 1
+        LVec(_, _) -> *floats += 1
+        _ -> ()
+end c_registers
+
 c_param(l: TargetLayout, t: Type, target: Target) -> CParam
     c_hollow(l, t, target) match
         Some(size) -> return c_windows(size) match

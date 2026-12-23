@@ -1,0 +1,91 @@
+module sh.sysl.compiler
+
+import sysl.container.{map, Map, Set, set}
+
+// The destructors letting go of a value may run, asked by the checks that follow a hidden call: which
+// of them can arrive at what the check is about (`abandons.sysl`).
+//
+// A destructor is called by the release walk of its type, so no node of a tree names it. What a node
+// does say is the type of the value it lets go of, and the destructors are read off that: the type's
+// own, and those of everything it keeps alive -- a field, an element, a payload, a type argument, the
+// referent of a `&T`, and behind a trait object or a closure every type a table was laid down for.
+
+// The destructors that can arrive at a seed, and what has been answered.
+struct Releases
+    // Every destructor of the program, by its type; empty where none of them can arrive at a seed,
+    // when nothing is asked.
+    dtors: Map[string, string]
+    tables: TraitTables
+    known: Map[string, Option[RunsOnRelease]]
+end Releases
+
+// A destructor a release may run. `boxed` says it may run while a heap object is torn down, on the
+// thread's list of objects being let go of (`arc_runtime.sysl`), and not on a `@unique` value.
+struct RunsOnRelease
+    name: string
+    boxed: bool
+end RunsOnRelease
+
+// What letting go of a `t` may run that is among `reach`: one run on a heap object before one run on a
+// value, since the first is refused whatever else is held.
+runs_on_release(r: &Releases, reach: Set[string], t: Type) -> Option[RunsOnRelease]
+    if r.dtors.is_empty() then return None
+
+    val k = mangle(t)
+
+    if r.known.get(k) is Some(answer) then return answer
+
+    val found: &ReleaseFind = ReleaseFind(None, None)
+    var seen: Set[string] = set()
+
+    release_walk(r, reach, t, false, found, &seen)
+
+    val answer = if found.boxed.is_some() then found.boxed else found.value
+
+    r.known.put(k, answer)
+    answer
+end runs_on_release
+
+private struct ReleaseFind
+    boxed: Option[RunsOnRelease]
+    value: Option[RunsOnRelease]
+end ReleaseFind
+
+private release_walk(r: &Releases, reach: Set[string], t: Type, boxed: bool, found: &ReleaseFind,
+                     seen: *Set[string])
+    if found.boxed.is_some() || !seen.add(s"$boxed ${mangle(t)}") then return
+
+    if r.dtors.get(mangle(t)) is Some(name)
+        if reach.has(name)
+            if boxed then found.boxed = Some(RunsOnRelease(name, true))
+            else if found.value.is_none() then found.value = Some(RunsOnRelease(name, false))
+
+    t match
+        Trait(_, _, _) ->
+            for vt in trait_tables(r.tables, t)
+                release_walk(r, reach, vt.for_type, true, found, seen)
+        Ref(inner, _, _) -> release_walk(r, reach, *inner, true, found, seen)
+        Slice(elem, _) -> release_walk(r, reach, *elem, true, found, seen)
+        Array(_, elem, _) -> release_walk(r, reach, *elem, boxed, found, seen)
+        Constrained(d) -> release_walk(r, reach, d.base, boxed, found, seen)
+        Volatile(inner) -> release_walk(r, reach, *inner, boxed, found, seen)
+        Results(parts) -> release_walk(r, reach, Struct(parts), boxed, found, seen)
+        Pack(elems) ->
+            for item in elems
+                release_walk(r, reach, item, boxed, found, seen)
+        Struct(d) ->
+            for item in d.fields
+                release_walk(r, reach, item.1, boxed, found, seen)
+
+            // A container keeps its elements behind storage no field's type names; a type argument a
+            // field holds by value has been found there.
+            if found.value.is_some() then return
+
+            for item in d.targs
+                release_walk(r, reach, item, true, found, seen)
+        Enum(d) ->
+            for variant in d.variants
+                for item in variant.fields
+                    release_walk(r, reach, item.1, boxed, found, seen)
+        _ -> ()
+end release_walk

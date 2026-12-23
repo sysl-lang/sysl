@@ -15,15 +15,29 @@ import sysl.slices.as_mut_ptr
 
 private const Bus: u64 = 0x8000_0000
 
+// The region each test cuts is one that needs the cache maintenance where there is any, and a coherent
+// one everywhere else, since `adopt` refuses the other kind there.
+#if aarch64
+private const Coherent: bool = false
+#else
+private const Coherent: bool = true
+
+@test(should_trap)
+adopting_without_maintenance_panics()
+    var store: [64]u8 = [0; 64]
+
+    adopt(as_mut_ptr(store[..]), Bus, 64, coherent = false)
+#endif
+
 @test("a region answers its length, its bus address and its bytes")
 region_reads_back()
     var store: [64]u8 = [0; 64]
-    val r = adopt(as_mut_ptr(store[..]), Bus, 64)
+    val r = adopt(as_mut_ptr(store[..]), Bus, 64, Coherent)
 
     assert_eq(r.len(), 64)
     assert(!r.is_empty())
     assert_eq(r.bus(), Bus)
-    assert(!r.is_coherent())
+    assert_eq(r.is_coherent(), Coherent)
 
     r.bytes()[3] = 7
     assert_eq(store[3], 7)
@@ -47,7 +61,7 @@ end part_moves_both_addresses
 @test("a part of a part keeps counting from the region's bus address")
 nested_parts()
     var store: [64]u8 = [0; 64]
-    val r = adopt(as_mut_ptr(store[..]), Bus, 64)
+    val r = adopt(as_mut_ptr(store[..]), Bus, 64, Coherent)
     val a = r.part(8, 16)
     val nested = a.part(4, 4)
 
@@ -61,7 +75,7 @@ end nested_parts
 @test("a part may end exactly at the region's end, and an empty one at either end")
 part_edges()
     var store: [32]u8 = [0; 32]
-    val r = adopt(as_mut_ptr(store[..]), Bus, 32)
+    val r = adopt(as_mut_ptr(store[..]), Bus, 32, Coherent)
 
     assert_eq(r.part(24, 8).bus(), Bus + 24)
     assert(r.part(32, 0).is_empty())
@@ -72,21 +86,21 @@ end part_edges
 @test(should_trap)
 part_past_the_end_panics()
     var store: [32]u8 = [0; 32]
-    val r = adopt(as_mut_ptr(store[..]), Bus, 32)
+    val r = adopt(as_mut_ptr(store[..]), Bus, 32, Coherent)
 
     r.part(24, 9)
 
 @test(should_trap)
 part_starting_past_the_end_panics()
     var store: [32]u8 = [0; 32]
-    val r = adopt(as_mut_ptr(store[..]), Bus, 32)
+    val r = adopt(as_mut_ptr(store[..]), Bus, 32, Coherent)
 
     r.part(33, 0)
 
 @test(should_trap)
 part_of_a_part_past_its_end_panics()
     var store: [64]u8 = [0; 64]
-    val r = adopt(as_mut_ptr(store[..]), Bus, 64)
+    val r = adopt(as_mut_ptr(store[..]), Bus, 64, Coherent)
 
     r.part(8, 16).part(12, 8)
 
@@ -98,7 +112,7 @@ struct Header
 @test("an overlay is the struct at that byte, and bus_of finds its fields")
 overlay_and_bus_of()
     var store: [64]u64 = [0; 64]
-    val r = adopt(ptr_cast(as_mut_ptr(store[..])), Bus, 512)
+    val r = adopt(ptr_cast(as_mut_ptr(store[..])), Bus, 512, Coherent)
     val h: *Header = r.at(16)
 
     h.sector = 42
@@ -112,7 +126,7 @@ end overlay_and_bus_of
 @test("bus_of takes a pointer to read-only data as well as a mutable one")
 bus_of_takes_const_pointers()
     var store: [64]u64 = [0; 64]
-    val r = adopt(ptr_cast(as_mut_ptr(store[..])), Bus, 512)
+    val r = adopt(ptr_cast(as_mut_ptr(store[..])), Bus, 512, Coherent)
     val h: *Header = r.at(16)
     val c: *const Header = h
     val f: *const u64 = &h.sector
@@ -125,7 +139,7 @@ end bus_of_takes_const_pointers
 @test("an overlay may end exactly at the region's end")
 overlay_at_the_end()
     var store: [8]u64 = [0; 8]
-    val r = adopt(ptr_cast(as_mut_ptr(store[..])), Bus, 64)
+    val r = adopt(ptr_cast(as_mut_ptr(store[..])), Bus, 64, Coherent)
     val h: *Header = r.at(48)
 
     assert_eq(r.bus_of(h), Bus + 48)
@@ -133,7 +147,7 @@ overlay_at_the_end()
 @test(should_trap)
 overlay_that_does_not_fit_panics()
     var store: [8]u64 = [0; 8]
-    val r = adopt(ptr_cast(as_mut_ptr(store[..])), Bus, 64)
+    val r = adopt(ptr_cast(as_mut_ptr(store[..])), Bus, 64, Coherent)
     val h: *Header = r.at(56)
 
     h.kind = 1
@@ -141,7 +155,7 @@ overlay_that_does_not_fit_panics()
 @test(should_trap)
 misaligned_overlay_panics()
     var store: [8]u64 = [0; 8]
-    val r = adopt(ptr_cast(as_mut_ptr(store[..])), Bus, 64)
+    val r = adopt(ptr_cast(as_mut_ptr(store[..])), Bus, 64, Coherent)
     val h: *Header = r.at(4)
 
     h.kind = 1
@@ -150,14 +164,14 @@ misaligned_overlay_panics()
 bus_of_outside_the_region_panics()
     var store: [64]u8 = [0; 64]
     var other: [64]u8 = [0; 64]
-    val r = adopt(as_mut_ptr(store[..]), Bus, 64)
+    val r = adopt(as_mut_ptr(store[..]), Bus, 64, Coherent)
 
     r.bus_of(&other[0])
 
 @test(should_trap)
 bus_of_straddling_the_end_panics()
     var store: [8]u64 = [0; 8]
-    val r = adopt(ptr_cast(as_mut_ptr(store[..])), Bus, 64)
+    val r = adopt(ptr_cast(as_mut_ptr(store[..])), Bus, 64, Coherent)
     val wide: *Header = ptr_cast(&store[7])
 
     r.bus_of(wide)
@@ -165,7 +179,7 @@ bus_of_straddling_the_end_panics()
 @test("a handover in either direction leaves the bytes as they were")
 handover_keeps_the_bytes()
     var store: [256]u8 = [0; 256]
-    val r = adopt(as_mut_ptr(store[..]), Bus, 256)
+    val r = adopt(as_mut_ptr(store[..]), Bus, 256, Coherent)
 
     for i in 0..<256
         r.bytes()[i] = u8(i)
@@ -192,7 +206,7 @@ impl Source for Arena
         if self.taken || len > self.room then return None
 
         self.taken = true
-        Some(adopt(self.base, Bus, len))
+        Some(adopt(self.base, Bus, len, Coherent))
 
     give(*self, r: Region)
         assert_eq(r.bus(), Bus)

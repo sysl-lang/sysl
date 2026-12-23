@@ -88,6 +88,9 @@ private[sysl] extern "utf8proc_isupper" c_isupper(c: int) -> int
 private[sysl] extern "utf8proc_islower" c_islower(c: int) -> int
 private[sysl] extern "utf8proc_codepoint_valid" c_valid(c: int) -> bool
 private[sysl] extern "utf8proc_unicode_version" c_unicode_version() -> *const u8
+// The answer is a `utf8proc_property_t`, whose first two fields are 16-bit: the category, then the
+// combining class. Reading it as an array of them is all that needs, with no struct to keep in step.
+private[sysl] extern "utf8proc_get_property" c_property(c: int) -> *const i16
 
 // **utf8proc's table departs from the database at exactly one character, and `to_upper` and
 // `to_title` put it back.** Its generator gives `ß` (U+00DF) the uppercase and titlecase `ẞ`
@@ -198,6 +201,37 @@ category(c: char) -> Category
     // twenty-nine is not silently turned into something a caller would act on.
     if n < 0 || n > 29 then Category.Cn else Category::Val(n)
 end category
+
+/** The Canonical_Combining_Class of `c`, as the number Unicode gives it, from 0 to 254.
+ *
+ * It says where a combining mark sits on its base, which is what a text renderer asks to place one
+ * and what canonical ordering sorts by. The numbers are the standard's own, and these are the ones
+ * met most:
+ *
+ * | class | meaning |
+ * |---|---|
+ * | 0 | not reordered: every base character, and the marks that stay where they are written |
+ * | 1 | overlays and interiors |
+ * | 7 | nuktas |
+ * | 9 | viramas |
+ * | 202 | attached below |
+ * | 216 | attached above right |
+ * | 220 | below |
+ * | 230 | above |
+ * | 232 | above right |
+ * | 233, 234 | double marks, spanning two bases, below and above |
+ * | 240 | the Greek iota subscript |
+ *
+ * The values from 10 to 132 are *fixed position* classes, one apiece for particular Hebrew, Arabic,
+ * Syriac, Thai, Lao and other marks.
+ *
+ * `normalize` with `Nfd` puts each run of marks whose class is not zero into ascending order of it,
+ * leaving marks of equal class in the order written, since their order is what tells them apart.
+ *
+ * A mark is not the same thing as a non-zero class: many marks (`is_mark`) have class 0. An
+ * unassigned code point answers 0.
+ */
+combining_class(c: char) -> u8 = u8(c_property(int(u32(c)))[1])
 
 /** Whether a number is a code point Unicode allows to be encoded at all -- which excludes the
  * surrogates and everything above `U+10FFFF`.
