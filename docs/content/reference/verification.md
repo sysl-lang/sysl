@@ -564,9 +564,18 @@ whatever the fact settles. The bounds test after a `grow` is the case it was bui
 **Only a clause that can be read twice is repeated**, and the compiler decides that by lowering the
 clause and looking at what came out: anything that calls, allocates, branches or traps is put back
 and the call site is left exactly as it was. `old(e)` is never repeated, since the snapshot it reads
-is a slot in the callee's frame. Nor is an argument the call can change under the caller — a value
-read out of a global, or a local whose address the same call was handed, is not the value the promise
-was made about.
+is a slot in the callee's frame, nor is a clause over a `volatile` field, since reading one again is
+something the program would do. Nor is an argument the call can change under the caller — a value
+read out of a global, a local whose address the same call was handed, or one a later argument assigns
+(`f(n, n++)`), is not the value the promise was made about.
+
+**Nor is a clause that something running after its check may have made false.** An `ensure` is checked
+before the function's `defer`s run and before its locals are let go of, so a function that sets
+`g.open = 1`, promises `g.open == 1` and has `defer g.open = 0` passes its check and hands the caller a
+closed gate. A clause that reads through a pointer, a reference or a module `var` is therefore repeated
+only where the function has no `defer` and lets go of nothing with a destructor behind it. One over the
+answer and the parameters alone — `ensure result >= 0` — is out of reach of both. A function that a `?`
+can leave says nothing to its caller, because the clause is not checked on that way out.
 
 **A clause that puts an index below a view's length also says the view has storage.** `i < xs.len`
 cannot hold of an empty view, and a view of one element or more points into a buffer, an array or a
