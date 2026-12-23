@@ -1,0 +1,473 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Var}
+import sysl.text.{cstring, Search}
+
+// The name an `errdefer` binds holds the function's failure, so a box that may be inside the failure
+// is kept by whatever keeps the binder (`stack_box.sysl`'s `sb_binder`). A callee doing so was read
+// as one that only answers what it is handed, and its caller laid the box in its own frame.
+//
+// The axes: how the failure is written (the body's value, a `return`, a local, a nested call's), where
+// the `errdefer` stands (the body, a block, a loop, beside another), what the failure is (a struct, a
+// struct in a struct, an enum's payload, the reference itself, a generic one), how the binder is kept
+// (module storage, a call that keeps it, through a pointer, a trait object's method) and what the box
+// is (built here, answered by a factory). Each cell runs in a frame of its own with captures of its
+// own, so a box left in a dead frame prints another call's numbers.
+//
+// The other half is what stays in the frame: a binder that is only read, an `errdefer` with none, and
+// a way out that is written as the success. Those allocate nothing.
+//
+// Skipped: `?` inside the callee, whose operand is already kept by the walk's own rule (cell 5 pins
+// that it stays so); a closure in the place of the box, which `closure_mode.sysl` decides.
+
+private extern "setenv" ebk_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" ebk_c_unsetenv(name: *u8) -> int
+
+private struct EbkRun
+    out: string
+    err: string
+    hooks: usize
+end EbkRun
+
+// The program built at `level` and run: on the counted heap, or with `flags` handed to clang.
+private ebk_run(text: string, level: string, counted: bool, flags: string) -> EbkRun
+    val root = make_temp_dir("sysl-ebk").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val value = cstring(flags)
+
+    if flags != "" then ebk_c_setenv(name.ptr, value.ptr, 1)
+
+    force_alloc_counting(counted)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    force_alloc_counting(false)
+
+    if flags != "" then ebk_c_unsetenv(name.ptr)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return EbkRun(failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val env: []const Var = if counted then [Var("SYSL_COUNT_BYTES", "1")]
+                           else [Var("ASAN_OPTIONS", "detect_stack_use_after_return=1")]
+    val ran = capture(exe, [], "", env, true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> EbkRun("could not be started", "", hooks)
+        Ok(o) -> EbkRun(o.text, o.err.unwrap_or(""), hooks)
+end ebk_run
+
+// What every cell shares: the object, the failures it goes out in, and the frame laid over a dead one.
+private ebk_head() -> string = raw"""
+    struct Item
+        n: int
+        m: int
+
+    struct Bad
+        item: &Item
+
+    struct Deep
+        bad: Bad
+        k: int
+
+    struct Keeper
+        item: &Item
+
+    enum Why
+        Lost(item: &Item)
+        Other(n: int)
+
+    var kept: &Item = Item(0, 0)
+
+    keep(e: Bad) = kept = e.item
+
+    @noinline
+    noise(n: int) -> int
+        var a: [64]int = [0; 64]
+
+        for k in 0..<64
+            a[k] = n + k
+
+        var t = 0
+
+        for x in a
+            t += x
+
+        t
+    end noise
+
+    ok(c: int, n: int)
+        val a = noise(n)
+
+        println(s"$c ${if kept.n == n && kept.m == n + 1 && a != 0 then "ok" else "WRONG"}")
+
+    """
+
+private ebk_callees() -> string = raw"""
+    from_value(i: &Item) -> Result[int, Bad]
+        errdefer e -> kept = e.item
+
+        Err(Bad(i))
+
+    through_call(i: &Item) -> Result[int, Bad]
+        errdefer e -> keep(e)
+
+        Err(Bad(i))
+
+    by_return(i: &Item, n: int) -> Result[int, Bad]
+        errdefer e -> kept = e.item
+
+        if n > 0 then return Err(Bad(i))
+
+        Ok(1)
+
+    by_local(i: &Item) -> Result[int, Bad]
+        val r: Result[int, Bad] = Err(Bad(i))
+
+        errdefer e -> kept = e.item
+
+        r
+
+    step(i: &Item) -> Result[int, Bad] = Err(Bad(i))
+
+    by_try(i: &Item) -> Result[int, Bad]
+        errdefer e -> kept = e.item
+
+        val v = step(i)?
+
+        Ok(v)
+
+    in_block(i: &Item, n: int) -> Result[int, Bad]
+        if n > 0
+            errdefer e -> kept = e.item
+
+            return Err(Bad(i))
+
+        Ok(1)
+
+    in_loop(i: &Item, n: int) -> Result[int, Bad]
+        for k in 0..<n
+            errdefer e -> kept = e.item
+
+            if k == 2 then return Err(Bad(i))
+
+        Ok(1)
+
+    beside(i: &Item, n: *int) -> Result[int, Bad]
+        errdefer *n = 1
+        errdefer e -> kept = e.item
+        errdefer *n = 2
+
+        Err(Bad(i))
+
+    deep(i: &Item) -> Result[int, Deep]
+        errdefer e -> kept = e.bad.item
+
+        Err(Deep(Bad(i), 3))
+
+    variant(i: &Item) -> Result[int, Why]
+        errdefer e -> e match
+            Lost(x) -> kept = x
+            Other(_) -> ()
+
+        Err(Lost(i))
+
+    bare(i: &Item) -> Result[int, &Item]
+        errdefer e -> kept = e
+
+        Err(i)
+
+    boxed(i: &Item) -> Result[int, Bad]
+        errdefer e ->
+            val k: &Keeper = Keeper(e.item)
+
+            kept = k.item
+
+        Err(Bad(i))
+
+    nested(i: &Item) -> Result[int, Bad]
+        val r = from_value(i)
+
+        r
+
+    either(i: &Item) -> Result[&Item, Bad]
+        errdefer e -> kept = e.item
+
+        if i.n > 0 then return Err(Bad(i))
+
+        Ok(i)
+
+    through[T](i: &T, out: *&T) -> Result[int, &T]
+        errdefer e -> *out = e
+
+        Err(i)
+
+    trait Undo
+        undo(&self, i: &Item) -> Result[int, Bad]
+
+    struct Plain
+        k: int
+
+    impl Undo for Plain
+        undo(&self, i: &Item) -> Result[int, Bad]
+            errdefer e -> kept = e.item
+
+            Err(Bad(i))
+
+    // A failing way out above the `errdefer`, which does not run it, and one below, which does.
+    after_return(i: &Item, n: int) -> Result[int, Bad]
+        if n > 900 then return Err(Bad(i))
+
+        errdefer e -> kept = e.item
+
+        Err(Bad(i))
+
+    item_of(n: int) -> &Item = Item(n, n + 1)
+
+    """
+
+// One function a cell, so that no cell's callee decides for another's box.
+private ebk_cells() -> string = raw"""
+    c1(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = from_value(b)
+
+    c2(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = through_call(b)
+
+    c3(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = by_return(b, n)
+
+    c4(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = by_local(b)
+
+    c5(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = by_try(b)
+
+    c6(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = in_block(b, n)
+
+    c7(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = in_loop(b, n)
+
+    c8(n: int)
+        var k = 0
+        val b: &Item = Item(n, n + 1)
+        val r = beside(b, &k)
+
+    c9(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = deep(b)
+
+    c10(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = variant(b)
+
+    c11(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = bare(b)
+
+    c12(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = boxed(b)
+
+    c13(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = nested(b)
+
+    c14(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = either(b)
+
+    c15(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = through(b, &kept)
+
+    c16(n: int)
+        val u: &Undo = Plain(1)
+        val b: &Item = Item(n, n + 1)
+        val r = u.undo(b)
+
+    c17(n: int)
+        val b = item_of(n)
+        val r = from_value(b)
+
+    c18(n: int)
+        val b: &Item = Item(n, n + 1)
+        val r = after_return(b, n)
+
+    c1(71)
+    ok(1, 71)
+    c2(72)
+    ok(2, 72)
+    c3(73)
+    ok(3, 73)
+    c4(74)
+    ok(4, 74)
+    c5(75)
+    ok(5, 75)
+    c6(76)
+    ok(6, 76)
+    c7(77)
+    ok(7, 77)
+    c8(78)
+    ok(8, 78)
+    c9(79)
+    ok(9, 79)
+    c10(80)
+    ok(10, 80)
+    c11(81)
+    ok(11, 81)
+    c12(82)
+    ok(12, 82)
+    c13(83)
+    ok(13, 83)
+    c14(84)
+    ok(14, 84)
+    c15(85)
+    ok(15, 85)
+    c16(86)
+    ok(16, 86)
+    c17(87)
+    ok(17, 87)
+    c18(88)
+    ok(18, 88)
+    """
+
+private ebk_program() -> string = ebk_head() + ebk_callees() + ebk_cells()
+
+private ebk_want() -> string
+    var out = ""
+
+    for c in 1..18
+        out = out + s"$c ok\n"
+
+    out
+end ebk_want
+
+@test("a box kept through the name an 'errdefer' binds outlives the frame that built it, unoptimized")
+ebk_kept_unoptimized()
+    if !enm_ready() then return
+
+    assert_eq(ebk_run(ebk_program(), "0", false, "").out, ebk_want())
+
+@test("a box kept through the name an 'errdefer' binds outlives the frame that built it, optimized")
+ebk_kept_optimized()
+    if !enm_ready() then return
+
+    assert_eq(ebk_run(ebk_program(), "2", false, "").out, ebk_want())
+
+@test("a box kept through the name an 'errdefer' binds is a clean AddressSanitizer run")
+ebk_kept_asan()
+    if !enm_ready() then return
+
+    for level in ["0", "2"]
+        val got = ebk_run(ebk_program(), level, false, "-fsanitize=address -g")
+
+        assert(got.hooks > 0, s"not instrumented: ${got.out}")
+        assert_eq(got.out, ebk_want())
+        assert_eq(got.err, "")
+end ebk_kept_asan
+
+// The callee, a caller handing it a box of its own, and what that caller allocates in all.
+private ebk_allocates(callee: string) -> string
+    val text = ebk_items() + callee + raw"""
+
+        caller(n: int) -> int
+            val b: &Item = Item(n, n + 1)
+
+            callee(b, n) match
+                Ok(_) -> b.m
+                Err(_) -> b.n
+
+        total = caller(5)
+        """
+
+    ebk_run(text, "0", true, "").err
+end ebk_allocates
+
+private ebk_items() -> string = raw"""
+    struct Item
+        n: int
+        m: int
+
+    struct Bad
+        item: &Item
+
+    var total = 0
+    var spare: Option[&Item] = None
+
+    """
+
+private ebk_stays(callee: string)
+    val said = ebk_allocates(callee)
+
+    assert(said.contains("sysl: 0 bytes allocated in all"), s"the box left the frame: $said")
+
+@test("a box stays in the frame where the name an 'errdefer' binds is only read, or there is none")
+ebk_only_read()
+    if !enm_ready() then return
+
+    ebk_stays(raw"""
+        callee(i: &Item, n: int) -> Result[int, Bad]
+            errdefer e -> total = e.item.n
+
+            Err(Bad(i))
+        """)
+    ebk_stays(raw"""
+        callee(i: &Item, n: int) -> Result[int, Bad]
+            errdefer total = 1
+
+            Err(Bad(i))
+        """)
+end ebk_only_read
+
+@test("a box answered as the success is not in the failure an 'errdefer' keeps, and stays in the frame")
+ebk_success_is_no_failure()
+    if !enm_ready() then return
+
+    ebk_stays(raw"""
+        callee(i: &Item, n: int) -> Result[&Item, Option[&Item]]
+            errdefer e -> spare = e
+
+            if n > 100 then return Err(None)
+
+            Ok(i)
+        """)
+end ebk_success_is_no_failure
+
+@test("a box in the failure an 'errdefer' keeps is on the heap")
+ebk_kept_is_allocated()
+    if !enm_ready() then return
+
+    val said = ebk_allocates(raw"""
+        callee(i: &Item, n: int) -> Result[&Item, Option[&Item]]
+            errdefer e -> spare = e
+
+            Err(Some(i))
+        """)
+
+    assert(said.contains("bytes allocated in all") && !said.contains("sysl: 0 bytes"), said)
+end ebk_kept_is_allocated
