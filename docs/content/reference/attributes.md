@@ -5308,6 +5308,12 @@ of one is entitled to assume the address is aligned. Only the escaped address lo
 would lose it arbitrarily far from the `&` that made it. **The struct's own address is untouched**,
 being an ordinary pointer to an ordinary aggregate.
 
+**A `*self` or `*const self` method called on the field is refused the same way**, since its `self` is
+that `*T`, and so is a slice of a packed array, which is a `*T` and a count: copy the value into a
+variable, use that, and store it back if it changed. The rule reaches every place inside the packed
+struct (`&s.inner.x`, `s.items[1].bump()`), and stops at a type that asks for no boundary — a method on
+a field of bytes, or on a field that is `@packed` itself, is called as anywhere else.
+
 **A `volatile` field off its boundary is refused.** A volatile access is exactly one access of its
 width ([`volatile`](/reference/memory/)) — on ARM one `ldr` or `str` — and that one instruction at an
 address off the type's boundary faults on an ARMv6-M core always, and on any core's device memory,
@@ -5976,8 +5982,8 @@ reached as its one container, so with a volatile field the container must be 8, 
 `@packed` struct with an `in` field may not also hold today's narrow fields — and `@byte_order` is
 refused on one, there being no portable C spelling of a bitfield stored the other way round.
 
-**A C bitfield has no address**: it is bits inside a unit and begins on no byte, so `&`, `ref` and
-`offsetof` refuse it, and the struct is reached instead:
+**A C bitfield has no address**: it is bits inside a unit and begins on no byte, so `&`, `ref`,
+`offsetof` and a `*self` method refuse it, and the struct is reached instead:
 
 ```sysl
 struct Status
@@ -6285,7 +6291,8 @@ println(1)
 '&' here would reach a 'ushort' inside Hdr, which is '@byte_order(big)' — the field holds its bytes most significant first whatever the machine does, and a '*ushort' is read in the machine's order. Read or write the field through the struct, which is where the order is applied, or take the address of the Hdr itself
 ```
 
-A `ref` is refused in the same words, for the same reason. The address of the struct itself is
+A `ref` is refused in the same words, for the same reason, and so is a `*self` method called on the
+field. The address of the struct itself is
 untouched — it is an ordinary pointer to the bytes of the format, which is what a frame is.
 
 **Every other kind of field is refused, and the refusal says what to hold instead.** A float's bytes

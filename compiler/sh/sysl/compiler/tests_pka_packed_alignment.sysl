@@ -1,0 +1,713 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{is_file, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{join, replace_all, split}
+
+// **Nothing assumes a field of a `@packed` struct is on its type's boundary** (`reference/attributes.md
+// § @packed`). `tests_pfa_packed_field_align.sysl` pins a load and a store; these pin every other way the
+// field's address reaches code that would assume it:
+//
+//   - a block copy, move or fill, each of whose ends is judged on its own;
+//   - an argument that crosses by address: large, lent (`read_by_address`), a receiver, an element, one
+//     handed to a method through a table, to a place entry, to an `async` function, from a closure's
+//     capture, and a large answer written into the field;
+//   - the ownership walks: a counted field copied, overwritten and dropped, in a local, a `Buf` element
+//     and a box, and an enum whose walk is guarded by its tag;
+//   - a member or a view that would make a pointer into the struct, which is refused as `&` is.
+//
+// `pka_claims` is the oracle: it reads a module's IR and lists every use of an address inside packed
+// storage that claims a boundary, or hands it to code that will, so a route nobody listed shows too.
+//
+// Skipped, with the reason: `-fsanitize=alignment` puts its checks in as clang reads C, and what clang is
+// given here is LLVM IR, which it does not instrument.
+
+private pka_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end pka_ready
+
+private pka_root(text: string) -> string
+    val root = replace_all(make_temp_dir("sysl-pka").unwrap(), "//", "/")
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    root
+end pka_root
+
+// The program's IR, or what the compiler said about it.
+private pka_ir(text: string, target: Option[string] = None) -> string
+    val root = pka_root(text)
+
+    val ir = emit_llvm_text(root, target) match
+        Err(why) -> s"did not compile: ${failure_text(why)}"
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    ir
+end pka_ir
+
+// What the program prints, built at a level.
+private pka_run(text: string, level: string) -> string
+    val root = pka_root(text)
+    val exe = s"$root/built"
+
+    val said = build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) -> s"did not build: ${failure_text(why)}"
+        Ok(_) -> capture(exe, [], "", [], true) match
+            Ok(out) -> out.text + out.err.unwrap_or("")
+            Err(_) -> "the program that was built could not be run"
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end pka_run
+
+// =================================================================================================
+// The oracle
+// =================================================================================================
+
+// The registers a line names, each with its `%`.
+private pka_names(line: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    val b = line.bytes
+    var i: usize = 0
+
+    while i < b.len
+        if b[i] != u8('%')
+            i += 1
+            continue
+        end if
+
+        val from = i
+
+        i += 1
+
+        while i < b.len && b[i] != u8(' ') && b[i] != u8(',') && b[i] != u8(')') && b[i] != u8('(')
+            i += 1
+
+        out.push(line[from..<i])
+    end while
+
+    out
+end pka_names
+
+private pka_before(line: string, mark: string) -> string = line.index_of(mark) match
+    Some(at) -> line[0..<at]
+    None -> ""
+
+private pka_after(line: string, mark: string) -> string = line.index_of(mark) match
+    Some(at) -> line[at + mark.bytes.len..<line.bytes.len]
+    None -> ""
+
+// Whether a use of the packed address `r` claims a boundary: a load or store that does not say `align 1`,
+// a block copy whose end does not, and any call, store of the address, or value built of it.
+private pka_claim(line: string, r: string) -> bool
+    if line.contains("@llvm.lifetime") || line.contains(" = ptrtoint ") || line.contains(" = icmp ") then return false
+    if line.contains("@llvm.mem") then return !line.contains(s"align 1 $r,")
+    if line.starts_with(s"store ptr $r, ") then return true
+    if !line.contains(" = load ") && !line.starts_with("store ") then return true
+    if line.contains("load i8, ") || line.contains("store i8 ") then return false
+
+    !line.ends_with(", align 1")
+end pka_claim
+
+// Every use of an address inside one of the `packed` structs that claims a boundary. A step over such a
+// struct by whole strides answers the address of another of them, which is at no boundary by its type.
+private pka_claims(ir: string, packed: []const string) -> Buf[string]
+    val lines = split(ir, "\n")
+    var out: Buf[string] = buf()
+    var inside: Buf[string] = buf()
+
+    for i in 0..<lines.len
+        val line = lines[i].trim()
+
+        if line.starts_with("define ") then inside = buf()
+
+        if line.contains(" = getelementptr ")
+            var rest = pka_after(line, " = getelementptr ")
+
+            if rest.starts_with("inbounds ") then rest = pka_after(rest, "inbounds ")
+
+            val base = pka_after(rest, ", ptr ")
+            val from = pka_before(base, ",")
+            var steps = false
+
+            for p in packed
+                if rest.starts_with(s"$p, ptr ") && base.count_of(",") > 1 then steps = true
+
+            for r in inside
+                if r == from then steps = true
+
+            if steps then inside.push(pka_before(line, " = "))
+
+            continue
+        end if
+
+        for name in pka_names(line)
+            for r in inside
+                if r == name && pka_claim(line, r) then out.push(line)
+    end for
+
+    out
+end pka_claims
+
+private pka_clean(ir: string, packed: []const string)
+    assert(ir.contains("getelementptr"), ir)
+
+    val claims = pka_claims(ir, packed)
+
+    assert(claims.is_empty(), join(claims.view(), "\n"))
+end pka_clean
+
+// The define of `symbol`.
+private pka_define(ir: string, symbol: string) -> string
+    val lines = split(ir, "\n")
+    var out = ""
+    var inside = false
+
+    for i in 0..<lines.len
+        val line = lines[i]
+
+        if line.starts_with("define ") then inside = line.contains(s"@$symbol(") || line.contains(s"@$symbol$$")
+        if inside then out = out + line + "\n"
+        if line == "}" then inside = false
+
+    out
+end pka_define
+
+// =================================================================================================
+// Every route, in one program
+// =================================================================================================
+
+private val pka_routes: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Mid derives Eq
+        a: u64
+        b: u64
+        c: u64
+        d: u64
+        e: u64
+
+    impl Add for Mid
+        add(self, rhs: Mid) -> Mid = Mid(self.a + rhs.a, self.b, self.c, self.d, self.e)
+
+    struct Big
+        a: u64
+        xs: [40]u64
+
+    trait Total
+        total(self) -> u64
+        of(self, m: Mid, b: Big) -> u64
+
+    impl Total for Mid
+        total(self) -> u64 = self.a + self.e
+        of(self, m: Mid, b: Big) -> u64 = self.a + m.a + b.a
+
+    struct Loud
+        name: string
+
+    impl Drop for Loud
+        drop(self) = println("drop", self.name)
+
+    struct Carry
+        n: u64
+        who: &Loud
+        xs: [30]u64
+
+    enum Shape
+        Dot
+        Line(m: Mid)
+        Held(c: Carry)
+
+    struct Bag
+        xs: [40]u64
+
+    impl Index[int, u64] for Bag
+        index(self, i: int) -> u64 = self.xs[i]
+
+    struct CBits
+        a: u3 in u32
+        b: u20 in u32
+        c: u32
+
+    @packed
+    struct HoldsBits
+        tag: u8
+        cb: CBits
+
+    @packed
+    struct Held
+        tag: u8
+        m: Mid
+        b: Big
+        ca: Carry
+        cs: [2]Carry
+        bag: Bag
+        sh: Shape
+        arr: [4]u32
+        ob: Option[Big]
+        names: [2]string
+        r: &Total
+
+    carry(k: u64) -> Carry = Carry(k, Loud(s"L$k"), [k; 30])
+    big(k: u64) -> Big = Big(k, [k; 40])
+    mid(k: u64) -> Mid = Mid(k, 2, 3, 4, 5)
+    total(b: Big) -> u64 = b.a + b.xs[3]
+    summed(m: Mid) -> u64 = m.a + m.e
+    looks(c: Carry) -> u64 = c.n + c.xs[2] + u64(c.who.name.len)
+    same[T](x: T) -> T = x
+
+    make(k: u64) -> Held =
+        Held(1, mid(k), big(k), carry(k), [carry(k + 1), carry(k + 2)], Bag([k; 40]), Shape.Held(carry(k + 3)),
+             [1, 2, 3, 4], Some(big(k)), [s"n$k", "o"], mid(k))
+
+    async soon(m: Mid) -> u64 = summed(m)
+
+    async later(b: Big, m: Mid) -> u64
+        await soon(m)
+        total(b) + summed(m)
+
+    async holds(x: u64) -> u64
+        var h = make(x)
+        val n = await later(h.b, h.m)
+
+        h.m = mid(9)
+        n + await soon(h.m) + total(h.b)
+    end holds
+
+    bits(h: *HoldsBits) -> u32
+        h.cb.a = 5
+        h.cb.b = 77
+        h.cb.a + h.cb.b
+    end bits
+
+    swap_two(h: *Held)
+        val t = h.cs[0]
+
+        h.cs[0] = h.cs[1]
+        h.cs[1] = t
+    end swap_two
+
+    shape(h: *Held) -> u64 = h.sh match
+        Dot -> 0
+        Line(m) -> summed(m)
+        Held(c) -> looks(c)
+
+    main()
+        var h = make(5)
+        var hb = HoldsBits(1, CBits(1, 2, 3))
+
+        println(bits(&hb), hb.cb.c)
+        println(total(h.b), summed(h.m), h.m.total(), looks(h.ca), looks(h.cs[1]), h.bag[3])
+        println(h.r.of(h.m, h.b), same(h.m).a, same(h.b).a, same(h.names[0]))
+        println(h.m == mid(5), h.arr == [1, 2, 3, 4], (h.m + mid(1)).a)
+        h.m += mid(2)
+        h.b = big(3)
+        println(h.m.a, total(h.b))
+        swap_two(&h)
+        println(looks(h.cs[0]), looks(h.cs[1]))
+        println("write a counted field")
+        h.ca = carry(20)
+        println(looks(h.ca), shape(&h))
+        println("write an enum")
+        h.sh = Line(h.m)
+        println(shape(&h))
+        h.sh = Dot
+        h.names[1] = s"p${h.tag}"
+        println(shape(&h), h.names[0], h.names[1], h.arr)
+
+        if h.ob is Some(b) then println(total(b))
+
+        val at = () -> total(h.b) + summed(h.m) + looks(h.ca)
+
+        println(at())
+        println(block_on(later(h.b, h.m)))
+        println("an async frame")
+        println(block_on(holds(6)))
+        println("a buffer")
+
+        var hs: Buf[Held] = buf()
+
+        hs.push(h)
+        hs.push(h with { tag = 3 })
+        hs.push(h)
+        hs[0].ca = hs[1].cs[0]
+        println(total(hs[1].b), looks(hs[0].ca), hs[1].tag)
+
+        val boxed: &Held = h
+
+        boxed.b = big(8)
+        println(total(boxed.b), summed(boxed.m), total(h.b))
+        println("the end")
+    end main
+    """
+
+private val pka_routes_said: string = raw"""
+    82 3
+    10 10 10 12 16 5
+    15 5 5 n5
+    true true 6
+    7 6
+    16 14
+    write a counted field
+    drop L5
+    43 18
+    write an enum
+    drop L8
+    12
+    0 n5 p1 [1, 2, 3, 4]
+    10
+    61
+    18
+    an async frame
+    drop L6
+    drop L7
+    drop L8
+    drop L9
+    49
+    a buffer
+    6 16 3
+    16 12 6
+    the end
+    drop L20
+    drop L7
+    drop L6
+    """
+
+@test("no address inside packed storage reaches code that assumes a boundary, by any route")
+pka_every_route()
+    if !pka_ready() then return
+
+    pka_clean(pka_ir(pka_routes), ["%struct.Held", "%struct.HoldsBits"])
+end pka_every_route
+
+@test("and every value read, written, lent, copied and dropped through them is right at -O0")
+pka_values_unoptimized()
+    if !pka_ready() then return
+
+    assert_eq(pka_run(pka_routes, "0"), pka_routes_said)
+end pka_values_unoptimized
+
+@test("and at -O2")
+pka_values_optimized()
+    if !pka_ready() then return
+
+    assert_eq(pka_run(pka_routes, "2"), pka_routes_said)
+end pka_values_optimized
+
+// =================================================================================================
+// A bare machine
+// =================================================================================================
+
+private pka_bare(attribute: string) -> string = attribute + raw"""
+
+    struct Held
+        tag: u8
+        m: Mid
+        b: Big
+
+    struct Mid
+        a: u32
+        b: u32
+        c: u32
+        d: u32
+        e: u32
+        f: u32
+        g: u32
+        h: u32
+        i: u32
+        j: u32
+
+    struct Big
+        a: u32
+        xs: [40]u32
+
+    @noinline
+    total(b: Big) -> u32 = b.a + b.xs[3]
+
+    @noinline
+    mid(m: Mid) -> u32 = m.a + m.e
+
+    @noinline
+    make(k: u32) -> Big = Big(k, [k; 40])
+
+    @export("copy_in")
+    copy_in(h: *Held, b: *Big) = h.b = *b
+
+    @export("copy_out")
+    copy_out(h: *Held, b: *Big) = *b = h.b
+
+    @export("across")
+    across(h: *Held, g: *Held) = h.b = g.b
+
+    @export("answer")
+    answer(h: *Held, k: u32) = h.b = make(k)
+
+    @export("clear")
+    clear(h: *Held) = h.b = Big(0, [0; 40])
+
+    @export("pass_large")
+    pass_large(h: *Held) -> u32 = total(h.b)
+
+    @export("pass_mid")
+    pass_mid(h: *Held) -> u32 = mid(h.m)
+    """
+
+private val pka_symbols: [7]string = ["copy_in", "copy_out", "across", "answer", "clear", "pass_large", "pass_mid"]
+
+@test("on a bare M0+ no copy, answer or argument claims a boundary for a packed field")
+pka_bare_routes()
+    if !pka_ready() then return
+
+    pka_clean(pka_ir(pka_bare("@packed"), Some("thumbv6m-freestanding")), ["%struct.Held"])
+end pka_bare_routes
+
+@test("each end of a copy is judged on its own: the packed one is at no boundary, the other keeps its own")
+pka_each_end()
+    if !pka_ready() then return
+
+    val ir = pka_ir(pka_bare("@packed"), Some("thumbv6m-freestanding"))
+    val into = pka_define(ir, "copy_in")
+    val out = pka_define(ir, "copy_out")
+    val across = pka_define(ir, "across")
+
+    assert(into.contains("@llvm.memcpy") && into.contains("(ptr align 1 %") && into.contains(", ptr align 4 %"), into)
+    assert(out.contains("@llvm.memcpy") && out.contains("(ptr align 4 %") && out.contains(", ptr align 1 %"), out)
+    assert(across.contains("(ptr align 1 %") && across.contains(", ptr align 1 %"), across)
+end pka_each_end
+
+// The control: with the attribute gone, nothing is staged and nothing gives up its boundary.
+@test("the same program over an ordinary struct copies at the type's boundary and lends the field itself")
+pka_ordinary_struct()
+    if !pka_ready() then return
+
+    val ir = pka_ir(pka_bare(""), Some("thumbv6m-freestanding"))
+
+    for symbol in pka_symbols
+        val body = pka_define(ir, symbol)
+
+        assert(body != "", ir)
+        assert(!body.contains("align 1 "), body)
+
+    assert(!pka_define(ir, "pass_large").contains("memcpy"), pka_define(ir, "pass_large"))
+    assert(!pka_define(ir, "pass_mid").contains("memcpy"), pka_define(ir, "pass_mid"))
+    assert(pka_define(ir, "copy_in").contains("(ptr align 4 %"), pka_define(ir, "copy_in"))
+end pka_ordinary_struct
+
+private pka_objdump() -> Option[string]
+    for d in ["/opt/homebrew/opt/llvm/bin/llvm-objdump", "/usr/local/opt/llvm/bin/llvm-objdump"]
+        if is_file(d) then return Some(d)
+
+    None
+end pka_objdump
+
+// The instructions of `symbol`, each call with the symbol its relocation names.
+private pka_code(dis: string, symbol: string) -> string
+    val lines = split(dis, "\n")
+    var out = ""
+    var inside = false
+
+    for i in 0..<lines.len
+        val line = lines[i]
+
+        if line.ends_with(">:") then inside = line.ends_with(s"<$symbol>:") || line.contains(s"<$symbol$$")
+        else if inside then out = out + line + "\n"
+
+    out
+end pka_code
+
+@test("on an M0+ at every level the machine code copies through the byte copy and lends an aligned slot")
+pka_machine_code()
+    if !pka_ready() then return
+
+    if pka_objdump().is_none()
+        println("skipped: no llvm-objdump here")
+        return
+    end if
+
+    for level in ["0", "1", "2", "s"]
+        val dir = pka_root(pka_bare("@packed"))
+
+        var lines: Buf[string] = buf()
+        val sink = &lines
+        var argv: Buf[string] = buf()
+
+        for a in ["sysl", "build-c", dir, "--target", "thumbv6m-freestanding", s"-O$level", "-o", s"$dir/libk.a"]
+            argv.push(a)
+
+        assert_eq(run_cli(argv.view(), (line) -> sink.push(line)), Fine, join(lines.view(), "\n"))
+
+        val dis = capture(pka_objdump().unwrap(), ["-dr", "--no-show-raw-insn", s"$dir/libk.a"], "", [], true).unwrap().text
+
+        remove_dir_all(dir).unwrap_or(())
+
+        for symbol in pka_symbols
+            val code = pka_code(dis, symbol)
+
+            // `__aeabi_memcpy4` and `8` are entitled to words; `__aeabi_memcpy` is not.
+            assert(code.contains("bl"), s"-O$level $symbol:\n$dis")
+            assert(!code.contains("__aeabi_memcpy4") && !code.contains("__aeabi_memcpy8"), s"-O$level $symbol:\n$code")
+            assert(!code.contains("__aeabi_memclr4") && !code.contains("__aeabi_memclr8"), s"-O$level $symbol:\n$code")
+
+        // What the callee reads by words is a slot of the caller's, never the field.
+        for symbol in ["pass_large", "pass_mid"]
+            assert(pka_code(dis, symbol).contains("sub\tsp, #"), s"-O$level $symbol:\n${pka_code(dis, symbol)}")
+    end for
+end pka_machine_code
+
+// =================================================================================================
+// What is refused, and what is not
+// =================================================================================================
+
+private pka_fixture(body: string) -> string = raw"""
+    struct Mid
+        a: u32
+        b: u32
+
+    impl Mid
+        sum(self) -> u32 = self.a + self.b
+        more(*self) = self.b += 1
+        peek(*const self) -> u32 = self.b
+
+    struct Wrap
+        k: u32
+        m: Mid
+
+    struct Bytes
+        xs: [4]u8
+
+    impl Bytes
+        more(*self) = self.xs[2] += 1
+
+    @packed
+    struct Inner
+        t: u8
+        n: u32
+
+    impl Inner
+        more(*self) = self.n += 1
+
+    struct Cells
+        xs: [4]u32
+
+    impl IndexPlace[int, u32] for Cells
+        index_place(*self, i: int) -> *u32 = &self.xs[i]
+
+    @packed
+    struct Held
+        tag: u8
+        m: Mid
+        w: Wrap
+        n: u32
+        by: Bytes
+        inner: Inner
+        cells: Cells
+        arr: [4]u32
+        mids: [2]Mid
+        raw: [4]u8
+        p: *Mid
+
+    struct Outer
+        k: u32
+        h: Held
+
+    count(xs: []const u32) -> u32 = xs[0] + xs[3]
+
+    main()
+        var far = Mid(1, 2)
+        var h = Held(1, Mid(1, 2), Wrap(3, Mid(4, 5)), 6, Bytes([0; 4]), Inner(1, 2), Cells([1; 4]), [1, 2, 3, 4],
+                     [Mid(1, 2), Mid(3, 4)], [9; 4], &far)
+    """ + "    " + replace_all(body, "\n", "\n    ") + "\n"
+
+private pka_refused(body: string, words: string)
+    val said = pka_ir(pka_fixture(body))
+
+    assert(said.contains(words), s"$body:\n$said")
+end pka_refused
+
+@test("a '*self' method called on a packed field is refused as '&' of the field is")
+pka_refuses_a_method()
+    if !pka_ready() then return
+
+    pka_refused("h.m.more()", "'more' takes '*self', so calling it here makes a '*Mid' into Held, which is " +
+                "'@packed' — its fields sit at their declared offsets, so this one need not be on a 'Mid' " +
+                "boundary, and every use of a '*Mid' is entitled to assume that it is. Copy the Mid into a " +
+                "'var', call the method on that, and store it back if it changed")
+    pka_refused("println(h.m.peek())", "'peek' takes '*const self', so calling it here makes a '*Mid' into Held")
+end pka_refuses_a_method
+
+@test("and so it is through every place inside the packed struct, and through a ref")
+pka_refuses_a_method_further_in()
+    if !pka_ready() then return
+
+    for body in ["h.w.m.more()", "h.mids[1].more()", "ref x = h.m\nx.more()", "var o = Outer(1, h)\no.h.m.more()",
+                 "h.p = &far\nval q = &h\nq.m.more()"]
+        pka_refused(body, "'more' takes '*self', so calling it here makes a '*Mid' into Held")
+
+    pka_refused("println(h.cells[1])", "'index_place' takes '*self', so calling it here makes a '*Cells' into Held")
+end pka_refuses_a_method_further_in
+
+@test("'&' of a place inside a packed field is refused with the field's own words")
+pka_refuses_an_address_further_in()
+    if !pka_ready() then return
+
+    for body in ["println(*&h.m.b)", "println(*&h.arr[1])", "println(*&h.mids[1].b)", "ref x = h.n\nprintln(*&x)"]
+        pka_refused(body, "'&' here makes a '*uint' into Held, which is '@packed'")
+end pka_refuses_an_address_further_in
+
+@test("a view of a packed array is refused, whether or not it may be written, written out or coerced")
+pka_refuses_a_view()
+    if !pka_ready() then return
+
+    pka_refused("val s = h.arr[..]\nprintln(s[1])", "this makes a '[]uint' into Held, which is '@packed' — its " +
+                "fields sit at their declared offsets, so these elements need not be on a 'uint' boundary, and " +
+                "every use of a '[]uint' is entitled to assume that they are. Read or write the elements through " +
+                "the struct, or copy the array into a variable and view that")
+    pka_refused("println(count(h.arr))", "this makes a '[]const uint' into Held")
+    pka_refused("println(count(h.arr[0..<4]))", "into Held, which is '@packed'")
+    pka_refused("println(h.mids[..][1].b)", "this makes a '[]Mid' into Held")
+end pka_refuses_a_view
+
+@test("what asks for no boundary, and what lies behind a pointer, keeps its address")
+pka_still_allowed()
+    if !pka_ready() then return
+
+    val body = "h.by.more()\nh.inner.more()\nh.p.more()\n" +
+        "println(h.by.xs[2], h.inner.n, far.b, *&h.p.a, *&h.raw[1], h.raw[1..][0])\n" +
+        "ref x = h.m\nx.b += 5\nprintln(h.m.sum(), x.sum())\n" +
+        "for a in h.arr do h.n += a\nprintln(h.n, h.mids[1].sum(), h.arr.len)\n" +
+        "var m = h.m\nm.more()\nh.m = m\nval arr = h.arr\nprintln(h.m.b, count(arr))"
+
+    assert_eq(pka_run(pka_fixture(body), "0"), "1 3 3 1 9 9\n8 8\n16 7 4\n8 5\n")
+end pka_still_allowed
+
+// The three other places `&` is refused of, whose method call reached them with no complaint: a
+// byte-ordered field was changed in the machine's order (1 came to 16777217 and not 2), and a bitfield
+// of either kind reached clang as a body never written.
+@test("a '*self' method on a byte-ordered field, a C bitfield or a bitfield struct's field is refused too")
+pka_refuses_the_other_unaddressable_fields()
+    if !pka_ready() then return
+
+    val up = "trait Up\n    up(*self)\n\nimpl Up for u32\n    up(*self) = *self += 1\n\n" +
+        "impl Up for u4\n    up(*self) = *self += 1\n\n"
+    val ordered = pka_ir(up + "@byte_order(big)\nstruct H\n    n: u32\n\nmain()\n    var h = H(1)\n    h.n.up()\n")
+    val cbits = pka_ir(up + "struct H\n    a: u4 in u32\n    b: u4 in u32\n\nmain()\n    var h = H(1, 2)\n    h.a.up()\n")
+    val bits = pka_ir(up + "@packed\nstruct H\n    a: u4\n    b: u4\n\nmain()\n    var h = H(1, 2)\n    h.a.up()\n")
+
+    assert(ordered.contains("'up', which takes '*self', here would reach a 'uint' inside H, which is " +
+                            "'@byte_order(big)'"), ordered)
+    assert(cbits.contains("'up', which takes '*self', here would reach 'H.a', a C bitfield"), cbits)
+    assert(bits.contains("'up' takes '*self', so calling it here makes a '*u4' into H, which is '@packed'"), bits)
+end pka_refuses_the_other_unaddressable_fields
