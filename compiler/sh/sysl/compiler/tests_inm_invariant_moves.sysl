@@ -159,7 +159,7 @@ inm_exact_counts()
         InmShape("a local by value",
                  "@noinline\nf(n: usize) -> usize\n    val c = Core(fresh(n), 0)\n\n    c.elems.len", "f(3)", 0),
         InmShape("try_heap", "@noinline\nf(n: usize) -> Option[&Core] = try_heap(Core(fresh(n), 0))",
-                 "f(3).unwrap().elems.len", 0),
+                 "if f(3).is_some() then 3 else 0", 0),
         InmShape("an argument its function keeps",
                  "@noinline\nkeep(c: Core) -> &Core = c\n\n@noinline\nf(n: usize) -> &Core = keep(Core(fresh(n), 0))",
                  "f(3).elems.len", 0),
@@ -215,6 +215,9 @@ asked(n: usize) -> Option[&Leaf] = if n > 0 then Some(Leaf(3)) else None
 
 """
 
+// A result asked about rather than unwrapped: `unwrap` takes a share of what it answers.
+private val InmOk: string = "if f(3).is_ok() then 3 else 0"
+
 // guards: what '?' reads out of a call's answer, and a fresh view made read-only, are handed over like any fresh value
 @test("what '?' reads out of a call's answer is handed over, and so is a fresh view a read-only field takes")
 inm_tried_counts()
@@ -222,16 +225,16 @@ inm_tried_counts()
 
     val shapes = [
         InmShape("'?' into a box", "@noinline\nf(n: usize) -> Result[&Core, string] = Ok(Core(tried(n)?, 0))",
-                 "f(3).unwrap().elems.len", 0),
+                 InmOk, 0),
         InmShape("'?' bound, then boxed",
                  "@noinline\nf(n: usize) -> Result[&Core, string]\n    val s = tried(n)?\n\n    Ok(Core(s, 0))",
-                 "f(3).unwrap().elems.len", 0),
-        InmShape("'?' answered", "@noinline\nf(n: usize) -> Result[[]int, string] = Ok(tried(n)?)", "f(3).unwrap().len", 0),
-        InmShape("'?' of an option", "@noinline\nf(n: usize) -> Option[&Leaf] = Some(asked(n)?)", "f(3).unwrap().v", 0),
+                 InmOk, 0),
+        InmShape("'?' answered", "@noinline\nf(n: usize) -> Result[[]int, string] = Ok(tried(n)?)", InmOk, 0),
+        InmShape("'?' of an option", "@noinline\nf(n: usize) -> Option[&Leaf] = Some(asked(n)?)", "if f(3).is_some() then 3 else 0", 0),
         InmShape("two '?' in one value",
                  "@noinline\ng(n: usize) -> Result[&Leaf, string] = Ok(leaf(1))\n\n" +
                  "@noinline\nf(n: usize) -> Result[&Two, string] = Ok(Two(g(n)?, tried(n)?))",
-                 "f(3).unwrap().elems.len", 0),
+                 InmOk, 0),
         InmShape("a read-only field", "@noinline\nf(n: usize) -> &Read = Read(fresh(n), 0)", "f(3).elems.len", 0)]
 
     for s in shapes
@@ -245,21 +248,30 @@ inm_tried_counts()
     end for
 end inm_tried_counts
 
+// The fallible routes take two, each the library's own source: `try_storage` answers its local from one
+// arm of an `if`, and `try_core` what a `match` bound, and a use inside a branch copies.
+//
 // guards: making a buffer with room, or filled, takes no share of its storage
-@test("making a buffer takes no share of its storage: with room, filled, and by the fallible routes")
+@test("making a buffer takes no share of its storage, with room or filled, and the fallible routes only their branches' two")
 inm_buffers_take_nothing()
     if !inm_ready() then return
 
-    for made in ["buf_with_capacity(9, 0)", "buf_filled(3, 1)", "try_buf_filled(3, 1).unwrap()",
-                 "try_buf_with_capacity(9, 0).unwrap()"]
-        val run = inm_run(s"import sysl.buf.*\n\n@noinline\nf() -> Buf[int] = $made\n\n" +
-                          "main() = println(f().len() < 9)\n", "0", false, true, false)
+    // Each named by the call, with the type it answers in place of a function.
+    val shapes = [InmShape("buf_with_capacity(9, 0)", "Buf[int]", "f().len() < 9", 0),
+                  InmShape("buf_filled(3, 1)", "Buf[int]", "f().len() == 3", 0),
+                  InmShape("try_buf_with_capacity(9, 0)", "Result[Buf[int], AllocError]", "f().is_ok()", 2),
+                  InmShape("try_buf_filled(3, 1)", "Result[Buf[int], AllocError]", "f().is_ok()", 2)]
 
-        assert_eq(run.out, "true\n")
+    for s in shapes
+        val run = inm_run(s"import sysl.alloc.AllocError\nimport sysl.buf.*\n\n@noinline\nf() -> ${s.made} = ${s.name}\n\n" +
+                          s"main() = println(${s.read})\n", "0", false, true, false)
+
+        assert_eq(run.out, "true\n", s.name)
 
         retain_count_reported(run.err) match
-            Some(c) -> assert_eq(c.retains, 0, made)
+            Some(c) -> assert_eq(c.retains, s.takes, s.name)
             None -> panic(s"no count was reported: '${run.err}'")
+    end for
 end inm_buffers_take_nothing
 
 // -- lives --------------------------------------------------------------------------------------------
@@ -413,6 +425,22 @@ private val InmLives: string = raw"""
 
         got + sum(s)
 
+    @noinline
+    view_sum(xs: []int, more: int) -> int
+        churn()
+        sum(xs) + more
+
+    // The same for what `?` reads out of a local that a later argument rewrites.
+    rewritten_result(n: int) -> Result[int, string]
+        var r = numbers(n)
+
+        Ok(view_sum(r?, n match
+            0 -> 0
+            _ ->
+                r = Err("gone")
+                churn()
+                1000))
+
     // The box is a temporary of one statement, and the local is read in the next.
     gone_first(n: int) -> int
         val s = fresh(3, n)
@@ -521,6 +549,7 @@ private val InmLives: string = raw"""
         println("payloads", payloads(40).unwrap_or(-1))
         println("used after", used_after(8))
         println("rewritten", rewritten(20))
+        println("rewritten result", rewritten_result(21).unwrap_or(-1))
         println("gone first", gone_first(20))
         println("outlives", outlives(9))
         println("twice", twice(10))
@@ -556,7 +585,7 @@ private val InmLivesSaid: string =
     "early -1\ndrop 4\nearly tag -1\ndrop 5\nbefore -1\ndrop 6\nbetween -1\ndrop 7\nnested -1\n" +
     "both 30 31\ndrop 31\ndrop 30\ndrop 30\ndrop 31\nchained 366\ndrop 32\nchained -1\nchained -1\n" +
     "drop 42\npayloads 40 41 40\ndrop 41\ndrop 40\npayloads 240\n" +
-    "used after 48\nrewritten 1123\ngone first 120\ninner 27\noutlives 27\ntwice 60\nshared field 66\nlooped 72\ndeferred 39\ndeferred 39\n" +
+    "used after 48\nrewritten 1123\nrewritten result 1063\ngone first 120\ninner 27\noutlives 27\ntwice 60\nshared field 66\nlooped 72\ndeferred 39\ndeferred 39\n" +
     "jumps 15 3\nstored 45\ndrop 16\nroom 1\nfilled 18\ntried 19\ndrop 19\nend\ndrop 18\ndrop 17\ndrop 1\n"
 
 // guards: no way out between making a counted value and boxing it frees it twice, early or never
