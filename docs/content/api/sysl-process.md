@@ -89,7 +89,7 @@ or freed.
 ### `capture`
 
 ```sysl
-capture(program: string, args: []const string = [], dir: string = "", env: []const Var = [], stderr: bool = false, timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[Output, IoError]
+capture[P: PathLike, A: PathLike = string, D: PathLike = string, E: PathLike = string](program: P, args: []const A = [], dir: D = D.from_path_text(""), env: []const Var[E] = [], stderr: bool = false, timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[Output, IoError]
 ```
 
 Run a program, wait for it, and collect what it wrote to its standard output.
@@ -141,7 +141,7 @@ or less fails** with `Other(22)`. The answer is a snapshot, and a target with no
 ### `exec`
 
 ```sysl
-exec(program: string, args: []const string = [], env: []const Var = [], inherit_env: bool = true) -> IoError
+exec[P: PathLike, A: PathLike = string, E: PathLike = string](program: P, args: []const A = [], env: []const Var[E] = [], inherit_env: bool = true) -> IoError
 ```
 
 Replaces this program with `program`, run with `args`, and answers only if that failed.
@@ -151,7 +151,8 @@ open descriptors, the same working directory -- running the other program from i
 nothing of this one is left to return to. What a shell's `exec` builtin, a login program and a
 wrapper that sets something up and then becomes its target all need.
 
-`program`, `env` and `inherit_env` mean what they mean for `run`: a name with no `/` is looked for
+`program`, `args`, `env` and `inherit_env` mean what they mean for `run`, the arguments and the
+variables each text or bytes, and one holding a zero byte refused with `Other(22)`: a name with no `/` is looked for
 on the `PATH` the new program will have, `env` is added to this program's environment, and with
 `inherit_env = false` it is the whole of it. Whatever this program has printed and not yet written
 out is written first, since the buffer holding it goes with the image.
@@ -431,7 +432,7 @@ A target with no processes fails with `UNSUPPORTED`'s error.
 ### `run`
 
 ```sysl
-run(program: string, args: []const string = [], dir: string = "", env: []const Var = [], timeout: int = 0, inherit_env: bool = true, stdout: Stdio = Inherit, stderr: Stdio = Inherit, stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[Status, IoError]
+run[P: PathLike, A: PathLike = string, D: PathLike = string, E: PathLike = string](program: P, args: []const A = [], dir: D = D.from_path_text(""), env: []const Var[E] = [], timeout: int = 0, inherit_env: bool = true, stdout: Stdio = Inherit, stderr: Stdio = Inherit, stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[Status, IoError]
 ```
 
 Run a program, wait for it, and say how it ended.
@@ -442,6 +443,16 @@ install or anything else whose output a person is watching go by.
 
 `dir` is where the child starts, and an empty one means wherever this program is. The child's
 directory is its own -- this program does not move.
+
+**`program`, `args`, `dir` and `env` are each text or bytes**, as every path `sysl.fs` takes is,
+since what the system hands a child is bytes: a file name `sysl.fs.entry_bytes` listed reaches the
+child exactly as it is. A list holds one type, so where one argument is bytes a text beside it gives
+its own:
+
+    run("rm", ["-f".bytes, name])
+
+One that holds a zero byte is refused with `Other(22)` before anything is started, as a path is: a
+child reads each up to its first one, and would be told something this program never said.
 
 `timeout` is how many milliseconds the child may take, and zero -- the default -- means it may
 take as long as it likes. A child that outstays it is asked to stop and then made to, and the
@@ -541,7 +552,7 @@ it may not change its group either.
 ### `spawn`
 
 ```sysl
-spawn(program: string, args: []const string = [], dir: string = "", env: []const Var = [], timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, stdout: Stdio = Inherit, stderr: Stdio = Inherit, group: Group = Inherit, foreground: bool = false, session: Session = Inherit) -> Result[&Spawned, IoError]
+spawn[P: PathLike, A: PathLike = string, D: PathLike = string, E: PathLike = string](program: P, args: []const A = [], dir: D = D.from_path_text(""), env: []const Var[E] = [], timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, stdout: Stdio = Inherit, stderr: Stdio = Inherit, group: Group = Inherit, foreground: bool = false, session: Session = Inherit) -> Result[&Spawned, IoError]
 ```
 
 Start a program with its three streams where the caller says, and answer it without waiting for it
@@ -589,7 +600,7 @@ does not let a program finish exiting while its terminal output is unread (`sysl
 ### `start`
 
 ```sysl
-start(program: string, args: []const string = [], dir: string = "", env: []const Var = [], stderr: bool = false, timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[&Child, IoError]
+start[P: PathLike, A: PathLike = string, D: PathLike = string, E: PathLike = string](program: P, args: []const A = [], dir: D = D.from_path_text(""), env: []const Var[E] = [], stderr: bool = false, timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[&Child, IoError]
 ```
 
 Start a program and answer it as a `Child`, without waiting for it.
@@ -738,8 +749,8 @@ struct Child
     private[process] id: i32
     private began: i64
     private timeout: int
-    private out_path: string
-    private err_path: string
+    private out_path: []u8
+    private err_path: []u8
     private answer: Option[Result[Output, IoError]]
     private pgid: i64
     private cost: Option[Usage]
@@ -1005,6 +1016,9 @@ meant to read, and `FromPath` as an output would open one it cannot write.
 of its own by the time the call returns; a file this module opened for a path is closed again. Both
 output streams may be pointed at one file, and then they share it as a shell's `>f 2>&1` does.
 
+`ToPath` and `FromPath` take a path that is text; one that is only bytes is opened first, as
+`ToFile(create(path)?)` or `FromFile(open(path)?)`.
+
 ### `Usage`
 
 ```sysl
@@ -1033,9 +1047,9 @@ A target that cannot measure one of the three answers zero for it.
 ### `Var`
 
 ```sysl
-struct Var
-    name: string
-    value: string
+struct Var[P: PathLike = string]
+    name: P
+    value: P
 ```
 
 One environment variable a child is to be started with.
@@ -1060,6 +1074,9 @@ child none**, and a bare program name is then looked for on the system's default
 (`confstr(_CS_PATH)`: `/usr/bin:/bin:/usr/sbin:/sbin` on macOS, `/bin:/usr/bin` on glibc), which
 is where `execvp` looks in a process with no `PATH` -- never on this program's, since the child
 was asked to inherit nothing.
+
+Both halves are text, or both are bytes: `Var("FILE".bytes, name)` hands over a value no `string`
+holds. `Var` written alone is the text one.
 
 ## Implementations
 

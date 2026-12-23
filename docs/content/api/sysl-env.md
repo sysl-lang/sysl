@@ -67,7 +67,7 @@ passed through `realpath`. Any other target answers `None`.
 ### `get`
 
 ```sysl
-get(name: string) -> Option[string]
+get[P: PathLike](name: P) -> Option[P]
 ```
 
 What a name is set to, or `None` where it is unset.
@@ -77,10 +77,14 @@ is the honest thing for a function whose result is a `string`: the bytes are som
 environment rather than the program's input, so there is no encoding to negotiate and nothing
 useful to report. A caller that must tell "unset" from "not text" asks `is_set` too.
 
+**A name given as bytes is answered with bytes**, exactly as the environment holds them, so
+`get("FILE".bytes)` answers a value that is not text -- a file name, most often. `get_or` answers
+the same way.
+
 ### `get_or`
 
 ```sysl
-get_or(name: string, fallback: string) -> string
+get_or[P: PathLike](name: P, fallback: P) -> P
 ```
 
 What a name is set to, or a value of the caller's where it is not.
@@ -91,7 +95,7 @@ to match -- and it is the one `sysl.posix.time` uses to let `TZDIR` redirect a l
 ### `is_set`
 
 ```sysl
-is_set(name: string) -> bool
+is_set[P: PathLike](name: P) -> bool
 ```
 
 Whether a name is present at all, whatever it holds.
@@ -103,7 +107,7 @@ rather than content is entitled to say so.
 ### `vars`
 
 ```sysl
-vars() -> Buf[(string, string)]
+vars[P: PathLike = string]() -> Buf[(P, P)]
 ```
 
 Every variable in the environment, as `(name, value)` pairs, in the order the process holds them.
@@ -116,7 +120,8 @@ its own.
 **The value is everything after the FIRST `=`**, so `A=b=c` is `("A", "b=c")` -- a name cannot hold
 an `=` and a value can. `VAR=` is kept as `("VAR", "")`, set-to-empty being a variable that is set,
 as `is_set` says. An entry with no `=` at all names nothing and is passed over, and so is one whose
-name or value is not UTF-8, which is `get`'s answer to the same bytes.
+name or value is not UTF-8, which is `get`'s answer to the same bytes. **`vars[[]u8]()` answers the
+bytes of both halves**, and passes over none of those.
 
 **Both halves are copied out**: what the hook lends is the process's own storage, and a later
 `setenv` from C may move or free it, so nothing returned here is a view of it. A target that cannot

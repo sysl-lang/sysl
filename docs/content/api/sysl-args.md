@@ -19,9 +19,8 @@ and the entry point the compiler lays out is what makes it. A name nearly nobody
 business in the set every file gets for free, so a program that does want it -- one handed an
 `argv` by something other than the platform -- names `sysl.args.args_of` and says so.
 
-It stays public for that reason and for one more: this is the only surface on which an argument
-vector's *failure* can be reached at all, since a well-formed one is all a real process will ever
-hand over.
+It stays public for that reason and for one more: it is where an argument vector's *failure* can be
+reached without starting another process and handing it an argument that is not text.
 
 It is also why it cannot live beside the platform externs in `sysl.sys`. This calls `println` and
 `exit`, which are `sysl`'s, and `sysl` reaches `sysl.sys` for its printing -- putting both here
