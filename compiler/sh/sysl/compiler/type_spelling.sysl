@@ -214,6 +214,12 @@ private own_path(t: Type) -> Option[(string, Buf[Type])] = t match
     Trait(n, targs, assocs) -> if assocs.is_empty() then Some((module_show(n), targs)) else None
     _ -> None
 
+// What a call quotes of the callee's written type: a parameter or result naming none of the callee's
+// type or value parameters is spelled as written, and one that names any is shown canonically, as the
+// instantiation the call reached.
+declared_spelling(written: TypeRef, t: Type, tparams: Buf[string]) -> Option[Spelling] =
+    if ref_mentions(written, tparams) then None else spelling_of(written, t, tparams)
+
 // The same where the written type may be absent.
 spelling_of_opt(written: Option[TypeRef], t: Type, tparams: Buf[string]) -> Option[Spelling] =
     written match
@@ -351,10 +357,14 @@ texpr_spelling(cx: &Analyzer, e: TExpr) -> Option[Spelling] = *e.kind match
         if results then return None
 
         cx.an.tables.funcs.get(key) match
-            Some(f) ->
-                if f.decl.marks.is_async() || !f.decl.tparams.is_empty() then None
-                else spelling_of_opt(f.decl.ret_type, ty, f.decl.tparams)
-            None -> None
+            Some(f) -> result_spelling(f.decl, ty)
+            // A generic function's instantiation is not a declaration of its own; the one it was
+            // made from is read. A generic method's is left as every method's result is.
+            None -> cx.an.tables.members.eval_insts.get(key) match
+                Some(inst) ->
+                    if last_dot_in(module_bare(inst.0.decl.name)).is_some() then None
+                    else result_spelling(inst.0.decl, ty)
+                None -> None
     // Module storage, by its declaration's annotation; storage that wrote none is shown canonically.
     TGlobal(symbol, ty, _) -> cx.an.tables.vals.get(symbol) match
         Some(d) -> spelling_of_opt(d.typ, ty, buf())
@@ -366,6 +376,12 @@ texpr_spelling(cx: &Analyzer, e: TExpr) -> Option[Spelling] = *e.kind match
             _ -> None
         _ -> None
     _ -> None
+
+// A function's result as its declaration wrote it, for the value a call to it hands back. An
+// `async` function's call hands back something other than what it wrote.
+private result_spelling(d: FuncDecl, ty: Type) -> Option[Spelling] =
+    if d.marks.is_async() then None
+    else d.ret_type.and_then(w -> declared_spelling(w, ty, d.tparams))
 
 // A typed value's type as a diagnostic quotes it: its declaration's spelling where it has one.
 expr_type_show(cx: &Analyzer, e: TExpr) -> string = spelled_show(texpr_type(e), texpr_spelling(cx, e))

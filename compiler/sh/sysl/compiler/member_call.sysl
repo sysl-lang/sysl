@@ -389,7 +389,8 @@ associated_on(cx: &Analyzer, span: Span, ty: Type, name: string, args: Buf[Expr]
                 ts.push(read.unwrap_or(bad_expr(span)))
 
     val refused = refused_argument(cx, span, s"'${qualified_name(found.0)}.$picked'", decl.params,
-                                   slots.unwrap(), ts, wants, before, true, unread)
+                                   slots.unwrap(), ts, wants, before,
+                                   lowered_names(cx, fname, decl.tparams), true, unread)
 
     if refused.is_some() then return refused
 
@@ -2031,7 +2032,7 @@ private call_generic_member(cx: &Analyzer, span: Span, receiver: Option[TExpr], 
                     given.push(read.unwrap_or(bad_expr(span)))
 
     val refused = refused_argument(cx, span, subject, m.params, slots.unwrap(), given, wants, before,
-                                   true, unread)
+                                   fd.tparams, true, unread)
 
     if refused.is_some() then return refused.unwrap()
 
@@ -2192,7 +2193,7 @@ private member_dispatch(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, f
                  then s"method '${member_home_shown(cx, base, chosen)}.${source_member_name(chosen)}'"
                  else s"'$fname'"
     val refused = refused_argument(cx, span, quoted, m.params, slots.unwrap(), given, wants,
-                                   before, true, unread, None,
+                                   before, lowered_names(cx, fname, written_params), true, unread,
                                    declared_by(cx, Some(receiver), texpr_type(receiver)))
 
     if refused.is_some() then return refused.unwrap()
@@ -4653,6 +4654,24 @@ private erased_slot(cx: &Analyzer, rty: Type, name: string) -> Option[(int, Meth
     None
 end erased_slot
 
+// The names a lowered member's written types may use for a type parameter: its own (`own`), and
+// every one it was made real at -- the owner's or the block's, which no parameter list of the
+// member's holds.
+private lowered_names(cx: &Analyzer, fname: string, own: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for n in own
+        out.push(n)
+
+    cx.an.tables.members.func_substs.get(fname) match
+        Some(subst) ->
+            for b in subst
+                out.push(b.name)
+        None -> ()
+
+    out
+end lowered_names
+
 // The names a trait member's written types may use for something else: its own type parameters and
 // the trait's, which a call through the table reads at the object's arguments.
 private trait_names(d: Option[TraitDecl], m: MethodDecl) -> Buf[string]
@@ -4781,7 +4800,8 @@ private erased_call(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, slot:
     // is**, and so is a default read at the object's trait arguments: the slot's function was
     // lowered at the declared types, and a value of another type would be read as their bits.
     if !by_position
-        val refused = refused_argument(cx, span, shown, m.params, slots.unwrap(), given, wants, before)
+        val refused = refused_argument(cx, span, shown, m.params, slots.unwrap(), given, wants, before,
+                                       trait_names(d, m))
 
         if refused.is_some() then return refused.unwrap()
     end if
