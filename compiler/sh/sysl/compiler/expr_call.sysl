@@ -3690,8 +3690,9 @@ end same_refusal
 private settled_overload(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
                          args: Buf[Expr]) -> Buf[string]
     val tie = position_tie(cx, fitting, args)
-    val chosen = if tie.is_empty() then narrowed(cx, fitting, fitted, args) else tie
+    var chosen = if tie.is_empty() then narrowed(cx, fitting, fitted, args) else tie
 
+    if chosen.len() > 1 && tie.is_empty() then chosen = narrowed_by_name(cx, fitting, fitted, args, chosen)
     if chosen.len() < 2 then return chosen
 
     var at: Buf[usize] = buf()
@@ -3712,6 +3713,37 @@ private settled_overload(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Ty
 
     settled_overload(cx, keys_at(fitting, kept), fitted_here, args)
 end settled_overload
+
+// **A named argument is weighed as the value it is, at the parameter it names**: `g(n = 3)` over a
+// `long` and a `u64` means the `long` one, as `g(3)` does, whatever order the names are written in.
+// `tied` as it was where nothing is named, or a declaration takes another count of parameters.
+private narrowed_by_name(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]], args: Buf[Expr],
+                         tied: Buf[string]) -> Buf[string]
+    var named = false
+
+    for a in args
+        *a.kind match
+            NamedArg(_, _) -> named = true
+            _ -> ()
+
+    if !named then return tied
+
+    var declared: Buf[usize] = buf()
+    var generic: Buf[bool] = buf()
+
+    for key in fitting
+        val d = cx.an.tables.funcs.get(key).unwrap().decl
+
+        if d.params.len() != args.len() then return tied
+
+        declared.push(d.params.len())
+        generic.push(!d.tparams.is_empty())
+
+    val values = argument_values(args)
+
+    keys_at(fitting, narrowed_at(cx, declared, generic, types_beside(cx, fitting, fitted, args), values,
+                                 natural_types(cx, values)))
+end narrowed_by_name
 
 // What an ambiguous call is told of a part of its literals that no declaration it fits holds.
 private overload_element_note(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
