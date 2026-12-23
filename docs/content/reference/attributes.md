@@ -2672,19 +2672,19 @@ a `require`, an `ensure`, an `old(…)`, a loop's `invariant` and its `variant` 
 function runs. Each is held to the promise as a call written in the body is:
 
 ```sysl
-type Code = string where value.to_ascii_upper() == value
+type Code = int where value.to_string().len == 3
 
 @no_alloc
-first(s: string) -> Code = Code(s)
+next(n: int) -> Code = Code(n + 1)
 
-println(first("OK"))
+println(next(404))
 ```
 
 ```error
 this runs the 'where' predicate of 'Code', which makes
 ```
 
-A value handed in already made has been checked, so taking a `Code` instead of a `string` makes
+A value handed in already made has been checked, so taking a `Code` instead of an `int` runs
 nothing. A clause that names a `@ghost` function is never evaluated ([errors](/reference/errors/)),
 and is not asked about.
 
