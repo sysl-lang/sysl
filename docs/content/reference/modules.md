@@ -750,8 +750,10 @@ the same act.
 storage.** It is a *portability claim* — this module can be compiled into a project that has no heap —
 and its worth is that the compiler holds you to it while you are developing on a machine that does
 have one, rather than at the far end when you first build for the board. What runs without being
-written as a call is part of that execution: a `where` predicate, a struct's `invariant` and the
-clauses of a contract are held to it too ([attributes](/reference/attributes/)), and `@no_block` and a declaration's `@needs` are asked the same way.
+written as a call is part of that execution: a `where` predicate, a struct's `invariant`, the clauses
+of a contract and the destructor of a value let go of there are held to it too
+([attributes](/reference/attributes/)), and `@no_block` and a declaration's `@needs` are asked the same
+way.
 
 **They are annotations rather than grammar**, which is what keeps `alloc`, `no` and `requires`
 available as ordinary names; see [attributes](/reference/attributes/).
