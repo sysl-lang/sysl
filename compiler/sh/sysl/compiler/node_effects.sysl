@@ -246,7 +246,97 @@ whole_write(w: TWrite) -> TWrite =
 // `slots` says whether the walk is told of what a slot form or an atomic writes: one that reads those
 // nodes itself, by the storage they name, is not told twice.
 with_effects(drops: Map[string, string], slots: bool, v: &TWalk) -> &TWalk =
-    TWalk(v.clauses, e -> run_effects(drops, slots, v, e), w -> run_write(v, w), v.on_stmt)
+    TWalk(v.clauses, e -> run_effects(drops, slots, v, e), w -> run_write(v, w), s -> run_stmt(v, s))
+
+private run_stmt(v: &TWalk, s: TStmt)
+    v.on_stmt(s)
+
+    for w in asm_moves(s)
+        v.on_write(w)
+end run_stmt
+
+// **What an `asm` block may do with the addresses it is handed, as the writes it amounts to.** The
+// compiler does not read the instructions, so each is the most they could be:
+//
+// - an output that is a pointer may be any pointer that went in, moved along or not, and, unless the
+//   block says it `avoids memory`, one read from where such a pointer points;
+// - a block that may write memory may store any pointer it is handed where any other points, if what
+//   is there can hold one, and may leave any address of its own there.
+//
+// **An integer output is a number** (`reference/memory.md § An address as an integer leaves the
+// analysis`), and so is an integer that goes in. An input is otherwise lent for the block, as a
+// pointer is lent to an `extern`: the block is not taken to have put it in module storage.
+asm_moves(s: TStmt) -> Buf[TWrite] = s match
+    TAsm(_, operands, effects, _) -> operand_moves(operands, effects.memory)
+    _ -> buf()
+
+private operand_moves(operands: Buf[TAsmOperand], memory: AsmMemory) -> Buf[TWrite]
+    var out: Buf[TWrite] = buf()
+
+    for a in operands
+        if a.dir == In then continue
+
+        if pointee_of_raw(a.ty).is_none() then continue
+
+        val into = TExpr(a.into_at, TLoad(a.into_slot, a.ty))
+
+        for b in operands
+            if b.dir == Out then continue
+
+            val held = pointee_of_raw(b.ty)
+
+            if held.is_none() then continue
+
+            val at = b.name_at
+            val from = TExpr(at, TLoad(b.slot, b.ty))
+
+            if b.slot != a.into_slot then out.push(plain_write(into, TExpr(at, TCast(from, a.ty))))
+
+            if memory != MemoryAvoided && holds_raw_pointer(held.unwrap()) then
+                out.push(plain_write(into, TExpr(at, TCast(TExpr(at, TDeref(from, held.unwrap())), a.ty))))
+        end for
+    end for
+
+    if memory != MemoryWritten then return out
+
+    for a in operands
+        if a.dir == Out then continue
+
+        val held = pointee_of_raw(a.ty)
+
+        if held.is_none() || !holds_raw_pointer(held.unwrap()) then continue
+
+        val at = a.name_at
+        val place = TExpr(at, TDeref(TExpr(at, TLoad(a.slot, a.ty)), held.unwrap()))
+
+        out.push(plain_write(place, TExpr(at, TNullLit(held.unwrap()))))
+
+        for b in operands
+            if b.dir != Out && b.slot != a.slot && pointee_of_raw(b.ty).is_some() then
+                out.push(plain_write(place, TExpr(b.name_at, TLoad(b.slot, b.ty))))
+    end for
+
+    out
+end operand_moves
+
+// The type a raw pointer points at, a constrained one's included.
+pointee_of_raw(t: Type) -> Option[Type] = repr(t) match
+    Ptr(inner, _, _) -> Some(*inner)
+    _ -> None
+
+// The pointers a block of assembly leaves in its outputs, by local and type. Each points where nobody
+// can say: at what an input does, or at anything the instructions made an address of.
+asm_pointers_out(s: TStmt) -> Buf[(string, Type)]
+    var out: Buf[(string, Type)] = buf()
+
+    s match
+        TAsm(_, operands, _, _) ->
+            for op in operands
+                if op.dir != In && pointee_of_raw(op.ty).is_some() then out.push((op.into_slot, op.ty))
+        _ -> ()
+
+    out
+end asm_pointers_out
 
 private run_effects(drops: Map[string, string], slots: bool, v: &TWalk, e: TExpr)
     v.on_expr(e)

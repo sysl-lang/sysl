@@ -1216,7 +1216,8 @@ one C programs live by — **a pointer handed to a call is borrowed for the call
 
 - **The answer is fresh** — an `extern`'s is storage the library made — unless the declaration says
   [`@answers(p)`](/reference/ffi/#answers--a-c-function-whose-answer-points-into-an-argument), and then
-  it is made of what `p` was handed. An inline-assembly output is fresh the same way. The answer of a
+  it is made of what `p` was handed. A pointer that an `asm` block writes to an output may be [any
+  pointer that went into the block](/reference/inline-assembly/#what-the-compiler-owns). The answer of a
   call through an object may be made of the receiver, and of nothing else unless the declaration says
   `@answers(p)` — Rust's elision rule for a method. A callable's type cannot say `@answers`, so a call
   through one may answer with anything it was handed.

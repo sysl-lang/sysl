@@ -848,13 +848,58 @@ The one exception is an output bound to the same machine register as an input, a
 `in n : "eax"` and `out v : "eax"`, which states that the two share it. An `inout` is not an
 exception: its register is its own, and it shares it with no other input.
 
-**An output is a fresh value, made of none of the inputs.** For the same reason — the compiler does
-not read the instructions — it does not guess that an output is an input copied through. An arm that
-does copy an address from an input to an output takes that address out of the
-[borrow check's](/reference/memory/#a-borrowed-pointer-cannot-escape) sight, as an
-[address carried as an integer](/reference/memory/#an-address-as-an-integer-leaves-the-analysis)
-is out of it. An `inout`'s result is no different: it is what the instructions left in the register,
-whatever arrived there.
+**An output that is a pointer may be any pointer that went in.** For the same reason, that the
+compiler does not read the instructions, the
+[borrow check](/reference/memory/#a-borrowed-pointer-cannot-escape) takes such an output to be made of
+every pointer among the inputs. An `inout a -> b` reads `a` and writes `b`, so it is both. Unless the
+arm says `avoids memory`, the output may also be a pointer read from where one of the inputs points. So
+the address of a local does not leave its function by way of a block:
+
+```sysl
+var last: *int = null
+
+remember()
+    var n = 5
+    val p = &n
+    var q: *int = null
+
+    asm
+        [aarch64, thumb]
+            "mov {q}, {p}"
+            in p : reg
+            out q : reg
+            avoids memory
+        [x86_64]
+            "movq {p}, {q}"
+            in p : reg
+            out q : reg
+            avoids memory
+        [riscv64, riscv32]
+            "mv {q}, {p}"
+            in p : reg
+            out q : reg
+            avoids memory
+        [craft, wasm32] unavailable "not shown here"
+
+    last = q
+
+remember()
+```
+
+```error
+which outlives 'remember'
+```
+
+A pointer that goes in is lent for the block, as one handed to an `extern` is. **An arm that may write
+memory** — one that says neither `preserves memory` nor `avoids memory` — may also store it where
+another of its inputs points, if what is there can hold a pointer: `str {p}, [{slot}]` with a
+`slot: **int` puts `p` in the caller's storage, and a local's address may not go there. A store to
+module storage that the instructions name by a symbol of their own is not seen.
+
+**An integer output is a number**, whatever the instructions made it from. An
+[address carried as an integer](/reference/memory/#an-address-as-an-integer-leaves-the-analysis) is
+outside the borrow check, and so is an address that goes in as one. An output declared `usize` is how
+a block says that what it computes is not to be followed.
 
 ## The words this construct uses
 
