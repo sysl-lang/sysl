@@ -21,7 +21,7 @@ and when to reach for it instead of its neighbour.
 
 ## Index
 
-[`deque`](#deque) [`deque_with_capacity`](#deque_with_capacity) [`difference`](#difference) [`heap`](#heap) [`heap_of`](#heap_of) [`heap_with_capacity`](#heap_with_capacity) [`intersection`](#intersection) [`is_subset`](#is_subset) [`list`](#list) [`list_of`](#list_of) [`map`](#map) [`map_with_capacity`](#map_with_capacity) [`pvec`](#pvec) [`pvec_of`](#pvec_of) [`set`](#set) [`set_of`](#set_of) [`set_with_capacity`](#set_with_capacity) [`union`](#union) [`Cursor`](#cursor) [`Deque`](#deque-1) [`DequeCursor`](#dequecursor) [`Heap`](#heap-1) [`List`](#list-1) [`ListCursor`](#listcursor) [`Map`](#map-1) [`PVec`](#pvec-1) [`PVecCursor`](#pveccursor) [`Set`](#set-1) [`SetCursor`](#setcursor) [`Slot`](#slot) [Back for DequeCursor[T]](#back-for-dequecursort) [Back for PVecCursor[T, K]](#back-for-pveccursort-k) [Debug for PVec[T, K]](#debug-for-pvect-k) [Display for Cursor[K, V]](#display-for-cursork-v) [Display for Deque[T]](#display-for-dequet) [Display for DequeCursor[T]](#display-for-dequecursort) [Display for Heap[T]](#display-for-heapt) [Display for List[T]](#display-for-listt) [Display for ListCursor[T]](#display-for-listcursort) [Display for Map[K, V]](#display-for-mapk-v) [Display for PVec[T, K]](#display-for-pvect-k) [Display for PVecCursor[T, K]](#display-for-pveccursort-k) [Display for Set[K]](#display-for-setk) [Display for SetCursor[K]](#display-for-setcursork) [Eq for PVec[T, K]](#eq-for-pvect-k) [FromIter for Deque[T]](#fromiter-for-dequet) [FromIter for Heap[T]](#fromiter-for-heapt) [FromIter for List[T]](#fromiter-for-listt) [FromIter for Map[K, V]](#fromiter-for-mapk-v) [FromIter for PVec[T, K]](#fromiter-for-pvect-k) [FromIter for Set[K]](#fromiter-for-setk) [Hash for PVec[T, K]](#hash-for-pvect-k) [Index for Deque[T]](#index-for-dequet) [Index for PVec[T, K]](#index-for-pvect-k) [IndexSet for Deque[T]](#indexset-for-dequet) [Iterate for Cursor[K, V]](#iterate-for-cursork-v) [Iterate for DequeCursor[T]](#iterate-for-dequecursort) [Iterate for ListCursor[T]](#iterate-for-listcursort) [Iterate for PVecCursor[T, K]](#iterate-for-pveccursort-k) [Iterate for SetCursor[K]](#iterate-for-setcursork) [Walk for Deque[T]](#walk-for-dequet) [Walk for List[T]](#walk-for-listt) [Walk for Map[K, V]](#walk-for-mapk-v) [Walk for PVec[T, K]](#walk-for-pvect-k) [Walk for Set[K]](#walk-for-setk)
+[`deque`](#deque) [`deque_with_capacity`](#deque_with_capacity) [`difference`](#difference) [`heap`](#heap) [`heap_of`](#heap_of) [`heap_with_capacity`](#heap_with_capacity) [`intersection`](#intersection) [`is_subset`](#is_subset) [`list`](#list) [`list_of`](#list_of) [`map`](#map) [`map_with_capacity`](#map_with_capacity) [`pvec`](#pvec) [`pvec_of`](#pvec_of) [`set`](#set) [`set_of`](#set_of) [`set_with_capacity`](#set_with_capacity) [`union`](#union) [`Cursor`](#cursor) [`Deque`](#deque-1) [`DequeCursor`](#dequecursor) [`Heap`](#heap-1) [`List`](#list-1) [`ListCursor`](#listcursor) [`Map`](#map-1) [`PVec`](#pvec-1) [`PVecCursor`](#pveccursor) [`Set`](#set-1) [`SetCursor`](#setcursor) [`Slot`](#slot) [Back for DequeCursor\[T\]](#back-for-dequecursort) [Back for PVecCursor\[T, K\]](#back-for-pveccursort-k) [Debug for PVec\[T, K\]](#debug-for-pvect-k) [Display for Cursor\[K, V\]](#display-for-cursork-v) [Display for Deque\[T\]](#display-for-dequet) [Display for DequeCursor\[T\]](#display-for-dequecursort) [Display for Heap\[T\]](#display-for-heapt) [Display for List\[T\]](#display-for-listt) [Display for ListCursor\[T\]](#display-for-listcursort) [Display for Map\[K, V\]](#display-for-mapk-v) [Display for PVec\[T, K\]](#display-for-pvect-k) [Display for PVecCursor\[T, K\]](#display-for-pveccursort-k) [Display for Set\[K\]](#display-for-setk) [Display for SetCursor\[K\]](#display-for-setcursork) [Eq for PVec\[T, K\]](#eq-for-pvect-k) [FromIter for Deque\[T\]](#fromiter-for-dequet) [FromIter for Heap\[T\]](#fromiter-for-heapt) [FromIter for List\[T\]](#fromiter-for-listt) [FromIter for Map\[K, V\]](#fromiter-for-mapk-v) [FromIter for PVec\[T, K\]](#fromiter-for-pvect-k) [FromIter for Set\[K\]](#fromiter-for-setk) [Hash for PVec\[T, K\]](#hash-for-pvect-k) [Index for Deque\[T\]](#index-for-dequet) [Index for PVec\[T, K\]](#index-for-pvect-k) [IndexSet for Deque\[T\]](#indexset-for-dequet) [Iterate for Cursor\[K, V\]](#iterate-for-cursork-v) [Iterate for DequeCursor\[T\]](#iterate-for-dequecursort) [Iterate for ListCursor\[T\]](#iterate-for-listcursort) [Iterate for PVecCursor\[T, K\]](#iterate-for-pveccursort-k) [Iterate for SetCursor\[K\]](#iterate-for-setcursork) [Walk for Deque\[T\]](#walk-for-dequet) [Walk for List\[T\]](#walk-for-listt) [Walk for Map\[K, V\]](#walk-for-mapk-v) [Walk for PVec\[T, K\]](#walk-for-pvect-k) [Walk for Set\[K\]](#walk-for-setk)
 
 ## Functions
 
@@ -585,19 +585,19 @@ is still a list nothing has been hashed, and the field holds zero.
 
 ## Implementations
 
-### Back for DequeCursor[T]
+### Back for DequeCursor\[T\]
 
 ```sysl
 impl[T] Back for DequeCursor[T]
 ```
 
-### Back for PVecCursor[T, K]
+### Back for PVecCursor\[T, K\]
 
 ```sysl
 impl[T, count K] Back for PVecCursor[T, K]
 ```
 
-### Debug for PVec[T, K]
+### Debug for PVec\[T, K\]
 
 ```sysl
 impl[T: Debug, count K] Debug for PVec[T, K]
@@ -605,7 +605,7 @@ impl[T: Debug, count K] Debug for PVec[T, K]
 
 A vector shows its elements through their own `Debug`, as a `Buf`'s are.
 
-### Display for Cursor[K, V]
+### Display for Cursor\[K, V\]
 
 ```sysl
 impl[K, V] Display for Cursor[K, V]
@@ -613,7 +613,7 @@ impl[K, V] Display for Cursor[K, V]
 
 A cursor shows as its name: what it has yet to visit is the table's, not text of its own.
 
-### Display for Deque[T]
+### Display for Deque\[T\]
 
 ```sysl
 impl[T: Display] Display for Deque[T]
@@ -621,7 +621,7 @@ impl[T: Display] Display for Deque[T]
 
 A deque shows as the elements it holds, front to back, `[1, 2, 3]`, as a `Buf` does.
 
-### Display for DequeCursor[T]
+### Display for DequeCursor\[T\]
 
 ```sysl
 impl[T] Display for DequeCursor[T]
@@ -629,7 +629,7 @@ impl[T] Display for DequeCursor[T]
 
 A cursor shows as how many elements it has yet to yield, `DequeCursor(left: 2)`.
 
-### Display for Heap[T]
+### Display for Heap\[T\]
 
 ```sysl
 impl[T: Ord] Display for Heap[T]
@@ -638,7 +638,7 @@ impl[T: Ord] Display for Heap[T]
 A heap shows as its length, `Heap(len: 3)`: the order its array keeps is the heap's, not one a
 reader can use.
 
-### Display for List[T]
+### Display for List\[T\]
 
 ```sysl
 impl[T: Display] Display for List[T]
@@ -646,7 +646,7 @@ impl[T: Display] Display for List[T]
 
 A list shows as the elements it holds, `[1, 2, 3]` in order, as a `Buf` does.
 
-### Display for ListCursor[T]
+### Display for ListCursor\[T\]
 
 ```sysl
 impl[T] Display for ListCursor[T]
@@ -654,7 +654,7 @@ impl[T] Display for ListCursor[T]
 
 A cursor shows as its name: the cells it has yet to reach are the list's, not text of its own.
 
-### Display for Map[K, V]
+### Display for Map\[K, V\]
 
 ```sysl
 impl[K: Hash + Eq, V] Display for Map[K, V]
@@ -662,7 +662,7 @@ impl[K: Hash + Eq, V] Display for Map[K, V]
 
 A map shows as how many entries it holds, `Map(len: 12)`, rather than as its table of slots.
 
-### Display for PVec[T, K]
+### Display for PVec\[T, K\]
 
 ```sysl
 impl[T: Display, count K] Display for PVec[T, K]
@@ -670,7 +670,7 @@ impl[T: Display, count K] Display for PVec[T, K]
 
 A vector shows as the elements it holds, `[1, 2, 3]`, as a `Buf` does.
 
-### Display for PVecCursor[T, K]
+### Display for PVecCursor\[T, K\]
 
 ```sysl
 impl[T, count K] Display for PVecCursor[T, K]
@@ -678,7 +678,7 @@ impl[T, count K] Display for PVecCursor[T, K]
 
 A cursor shows as how many elements it has yet to yield, `PVecCursor(left: 2)`.
 
-### Display for Set[K]
+### Display for Set\[K\]
 
 ```sysl
 impl[K: Hash + Eq] Display for Set[K]
@@ -686,7 +686,7 @@ impl[K: Hash + Eq] Display for Set[K]
 
 A set shows as how many keys it holds, `Set(len: 4)`, rather than as the map underneath it.
 
-### Display for SetCursor[K]
+### Display for SetCursor\[K\]
 
 ```sysl
 impl[K] Display for SetCursor[K]
@@ -694,7 +694,7 @@ impl[K] Display for SetCursor[K]
 
 A cursor shows as its name: what it has yet to visit is the set's, not text of its own.
 
-### Eq for PVec[T, K]
+### Eq for PVec\[T, K\]
 
 ```sysl
 impl[T: Eq, count K] Eq for PVec[T, K]
@@ -705,7 +705,7 @@ fixed by its length, so the two tries are walked side by side, and **a pair of s
 the same node is equal without a look inside**: comparing a vector with an updated copy of itself
 reads one path, not every element.
 
-### FromIter for Deque[T]
+### FromIter for Deque\[T\]
 
 ```sysl
 impl[T] FromIter[T] for Deque[T]
@@ -713,7 +713,7 @@ impl[T] FromIter[T] for Deque[T]
 
 `collect` into a deque, front to back in the walk's order.
 
-### FromIter for Heap[T]
+### FromIter for Heap\[T\]
 
 ```sysl
 impl[T: Ord] FromIter[T] for Heap[T]
@@ -722,7 +722,7 @@ impl[T: Ord] FromIter[T] for Heap[T]
 `collect` into a heap: every element gathered first and heaped at once, as `heap_of` does, so it
 is linear rather than a push an element.
 
-### FromIter for List[T]
+### FromIter for List\[T\]
 
 ```sysl
 impl[T] FromIter[T] for List[T]
@@ -731,7 +731,7 @@ impl[T] FromIter[T] for List[T]
 `collect` into a list: built on the front as the walk goes, so reversed, then reversed back -- a
 cursor cannot be walked from its end the way `list_of` walks a slice.
 
-### FromIter for Map[K, V]
+### FromIter for Map\[K, V\]
 
 ```sysl
 impl[K: Hash + Eq, V] FromIter[(K, V)] for Map[K, V]
@@ -740,7 +740,7 @@ impl[K: Hash + Eq, V] FromIter[(K, V)] for Map[K, V]
 `collect` into a map from a walk of `(key, value)` pairs. A key met twice keeps its **last**
 value, as a `put` of each pair in turn would; the room is the walk's lower size hint.
 
-### FromIter for PVec[T, K]
+### FromIter for PVec\[T, K\]
 
 ```sysl
 impl[T, count K] FromIter[T] for PVec[T, K]
@@ -748,7 +748,7 @@ impl[T, count K] FromIter[T] for PVec[T, K]
 
 `collect` into a vector: each element pushed where it lies.
 
-### FromIter for Set[K]
+### FromIter for Set\[K\]
 
 ```sysl
 impl[K: Hash + Eq] FromIter[K] for Set[K]
@@ -756,7 +756,7 @@ impl[K: Hash + Eq] FromIter[K] for Set[K]
 
 `collect` into a set: each key once, however often the walk meets it.
 
-### Hash for PVec[T, K]
+### Hash for PVec\[T, K\]
 
 ```sysl
 impl[T: Hash, count K] Hash for PVec[T, K]
@@ -764,7 +764,7 @@ impl[T: Hash, count K] Hash for PVec[T, K]
 
 A vector hashes as the sequence it holds, so `pvec_of(xs).hash() == xs.hash()`.
 
-### Index for Deque[T]
+### Index for Deque\[T\]
 
 ```sysl
 impl[T] Index[usize, T] for Deque[T]
@@ -773,7 +773,7 @@ impl[T] Index[usize, T] for Deque[T]
 Subscripting reaches the bounds-checked members rather than the storage, so `d[i]` counts from the
 **front** of the deque and cannot read a slot the ring is not currently using.
 
-### Index for PVec[T, K]
+### Index for PVec\[T, K\]
 
 ```sysl
 impl[T, count K] Index[usize, T] for PVec[T, K]
@@ -781,13 +781,13 @@ impl[T, count K] Index[usize, T] for PVec[T, K]
 
 `v[i]` reads the `i`th element, and an `i` past the end stops the program.
 
-### IndexSet for Deque[T]
+### IndexSet for Deque\[T\]
 
 ```sysl
 impl[T] IndexSet[usize, T] for Deque[T]
 ```
 
-### Iterate for Cursor[K, V]
+### Iterate for Cursor\[K, V\]
 
 ```sysl
 impl[K, V] Iterate for Cursor[K, V]
@@ -797,31 +797,31 @@ A pair per entry rather than a reference to one, because there is no entry to re
 lives inside the table, and a reference into storage that `rehash` replaces is the one thing this
 design exists to make impossible.
 
-### Iterate for DequeCursor[T]
+### Iterate for DequeCursor\[T\]
 
 ```sysl
 impl[T] Iterate for DequeCursor[T]
 ```
 
-### Iterate for ListCursor[T]
+### Iterate for ListCursor\[T\]
 
 ```sysl
 impl[T] Iterate for ListCursor[T]
 ```
 
-### Iterate for PVecCursor[T, K]
+### Iterate for PVecCursor\[T, K\]
 
 ```sysl
 impl[T, count K] Iterate for PVecCursor[T, K]
 ```
 
-### Iterate for SetCursor[K]
+### Iterate for SetCursor\[K\]
 
 ```sysl
 impl[K] Iterate for SetCursor[K]
 ```
 
-### Walk for Deque[T]
+### Walk for Deque\[T\]
 
 ```sysl
 impl[T] Walk for Deque[T]
@@ -829,7 +829,7 @@ impl[T] Walk for Deque[T]
 
 `for x in d` walks a deque from the front to the back, through the cursor `walk` answers.
 
-### Walk for List[T]
+### Walk for List\[T\]
 
 ```sysl
 impl[T] Walk for List[T]
@@ -837,7 +837,7 @@ impl[T] Walk for List[T]
 
 `for x in l` walks a list from its head, through the cursor `walk` answers.
 
-### Walk for Map[K, V]
+### Walk for Map\[K, V\]
 
 ```sysl
 impl[K: Hash + Eq, V] Walk for Map[K, V]
@@ -845,7 +845,7 @@ impl[K: Hash + Eq, V] Walk for Map[K, V]
 
 `for (k, v) in m` walks the entries, a pair apiece, through the cursor `walk` answers.
 
-### Walk for PVec[T, K]
+### Walk for PVec\[T, K\]
 
 ```sysl
 impl[T, count K] Walk for PVec[T, K]
@@ -853,7 +853,7 @@ impl[T, count K] Walk for PVec[T, K]
 
 `for x in v` walks a vector from the front, a leaf at a time, through the cursor `walk` answers.
 
-### Walk for Set[K]
+### Walk for Set\[K\]
 
 ```sysl
 impl[K: Hash + Eq] Walk for Set[K]

@@ -145,7 +145,35 @@ private struct LendCx
     // function's answer against the current `back` -- both asked at every call.
     drops: Map[string, Option[Buf[(string, bool)]]]
     foreign_sums: Map[string, &LendSum]
+
+    // The traits some lend reaches a `*Trait` of, by the key a lend files them under, with what holds
+    // each; each body's calls through one, by the key its answer files them under; where each closure
+    // was made; and the capture being walked (`§ a pointer to an object`).
+    pointed: Set[string]
+    holders: Buf[PointerHolder]
+    uses: Map[string, PointerUse]
+    made: Map[string, (string, Span)]
+    capture: string
 end LendCx
+
+// Where a lend reaches a `*Trait`: the key it is filed under, the capture it is reached from
+// (`captured_at`), the type of the object that holds it, the fields read to reach it from there, and its
+// own type.
+private struct PointerHolder
+    key: string
+    capture: string
+    holder: Type
+    path: string
+    ty: Type
+end PointerHolder
+
+// A body that calls through a `*Trait`: the key a lend files that trait under, the body, and the
+// pointer's type.
+private struct PointerUse
+    key: string
+    home: string
+    ty: Type
+end PointerUse
 
 // -- the check ------------------------------------------------------------------------------------
 
@@ -171,7 +199,7 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
 
     val tables: Option[TraitTables] = if a.closed then Some(tables_by_trait(vtables)) else None
     val cx: &LendCx = LendCx(a, byname, foreign, tables, boxed, set(), set(), map(), lend_sum_none(0), map(),
-                             dtors, map(), false, map(), map())
+                             dtors, map(), false, map(), map(), set(), buf(), map(), map(), "")
     val found: &SiteSink = SiteSink(buf())
 
     for f in funcs
@@ -318,6 +346,8 @@ private within(inner: Span, outer: Span) -> bool = outer.start <= inner.start &&
 // A lent closure's construction: its captures, each with the object types it reaches.
 private note_lend_site(cx: &LendCx, out: &SiteSink, home: string, e: TExpr) = *e.kind match
     TStructNew(d, args) ->
+        if is_closure_literal(Struct(d)) then cx.made.put(d.base, (home, e.span))
+
         if is_lent_closure(d)
             var names: Buf[string] = buf()
             var keys: Buf[Set[string]] = buf()
@@ -327,8 +357,11 @@ private note_lend_site(cx: &LendCx, out: &SiteSink, home: string, e: TExpr) = *e
 
                 var ks: Set[string] = set()
                 var seen: Set[string] = set()
+                var met: Set[string] = set()
 
                 lend_keys(cx, item.1, &ks, &seen)
+                cx.capture = captured_at(s"${d.base}.call", item.0)
+                lend_pointers(cx, item.1, Struct(d), item.0, &ks, &met)
                 names.push(item.0)
                 keys.push(ks)
 
@@ -452,6 +485,97 @@ private any_key(cx: &LendCx) -> string
     "*"
 end any_key
 
+// -- a pointer to an object ----------------------------------------------------------------------------
+
+// **A `*Trait` is a safe object, and a lend does nothing for what it points at**: no count leads there,
+// so nothing the lend marks does, and nothing asked whether two threads may be inside the value. One a
+// capture reaches through its own type is refused where the closure is written (`sharing.sysl`'s
+// `pointer_walk`). One held by the value behind a `&Fn` or a `&Trait` cannot be: the type forgot it.
+//
+// So it is refused where it is **used**. A call through a `*Trait` is filed in its body's answer beside
+// what the body writes, under a key of its own, with where the pointer was read from; and a child that
+// makes such a call, itself or through anything it calls, is refused where that may be the lend's -- by
+// the same facts a write is judged by. A pointer the child made is its own, and a closure that holds
+// one no child calls races with nothing.
+//
+// **The scope's body may make the call.** The value is reached by nothing the lend marks, so a child
+// could be inside it only through the same pointer, and there it is refused; what the call writes of the
+// objects that are lent is judged as any write is.
+
+// The key a lend files a pointer to an object of `t` under, or `None` where `t` is no such pointer or
+// is a `*sync Trait`, whose value was asked where its address was taken.
+private pointer_key(t: Type) -> Option[string] = underlying(t) match
+    Ptr(inner, _, _) -> *inner match
+        Trait(name, _, _) -> if unsynced_object(*inner) then Some(s"^$name") else None
+        _ -> None
+    _ -> None
+
+// Every `*Trait` a value of `t` reaches, as `sharing.sysl`'s `pointer_walk` walks, and through a trait
+// object to the values that can be behind it: `holder` is the object the walk is in and `path` the
+// fields read from it.
+private lend_pointers(cx: &LendCx, t: Type, holder: Type, path: string, out: *Set[string], met: *Set[string])
+    t match
+        Ptr(_, _, _) -> pointer_key(t) match
+            Some(key) ->
+                out.add(key)
+                cx.pointed.add(key)
+                cx.holders.push(PointerHolder(key, cx.capture, holder, path, t))
+            None -> ()
+        Ref(inner, sync, _) -> if !sync then pointers_behind(cx, *inner, holder, path, out, met)
+        Weak(inner) -> pointers_behind(cx, *inner, holder, path, out, met)
+        Array(_, elem, _) -> lend_pointers(cx, *elem, holder, path, out, met)
+        Slice(elem, _) -> lend_pointers(cx, *elem, holder, path, out, met)
+        Constrained(d) -> lend_pointers(cx, d.base, holder, path, out, met)
+        Struct(d) ->
+            if !met.add(mangle(t)) then return
+
+            for item in d.fields
+                lend_pointers(cx, item.1, holder, joined_step(path, item.0), out, met)
+        Enum(d) ->
+            if !met.add(mangle(t)) then return
+
+            for v in d.variants
+                for item in v.fields
+                    lend_pointers(cx, item.1, holder, joined_step(path, item.0), out, met)
+        _ -> ()
+end lend_pointers
+
+private pointers_behind(cx: &LendCx, inner: Type, holder: Type, path: string, out: *Set[string], met: *Set[string])
+    if !is_trait(inner)
+        lend_pointers(cx, inner, holder, path, out, met)
+        return
+    end if
+
+    if cx.tables.is_none()
+        for item in cx.boxed
+            lend_pointers(cx, item, item, "", out, met)
+
+        return
+    end if
+
+    for vt in trait_tables(cx.tables.unwrap(), inner)
+        if vt.boxed then lend_pointers(cx, vt.for_type, vt.for_type, "", out, met)
+end pointers_behind
+
+private joined_step(path: string, name: string) -> string =
+    if is_anonymous_field(name) then path else if path == "" then name else s"$path.$name"
+
+// A call through `recv` filed in the body's answer, where it is a `*Trait` some lend reaches.
+private note_pointer_use(cx: &LendCx, r: &FnRead, recv: TExpr)
+    val ty = texpr_type(recv)
+
+    pointer_key(ty) match
+        Some(key) ->
+            if !cx.pointed.has(key) then return
+
+            val filed = s"$key ${r.f.name}"
+
+            if !cx.uses.has(filed) then cx.uses.put(filed, PointerUse(key, r.f.name, ty))
+
+            note_write(r.sum, eval(cx, r, recv), filed)
+        None -> ()
+end note_pointer_use
+
 // -- the functions a scope reaches ------------------------------------------------------------------
 
 // Every function `root` reaches through its calls, `root` included, as `lend_edges` names them.
@@ -478,9 +602,47 @@ end lend_tree
 private lend_edges(cx: &LendCx, f: TFunc) -> Buf[string]
     val out = lend_names()
 
-    walk_block_stmts(f.body, expr_walk(true, e -> note_edge(cx, out, e)))
+    walk_whole(f, with_hidden(cx, expr_walk(true, e -> note_edge(cx, out, e))))
     out.names
 end lend_edges
+
+// Everything a call of `f` runs, walked: its body, and the clauses it states about itself.
+private walk_whole(f: TFunc, v: &TWalk)
+    walk_block_stmts(f.body, v)
+
+    for item in f.requires
+        walk_texpr(item.cond, v)
+
+    for item in f.ensures
+        walk_texpr(item.cond, v)
+
+    for item in f.olds
+        walk_texpr(item, v)
+end walk_whole
+
+// **The same walk, shown each call the tree does not say is one** as the call it is
+// (`node_effects.sysl`'s `hidden_calls`): an operator an `impl` answers, the `From` of a `?`, a
+// predicate, an invariant. A check with no body in the build is one the build left out.
+private with_hidden(cx: &LendCx, v: &TWalk) -> &TWalk =
+    TWalk(v.clauses, e -> hidden_shown(cx, v, e), w -> hidden_write_shown(cx, v, w), v.on_stmt)
+
+private hidden_shown(cx: &LendCx, v: &TWalk, e: TExpr)
+    v.on_expr(e)
+
+    for item in hidden_calls(e)
+        if in_build(cx, item.0) then v.on_expr(item.0)
+end hidden_shown
+
+private hidden_write_shown(cx: &LendCx, v: &TWalk, w: TWrite)
+    v.on_write(w)
+
+    for item in hidden_write_calls(w)
+        if in_build(cx, item.0) then v.on_expr(item.0)
+end hidden_write_shown
+
+private in_build(cx: &LendCx, call: TExpr) -> bool = *call.kind match
+    TCall(name, _, _, _) -> cx.funcs.has(name)
+    _ -> false
 
 private note_edge(cx: &LendCx, out: &LendNames, e: TExpr) = *e.kind match
     TCall(name, args, _, _) -> redirected(cx, name, args) match
@@ -516,15 +678,21 @@ private redirected(cx: &LendCx, name: string, args: Buf[TExpr]) -> Option[Buf[st
     Some(out)
 end redirected
 
-// The bodies a call through slot `slot` of `recv`'s table may run, where every table is in sight.
+// The bodies a call through slot `slot` of `recv`'s table may run, where every table is in sight. A
+// `&Trait` carries only a table made for a boxed value; a `*Trait` may carry either.
 private table_callees(cx: &LendCx, recv: TExpr, slot: int) -> Option[Buf[string]]
-    val tr = erased_trait(underlying(texpr_type(recv)))
+    val held = underlying(texpr_type(recv))
+    val tr = erased_trait(held)
 
     if cx.tables.is_none() || tr.is_none() || slot < 0 then return None
 
+    val counted = held match
+        Ref(_, _, _) -> true
+        _ -> false
     var out: Buf[string] = buf()
 
     for vt in trait_tables(cx.tables.unwrap(), tr.unwrap())
+        if counted && !vt.boxed then continue
         if usize(slot) >= vt.slots.len() then return None
 
         out.push(vt.slots[usize(slot)].target)
@@ -722,8 +890,9 @@ private read_function(cx: &LendCx, f: TFunc, plain: bool = false) -> &FnRead
     val r: &FnRead = FnRead(f, map(), map(), lend_sum_none(f.params.len()))
     val sink: &DefSink = DefSink(buf(), map(), buf(), buf())
 
-    walk_block_stmts(f.body, TWalk(true, e -> note_def_expr(cx, sink, e), w -> note_def_write(sink, w.place, w.value),
-                                   s -> note_def_stmt(sink, s)))
+    walk_block_stmts(f.body, with_hidden(cx, TWalk(true, e -> note_def_expr(cx, sink, e),
+                                                   w -> note_def_write(sink, w.place, w.value),
+                                                   s -> note_def_stmt(sink, s))))
 
     r.aliases = sink.aliases
 
@@ -751,8 +920,8 @@ private read_function(cx: &LendCx, f: TFunc, plain: bool = false) -> &FnRead
 
         if !changed then break
 
-    walk_block_stmts(f.body, TWalk(true, e -> read_node(cx, r, e), w -> read_write(cx, r, w.place, w.value),
-                                   s -> read_stmt(cx, r, s)))
+    walk_whole(f, with_hidden(cx, TWalk(true, e -> read_node(cx, r, e), w -> read_write(cx, r, w.place, w.value),
+                                        s -> read_stmt(cx, r, s))))
 
     if f.body.result.is_some() then r.sum.answer = fact_join(r.sum.answer, eval(cx, r, f.body.result.unwrap()))
 
@@ -948,6 +1117,18 @@ private plain_value(t: Type) -> bool = underlying(t) match
     Never -> true
     _ -> false
 
+// Whether every field is plain data, a simple enum included.
+private fields_plain(fields: Buf[(string, Type)]) -> bool
+    for item in fields
+        val simple = underlying(item.1) match
+            Enum(d) -> d.simple
+            _ -> false
+
+        if !simple && !plain_value(item.1) then return false
+
+    true
+end fields_plain
+
 private eval(cx: &LendCx, r: &FnRead, x: TExpr) -> Fact = *x.kind match
     TLoad(name, ty) -> r.aliases.get(name) match
         Some(place) -> eval(cx, r, place)
@@ -1114,7 +1295,19 @@ private read_node(cx: &LendCx, r: &FnRead, e: TExpr) = *e.kind match
                 for item in run
                     take_call(cx, r, callee_sum(cx, item), buf(), true)
             None -> take_call(cx, r, callee_sum(cx, name), args, false)
+    // A `?` that fails answers with the failure, or with what the conversion makes of it.
+    TTry(operand, _, _, _, ret_fail, _, convert) ->
+        if fields_plain(ret_fail.fields) then return
+
+        val failure = eval(cx, r, operand)
+
+        if convert.is_none()
+            r.sum.answer = fact_join(r.sum.answer, failure)
+        else
+            r.sum.answer = fact_join(r.sum.answer, answer_of(cx, r, callee_sum(cx, convert.unwrap()).answer,
+                                                             one_texpr(operand)))
     TVCall(recv, slot, args, ty, _) ->
+        note_pointer_use(cx, r, recv)
         read_release(cx, r, ty)
 
         val all = with_receiver(recv, args)
@@ -1390,6 +1583,12 @@ private check_root(cx: &LendCx, f: TFunc, lent: Lent, is_body: bool, window: Opt
     walk_block_stmts(f.body, TWalk(true, e -> judge_node_in(cx, r, lent, is_body, scope, said, window, e),
                                    w -> judge_write_in(cx, r, lent, is_body, scope, said, window, w),
                                    s -> ()))
+
+    // The calls the tree does not show, where nothing it does show was refused: the operator an `impl`
+    // answers is named as the program wrote it.
+    walk_block_stmts(f.body, TWalk(true, e -> judge_hidden(cx, r, lent, is_body, scope, said, window, hidden_calls(e)),
+                                   w -> judge_hidden(cx, r, lent, is_body, scope, said, window, hidden_write_calls(w)),
+                                   s -> ()))
     said.done
 end check_root
 
@@ -1473,18 +1672,20 @@ private judge_node(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: Sc
         TCall(name, args, ty, _) ->
             if ends_program(cx, name, ty) then return
 
-            var sums: Buf[&LendSum] = buf()
-
-            sums.push(callee_sum(cx, name))
-            judge_call(cx, r, lent, is_body, scope, said, e.span, callee_shown(cx, name), sums, args)
+            judge_call(cx, r, lent, is_body, scope, said, e.span, callee_shown(cx, name), one_name(name), args)
         TVCall(recv, slot, args, _, _) -> table_callees(cx, recv, slot) match
             Some(targets) ->
-                var sums: Buf[&LendSum] = buf()
+                pointer_key(texpr_type(recv)) match
+                    Some(key) ->
+                        if !is_body && cx.pointed.has(key) && lent_hit(lent, eval(cx, r, recv), key)
+                            refuse_pointer(cx, lent, scope, e.span, receiver_shown(recv), "",
+                                           PointerUse(key, r.f.name, texpr_type(recv)))
+                            said.done = true
+                            return
+                        end if
+                    None -> ()
 
-                for item in targets
-                    sums.push(callee_sum(cx, item))
-
-                judge_call(cx, r, lent, is_body, scope, said, e.span, receiver_shown(recv), sums,
+                judge_call(cx, r, lent, is_body, scope, said, e.span, receiver_shown(recv), targets,
                            with_receiver(recv, args))
             None ->
                 val why = if closure_table(texpr_type(recv)) then "a call through a closure"
@@ -1507,10 +1708,43 @@ private judge_node(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: Sc
         _ -> ()
 end judge_node
 
+private one_name(name: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    out.push(name)
+    out
+end one_name
+
+// The calls a node makes that the tree does not show (`with_hidden`), judged as a call by name is and
+// named by the operator that makes each, where one does.
+private judge_hidden(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: Scope, said: &Said,
+                     window: Option[Span], calls: Buf[(TExpr, string)])
+    for item in calls
+        if said.done then return
+        if !in_window(window, item.0.span) || !in_build(cx, item.0) then continue
+
+        *item.0.kind match
+            TCall(name, args, _, _) ->
+                val shown = if item.1 == "" then callee_shown(cx, name) else item.1
+
+                judge_call(cx, r, lent, is_body, scope, said, item.0.span, shown, one_name(name), args)
+            _ -> ()
+    end for
+end judge_hidden
+
+// Whether what a callee does, filed under `key` in its answer and done to what `fact` says, may be done
+// to what the scope lends. A call through a `*Trait` is judged in a child alone (`§ a pointer to an
+// object`).
+private judged(cx: &LendCx, lent: Lent, is_body: bool, fact: Fact, key: string) -> bool = cx.uses.get(key) match
+    Some(u) -> !is_body && lent_hit(lent, fact, u.key)
+    None -> lent_hit(lent, fact, key)
+
 // A call judged by what its callees write, each through the arguments it is handed.
 private judge_call(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: Scope, said: &Said, at: Span,
-                   shown: string, sums: Buf[&LendSum], args: Buf[TExpr])
-    for s in sums
+                   shown: string, callees: Buf[string], args: Buf[TExpr])
+    for callee in callees
+        val s = callee_sum(cx, callee)
+
         if s.opaque != ""
             refuse_unseen(cx, lent, scope, at, shown, s.opaque)
             said.done = true
@@ -1518,14 +1752,14 @@ private judge_call(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: Sc
         end if
 
         for k in s.other
-            if lent_hit(lent, fact_unknown(), k)
-                refuse_write(cx, lent, is_body, scope, at, s"'$shown'", k, false)
+            if judged(cx, lent, is_body, fact_unknown(), k)
+                refuse_call(cx, lent, is_body, scope, at, shown, callee, args, None, k)
                 said.done = true
                 return
 
         for k in s.glob
-            if lent_hit(lent, fact_global(), k)
-                refuse_write(cx, lent, is_body, scope, at, s"'$shown'", k, false)
+            if judged(cx, lent, is_body, fact_global(), k)
+                refuse_call(cx, lent, is_body, scope, at, shown, callee, args, None, k)
                 said.done = true
                 return
 
@@ -1533,17 +1767,89 @@ private judge_call(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: Sc
             val a = if i < args.len() then eval(cx, r, args[i]) else fact_unknown()
 
             for k in s.top[i]
-                if lent_hit(lent, a, k)
-                    refuse_through(cx, lent, is_body, scope, at, shown, args, i, k)
+                if judged(cx, lent, is_body, a, k)
+                    refuse_call(cx, lent, is_body, scope, at, shown, callee, args, Some(i), k)
                     said.done = true
                     return
 
             for k in s.deep[i]
-                if lent_hit(lent, fact_deepen(a), k)
-                    refuse_through(cx, lent, is_body, scope, at, shown, args, i, k)
+                if judged(cx, lent, is_body, fact_deepen(a), k)
+                    refuse_call(cx, lent, is_body, scope, at, shown, callee, args, Some(i), k)
                     said.done = true
                     return
 end judge_call
+
+// A call refused for what `callee` does under `key`: a call through a `*Trait`, a write through
+// argument `through`, or a write of its own.
+private refuse_call(cx: &LendCx, lent: Lent, is_body: bool, scope: Scope, at: Span, shown: string, callee: string,
+                    args: Buf[TExpr], through: Option[usize], key: string)
+    cx.uses.get(key) match
+        Some(u) ->
+            refuse_pointer(cx, lent, scope, at, shown, callee, u)
+            return
+        None -> ()
+
+    through match
+        Some(i) -> refuse_through(cx, lent, is_body, scope, at, shown, args, i, key)
+        None -> refuse_write(cx, lent, is_body, scope, at, s"'$shown'", key, false)
+end refuse_call
+
+// **A child's call through a `*Trait` the lend reaches**, said with what holds the pointer: the closure
+// the call runs, where that is the one, or the first object found to hold a pointer to such a value.
+private refuse_pointer(cx: &LendCx, lent: Lent, scope: Scope, at: Span, shown: string, callee: string, u: PointerUse)
+    val o = pointer_origin(lent, shown, u.key)
+    val from = captured_at(lent.sites[o.1].call, o.0)
+    val called = if shown == "the callee" then "this calls" else s"'$shown' calls"
+    var held = ""
+
+    for item in cx.holders
+        if item.key != u.key || item.capture != from then continue
+
+        val body = item.holder match
+            Struct(d) -> s"${d.base}.call"
+            _ -> ""
+        val ran = body != "" && (body == callee || body == u.home)
+
+        if held == "" || ran then held = s"${holder_shown(cx, scope, item)} '${item.path}', a '${type_show(item.ty)}'"
+        if ran then break
+    end for
+
+    val (synced, counted) = underlying(u.ty) match
+        Ptr(inner, ro, nn) -> (type_show(Ptr(with_sync(*inner), ro, nn)), s"&${type_show(*inner)}")
+        _ -> (type_show(u.ty), type_show(u.ty))
+
+    cx.a.fault(scope, at, s"$called through a '${type_show(u.ty)}' on a thread of this scope, and nothing asked " +
+               s"whether two threads may be inside the value it points at: $held, and '${o.0}', which is lent to the " +
+               s"threads of this scope, reaches it. Hold a '$synced' there, whose value is asked where '&' takes its " +
+               s"address, or a '$counted', which is lent with the rest; or make the call after the scope returns")
+end refuse_pointer
+
+// How a capture of the lent closure with the body `call` is filed among the holders.
+private captured_at(call: string, name: string) -> string = s"$call $name"
+
+// The capture a pointer filed under `key` is reached from: the one `shown` is read off, where that one
+// reaches such a pointer, or the first that does.
+private pointer_origin(lent: Lent, shown: string, key: string) -> (string, usize)
+    for j in 0..<lent.sites.len()
+        val s = lent.sites[j]
+
+        for i in 0..<s.names.len()
+            if (shown == s.names[i] || shown.starts_with(s"${s.names[i]}.")) && s.keys[i].has(key) then
+                return (s.names[i], j)
+    end for
+
+    hit_origin(lent, key)
+end pointer_origin
+
+// What holds a pointer, as the head of a sentence that goes on to name the field.
+private holder_shown(cx: &LendCx, scope: Scope, h: PointerHolder) -> string = h.holder match
+    Struct(d) ->
+        if !is_closure_literal(h.holder) then return s"a '${type_show(h.holder)}' holds"
+
+        cx.made.get(d.base) match
+            Some(m) -> s"the closure made at ${written_at(cx, scope, m.0, m.1)} captures"
+            None -> "a closure captures"
+    _ -> s"a '${type_show(h.holder)}' holds"
 
 // The name a reader knows a callee by: its member or function name, without the module or an
 // instance's type arguments.
@@ -1603,6 +1909,16 @@ private local_shown(name: string) -> string
 
     name[0..<n]
 end local_shown
+
+// Where something in the body `home` was written, as `line:column`, with its file where a reader of
+// `scope` is in another.
+private written_at(cx: &LendCx, scope: Scope, home: string, at: Span) -> string
+    val src = func_home(cx.a, home).src
+    val found = src.locate(at.start)
+    val place = s"${found.line}:${found.col + literate_shift(src)}"
+
+    if src.name == scope.src.name then place else s"$place of '${basename(src.name)}'"
+end written_at
 
 // Where a lend's thread was spawned, as `line:column`.
 private spawned_at(cx: &LendCx, s: LendSite) -> string
