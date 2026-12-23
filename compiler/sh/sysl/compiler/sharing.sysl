@@ -2,7 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.{Span, source_of}
 import sysl.buf.{Buf, buf}
-import sysl.container.{Map, map, Set}
+import sysl.container.{Map, map, Set, set}
 import sysl.text.Search
 
 // What an object reached through an atomic reference may contain.
@@ -118,7 +118,7 @@ private share_walk(t: Type, path: Buf[string], holder: Option[Type],
         //
         // **What the lend marks is counted objects, so a `*Trait` is still asked**: the value it
         // points at is reached by no count, and nothing the lend does makes what it holds atomic.
-        else if !laid && !copied && !named && is_lent_closure(d) then pointer_walk_fields(d.fields, path, t, 0)
+        else if !laid && !copied && !named && is_lent_closure(d) then lent_pointer(d, path, t)
         else if !laid && !copied && !named && is_lending_closure(d) then lent_walk_fields(d.fields, path, t, formed)
         else share_walk_fields(unguarded(d), path, "", t, laid, copied, named, formed)
 
@@ -323,37 +323,49 @@ end share_walk_variants
 
 // The first `*Trait` (a `*Fn` among them) a lent closure's captures reach, through its fields, elements, variants and the
 // objects its references hold -- what the lend marks, and so all a second domain may reach through it.
-// The depth bounds the walk over a type that holds itself.
+// `seen` holds every struct and enum the walk has entered, by its full name: one met again is passed
+// over, since what it holds was asked at its first meeting -- which ends the walk over a type that
+// holds itself, and keeps it to one visit a type however deep the graph goes.
 private pointer_walk_fields(fields: Buf[(string, Type)], path: Buf[string], holder: Type,
-                            depth: int) -> Option[Unshareable]
+                            seen: *Set[string]) -> Option[Unshareable]
     for item in fields
         val at = if is_anonymous_field(item.0) then path else extended_path(path, item.0)
-        val found = pointer_walk(item.1, at, holder, depth)
+        val found = pointer_walk(item.1, at, holder, seen)
 
         if found.is_some() then return found
 
     None
 end pointer_walk_fields
 
-private pointer_walk(t: Type, path: Buf[string], holder: Type, depth: int) -> Option[Unshareable]
-    if depth > 8 then return None
-
+private pointer_walk(t: Type, path: Buf[string], holder: Type, seen: *Set[string]) -> Option[Unshareable]
     t match
         Ptr(inner, _, _) -> if unsynced_object(*inner) then Some(Unshareable(path, t, Some(holder))) else None
-        Ref(inner, sync, _) -> if sync then None else pointer_walk(*inner, path, holder, depth + 1)
-        Array(_, elem, _) -> pointer_walk(*elem, path, holder, depth)
-        Slice(elem, _) -> pointer_walk(*elem, path, holder, depth + 1)
-        Constrained(d) -> pointer_walk(d.base, path, holder, depth)
-        Struct(d) -> pointer_walk_fields(d.fields, path, t, depth + 1)
+        Ref(inner, sync, _) -> if sync then None else pointer_walk(*inner, path, holder, seen)
+
+        // The lend marks what a weak reference names (`emit_lend.sysl`), and a child may upgrade it.
+        Weak(inner) -> pointer_walk(*inner, path, holder, seen)
+        Array(_, elem, _) -> pointer_walk(*elem, path, holder, seen)
+        Slice(elem, _) -> pointer_walk(*elem, path, holder, seen)
+        Constrained(d) -> pointer_walk(d.base, path, holder, seen)
+        Struct(d) -> if seen.add(mangle(t)) then pointer_walk_fields(d.fields, path, t, seen) else None
         Enum(d) ->
+            if !seen.add(mangle(t)) then return None
+
             for v in d.variants
-                val found = pointer_walk_fields(v.fields, path, t, depth + 1)
+                val found = pointer_walk_fields(v.fields, path, t, seen)
 
                 if found.is_some() then return found
 
             None
         _ -> None
 end pointer_walk
+
+// The first `*Trait` the captures of a lent closure reach.
+private lent_pointer(d: &StructType, path: Buf[string], t: Type) -> Option[Unshareable]
+    var seen: Set[string] = set()
+
+    pointer_walk_fields(d.fields, path, t, &seen)
+end lent_pointer
 
 // A path with one more step on the end. **Built fresh rather than pushed onto**, since a `Buf`
 // handed on is a second name for one buffer and the walk hands the same path to every field.

@@ -1,0 +1,355 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
+
+// **What runs between a postcondition's check and the caller's next instruction** -- which is what
+// decides whether the clause still holds when a call site repeats it (`contract_assume.sysl`).
+//
+// An `ensure` is checked once the value a `return` hands back is worked out, and the frame ends after
+// that: its `defer`s run, its locals and the parameters it owns are let go of, and a release that is
+// the last one runs a destructor. All of that is code, and it can write anything the clause read
+// through a pointer or out of a module's storage: `ensure g.open == 1` beside `defer g.open = 0`
+// passes its check and is false in the caller.
+//
+// **So a clause is told where nothing can run after its check, or where what it reads is out of reach
+// of anything that does** (`reads_own_values`): the parameters and the answer, by value.
+//
+// Two bodies leave a caller with no check having passed at all, and say nothing: one a `?` can leave,
+// which hands the failure back without running a clause, and an `async` one, whose call only makes the
+// task.
+//
+// **Every answer here defaults to the one that says nothing.** What a node this file has no arm for
+// costs is an assumption, never a wrong one.
+
+// Which of `f`'s postconditions a call site may repeat, one answer a clause; nothing at all where a
+// call can come back without the check. `written` is what the body and the clauses may have rebound.
+told_clauses(e: *Emit, f: TFunc, written: Set[string], viewed: bool) -> Option[Buf[bool]]
+    if f.ghost || f.marks.is_async() || leaves_unchecked(f.body) then return None
+
+    var out: Buf[bool] = buf()
+
+    for _ in f.ensures
+        out.push(false)
+
+    var late = runs_late(e, f, written, viewed)
+    var i = f.ensures.len()
+
+    // The clauses run in order, so one that calls something can change what an earlier one read.
+    while i > 0
+        i -= 1
+
+        val clause = f.ensures[i].cond
+
+        if !ghostly(e, clause)
+            out[i] = reads_own_values(clause) || !late && !(heap_sized() && names_storage(clause))
+            late = late || writes_something(clause)
+
+    Some(out)
+end told_clauses
+
+// Whether checking a clause may change anything: a call or a write in it, or a comparison that is a
+// method of the program's.
+private writes_something(clause: TExpr) -> bool
+    val seen: &Late = Late(false)
+
+    walk_texpr(clause, expr_walk(true, x -> *x.kind match
+        TCompare(_, cmps) ->
+            for c in cmps
+                if c.dispatch.is_some() then seen.yes = true
+        _ -> if !inert_leaf(x) then seen.yes = true))
+    seen.yes
+end writes_something
+
+// Whether the body holds a `?`: a failure leaves the function there, and no clause is checked.
+private leaves_unchecked(b: TBlock) -> bool
+    val seen: &Late = Late(false)
+
+    walk_block_stmts(b, expr_walk(true, x -> *x.kind match
+        TTry(_, _, _, _, _, _, _) -> seen.yes = true
+        _ -> ()))
+    seen.yes
+end leaves_unchecked
+
+// Whether everything a clause reads is a value of the caller's own to repeat: a parameter or the
+// answer, a field of one held by value, a length, a constant, and arithmetic over those. Nothing that
+// runs after the check can reach any of it.
+private reads_own_values(x: TExpr) -> bool = *x.kind match
+    TIntLit(_, _) -> true
+    TFloatLit(_, _) -> true
+    TQuadLit(_, _, _) -> true
+    TBoolLit(_) -> true
+    TNullLit(_) -> true
+    TUnitLit -> true
+    TStrLit(_) -> true
+    TLoad(_, _) -> true
+    TResult(_) -> true
+    TField(r, _, _) -> underlying(texpr_type(r)) match
+        Struct(_) -> reads_own_values(r)
+        _ -> false
+    TLen(r, _) -> reads_own_values(r)
+    TCast(o, _) -> reads_own_values(o)
+    TFloorCast(o, _) -> reads_own_values(o)
+    TUnary(_, o, _) -> reads_own_values(o)
+    TBinary(_, l, r, _) -> reads_own_values(l) && reads_own_values(r)
+    TLogical(_, l, r) -> reads_own_values(l) && reads_own_values(r)
+    TCompare(operands, _) ->
+        for item in operands
+            if !reads_own_values(item) then return false
+
+        true
+    _ -> false
+
+// Whether a clause names a module's own writable storage. A heap the program supplies itself keeps
+// its books in some, and every storage given back after the check is a call into it.
+private names_storage(clause: TExpr) -> bool
+    val seen: &Late = Late(false)
+
+    walk_texpr(clause, expr_walk(true, x -> *x.kind match
+        TGlobal(_, _, writable) -> if writable then seen.yes = true
+        _ -> ()))
+    seen.yes
+end names_storage
+
+private struct Late
+    yes: bool
+
+// Whether anything that runs once the clauses are checked may write: a `defer` or an `errdefer`
+// wherever it stands, and a release that may be the last of something whose teardown runs code.
+//
+// What the frame may still hold at its end is a local, a parameter it was handed a count of or
+// assigned, and a value worked out along the way that was given a slot or a count of its own.
+private runs_late(e: *Emit, f: TFunc, written: Set[string], viewed: bool) -> bool
+    val seen: &Late = Late(false)
+    val kept = kept_at_end(f.body)
+    val sink: &LateSink = LateSink(viewed, seen, buf(), buf(), has_return(f.body), kept)
+
+    for i in 0..<f.params.len()
+        val p = f.params[i]
+
+        if p.0 == kept && !walk_of(e, p.1).code then continue
+
+        // A borrowed one is held by the caller for the length of the call, so nothing given back here
+        // is its last.
+        if e.owned_params.has(owned_key(f.name, i)) || written.has(p.0) || written.has(OPAQUE)
+            if ends_with_code(e, p.1, viewed) then return true
+
+    walk_stmts(f.body.stmts, TWalk(true, x -> late_expr(e, sink, x), w -> sink.places.push(w.place.kind),
+                                   s -> late_stmt(e, sink, s, written)))
+
+    if f.body.result.is_some()
+        val r = f.body.result.unwrap()
+
+        // The answer's own count goes to the caller; what working it out made is still held.
+        sink.placed.push(r.kind)
+        sink.ending = true
+        walk_texpr(r, TWalk(true, x -> late_expr(e, sink, x), w -> sink.places.push(w.place.kind),
+                            s -> late_stmt(e, sink, s, written)))
+
+    seen.yes
+end runs_late
+
+// The local or parameter the body's last act puts in storage that outlives the frame -- `self.elems =
+// bigger`, `slot_place(self.elems, i, v)` -- or an empty name. What it was put in holds a share when the
+// clauses are checked, so the frame's own is not the last. A body with a `return` can leave before that.
+private kept_at_end(b: TBlock) -> string
+    if has_return(b) then return ""
+
+    if b.result.is_some() then return kept_by(b.result.unwrap())
+    if b.stmts.is_empty() then return ""
+
+    b.stmts[b.stmts.len() - 1] match
+        TExprStmt(x) -> kept_by(x)
+        TWriteStmt(w) -> if w.op == "=" then stored_name(w.place, w.value) else ""
+        _ -> ""
+end kept_at_end
+
+private kept_by(x: TExpr) -> string = *x.kind match
+    TRecheck(after, _, _, _) -> kept_by(after)
+    TStore(place, value, _, _) -> stored_name(place, value)
+    TSlots(op, args, _, _) -> if op == "slot_place" then stored_name(args[0], args[2]) else ""
+    _ -> ""
+
+private stored_name(place: TExpr, value: TExpr) -> string
+    if !outside_frame(place) then return ""
+
+    *value.kind match
+        TLoad(name, _) -> name
+        _ -> ""
+end stored_name
+
+// What one body's walk notes as it goes down: the nodes that are only the way to a place inside them
+// (`places`), the ones whose value lands in a slot judged by its own type or in the caller's hands
+// (`placed`), and whether a value read along the way may still be held when the clauses are checked --
+// inside the body's result, or anywhere in a body with a `return` in it, whose statement is still open.
+private struct LateSink
+    viewed: bool
+    late: &Late
+    places: Buf[&TExprKind]
+    placed: Buf[&TExprKind]
+    ending: bool
+    kept: string
+
+private holds_kind(xs: Buf[&TExprKind], k: &TExprKind) -> bool
+    for item in xs
+        if item === k then return true
+
+    false
+end holds_kind
+
+private has_return(b: TBlock) -> bool
+    val seen: &Late = Late(false)
+
+    walk_block_stmts(b, stmt_walk(true, s -> s match
+        TReturn(_) -> seen.yes = true
+        _ -> ()))
+    seen.yes
+end has_return
+
+private late_stmt(e: *Emit, k: &LateSink, s: TStmt, written: Set[string]) = s match
+    TDefer(_, _) -> k.late.yes = true
+    TVarDecl(name, ty, init, _) ->
+        k.placed.push(init.kind)
+
+        // New storage nothing else was ever put in is a plain buffer, so only its elements can run
+        // anything; any other view may be keeping an object alive.
+        val made = *init.kind match
+            TSlots(op, _, _, _) -> op == "slot_storage" || op == "try_slot_storage"
+            TBufLit(_, _) -> true
+            TBufFill(_, _, _) -> true
+            _ -> false
+
+        val fresh = made && !written.has(name) && !written.has(OPAQUE)
+        val held = underlying(ty) match
+            Slice(elem, _) -> if fresh then *elem else ty
+            _ -> ty
+
+        if ends_with_code(e, held, k.viewed && name != k.kept) then k.late.yes = true
+    TReturn(value) -> if value.is_some() then k.placed.push(value.unwrap().kind)
+    _ -> ()
+
+// One node. A place read on the way to a part of it holds nothing; one read for its value holds a count
+// to the end of its statement, and to the end of the frame where it is too large for a register; a
+// computed value may be given a slot of the frame's.
+private late_expr(e: *Emit, k: &LateSink, x: TExpr)
+    *x.kind match
+        TField(r, _, _) -> k.places.push(r.kind)
+        TLen(r, _) -> k.places.push(r.kind)
+        TIndex(r, _, _) -> k.places.push(r.kind)
+        TAddrOf(p, _) -> k.places.push(p.kind)
+        TStore(p, _, _, _) -> k.places.push(p.kind)
+        TUpdate(p, _, _, _, _, _, _) -> k.places.push(p.kind)
+        TIncDec(p, _, _, _, _) -> k.places.push(p.kind)
+
+        // The storage a slot form works on is read where it lies, and so is the run it copies out of.
+        TSlots(op, args, _, _) ->
+            if !args.is_empty() then k.places.push(args[0].kind)
+
+            if op == "slot_place_run"
+                run_read(k, args[2])
+
+        // A struct's clauses are read again off the struct where it lies.
+        TRecheck(after, recv, _, _) ->
+            k.placed.push(after.kind)
+            k.places.push(recv.kind)
+
+        // What a pattern or a loop binds is a local of its own.
+        TMatch(subject, _, _) -> bound_from(e, k, subject)
+        TForEach(_, elem_ty, seq, _, _, _) ->
+            if ends_with_code(e, elem_ty, k.viewed) then k.late.yes = true
+
+            bound_from(e, k, seq)
+        TIterate(_, cursor_ty, _, _, _, _, _, _) ->
+            if ends_with_code(e, cursor_ty, k.viewed) then k.late.yes = true
+        TIf(cond, _, _, _) -> bound_terms(e, k, cond)
+        TWhile(cond, _, _, _) -> bound_terms(e, k, cond)
+        _ -> ()
+
+    *x.kind match
+        // A local is judged where it is declared, and a parameter by who owns it.
+        TLoad(_, _) -> return
+        _ -> ()
+
+    if holds_kind(k.placed, x.kind) then return
+
+    val ty = texpr_type(x)
+
+    if is_place(x)
+        if holds_kind(k.places, x.kind) then return
+        if !k.ending && !e.layout.indirect(ty) then return
+
+    if ends_with_code(e, ty, k.viewed) then k.late.yes = true
+end late_expr
+
+// The run a `slot_place_run` copies out of: a cut of a place, read where that lies.
+private run_read(k: &LateSink, run: TExpr)
+    *run.kind match
+        TConstView(inner, _) ->
+            k.placed.push(run.kind)
+            run_read(k, inner)
+        TSlice(base, _, _, _, _) ->
+            k.places.push(base.kind)
+            k.placed.push(run.kind)
+        _ -> ()
+end run_read
+
+private bound_from(e: *Emit, k: &LateSink, subject: TExpr)
+    if ends_with_code(e, texpr_type(subject), k.viewed) then k.late.yes = true
+
+private bound_terms(e: *Emit, k: &LateSink, cond: Buf[TCondTerm])
+    for item in cond
+        item match
+            TCondIs(subject, _, _) -> bound_from(e, k, subject)
+            _ -> ()
+end bound_terms
+
+// Whether letting go of a value of `t` may run code of the program's. A view's owner may be any box
+// with an array in it, so a view may run what such a box's teardown does (`viewed`).
+private ends_with_code(e: *Emit, t: Type, viewed: bool) -> bool
+    val w = walk_of(e, t)
+
+    w.code || w.wide && viewed
+end ends_with_code
+
+// Whether some object of the program's that a view could be keeping alive -- one holding an array --
+// runs code when it goes. A build that does not see the whole program cannot say it has none, nor can
+// one with tasks, whose frames hold whatever their bodies declared.
+views_run_code(e: *Emit, p: TProgram) -> bool
+    if !p.entry_point || !e.asyncs.is_empty() then return true
+    if e.dropping.is_empty() then return false
+
+    val seen: &Late = Late(false)
+
+    for t in e.dropping
+        if holds_an_array(t) then return true
+
+    val v = expr_walk(true, x -> *x.kind match
+        TBox(value, _) -> viewed_box(e, seen, texpr_type(value))
+        TStructNew(decl, _) -> if is_closure_literal(Struct(decl)) then viewed_box(e, seen, Struct(decl))
+        _ -> ())
+
+    for i in 0..<p.funcs.len()
+        if !seen.yes then walk_block_stmts(p.funcs[i].body, v)
+
+    for i in 0..<p.vals.len()
+        if p.vals[i].init.is_some() then walk_texpr(p.vals[i].init.unwrap(), v)
+
+    walk_stmts(p.main, v)
+    seen.yes
+end views_run_code
+
+private viewed_box(e: *Emit, seen: &Late, payload: Type)
+    if !seen.yes && holds_an_array(payload) && walk_of(e, payload).code then seen.yes = true
+
+private holds_an_array(t: Type) -> bool
+    var parts: Buf[Type] = buf()
+
+    by_value_parts(t, &parts)
+
+    for item in parts
+        item match
+            Array(_, _, _) -> return true
+            _ -> ()
+
+    false
+end holds_an_array

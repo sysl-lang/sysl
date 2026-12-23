@@ -1,0 +1,716 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.text.{Search, str_builder}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// What a caller is told of a callee's `ensure`, where the clause does not hold when the caller goes on
+// (`contract_assume.sysl`, `contract_late.sysl`). A clause is checked before the function's `defer`s and
+// destructors run, a `?` leaves with no check at all, and an argument read again after the call is not
+// what the callee was handed where a later argument assigned it. Told anyway, `-O2` folds the caller
+// against a fact that is false, and answers wrongly from ordinary code.
+//
+// So the cells run at `-O0`, where an assumption has no reader, and at `-O2`; each prints its name and
+// `ok`. The other half reads the IR: a clause that does hold is still told, since losing the fact would
+// make every one of these pass.
+
+private var ens_units_cache: Buf[Program] = buf()
+private var ens_units_read: bool = false
+
+private ens_units() -> Buf[Program]
+    if ens_units_read then return ens_units_cache
+
+    ens_units_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> ens_units_cache = units
+
+    ens_units_cache
+end ens_units
+
+private ens_no_library() -> bool
+    if ens_units().is_empty()
+        println("skipped: the standard module's source is not on this machine")
+        return true
+
+    false
+end ens_no_library
+
+private ens_ir(text: string) -> string
+    val parsed = parse(source_of("t.sysl", text))
+
+    if !parsed.ok() then panic(s"the fixture was refused: ${parsed.first().message}")
+
+    var units: Buf[Program] = buf()
+
+    for item in ens_units()
+        units.push(item)
+
+    units.push(parsed.program)
+
+    val done = analyze_bodies(units, host_target())
+
+    if !done.reported.is_empty() then panic(s"the fixture was refused: ${done.reported[0].diag.message}")
+
+    val whole = program_of(done, "")
+    val promotions = post_analysis_checks(done.an, whole, buf())
+    val said = errors_of(done.an.diagnostics())
+
+    if !said.is_empty() then panic(s"the fixture was refused: ${analysis_report(said)}")
+
+    val kept = prune(strip_tests(whole), program_own(units))
+
+    ir_print_module(codegen_with_gaps(kept, host_target(), promotions).0)
+end ens_ir
+
+// The emitted text of the function whose `define` names a symbol starting with `symbol`.
+private ens_body(out: string, symbol: string) -> string
+    var b = str_builder()
+    var inside = false
+
+    for line in lines_of(out)
+        if !inside && line.starts_with("define ") && line.contains("@" + symbol) then inside = true
+
+        if inside
+            if line == "}" then return b.finish()
+
+            b.push(line)
+            b.push_char('\n')
+
+    panic(s"no definition of '$symbol' in:\n$out")
+end ens_body
+
+private ens_told(text: string, symbol: string) -> bool =
+    ens_body(ens_ir(text), symbol).contains("call void @llvm.assume(")
+
+private ens_run(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-ens").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(s"$root/built"))
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            panic(failure_text(why))
+        Ok(_) -> ()
+
+    val said = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    val o = said.unwrap()
+
+    assert(o.status.ok(), s"the program failed at -O$level:\n${o.text}${o.err.unwrap_or("")}")
+    o.text
+end ens_run
+
+// Every cell named says `ok`, in order, and nothing else is printed.
+private ens_cells(text: string, names: []const string)
+    if ens_no_library() then return
+
+    var want = str_builder()
+
+    for n in names
+        want.push(n)
+        want.push(" ok\n")
+
+    val expected = want.finish()
+
+    for level in ["0", "2"]
+        val got = ens_run(text, level)
+
+        assert(got == expected, s"at -O$level:\n$got")
+end ens_cells
+
+// -- what runs after the check --------------------------------------------------------------------------
+
+private ens_after() -> string = raw"""
+    struct Gate
+        open: int
+        n: int
+
+    struct Guard
+        gate: *Gate
+
+    impl Drop for Guard
+        drop(self) = self.gate.open = 0
+
+    struct Slab
+        cells: [4]int
+        gate: *Gate
+
+    impl Drop for Slab
+        drop(self) = self.gate.open = 0
+
+    struct Lock
+        held: int
+        n: int
+
+        @noinline
+        with_lock(*self) -> int
+            ensure self.held == 1
+
+            self.held = 1
+
+            defer self.held = 0
+
+            self.n + 1
+
+    struct Dev
+        state: volatile int
+
+    var level = 0
+
+    @noinline
+    deferred(g: *Gate) -> int
+        ensure g.open == 1
+
+        defer g.open = 0
+
+        g.open = 1
+        g.n
+
+    @noinline
+    quiet(g: *Gate)
+        ensure g.open == 1
+
+        defer g.open = 0
+
+        g.open = 1
+
+    @noinline
+    early(g: *Gate, n: int) -> int
+        ensure g.open == 1
+
+        defer g.open = 0
+
+        g.open = 1
+
+        if n > 1 then return n
+
+        7
+
+    @noinline
+    failing(g: *Gate) -> Result[int, int]
+        ensure g.open == 1
+
+        errdefer g.open = 0
+
+        g.open = 1
+        Err(3)
+
+    @noinline
+    leveled(n: int) -> int
+        ensure level == 1
+
+        defer level = 0
+
+        level = 1
+        n
+
+    @noinline
+    answers(g: &Gate) -> &Gate
+        ensure result.open == 1
+
+        defer g.open = 0
+
+        g.open = 1
+        g
+
+    @noinline
+    guarded(g: *Gate) -> int
+        ensure g.open == 1
+
+        val hold: &Guard = Guard(g)
+
+        g.open = 1
+        g.n
+
+    @noinline
+    cells_of(g: *Gate) -> []int
+        val s: &Slab = Slab([1; 4], g)
+
+        s.cells[0..<4]
+
+    @noinline
+    viewing(g: *Gate) -> int
+        ensure g.open == 1
+
+        val xs = cells_of(g)
+
+        g.open = 1
+        xs[0]
+
+    @noinline
+    make_guard(g: *Gate) -> &Guard = Guard(g)
+
+    count_of(g: &Guard) -> int = g.gate.n
+
+    @noinline
+    passing(g: *Gate) -> int
+        ensure g.open == 1
+
+        g.open = 1
+        count_of(make_guard(g))
+
+    fails(n: int) -> Result[int, int] = if n > 3 then Err(n) else Ok(n)
+
+    @noinline
+    tried(g: *Gate, n: int) -> Result[int, int]
+        ensure g.open == 1
+
+        val x = fails(n)?
+
+        g.open = 1
+        Ok(x)
+
+    @noinline
+    close(g: *Gate) -> bool
+        g.open = 0
+        true
+
+    @noinline
+    clauses(g: *Gate) -> int
+        ensure g.open == 1
+        ensure close(g)
+
+        g.open = 1
+        g.n
+
+    @noinline
+    async later(g: *Gate) -> int
+        ensure g.open == 1
+
+        g.open = 1
+        g.n
+
+    @noinline
+    settle(d: *Dev) -> int
+        ensure d.state == 1
+
+        defer d.state = 0
+
+        d.state = 1
+        3
+
+    @noinline
+    c_defer() -> bool
+        var g = Gate(5, 2)
+        val r = deferred(&g)
+
+        g.open != 1 && r == 2
+
+    @noinline
+    c_unit() -> bool
+        var g = Gate(5, 2)
+
+        quiet(&g)
+        g.open != 1
+
+    @noinline
+    c_return() -> bool
+        var g = Gate(5, 2)
+        val r = early(&g, 2)
+
+        g.open != 1 && r == 2
+
+    @noinline
+    c_errdefer() -> bool
+        var g = Gate(5, 2)
+        val r = failing(&g)
+
+        g.open != 1 && r.is_err()
+
+    @noinline
+    c_module() -> bool
+        val r = leveled(2)
+
+        level != 1 && r == 2
+
+    @noinline
+    c_answer() -> bool
+        val g: &Gate = Gate(5, 2)
+
+        answers(g).open != 1
+
+    @noinline
+    c_member() -> bool
+        var l = Lock(0, 1)
+        val r = l.with_lock()
+
+        l.held != 1 && r == 2
+
+    @noinline
+    c_destructor() -> bool
+        var g = Gate(5, 2)
+        val r = guarded(&g)
+
+        g.open != 1 && r == 2
+
+    @noinline
+    c_view() -> bool
+        var g = Gate(5, 2)
+        val r = viewing(&g)
+
+        g.open != 1 && r == 1
+
+    @noinline
+    c_temporary() -> bool
+        var g = Gate(5, 2)
+        val r = passing(&g)
+
+        g.open != 1 && r == 2
+
+    @noinline
+    c_question() -> bool
+        var g = Gate(5, 2)
+        val r = tried(&g, 9)
+
+        g.open != 1 && r.is_err()
+
+    @noinline
+    c_clause() -> bool
+        var g = Gate(5, 2)
+        val r = clauses(&g)
+
+        g.open != 1 && r == 2
+
+    @noinline
+    c_task() -> bool
+        var g = Gate(5, 2)
+        val t = later(&g)
+        val before = g.open
+
+        before != 1 && block_on(t) == 2 && g.open == 1
+
+    @noinline
+    c_volatile() -> bool
+        var d = Dev(4)
+        val r = settle(&d)
+
+        d.state != 1 && r == 3
+
+    say(name: string, ok: bool) = println(s"$name ${if ok then "ok" else "bad"}")
+
+    main()
+        say("defer", c_defer())
+        say("unit", c_unit())
+        say("return", c_return())
+        say("errdefer", c_errdefer())
+        say("module", c_module())
+        say("answer", c_answer())
+        say("member", c_member())
+        say("destructor", c_destructor())
+        say("view", c_view())
+        say("temporary", c_temporary())
+        say("question", c_question())
+        say("clause", c_clause())
+        say("task", c_task())
+        say("volatile", c_volatile())
+    """
+
+@test("a postcondition something running after its check made false is not told to the caller")
+ens_nothing_run_after_the_check_is_missed() =
+    ens_cells(ens_after(), ["defer", "unit", "return", "errdefer", "module", "answer", "member", "destructor",
+                            "view", "temporary", "question", "clause", "task", "volatile"])
+
+// -- an argument read again ------------------------------------------------------------------------------
+
+private ens_arguments() -> string = raw"""
+    struct Pair
+        v: int
+        w: int
+
+        @noinline
+        lead(self, k: int) -> int
+            ensure result == self.v
+
+            self.v + k - k
+
+    @noinline
+    same(a: int, b: int) -> int
+        ensure result == a
+
+        a + b - b
+
+    @noinline
+    third(a: int, b: int, c: int = 4) -> int
+        ensure result == a + b
+
+        a + b + c - c
+
+    @noinline
+    whole(p: Pair, k: int) -> int
+        ensure result == p.v
+
+        p.v + k - k
+
+    @noinline
+    bump(p: *int) -> int
+        *p += 7
+        *p
+
+    @noinline
+    narrow(a: i64, b: int) -> i64
+        ensure result == a
+
+        a + i64(b) - i64(b)
+
+    var total = 1
+
+    @noinline
+    increments(k: int) -> bool
+        var n = k
+        val r = same(n, n++)
+
+        r == k && r != n
+
+    @noinline
+    prefixed(k: int) -> bool
+        var n = k
+        val r = same(n, --n)
+
+        r == k && r != n
+
+    @noinline
+    assigns(k: int) -> bool
+        var n = k
+        val r = same(n, n := k + 7)
+
+        r == k && r != n
+
+    @noinline
+    branches(k: int) -> bool
+        var n = k
+        val r = same(n, if k > 0 then n := 9 else 2)
+
+        r == k && r != n
+
+    @noinline
+    arms(k: int) -> bool
+        var n = k
+        val r = same(n, k match
+            1 -> n := 9
+            _ -> 2)
+
+        r == k && r != n
+
+    @noinline
+    named(k: int) -> bool
+        var n = k
+        val r = same(a = n, b = n++)
+
+        r == k && r != n
+
+    @noinline
+    defaulted(k: int) -> bool
+        var n = k
+        val r = third(n, n++)
+
+        r == k + k && r != n + k
+
+    @noinline
+    widened(k: int) -> bool
+        var n = k
+        val r = narrow(n, n++)
+
+        r == i64(k) && r != i64(n)
+
+    @noinline
+    sums(k: int) -> bool
+        var n = k
+        val r = same(n +% 1, n++)
+
+        r == k + 1 && r != n +% 1
+
+    @noinline
+    receiver(k: int) -> bool
+        var p = Pair(k, 2)
+        val r = p.lead(p.v := 9)
+
+        r == k && r != p.v
+
+    @noinline
+    by_value(k: int) -> bool
+        var p = Pair(k, 2)
+        val r = whole(p, p.v := 9)
+
+        r == k && r != p.v
+
+    @noinline
+    addressed(k: int) -> bool
+        var n = k
+        val r = same(n, bump(&n))
+
+        r == k && r != n
+
+    @noinline
+    captured(k: int) -> bool
+        var n = k
+        val raise = () -> (n := n + 1)
+        val r = same(n, raise())
+
+        r == k && r != n
+
+    @noinline
+    in_a_loop(k: int) -> bool
+        var n = k
+        var good = true
+
+        for _ in 0..<3
+            if same(n, n++) == n then good = false
+
+        good && n == k + 3
+
+    @noinline
+    module_wide() -> bool
+        val r = same(total, total++)
+
+        r == 1 && r != total
+
+    say(name: string, ok: bool) = println(s"$name ${if ok then "ok" else "bad"}")
+
+    main()
+        say("increment", increments(1))
+        say("prefix", prefixed(1))
+        say("assign", assigns(1))
+        say("if", branches(1))
+        say("match", arms(1))
+        say("named", named(1))
+        say("default", defaulted(1))
+        say("widened", widened(1))
+        say("arithmetic", sums(1))
+        say("receiver", receiver(1))
+        say("struct", by_value(1))
+        say("address", addressed(1))
+        say("closure", captured(1))
+        say("loop", in_a_loop(1))
+        say("module", module_wide())
+    """
+
+@test("an argument a later argument assigns is not read again for the postcondition")
+ens_an_argument_a_later_one_assigns() =
+    ens_cells(ens_arguments(), ["increment", "prefix", "assign", "if", "match", "named", "default", "widened",
+                                "arithmetic", "receiver", "struct", "address", "closure", "loop", "module"])
+
+// -- a volatile read is the program's -------------------------------------------------------------------
+
+private ens_device(ty: string) -> string =
+    s"struct Dev\n    state: $ty\n\n@noinline\nsettle(d: *Dev) -> int\n    ensure d.state == 1\n\n" +
+    "    d.state = 1\n    3\n\n@noinline\ncalls(d: *Dev) -> int = settle(d)\n\nvar d = Dev(4)\n\n" +
+    "println(calls(&d))\n"
+
+@test("a clause over a volatile field makes the caller read no device")
+ens_a_volatile_field_is_not_read_again()
+    if ens_no_library() then return
+
+    assert(!ens_told(ens_device("volatile int"), "calls"))
+
+    val calls = ens_body(ens_ir(ens_device("volatile int")), "calls")
+
+    assert(!calls.contains("ldr ") && !calls.contains(" volatile "), calls)
+
+    // The same field without the word is read, and told.
+    assert(ens_told(ens_device("int"), "calls"))
+end ens_a_volatile_field_is_not_read_again
+
+// -- what holds is still told ----------------------------------------------------------------------------
+
+// `calls` hands `g`, and what else `call` names, to a function whose clauses and body are given.
+private ens_gate(clauses: string, body: string, call: string = "go(g, 3)") -> string =
+    "struct Gate\n    open: int\n    n: int\n\nstruct Guard\n    id: int\n\nimpl Drop for Guard\n" +
+    "    drop(self) = println(self.id)\n\nstruct Plain\n    v: int\n\n@noinline\ngo(g: *Gate, n: int) -> int\n" +
+    clauses + "\n" + body + "\n@noinline\ncalls(g: *Gate, m: int) -> int\n    var k = m\n    val r = " + call +
+    "\n\n    r + k\n\nval keep: &Guard = Guard(1)\nvar g = Gate(5, 2)\n\nprintln(calls(&g, 1), g.open)\n"
+
+private ens_open() -> string = "    ensure g.open == 1\n"
+
+private ens_set() -> string = "    g.open = 1\n    n\n"
+
+@test("a clause nothing after the check can change is still told")
+ens_a_clause_that_holds_is_told()
+    if ens_no_library() then return
+
+    assert(ens_told(ens_gate(ens_open(), ens_set()), "calls"))
+
+    // Beside a `return`, a local that holds a count of plain storage, and a later clause that only reads.
+    assert(ens_told(ens_gate(ens_open(), "    if n > 9 then g.open = 1\n    if n > 9 then return n\n\n" + ens_set()),
+                    "calls"))
+    assert(ens_told(ens_gate(ens_open(), "    val p: &Plain = Plain(n)\n\n    g.open = 1\n    p.v\n"), "calls"))
+
+    // Both of two, the first being the one a later clause could have undone.
+    val both = ens_facts(ens_ir(ens_gate(ens_open() + "    ensure g.n > 0\n", ens_set())), "calls")
+
+    assert(both == 2, s"$both")
+end ens_a_clause_that_holds_is_told
+
+@test("a clause over the answer and the parameters alone is told whatever runs after the check")
+ens_a_clause_over_values_is_told()
+    if ens_no_library() then return
+
+    assert(ens_told(ens_gate("    ensure result == n\n", "    defer g.open = 0\n\n" + ens_set()), "calls"))
+    assert(ens_told(ens_gate("    ensure result == n\n", "    val h: &Guard = Guard(n)\n\n    h.id\n"), "calls"))
+
+    // And the same function's clause over the storage is the one that is not.
+    assert(!ens_told(ens_gate(ens_open(), "    defer g.open = 0\n\n" + ens_set()), "calls"))
+    assert(!ens_told(ens_gate(ens_open(), "    val h: &Guard = Guard(n)\n\n    g.open = 1\n    h.id\n"), "calls"))
+end ens_a_clause_over_values_is_told
+
+@test("an argument no other argument assigns is still told of")
+ens_an_argument_left_alone_is_told()
+    if ens_no_library() then return
+
+    val clause = "    ensure result == n\n"
+
+    assert(ens_told(ens_gate(clause, ens_set(), "go(g, k)"), "calls"))
+    assert(!ens_told(ens_gate(clause, ens_set(), "go(g, k++)"), "calls"))
+end ens_an_argument_left_alone_is_told
+
+// The promise `Buf`'s growth makes `push`, in a program that has destructors: they are never on the way
+// out of a growth that holds no object with one.
+private ens_pushes(elem: string, value: string) -> string =
+    "import sysl.buf.{Buf, buf}\n\nstruct Guard\n    id: int\n\nimpl Drop for Guard\n" +
+    s"    drop(self) = println(self.id)\n\nstruct Gate\n    open: int\n\nstruct Named\n    name: string\n\n" +
+    s"val keep: &Guard = Guard(1)\nvar b: Buf[$elem] = buf()\n\nb.push($value)\nprintln(b.len(), keep.id)\n"
+
+private ens_facts(out: string, symbol: string) -> int
+    var told = 0
+
+    for line in lines_of(ens_body(out, symbol))
+        if line.contains("call void @llvm.assume(") then told += 1
+
+    told
+end ens_facts
+
+// Three each: the core's own invariant, the promise of room, and that the storage is there.
+@test("a buffer's growth still tells push there is room, in a program with destructors")
+ens_growth_still_tells_push()
+    if ens_no_library() then return
+
+    for (elem, name, value) in [("Gate", "Gate", "Gate(1)"), ("Named", "Named", "Named(\"a\")"),
+                                ("&Gate", "ref.Gate", "Gate(1)"), ("Buf[Gate]", "sysl.buf$Buf.Gate", "buf()")]
+        val out = ens_ir(ens_pushes(elem, value))
+
+        for member in ["push", "grow_store"]
+            val facts = ens_facts(out, s"sysl.buf$$BufCore.$member.$name")
+
+            assert(facts == 3, s"Buf[$elem].$member is told $facts facts")
+end ens_growth_still_tells_push
+
+// An element with a destructor is let go of on growth's way out, and that is code.
+@test("and says nothing where an element's destructor may run on the way out")
+ens_growth_of_dropping_elements_is_quiet()
+    if ens_no_library() then return
+
+    val facts = ens_facts(ens_ir(ens_pushes("&Guard", "keep")), "sysl.buf$BufCore.push.ref.Guard")
+
+    assert(facts == 1, s"$facts")
+end ens_growth_of_dropping_elements_is_quiet

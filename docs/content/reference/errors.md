@@ -2852,10 +2852,55 @@ struct Holder
 a '*self' method may not let a pointer into the receiver's own storage outlive the call, and this one is returned — the receiver may be a field of a struct whose invariant reads it, and a pointer that gets out is somewhere to write that names no such struct. Hand back a copy of the value, or an index into it, and let the caller reach the storage through the receiver it already has
 ```
 
-The check is local to the body, and it applies only to methods of a struct that can *be* a field of
+The pointer is followed through whatever it passes through on the way: a function that answers what
+it is handed, a tuple's field, an `Option`'s payload, a pattern, a `?`, a local another function
+fills. A writable view of an array the struct holds in place is somewhere to write as an address is.
+Leaving is being returned, being stored in module storage or through a parameter, being left in a
+field of the receiver itself, or being handed to a function that does any of these:
+
+```sysl
+struct Cell
+    n: int
+
+    leak(*self) -> *int = Some(&self.n).unwrap()
+
+struct Holder
+    c: Cell
+    invariant c.n <= 10
+```
+
+```error
+a '*self' method may not let a pointer into the receiver's own storage outlive the call, and this one is returned
+```
+
+The check applies only to methods of a struct that can *be* a field of
 a struct with clauses; a struct that is never contained in one can never have a detached receiver,
-so its methods are not checked. Storage on the far side of a reference or a view does not belong to
-the receiver either, so `&self.bytes[0]` where `bytes` is a `[]u8` field is ordinary.
+so its methods are not checked. Storage on the far side of a pointer, a reference or a view does not
+belong to the receiver either, so `&self.bytes[0]` where `bytes` is a `[]u8` field is ordinary, and
+so is answering a pointer the receiver holds. A read-only view, `self.items[..]` answered as a
+`[]const int`, is nowhere to write, and a pointer used and dropped inside the call has not left:
+
+```sysl
+struct Cell
+    n: int
+
+    bump(*self) = add_one(&self.n)
+
+add_one(p: *int) = *p += 1
+
+struct Holder
+    c: Cell
+    invariant c.n <= 10
+
+var h = Holder(Cell(3))
+
+h.c.bump()
+println(h.c.n)
+```
+
+```output
+4
+```
 
 **A clause may only read storage the struct owns.** Everything above concerns aliases of the
 struct's own bytes, so a clause reading through a pointer, a reference, or a view's *elements* is

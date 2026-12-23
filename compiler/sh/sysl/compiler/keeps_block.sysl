@@ -366,14 +366,17 @@ private block_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
         TRefDecl(n, _, place) -> bt.refs.push((n, place))
         _ -> ()))
 
-    val walk = TWalk(false, e -> block_expr_event(bt, e), w -> block_store(bt, w.place, w.value),
+    val base = TWalk(false, e -> block_expr_event(bt, e), w -> block_store(bt, w.place, w.value),
                      s -> s match
                          TVarDecl(n, ty, init, _) -> if may_hold_pointer(cx, ty) then kept_in(bt, n, init, "")
                          _ -> ())
+    val walk = with_effects(cx.drops, true, base)
 
     while bt.changed
         bt.changed = false
         walk_block_stmts(f.body, walk)
+        walk_failure_binders(f, base.on_stmt)
+    end while
 
     bt.checking = true
     walk_block_stmts(f.body, walk)
@@ -625,7 +628,11 @@ private shown_local(name: string) -> string = name.index_of(".") match
 private roots_of(bt: &BlockTrack, e: TExpr, out: *Buf[string])
     *e.kind match
         TAddrOf(place, _) ->
-            if bt.probe then return
+            // For a probe, the address of storage holding a closure reaches the closure.
+            if bt.probe
+                roots_of(bt, place, out)
+                return
+            end if
 
             frame_root_of(bt.refs, place) match
                 Some(root) -> if bt.sc.home_of(root.0) > 0 then add_root(out, root.0)
@@ -637,47 +644,62 @@ private roots_of(bt: &BlockTrack, e: TExpr, out: *Buf[string])
         TLoad(n, ty) ->
             if !may_hold_pointer(bt.cx, ty) then return
 
+            // A `ref` stands for the place it names.
+            if bt.probe
+                for item in bt.refs
+                    if item.0 == n
+                        roots_of(bt, item.1, out)
+                        return
+                    end if
+            end if
+
             bt.held.get(n) match
                 Some(list) ->
                     for r in list
                         add_root(out, r)
                 None -> ()
-        TEnumNew(_, _, args) -> if may_hold_pointer(bt.cx, texpr_type(e)) then roots_of_all(bt, args, out)
-        TArrayLit(elems, _) -> if may_hold_pointer(bt.cx, texpr_type(e)) then roots_of_all(bt, elems, out)
-        TArrayFill(v, _) -> if may_hold_pointer(bt.cx, texpr_type(e)) then roots_of(bt, v, out)
-        TBufLit(elems, _) -> if may_hold_pointer(bt.cx, texpr_type(e)) then roots_of_all(bt, elems, out)
-        TBufFill(v, _, _) -> if may_hold_pointer(bt.cx, texpr_type(e)) then roots_of(bt, v, out)
         TBox(v, _) -> roots_of(bt, v, out)
         TErase(v, _, _) -> roots_of(bt, v, out)
-        TCast(v, ty) -> if may_hold_pointer(bt.cx, ty) then roots_of(bt, v, out)
-        TField(r, _, ty) -> if may_hold_pointer(bt.cx, ty) then roots_of(bt, r, out)
-        TSeq(exprs) -> if !exprs.is_empty() then roots_of(bt, exprs[exprs.len() - 1], out)
-        TBlockExpr(b) -> roots_of_block(bt, b, out)
-        TIf(_, then_block, else_block, _) ->
-            roots_of_block(bt, then_block, out)
 
-            if else_block.is_some() then roots_of_block(bt, else_block.unwrap(), out)
-        TMatch(_, arms, _) ->
-            for arm in arms
-                roots_of_block(bt, arm.body, out)
-        TLoop(body, _) ->
-            // A loop yields what a `break` hands out of it.
-            walk_stmts(body, stmt_walk(false, s -> s match
-                TBreak(value, _) -> if value.is_some() then roots_of(bt, value.unwrap(), out)
-                _ -> ()))
+        // An element in place is part of its array; one of a view or behind a pointer is what the storage
+        // holds, which a probe follows as the closure it may be.
+        TIndex(r, _, ty) ->
+            if may_hold_pointer(bt.cx, ty) && (bt.probe || is_array_type(texpr_type(r))) then roots_of(bt, r, out)
+        TDeref(r, ty) -> if bt.probe && may_hold_pointer(bt.cx, ty) then roots_of(bt, r, out)
+
+        // What is taken out of a slot, or answered by an atomic, is what the storage holds.
+        TSlots(_, args, _, ty) -> if bt.probe && may_hold_pointer(bt.cx, ty) then roots_of_all(bt, args, out)
+        TAtomic(_, addr, ops, _, _, ty) ->
+            if !bt.probe || !may_hold_pointer(bt.cx, ty) then return
+
+            roots_of(bt, addr, out)
+            roots_of_all(bt, ops, out)
+        TCallPtr(_, args, _, ty) -> if bt.probe && may_hold_pointer(bt.cx, ty) then roots_of_all(bt, args, out)
+
+        // A sequence is typed `unit` whatever its last yields.
+        TSeq(_) -> roots_of_all(bt, value_parts(e), out)
         TCall(name, args, ty, _) ->
             if !may_hold_pointer(bt.cx, ty) then return
 
             for i in 0..<args.len()
-                if answers_arg(bt.cx, name, args, i, ty, false) then roots_of(bt, args[i], out)
+                // A closure the callee reads through the argument and answers, as the frame's probe asks.
+                val read = bt.probe &&
+                    (probe_reads_through(bt.cx, name, args[i], i) || (i == 0 && reads_buffer_slots(bt.cx, name, ty)))
+
+                if read || answers_arg(bt.cx, name, args, i, ty, false) then roots_of(bt, args[i], out)
         TVCall(recv, slot, args, ty, _) ->
             if !may_hold_pointer(bt.cx, ty) then return
 
             val all = with_receiver(recv, args)
 
             for k in 0..<all.len()
-                if vcall_answers(bt.cx, recv, slot, k, ty) then roots_of(bt, all[k], out)
-        _ -> ()
+                val read = bt.probe && asks_through(bt.cx, texpr_type(all[k])) &&
+                    vcall_through_answers(bt.cx, recv, slot, k)
+
+                if read || vcall_answers(bt.cx, recv, slot, k, ty) then roots_of(bt, all[k], out)
+
+        // Everything else that is made of other values holds what they do (`value_parts`).
+        _ -> if may_hold_pointer(bt.cx, texpr_type(e)) then roots_of_all(bt, value_parts(e), out)
 end roots_of
 
 // The variables a closure literal may hold the address of, each as the probe's root: a capture it
@@ -704,9 +726,6 @@ private roots_of_all(bt: &BlockTrack, es: Buf[TExpr], out: *Buf[string])
     for x in es
         roots_of(bt, x, out)
 end roots_of_all
-
-private roots_of_block(bt: &BlockTrack, b: TBlock, out: *Buf[string]) =
-    if b.result.is_some() then roots_of(bt, b.result.unwrap(), out)
 
 private add_root(out: *Buf[string], r: string)
     for x in out
