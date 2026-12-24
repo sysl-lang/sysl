@@ -3697,12 +3697,20 @@ end same_refusal
 // (`position_tie`), then the tie-breaks (`narrowed`), and what those leave tied is told apart by the
 // parts of the literals written out among the arguments (`element_candidates`), after which the same
 // questions are asked again of the declarations still standing.
+//
+// **Every question is asked of the value an argument is, at the parameter it fills**
+// (`types_beside`), so a name changes nothing but which parameter that is: `g(n = 3)` over a `u32`
+// and a `u64` is as ambiguous as `g(3)`.
 private settled_overload(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
                          args: Buf[Expr]) -> Buf[string]
-    val tie = position_tie(cx, fitting, args)
-    var chosen = if tie.is_empty() then narrowed(cx, fitting, fitted, args) else tie
+    if fitting.len() < 2 then return fitting
 
-    if chosen.len() > 1 && tie.is_empty() then chosen = narrowed_by_name(cx, fitting, fitted, args, chosen)
+    val values = argument_values(args)
+    val beside = types_beside(cx, fitting, fitted, args)
+    val natural = natural_types(cx, values)
+    val tie = position_tie(cx, fitting, beside, values)
+    val chosen = if tie.is_empty() then narrowed(cx, fitting, beside, values, natural) else tie
+
     if chosen.len() < 2 then return chosen
 
     var at: Buf[usize] = buf()
@@ -3710,9 +3718,7 @@ private settled_overload(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Ty
     for i in 0..<fitting.len()
         if holds_string(chosen, fitting[i]) then at.push(i)
 
-    val values = argument_values(args)
-    val kept = element_candidates(cx, types_beside(cx, fitting, fitted, args), at, values,
-                                  natural_types(cx, values))
+    val kept = element_candidates(cx, beside, at, values, natural)
 
     if kept.is_empty() || kept.len() == chosen.len() then return chosen
 
@@ -3724,38 +3730,6 @@ private settled_overload(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Ty
     settled_overload(cx, keys_at(fitting, kept), fitted_here, args)
 end settled_overload
 
-// **What a call leaves tied is weighed again with each named argument put as the value it is, at the
-// parameter it names**: `g(n = 3)` over a
-// `long` and a `u64` means the `long` one, as `g(3)` does, whatever order the names are written in.
-// `tied` as it was where nothing is named, or a declaration takes another count of parameters.
-private narrowed_by_name(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]], args: Buf[Expr],
-                         tied: Buf[string]) -> Buf[string]
-    var named = false
-
-    for a in args
-        *a.kind match
-            NamedArg(_, _) -> named = true
-            _ -> ()
-
-    if !named then return tied
-
-    var declared: Buf[usize] = buf()
-    var generic: Buf[bool] = buf()
-
-    for key in fitting
-        val d = cx.an.tables.funcs.get(key).unwrap().decl
-
-        if d.params.len() != args.len() then return tied
-
-        declared.push(d.params.len())
-        generic.push(!d.tparams.is_empty())
-
-    val values = argument_values(args)
-
-    keys_at(fitting, narrowed_at(cx, declared, generic, types_beside(cx, fitting, fitted, args), values,
-                                 natural_types(cx, values)))
-end narrowed_by_name
-
 // What an ambiguous call is told of a part of its literals that no declaration it fits holds.
 private overload_element_note(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
                               args: Buf[Expr]) -> string
@@ -3765,7 +3739,7 @@ private overload_element_note(cx: &Analyzer, fitting: Buf[string], fitted: Buf[B
 end overload_element_note
 
 // The arguments of a call, each without the name it may have been given.
-private argument_values(args: Buf[Expr]) -> Buf[Expr]
+argument_values(args: Buf[Expr]) -> Buf[Expr]
     var out: Buf[Expr] = buf()
 
     for a in args
@@ -3777,34 +3751,24 @@ private argument_values(args: Buf[Expr]) -> Buf[Expr]
     out
 end argument_values
 
-// For each declaration, the type of the parameter each argument fills, argument by argument:
-// `Unknown` where that is a `const` parameter, which is no part of the signature it fitted at, or
-// the variadic tail.
+// For each declaration, the type of the parameter each argument fills, argument by argument. An
+// argument of the variadic tail fills none, and is `Unknown`.
 private types_beside(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
                      args: Buf[Expr]) -> Buf[Buf[Type]]
     var out: Buf[Buf[Type]] = buf()
 
     for k in 0..<fitting.len()
-        val d = cx.an.tables.funcs.get(fitting[k]).unwrap().decl
+        val f = cx.an.tables.funcs.get(fitting[k]).unwrap()
+        val params = written_params(f.decl)
+        val types = written_types(cx, f, params, fitted[k])
         var row: Buf[Type] = buf()
-        // How many `const` parameters stand before this argument's, which the signature left out.
-        var lifted: usize = 0
 
         for i in 0..<args.len()
-            var at = i - lifted
+            val at = *args[i].kind match
+                NamedArg(name, _) -> param_named(params, name)
+                _ -> i
 
-            *args[i].kind match
-                NamedArg(name, _) ->
-                    at = fitted[k].len()
-
-                    for j in 0..<d.params.len()
-                        if d.params[j].name == name then at = j
-                _ ->
-                    if is_const_slot(d, i)
-                        lifted += 1
-                        at = fitted[k].len()
-
-            row.push(if at < fitted[k].len() then fitted[k][at] else Unknown)
+            row.push(if at < types.len() then types[at] else Unknown)
         end for
 
         out.push(row)
@@ -3812,6 +3776,30 @@ private types_beside(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]]
 
     out
 end types_beside
+
+// The type of each parameter of `f` in the list as written, where a call fitted its ordinary ones at
+// `fitted`: a `const` parameter is no part of that signature, and has the type it was declared at.
+private written_types(cx: &Analyzer, f: Func, params: Buf[Param], fitted: Buf[Type]) -> Buf[Type]
+    var out: Buf[Type] = buf()
+    var kept: usize = 0
+
+    for i in 0..<params.len()
+        if is_const_slot(f.decl, i)
+            out.push(param_type(cx, f, params[i]))
+        else
+            out.push(if kept < fitted.len() then fitted[kept] else Unknown)
+            kept += 1
+
+    out
+end written_types
+
+// Where the parameter of this name stands, and past the end where there is none.
+param_named(params: Buf[Param], name: string) -> usize
+    for i in 0..<params.len()
+        if params[i].name == name then return i
+
+    params.len()
+end param_named
 
 // Which of the declarations a call fits is the one meant (`reference/declarations.md §
 // Overloading`): the three tie-breaks, in order, stopping as soon as one leaves a single answer.
@@ -3827,25 +3815,26 @@ end types_beside
 //    exact candidates, or -- where none is exact, every argument having been converted -- all of
 //    them provided they fitted at identical types. Candidates fitted at DIFFERENT types stay
 //    ambiguous, since choosing between them would rank one conversion above another.
-private narrowed(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
-                 args: Buf[Expr]) -> Buf[string]
-    if fitting.len() <= 1 then return fitting
-
+//
+// `beside` is each candidate's parameter types put in the order the arguments fill them
+// (`types_beside`), `values` the arguments without their names, and `natural` their own types.
+private narrowed(cx: &Analyzer, fitting: Buf[string], beside: Buf[Buf[Type]], values: Buf[Expr],
+                 natural: Buf[Option[Type]]) -> Buf[string]
     var declared: Buf[usize] = buf()
     var generic: Buf[bool] = buf()
 
     for i in 0..<fitting.len()
         val d = cx.an.tables.funcs.get(fitting[i]).unwrap().decl
 
-        declared.push(d.params.len())
+        declared.push(d.params.len() + d.marks.const_slots.len())
         generic.push(!d.tparams.is_empty())
 
-    keys_at(fitting, narrowed_at(cx, declared, generic, fitted, args, natural_types(cx, args)))
+    keys_at(fitting, narrowed_at(cx, declared, generic, beside, values, natural))
 end narrowed
 
 // The tie-breaks over candidates described rather than named, answering the indices that survive:
 // `declared` is each candidate's parameter count, `generic` whether it was solved for its
-// parameters, `fitted` the types it took the call at, and `natural` each argument's own type. It is
+// parameters, `taken` the types it took the call at, and `natural` each argument's own type. It is
 // the whole of the rule, so a member answered by several implementations of one trait
 // (`member_call.sysl`'s `chosen_member`) is decided by it too.
 //
@@ -3856,12 +3845,31 @@ end narrowed
 // **An untyped constant is the literal it stands for at every step** (`literal_shape`): the steps
 // below read the arguments' shapes, never their values, and they read `K` as `3120` and `K * 2` as
 // `3120 * 2` where `const K = 3120`.
-narrowed_at(cx: &Analyzer, declared: Buf[usize], generic: Buf[bool], fitted: Buf[Buf[Type]],
+//
+// **A parameter the call left to its default is weighed nowhere**: no argument stands at it, so `f(b)`
+// over `f(x: int, k: int = 0)` and `f(x: long, k: int = 0)` is decided by `x` alone.
+narrowed_at(cx: &Analyzer, declared: Buf[usize], generic: Buf[bool], taken: Buf[Buf[Type]],
             written_args: Buf[Expr], natural: Buf[Option[Type]]) -> Buf[usize]
     var args: Buf[Expr] = buf()
 
     for e in written_args
         args.push(literal_shape(cx, e))
+
+    var fitted: Buf[Buf[Type]] = buf()
+
+    for params in taken
+        if params.len() <= args.len()
+            fitted.push(params)
+            continue
+        end if
+
+        var given: Buf[Type] = buf()
+
+        for j in 0..<args.len()
+            given.push(params[j])
+
+        fitted.push(given)
+    end for
 
     var written: Buf[usize] = buf()
 
@@ -4299,14 +4307,18 @@ end signed_bits
 // The written-out candidates a call's position-typed arguments leave tied: empty where no argument
 // is typed by its position or the candidates agree at every one that is, the one candidate whose
 // parameters are exactly the other arguments' own types where there is one, and otherwise every
-// candidate still in the running.
-private position_tie(cx: &Analyzer, fitting: Buf[string], args: Buf[Expr]) -> Buf[string]
+// candidate still in the running. `beside` is what each argument stands at (`types_beside`).
+private position_tie(cx: &Analyzer, fitting: Buf[string], beside: Buf[Buf[Type]],
+                     args: Buf[Expr]) -> Buf[string]
     var spelled: Buf[string] = buf()
+    var types: Buf[Buf[Type]] = buf()
 
     for i in 0..<fitting.len()
         val f = cx.an.tables.funcs.get(fitting[i])
 
-        if f.is_some() && f.unwrap().decl.tparams.is_empty() then spelled.push(fitting[i])
+        if f.is_some() && f.unwrap().decl.tparams.is_empty()
+            spelled.push(fitting[i])
+            types.push(beside[i])
 
     if spelled.len() < 2 then return buf()
 
@@ -4314,10 +4326,8 @@ private position_tie(cx: &Analyzer, fitting: Buf[string], args: Buf[Expr]) -> Bu
 
     for i in 0..<args.len()
         if positioned(cx, args[i])
-            val first = nth_param_type(cx, spelled[0], i)
-
             for j in 1..<spelled.len()
-                if nth_param_type(cx, spelled[j], i) != first then differs = true
+                if types[j][i] != types[0][i] then differs = true
 
     if !differs then return buf()
 
@@ -4332,7 +4342,7 @@ private position_tie(cx: &Analyzer, fitting: Buf[string], args: Buf[Expr]) -> Bu
             if !positioned(cx, args[i])
                 val own = texpr_type(sandboxed_reading(cx, args[i]).0)
 
-                if own == Unknown || repr(own) != repr(nth_param_type(cx, spelled[j], i)) then all = false
+                if own == Unknown || repr(own) != repr(types[j][i]) then all = false
 
         if all then exact.push(spelled[j])
 
@@ -4343,15 +4353,6 @@ end position_tie
 private positioned(cx: &Analyzer, e: Expr) -> bool = *e.kind match
     NullLit -> true
     _ -> typed_by_position(cx, e)
-
-// The type a candidate declares at a position, or `Unknown` past its parameters.
-private nth_param_type(cx: &Analyzer, key: string, i: usize) -> Type
-    val f = cx.an.tables.funcs.get(key).unwrap()
-
-    if i >= f.decl.params.len() then return Unknown
-
-    param_type(cx, f, f.decl.params[i])
-end nth_param_type
 
 // The keys at these indices.
 private keys_at(keys: Buf[string], at: Buf[usize]) -> Buf[string]

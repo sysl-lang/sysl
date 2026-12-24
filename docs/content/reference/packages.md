@@ -3518,7 +3518,10 @@ nothing was fetched to record.
 **It wins wherever in the graph the coordinate is named.** A dependency that itself depends on
 `github.com/e/geom` is built against the root too, so the program holds one `geom` — the one you
 named — rather than your import reading the working copy and the dependency's reading the release.
-What the root's own manifest depends on comes with it, as the coordinate's would have.
+What the root's own manifest depends on comes with it, as the coordinate's would have. And what could
+import the coordinate can import the root: a dependency that reaches `geom` only through another
+package, and never names it, still writes `import geom` ([§ Imports are
+transitive](#imports-are-transitive)).
 
 **A root is that package when its `package.name` is the coordinate's repository name** — the last
 segment of the path, with a major-version suffix set aside, so a root naming itself `json` stands in

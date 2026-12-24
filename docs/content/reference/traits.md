@@ -3237,6 +3237,8 @@ println(xs.tag(3), xs.tag("n"), bs.tag(u8(3)))
 an element a name an element
 ```
 
+An argument given by name is weighed as its value is, so `xs.tag(x = "n")` is the second too.
+
 **At the same parameter types, the written-out type's member hides the shape's.** It is the more
 specific of the two, so it answers for that one type and the shape's answers for every other — in
 whichever order the two blocks are written:

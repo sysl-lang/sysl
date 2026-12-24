@@ -3656,6 +3656,47 @@ println(Big(1) + 36893488147419103232)
 '+' on Big has no right-hand type this literal fits — it implements 'Add[long, string]'
 ```
 
+**An operand no implementation takes at its own type or by widening converts as the argument of the
+call would.** An array is the view an implementation asks for, a written-out array, tuple or
+constructor is read at its right-hand type, and `[]`, `None` and a closure, which have no type of
+their own, are read there where there is one implementation to read them at. `s += a` converts `a`
+the same way:
+
+```sysl
+struct Sum
+    n: int
+
+impl Add[[]const u8] for Sum
+    add(self, v: []const u8) -> Sum
+        var n = self.n
+
+        for x in v do n += x
+
+        Sum(n)
+    end add
+
+impl Sub[Option[u8], int] for Sum
+    sub(self, v: Option[u8]) -> int = self.n - int(v.unwrap_or(0))
+
+val a: [2]u8 = [10, 20]
+var s = Sum(1) + [1, 2] + a + a[0..<1]
+
+s += a
+
+println(s.n, (s + []).n, s - Some(4), s - None)
+```
+
+```output
+74 74 70 74
+```
+
+An implementation at the array's own type is still the one meant where there is one, and among
+several views a typed element chooses as it does [between
+overloads](/reference/declarations/#overloading): over `Add[[]const u8]` and `Add[[]const u16]`,
+`s + [1u8, 2]` is the first and `s + [1, 2]` is refused. A type parameter's operator converts its
+operand to the type its bound names, and a scalar on the left reaches an implementation written for
+it the same way, so `2 * a` over `impl Mul[[]const Point, real] for real` takes an array `a`.
+
 Two implementations neither of which is the narrower leave the operand saying nothing about which is
 meant. On a 64-bit target `isize` and `i64` each widen to the other, so an `int` reaches both
 equally, and `s * n`, `s *= n` and `s.mul(n)` are all refused; an operand at either type exactly
