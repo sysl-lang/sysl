@@ -742,6 +742,8 @@ println(sum(&n))
 ```
 
 Without the claim `sum` reads `*p` twice, since the block might have written it; with it, once.
+A reference, string or buffer read out of storage is likewise counted while a block that may write
+memory runs, here or in a function called: the block may overwrite what kept it alive.
 
 **A claim never lets the block be dropped.** A block that claims everything is still run, where it
 is written and as many times as it is written: two `wfi` in a row that avoid memory and preserve
