@@ -32,18 +32,21 @@ import sysl.time.{micros, monotonic, whole_micros, Duration}
 // of the peaks seen plus their spread (`MemGate.estimate`), so the first children start as if each
 // were that large and the estimate comes down to what the run really costs as they end. A test is taken
 // at its age instead: small tests end in milliseconds, so one still out after a second is expected to
-// hold what the others that ran a second did (`TestAges`), and one just started what the constant says.
+// hold what the others that ran a second did (`TestAges`), one that has grown past a size what the others
+// that grew past it did (`TestSizes`), and one just started what the constant says.
 //
 // ==A child already out is charged what it has been seen to hold==, where that is more than the
 // estimate, so a few large children hold the next one back while they run, whatever the small ones
 // before them taught.
 //
-// ==A test's and a shard child's peak is its whole process tree's== (`mem_tree_sampled`): a clang a test
+// ==A child's peak is its whole process tree's== (`mem_tree_sampled`): a clang a test
 // starts is a process of its own, outside its parent's resident set, and a test that compiles a program
 // holds most of its memory there. The tree is added up as the children are polled, at a rate held to
 // a small part of one processor (`mem_sampling`), and the kernel's `ru_maxrss` from the reaping, which
-// is the largest single process of the tree, stands in for a child too quick to be sampled. A clang
-// starts nothing that outweighs it, so its peak is its own resident set, read on every poll.
+// is the largest single process of the tree, stands in for a child too quick to be sampled. A clang's
+// peak is its tree's too: the `clang` a unit is given to is a driver that may start the compiler proper as
+// a process of its own, and the driver by itself holds next to nothing. `ru_maxrss` is not asked there,
+// since Linux starts a child's at what its parent held, which for a build is the whole analysis.
 // Nothing is sampled where there is no budget, so a run without one costs exactly what it did.
 
 const MaxMemFlag: string = "--max-mem"
@@ -157,16 +160,24 @@ private var mg_shards = MemGate(ShardSeedBytes, 1)
 // tests that ran at least `TestAges[k]` milliseconds teach the estimate `k`, and a test out that long is
 // charged at it -- at the seed, where no test has run so long yet.
 private val TestAges: [4]long = [250, 1000, 4000, 16000]
-private var mg_ages = age_gates()
+private var mg_ages = test_gates(TestAges.len)
 
-private age_gates() -> Buf[MemGate]
+// **And once it holds this much.** A test that waits a second for a sleeping child is as old as one that
+// has compiled for a second, and teaches nothing about it. So the peaks that came to at least
+// `TestSizes[k]` bytes teach an estimate of their own, and a test that has grown that far is charged at
+// it while it goes on growing -- at the seed, where none has grown so far yet.
+private val TestSizes: [3]u64 = [33554432, 134217728, 536870912]
+private var mg_sizes = test_gates(TestSizes.len)
+
+// `n` estimates for tests of one age or size each, all at the seed.
+private test_gates(n: usize) -> Buf[MemGate]
     var out: Buf[MemGate] = buf()
 
-    for _ in TestAges
+    for _ in 0..<n
         out.push(MemGate(TestSeedBytes, TestSettle))
 
     out
-end age_gates
+end test_gates
 
 // When the children's process trees were last begun to be added up, and when they may be again
 // (`mem_sampling`).
@@ -188,7 +199,8 @@ reset_mem_gate()
     mg_next = None
     mg_clangs = MemGate(ClangSeedBytes, 1)
     mg_tests = MemGate(TestSeedBytes, 1)
-    mg_ages = age_gates()
+    mg_ages = test_gates(TestAges.len)
+    mg_sizes = test_gates(TestSizes.len)
     mg_shards = MemGate(ShardSeedBytes, 1)
 
 // --- the size ---------------------------------------------------------------------------------------
@@ -404,15 +416,23 @@ mem_charge(pool: MemPool, peak: u64) -> u64
 
     if peak > each then peak else each
 
-// What a test that has been out for `age` milliseconds is charged: the most it has held, or what the
-// tests that ran as long came to (`TestAges`) where that is more -- and before the first of those ages,
-// what one about to start is.
+// What a test that has been out for `age` milliseconds is charged: the most it has held, what
+// the tests that ran as long came to (`TestAges`), or what those that grew as large did (`TestSizes`),
+// whichever is most -- and before the first of those ages, what one about to start is.
 mem_test_charge(peak: u64, age: long) -> u64
     var each = mem_fresh(Tests)
 
     if mg_pinned.is_none()
         for k in 0..<TestAges.len
             if age >= TestAges[k] then each = mg_ages[k].estimate()
+
+        var grown: u64 = 0
+
+        for k in 0..<TestSizes.len
+            if peak >= TestSizes[k] then grown = mg_sizes[k].estimate()
+
+        if grown > each then each = grown
+    end if
 
     if peak > each then peak else each
 end mem_test_charge
@@ -451,23 +471,21 @@ mem_test_observed(peak: u64, age: long)
     mem_observed(Tests, peak)
 
     for k in 0..<TestAges.len
-        if age < TestAges[k] then return
+        if age >= TestAges[k] then taught(mg_ages, k, peak)
 
-        var g = mg_ages[k]
-
-        g.observe(peak)
-        mg_ages[k] = g
-    end for
+    for k in 0..<TestSizes.len
+        if peak >= TestSizes[k] then taught(mg_sizes, k, peak)
 end mem_test_observed
+
+private taught(gates: Buf[MemGate], k: usize, peak: u64)
+    var to = gates
+    var g = to[k]
+
+    g.observe(peak)
+    to[k] = g
 
 // How many children of `pool` have been seen to end with a peak, for a test to read.
 mem_seen(pool: MemPool) -> u64 = gate_of(pool).seen
-
-// The most `pid` has held so far: the larger of `prior` and what it holds now.
-mem_sampled(pid: int, prior: u64) -> u64
-    val now = resident_bytes(pid).unwrap_or(0)
-
-    if now > prior then now else prior
 
 // The most the process tree under `root` has held together so far: the larger of `prior` and what
 // `root` and everything it started, and what those started, hold now. A pool asks it only where

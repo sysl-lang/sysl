@@ -1075,8 +1075,8 @@ end compile_units
 // Each command line run as a clang, with at most `unit_jobs` out at once (all of them where it is
 // zero), and what each came to, in the order given. **Whichever clang ends first frees its place**,
 // not the oldest: one long unit at the head would otherwise hold the rest of the window idle. Under a
-// memory budget fewer may be out (`mem_gate.sysl`): each clang's resident set is sampled as it is
-// polled, and its peak teaches the estimate the next start is admitted by.
+// memory budget fewer may be out (`mem_gate.sysl`): what each clang and the compiler it may start hold is
+// sampled as they are polled, and its peak teaches the estimate the next start is admitted by.
 private[compiler] units_ran(cc: string, lines: Buf[Buf[string]]) -> Buf[Result[Output, IoError]]
     val count = lines.len()
     val most = if unit_jobs == 0 || unit_jobs > count then count else unit_jobs
@@ -1114,6 +1114,7 @@ private[compiler] units_ran(cc: string, lines: Buf[Buf[string]]) -> Buf[Result[O
 
         if started < count then mem_held(Clangs, room, most)
 
+        val sampling = mem_sampling()
         var moved = false
 
         for k in 0..<started
@@ -1121,7 +1122,7 @@ private[compiler] units_ran(cc: string, lines: Buf[Buf[string]]) -> Buf[Result[O
 
             val child = children[k].unwrap()
 
-            if gated then peaks[k] = mem_sampled(child.pid(), peaks[k])
+            if sampling then peaks[k] = mem_tree_sampled(child.pid(), peaks[k])
 
             child.try_wait() match
                 Ok(None) -> ()
@@ -1136,6 +1137,7 @@ private[compiler] units_ran(cc: string, lines: Buf[Buf[string]]) -> Buf[Result[O
                     landed += 1
                     moved = true
 
+        if sampling then mem_sampling_done()
         if !moved && landed < count then sleep(millis(5))
 
     var out: Buf[Result[Output, IoError]] = buf()

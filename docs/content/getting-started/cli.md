@@ -1872,13 +1872,13 @@ deliberately high figure — 2 GiB for a clang, 1 GiB for a test, 6 GiB for a sh
 then follows the peaks of the children that have ended, their mean plus their usual distance from it, so
 it comes down to what the run really uses.
 
-**A test is judged by how long it has run.** Most tests of a suite end in milliseconds and hold next to
-nothing, and the few that compile a program or start a server run for seconds. So a test still running
-is counted at what the tests that ran as long as it has came to, or at 1 GiB where none has yet, and one
-about to start at 1 GiB too, or just under half the budget where that is less. A run of small tests
-therefore never makes room for a dozen large ones to start together.
+**A test is judged by how long it has run and how far it has grown.** Most tests of a
+suite end in milliseconds and hold next to nothing, and the few that compile a program or start a server
+run for seconds. So a test still running is counted at what the tests that ran as long as it has, or grew
+as large, came to, or at 1 GiB where none has yet, and one about to start at 1 GiB too, or just under half
+the budget where that is less. A run of small tests therefore never makes room for a dozen large ones to start together.
 
-**A test's peak counts the processes it started, and theirs in turn**, as a shard's does: a test that
+**A child's peak counts the processes it started, and theirs in turn**, for a clang as for a test: a test that
 runs a compiler or a server is charged what the whole tree of them held at once. It is sampled while the
 test runs, so the budget is a target and not a wall: children that grow together after they were let in
 can pass it until one ends, and nothing more starts until they are back under it. One child always runs,

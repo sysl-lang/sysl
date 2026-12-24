@@ -407,6 +407,36 @@ mmg_charged_by_age()
     force_mem_budget(None)
 end mmg_charged_by_age
 
+@test("mmg: a test that has grown past a size is charged what those that grew past it came to, idle ones aside")
+mmg_charged_by_size()
+    val g: u64 = 1073741824
+    val m: u64 = 1048576
+
+    reset_mem_gate()
+    force_mem_budget(Some(6 * g))
+
+    // Many that waited two seconds and held nothing: their age is small, a size is still unknown.
+    for _ in 0..<50
+        mem_test_observed(3 * m, 2000)
+
+    assert_eq(mem_test_charge(3 * m, 1500), 3 * m)
+    assert_eq(mem_test_charge(32 * m - 1, 1500), 32 * m - 1)
+    assert_eq(mem_test_charge(32 * m, 1500), g)
+    assert_eq(mem_test_charge(600 * m, 1500), g)
+
+    // Eight compiles that came to 400 MiB teach the two sizes they passed, not the one they did not.
+    for _ in 0..<8
+        mem_test_observed(400 * m, 2000)
+
+    assert_eq(mem_test_charge(33 * m, 100000), g)
+    assert_eq(mem_test_charge(600 * m, 1500), g)
+    assert(mem_test_charge(33 * m, 1500) >= 400 * m, "a growing test is taken at its present size")
+    assert(mem_test_charge(200 * m, 1500) >= 400 * m, "a growing test is taken at its present size")
+    assert(mem_test_charge(200 * m, 1500) < g, "the seed still speaks for a size eight have shown")
+    force_mem_budget(None)
+    reset_mem_gate()
+end mmg_charged_by_size
+
 @test("mmg: a budget under two seeds still runs two small tests at once")
 mmg_small_budget_runs_two()
     reset_mem_gate()
@@ -435,7 +465,10 @@ mmg_tree_counts_a_grandchild()
 
     for _ in 0..<250
         peak = mem_tree_sampled(child.pid(), peak)
-        own = mem_sampled(child.pid(), own)
+
+        val now = resident_bytes(child.pid()).unwrap_or(0)
+
+        if now > own then own = now
 
         if peak >= 50000000 then break
 
@@ -449,6 +482,30 @@ mmg_tree_counts_a_grandchild()
     assert_eq(after, 1099511627776)
     assert_eq(mem_tree_bytes(child.pid()), 0)
 end mmg_tree_counts_a_grandchild
+
+@test("mmg: a clang is taken at what the compiler it starts holds, not at the driver's own size")
+mmg_clangs_count_their_children()
+    var lines: Buf[Buf[string]] = buf()
+
+    for _ in 0..<3
+        var line: Buf[string] = buf()
+
+        line.push("-c")
+        line.push(mmg_hungry("0.3"))
+        lines.push(line)
+
+    reset_mem_gate()
+    force_mem_budget(Some(1099511627776))
+    limit_unit_jobs(0)
+
+    val ran = units_ran("sh", lines)
+    val estimate = mem_estimate(Clangs)
+
+    force_mem_budget(None)
+    reset_mem_gate()
+    assert_eq(ran.len(), 3)
+    assert(estimate >= 40000000, s"each was estimated at $estimate")
+end mmg_clangs_count_their_children
 
 @test("mmg: a run's tests are held to the budget by what the processes they start hold")
 mmg_run_counts_grandchildren()
