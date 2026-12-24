@@ -242,7 +242,7 @@ read where it is made, held in a local, and handed to any function whose body on
 `.len`, its bytes, a comparison, a search — or hands it on to one that does. The compiler reads the
 callee's body to tell, as it does for a `[]T`; so the bytes may equally arrive as a `[]u8` parameter
 and be made into a string one frame down. Nothing is allocated, which is what lets a function format
-into a buffer on its stack under [`@no_alloc`](/reference/attributes/#no-alloc-on-a-function-one-entry-point-that-makes-no-heap-storage):
+into a buffer on its stack under [`@no_alloc`](/reference/attributes/#no_alloc-on-a-function--one-entry-point-that-makes-no-heap-storage):
 
 ```sysl
 import sysl.text.str_view
@@ -1787,7 +1787,7 @@ three. Only the allocation-free route to C is refused, and the diagnostic is rep
 **A `string` handed by value to an `extern` is lent for the call.** A long string's three words cross
 as they are; a [short one](#a-string-of-a-few-bytes-holds-them-in-itself) crosses as a long-shaped
 copy whose pointer is a slot of the caller's frame, valid until the call returns. A C function that
-holds the string past the call says so with [`@keeps`](/reference/ffi/#keeps-a-c-function-that-holds-on-to-a-pointer),
+holds the string past the call says so with [`@keeps`](/reference/ffi/#keeps--a-c-function-that-holds-on-to-a-pointer),
 and then gets a heap copy carrying a count of its own. C that reads a sysl string's words **through
 memory** — a `string` field of a struct it was handed a pointer to — sees the form itself, and reads
 the table above: the top bit of the length word's top byte says which.

@@ -105,7 +105,9 @@ literal that does not fit takes its default, `real`, and the typed elements wide
 value of theirs is one of its. Two elements that each have a type meet at the wider where one holds
 every value of the other, as two operands do — `[b, n]` over a `byte` and an `int` is a `[2]int` —
 and otherwise have to agree, so `[u, n]` over a `u32` and an `int` is refused. An integer literal
-beside a real is not made a real.
+beside a real is not made a real. An element that is a value beside one that is a reference to its
+type, or to a trait it implements, [is boxed](/reference/statements/#a-value-beside-a-reference-is-boxed),
+so `[Cell(v), r]` over a `&Cell` is a `[2]&Cell` in either order.
 
 ```sysl
 var bytes = [1u8, 300]
@@ -952,7 +954,7 @@ instantiation.
 Where a program has proved an index is inside and the optimizer cannot see the proof, the check can
 be left out by name. `xs.get_unchecked(i)` reads the `i`th element and `xs.set_unchecked(i, v)`
 writes it, on an array or a slice, with no test of `i` at all; everything else about the call —
-the element type, a `val` that may not be written, a [read-only view](#const-t-a-view-that-may-not-be-written) — is checked as a subscript is.
+the element type, a `val` that may not be written, a [read-only view](#const-t--a-view-that-may-not-be-written) — is checked as a subscript is.
 
 ```sysl
 val xs = [10, 20, 30]
@@ -1862,7 +1864,8 @@ writable view stands where one answering the read-only view is asked, by the sam
 **Where two of them have to agree, they meet at the read-only view.** A pair of operands, the branches
 of an `if`, the arms of a `match`, a loop's `break` values — each is a place where two types have to
 become one. Apart from the lossless numeric conversions
-(§ [Which conversions are implicit](/reference/expressions/#which-conversions-are-implicit)), the two
+(§ [Which conversions are implicit](/reference/expressions/#which-conversions-are-implicit)) and a
+value [boxed beside a reference](/reference/statements/#a-value-beside-a-reference-is-boxed), the two
 views are the only pair of concrete types with a common type to meet at; any other two must agree or
 the form is refused, since there is no subtyping to widen towards.
 
@@ -1953,7 +1956,7 @@ println(store[0], store[3], heap[1])
 ```
 
 **A read-only view still allows `&`.** `&xs[0]` is a `*const T` — the address, read through and
-not written ([memory](/reference/memory/#const-t-a-pointer-that-is-read-through-and-not-written)) —
+not written ([memory](/reference/memory/#const-t--a-pointer-that-is-read-through-and-not-written)) —
 and it is how a view reaches a C function taking a `const T *` and a length. The library's own
 `find_byte` is `memchr` over exactly this, and a read-only view that could not yield an address could
 not be passed to C at all. This is *not* the rule for a `val` itself, where

@@ -62,7 +62,7 @@ main again
 - **`Context.start(stack, entry, arg)`** prepares a context that begins at `entry(arg)` on that stack
   the first time something switches to it. `entry` has the shape a [thread's body](/library/threads/)
   has, `*extern(@lets_out *T) -> unit`, and `T` is inferred from it. The
-  [`@lets_out`](/reference/types/#what-the-callable-reads-may-outlive-the-call-lets-out) says the entry
+  [`@lets_out`](/reference/types/#what-the-callable-reads-may-outlive-the-call-lets_out) says the entry
   may hand on what it reads through its argument, as a scheduler's entry does when it unlinks the job
   it runs; an entry that does not, like `count`, stands there all the same. **`start` keeps `arg`**:
   the fiber reads it for as long as it runs, past the call that started it and past the frame that
@@ -338,7 +338,7 @@ long as nothing writes it a counted value, takes its address or binds a `ref` to
 holding a view of a parameter's own storage — a slice of a view parameter, a string parameter's
 bytes, an array inside a `&T` parameter's referent — which the caller holds for the whole call and
 which takes no count
-([A view of a parameter's storage takes no count](/reference/memory/#a-view-of-a-parameter-s-storage-takes-no-count)
+([A view of a parameter's storage takes no count](/reference/memory/#a-view-of-a-parameters-storage-takes-no-count)
 says when). A view of a slice reached through a `&T`, as `room` is above, is held: the referent may
 let go of that slice while the fiber is parked.
 

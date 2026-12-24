@@ -1,0 +1,353 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A part of a literal with a type of its own chooses between overloads by it**
+// (`reference/declarations.md § Overloading`, `overload_elements.sysl`): `[1u8, 2]` fits a
+// `[]const u8` and, by widening, a `[]const u16`, and means the first. A literal whose parts are all
+// bare says nothing, and every call an earlier rule decides is decided as it was.
+
+private oel_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end oel_ready
+
+// What a program prints, built and run.
+private oel_ran(text: string) -> string
+    val root = make_temp_dir("sysl-oel").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end oel_ran
+
+// Everything a source has to say for itself, taken through the lowering.
+private oel_err(text: string) -> string
+    val root = make_temp_dir("sysl-oel").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end oel_err
+
+private oel_pair() -> string = raw"""
+    g(x: []const u8) -> string = "u8"
+    g(x: []const u16) -> string = "u16"
+
+    mk() -> u8 = 1
+
+    const K = 3
+    const KT: u8 = 3
+
+    val b: u8 = 3
+    val h: u16 = 4
+    val c = b > 2
+    val ar: [2]u8 = [1, 2]
+    """
+
+// That a call over some declarations is the ambiguity, for each of several calls.
+private oel_ambiguous(decls: string, calls: []const string)
+    for call in calls
+        val said = oel_err(s"$decls\nprintln($call)\n")
+
+        assert(said.contains("is ambiguous here"), s"$call: $said")
+        assert(!said.contains("An element here is"), s"$call: $said")
+end oel_ambiguous
+
+@test("an array literal with a typed element chooses the overload of that element type")
+oel_array_elements()
+    if !oel_ready() then return
+
+    assert_eq(oel_ran(oel_pair() + raw"""
+        println(g([1u8, 2]), g([1, 2u8]), g([1u8]), g([1u16, 2]), g([1, 2u16]))
+        println(g([b, 2]), g([mk(), 2]), g([u8(2), 2]), g([KT, K]), g([ar[0], 1]))
+        println(g([1u8 + 2]), g([2 * b]), g([1u8 << 2]), g([~1u8]), g([1u16 + 2]))
+        println(g([0u8; 4]), g([b; 2]), g([0u16; 4]))
+        println(g([b, h]), g([h, b]), g([h, b, 1]))
+        """), "u8 u8 u8 u16 u16\nu8 u8 u8 u8 u8\nu8 u8 u8 u8 u16\nu8 u8 u16\nu16 u16 u16\n")
+
+@test("a value too wide for the typed element's overload still means the wider one, as it did")
+oel_already_decided()
+    if !oel_ready() then return
+
+    assert_eq(oel_ran(oel_pair() + raw"""
+        println(g([1, 300]), g([1u8, 300]), g(ar), g(ar[..]), g(b"ab"))
+        """), "u16 u16 u8 u8 u8\n")
+
+@test("a typed element inside an 'if', a 'match' or an arm that is itself an array chooses")
+oel_branches()
+    if !oel_ready() then return
+
+    assert_eq(oel_ran(oel_pair() + raw"""
+        println(g([if c then 1u8 else 2]), g([if c then 1 else 2u16]))
+        println(g(if c then [1u8] else [2]), g(if c then [1] else [2u8]))
+        println(g(if c then [1u8, 2] elif b > 9 then [3] else [4, 5]))
+
+        val m = g(b match
+            1 -> [1]
+            _ -> [2u8]
+        )
+
+        println(m)
+        """), "u8 u16\nu8 u8\nu8\nu8\n")
+
+@test("a literal whose parts are all bare is as ambiguous as it was")
+oel_bare_stays_ambiguous()
+    if !oel_ready() then return
+
+    oel_ambiguous(oel_pair(), ["g([1, 2])", "g([K, 2])", "g([1 + 2])", "g([(4 - 1) * 2])", "g([0; 4])", "g([])",
+                               "g([if c then 1 else 2])", "g(if c then [1] else [2])"])
+    oel_ambiguous("g(x: []const int) -> int = 1\ng(x: []const long) -> int = 2", ["g([1, 2])"])
+    oel_ambiguous("g(x: (u8, long)) -> int = 1\ng(x: (u16, long)) -> int = 2", ["g((1, 2))", "g((1, 2i64))"])
+    oel_ambiguous("g(x: Option[[]const u8]) -> int = 1\ng(x: Option[[]const u16]) -> int = 2",
+                  ["g(Some([1]))", "g(None)"])
+    oel_ambiguous("g[T](x: []const T) -> int = 1\ng(x: []const u16) -> int = 2", ["g([1, 2])"])
+end oel_bare_stays_ambiguous
+
+@test("a signed, a floating and a character element each choose by their type")
+oel_scalars_of_each_kind()
+    if !oel_ready() then return
+
+    assert_eq(oel_ran(raw"""
+        i(x: []const i8) -> string = "i8"
+        i(x: []const i16) -> string = "i16"
+        f(x: []const f32) -> string = "f32"
+        f(x: []const real) -> string = "real"
+        t(x: []const u8) -> string = "u8"
+        t(x: []const char) -> string = "char"
+        n(x: []const int) -> string = "int"
+        n(x: []const long) -> string = "long"
+
+        val b: u8 = 98
+
+        println(i([-1i8]), i([-1i8, 2]), i([-1i16, 2]), i([2, -(1i8)]))
+        println(f([1.5f32, 2]), f([1, 1.5f32]), f([1.5f64, 2]))
+        println(t(['a']), t(['a', b]), t([u8('a')]), t([97]))
+        println(n([1i32, 2]), n([1i64, 2]), n([5000000000]))
+        """), "i8 i8 i16 i8\nf32 f32 real\nchar u8 u8 u8\nint long long\n")
+
+@test("a typed part chooses at any depth of arrays and tuples")
+oel_nested()
+    if !oel_ready() then return
+
+    assert_eq(oel_ran(raw"""
+        n(x: []const []const u8) -> string = "u8"
+        n(x: []const []const u16) -> string = "u16"
+        r(x: []const [2]u8) -> string = "u8"
+        r(x: []const [2]u16) -> string = "u16"
+        p(x: (u8, long)) -> string = "u8"
+        p(x: (u16, long)) -> string = "u16"
+        q(x: ([]const u8, int)) -> string = "u8"
+        q(x: ([]const u16, int)) -> string = "u16"
+        a(x: []const (u8, long)) -> string = "u8"
+        a(x: []const (u16, long)) -> string = "u16"
+
+        val ar: [2]u8 = [1, 2]
+        val c = ar[0] == 1
+
+        println(n([[1u8, 2], [3]]), n([[1], [2u8]]), n([[0u8; 2]; 3]), n([ar[..], [3]]), n([[1], [2u16]]))
+        println(r([[1u8, 2], [3, 4]]), r([ar, [3, 4]]), r([[1, 2], [3, 4u16]]))
+        println(p((1u8, 2)), p((1u16, 2)), p(if c then (1u8, 2) else (1, 2)))
+        println(q(([1u8], 2)), q(([1u16], 2)))
+        println(a([(1u8, 2), (3, 4)]), a([(1, 2), (3u8, 4)]), a([(1, 2), (3u16, 4)]))
+        """), "u8 u8 u8 u8 u16\nu8 u8 u16\nu8 u16 u8\nu8 u16\nu8 u8 u16\n")
+
+@test("a typed value given to a generic constructor chooses, beside bare ones and by name")
+oel_constructors()
+    if !oel_ready() then return
+
+    assert_eq(oel_ran(raw"""
+        struct Two[A, B]
+            a: A
+            b: B
+
+        o(x: Option[[]const u8]) -> string = "u8"
+        o(x: Option[[]const u16]) -> string = "u16"
+        s(x: []const Option[u8]) -> string = "u8"
+        s(x: []const Option[u16]) -> string = "u16"
+        w(x: Two[u8, long]) -> string = "u8"
+        w(x: Two[u16, long]) -> string = "u16"
+
+        val c = 1 < 2
+
+        println(o(Some([1u8])), o(Some([1, 2u16])), o(if c then Some([1u8]) else None))
+        println(s([Some(1u8), None]), s([None, Some(1), Some(2u8)]), s([Some(1u16)]))
+        println(w(Two(1u8, 2)), w(Two(b = 2, a = 1u8)), w(Two(1u16, 2)))
+        """), "u8 u16 u8\nu8 u8 u16\nu8 u8 u16\n")
+
+@test("a typed element chooses between a generic declaration and a written-out one")
+oel_generic()
+    if !oel_ready() then return
+
+    assert_eq(oel_ran(raw"""
+        g[T](x: []const T) -> string = "generic"
+        g(x: []const u16) -> string = "u16"
+        h[T](x: []const T) -> string = "generic"
+        h(x: []const u16) -> string = "u16"
+        h(x: []const u8) -> string = "u8"
+        k[T](x: T) -> string = "generic"
+        k(x: []const u16) -> string = "u16"
+
+        println(g([1u8, 2]), g([1u16, 2]), h([1u8, 2]), h([1u16, 2]), h([1i32, 2]))
+        println(k([1u8, 2]), k([1u16, 2]), k([1, 2]))
+        """), "generic u16 u8 u16 generic\ngeneric generic generic\n")
+
+@test("the arguments beside the literal are weighed by the rules they were, once it has chosen")
+oel_beside_other_arguments()
+    if !oel_ready() then return
+
+    assert_eq(oel_ran(raw"""
+        enum Colour
+            Red
+            Ripe
+
+        enum Fruit
+            Ripe
+            Fig
+
+        g(x: []const u8, n: long) -> string = "u8 long"
+        g(x: []const u8, n: u64) -> string = "u8 u64"
+        g(x: []const u16, n: long) -> string = "u16 long"
+        s(n: int, x: []const u8) -> string = "u8"
+        s(n: long, x: []const u16) -> string = "u16"
+        p(x: []const u8, c: Colour) -> string = "colour"
+        p(x: []const u16, c: Fruit) -> string = "fruit"
+        d(x: []const u8, n: int = 0) -> string = "u8"
+        d(x: []const u16, n: int = 0) -> string = "u16"
+        c(const n: int, x: []const u8) -> string = "u8"
+        c(const n: int, x: []const u16) -> string = "u16"
+
+        val b: u8 = 3
+
+        println(g([1u8], 3), g([1u8], 3u64), g([1u16], 3), g(n = 3, x = [1u8]))
+        println(s(b, [1u8]), s(1, [1u16]))
+        println(p([1u8], .Ripe), p([1u16], .Ripe))
+        println(d([1u8]), d([1u8], 3), c(3, [1u8]), c(3, [1u16, 2]))
+        """), "u8 long u8 u64 u16 long u8 long\nu8 u16\ncolour fruit\nu8 u8 u8 u16\n")
+
+@test("a named argument is weighed at the parameter it names, in any order")
+oel_named_arguments()
+    if !oel_ready() then return
+
+    val pick = "g(s: string, n: long) -> string = \"long\"\ng(s: string, n: u64) -> string = \"u64\"\n"
+
+    assert_eq(oel_ran(pick + raw"""
+        w(a: u16, b: string) -> string = "u16"
+        w(a: u32, b: string) -> string = "u32"
+
+        val b: u8 = 3
+
+        println(g("a", n = 3), g(n = 3, s = "a"), g(n = 60 * 52, s = "a"), g(n = 3u64, s = "a"))
+        println(w(b = "a", a = b))
+        """), "long long long u64\nu16\n")
+    oel_ambiguous("g(s: string, x: []const u8) -> int = 1\ng(s: string, x: []const u16) -> int = 2",
+                  ["g(x = [1, 2], s = \"a\")", "g(\"a\", x = [1, 2])"])
+end oel_named_arguments
+
+@test("a method, an associated function and a trait's implementations choose as a function does")
+oel_members()
+    if !oel_ready() then return
+
+    assert_eq(oel_ran(raw"""
+        trait Tk[A]
+            tk(self, x: A) -> string
+
+        struct S
+            n: int
+
+            g(self, x: []const u8) -> string = "u8"
+            g(self, x: []const u16) -> string = "u16"
+            make(x: []const u8) -> string = "u8"
+            make(x: []const u16) -> string = "u16"
+            p(self, x: (u8, long)) -> string = "u8"
+            p(self, x: (u16, long)) -> string = "u16"
+
+        impl Tk[[]const u8] for S
+            tk(self, x: []const u8) -> string = "u8"
+
+        impl Tk[[]const u16] for S
+            tk(self, x: []const u16) -> string = "u16"
+
+        val s = S(1)
+        val c = s.n == 1
+
+        println(s.g([1u8, 2]), s.g([0u16; 2]), s.g(if c then [1u8] else [2]), s.p((1u8, 2)))
+        println(S.make([1u8, 2]), S.make([1, 2u16]), s.tk([1u8, 2]), s.tk([1, 2u16]))
+        """), "u8 u16 u8 u8\nu8 u16 u8 u16\n")
+
+@test("an element no declaration takes at its type is named by the refusal")
+oel_named_where_none_takes_it()
+    if !oel_ready() then return
+
+    val far = "g(x: []const u16) -> int = 1\ng(x: []const u32) -> int = 2\n"
+
+    for call in ["g([1u8, 2])", "g([1u8; 2])", "g([1, 2 + 3u8])"]
+        val said = oel_err(far + s"println($call)\n")
+
+        assert(said.contains("'g' is ambiguous here — 2 of its declarations take these arguments"), said)
+        assert(said.contains("An element here is byte, and none of these takes it at that type") ||
+               said.contains("An element here is u8, and none of these takes it at that type"), said)
+    end for
+
+    val member = oel_err(raw"""
+        struct S
+            n: int
+
+            g(self, x: []const u16) -> int = 1
+            g(self, x: []const u32) -> int = 2
+
+        println(S(1).g([1u8, 2]))
+        """)
+
+    assert(member.contains("'S.g' is ambiguous here") && member.contains("An element here is"), member)
+    oel_ambiguous(far, ["g([1, 2])"])
+end oel_named_where_none_takes_it
+
+@test("the first element of an array literal is held to the type its position asks for")
+oel_first_element_is_checked()
+    if !oel_ready() then return
+
+    val decl = "g(x: []const u8) -> int = 1\nval h: u16 = 300\nval b: u8 = 4\n"
+    val refusal = "an array literal needs one element type, got ushort and byte"
+
+    for call in ["g([h, b])", "g([h, b, 1])", "g([h, 1, b])"]
+        val said = oel_err(decl + s"println($call)\n")
+
+        assert(said.contains(refusal), s"$call: $said")
+
+    assert(oel_err(decl + "val a: [2]u8 = [h, b]\nprintln(a[0])\n").contains(refusal), "an annotated array")
+    assert(oel_err("struct P\n    n: int\nstruct Q\n    n: int\nval p = P(1)\nval q = Q(2)\n" +
+                   "val a: [2]Q = [p, q]\nprintln(a[1].n)\n").contains("needs one element type, got P and Q"),
+           "two structs")
+end oel_first_element_is_checked

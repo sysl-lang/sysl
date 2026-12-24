@@ -15,7 +15,7 @@ sink is `x.to_string()`, and that goes through storage the compiler lays out rat
 
 ## Index
 
-[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`median`](#median) [`median_by`](#median_by) [`percentile`](#percentile) [`percentile_by`](#percentile_by) [`sorted`](#sorted) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Buf[T]](#buft-1) [Buf[T]](#buft-2) [Buf[T]](#buft-3) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for ByteSink](#display-for-bytesink) [Display for Frozen[T]](#display-for-frozent) [Display for FrozenWalk[T]](#display-for-frozenwalkt) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [FromIter for Buf[T]](#fromiter-for-buft) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterable for Buf[T]](#iterable-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
+[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`median`](#median) [`median_by`](#median_by) [`percentile`](#percentile) [`percentile_by`](#percentile_by) [`sorted`](#sorted) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf\[T\]](#buft) [Buf\[T\]](#buft-1) [Buf\[T\]](#buft-2) [Buf\[T\]](#buft-3) [Debug for Buf\[T\]](#debug-for-buft) [Debug for Frozen\[T\]](#debug-for-frozent) [Display for Buf\[T\]](#display-for-buft) [Display for ByteSink](#display-for-bytesink) [Display for Frozen\[T\]](#display-for-frozent) [Display for FrozenWalk\[T\]](#display-for-frozenwalkt) [Drop for Frozen\[T\]](#drop-for-frozent) [Eq for Buf\[T\]](#eq-for-buft) [Eq for Frozen\[T\]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [FromIter for Buf\[T\]](#fromiter-for-buft) [Hash for Buf\[T\]](#hash-for-buft) [Hash for Frozen\[T\]](#hash-for-frozent) [Index for Buf\[T\]](#index-for-buft) [Index for Frozen\[T\]](#index-for-frozent) [IndexPlace for Buf\[T\]](#indexplace-for-buft) [IndexSet for Buf\[T\]](#indexset-for-buft) [Iterable for Buf\[T\]](#iterable-for-buft) [Iterate for FrozenWalk\[T\]](#iterate-for-frozenwalkt) [Walk for Buf\[T\]](#walk-for-buft) [Walk for Frozen\[T\]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
 
 ## Functions
 
@@ -350,7 +350,7 @@ interchangeably in parameters, fields, impls and generic arguments.
 
 ## Implementations
 
-### Buf[T]
+### Buf\[T\]
 
 ```sysl
 impl[T: AnyBits] Buf[T]
@@ -377,7 +377,7 @@ buffers are refused the call at compile time.
 | `spare` | `spare(self) -> []T` | The slots past `len()`, as a slice of `cap() - len()` -- the room a writer may fill. |
 | `set_len` | `set_len(self, n: usize)` | The length set to `n`, taking the slots between the old length and `n` as the elements they already hold. |
 
-### Buf[T]
+### Buf\[T\]
 
 ```sysl
 impl[T: Eq] Buf[T]
@@ -397,7 +397,7 @@ the slice it holds answer alike, and only the live elements are searched -- neve
 | `ends_with` | `const ends_with(self, suffix: []const T) -> bool` | Whether the elements end with `suffix`. |
 | `dedup` | `const dedup(self)` | Each run of equal adjacent elements cut to its first, and the buffer truncated to what is left: `slices.dedup` over `view_mut()`, the elements it took out given up. |
 
-### Buf[T]
+### Buf\[T\]
 
 ```sysl
 impl[T: Ord] Buf[T]
@@ -410,7 +410,7 @@ The orderings a buffer has for an element type with `<`, which bring their own s
 |---|---|---|
 | `sort_stable` | `const sort_stable(self)` | The elements in order, stably -- equal elements keep the order they had -- merging through a copy of the buffer made for the purpose and given up afterwards: `slices.sort_stable` with its scratch supplied. |
 
-### Buf[T]
+### Buf\[T\]
 
 ```sysl
 impl[T] Buf[T]
@@ -423,7 +423,7 @@ The stable orderings that bring their own order, so they ask nothing of the elem
 | `sort_stable_by` | `const sort_stable_by(self, lt: (T, T) -> bool)` | The elements in the order `lt` says, stably -- elements neither of which is `lt` the other keep the order they had: `slices.sort_stable_by` with its scratch supplied, as `sort_stable` does. |
 | `sort_stable_by_key` | `const sort_stable_by_key[K: Ord](self, key: T -> K)` | The elements in order of each one's `key`, stably -- elements whose keys tie keep the order they had: `slices.sort_stable_by_key` with its scratch supplied. |
 
-### Debug for Buf[T]
+### Debug for Buf\[T\]
 
 ```sysl
 impl[T: Debug] Debug for Buf[T]
@@ -431,7 +431,7 @@ impl[T: Debug] Debug for Buf[T]
 
 A `Buf` shows as the sequence it holds, `[1, 2, 3]`, rather than as the storage it is built from.
 
-### Debug for Frozen[T]
+### Debug for Frozen\[T\]
 
 ```sysl
 impl[T: Debug] Debug for Frozen[T]
@@ -439,7 +439,7 @@ impl[T: Debug] Debug for Frozen[T]
 
 A frozen buffer shows as the sequence it holds, as a `Buf` does.
 
-### Display for Buf[T]
+### Display for Buf\[T\]
 
 ```sysl
 impl[T: Display] Display for Buf[T]
@@ -461,7 +461,7 @@ impl Display for ByteSink
 A sink shows as how many bytes it holds, `ByteSink(len: 3)`, rather than as the bytes: they are
 not known to be text.
 
-### Display for Frozen[T]
+### Display for Frozen\[T\]
 
 ```sysl
 impl[T: Display] Display for Frozen[T]
@@ -469,7 +469,7 @@ impl[T: Display] Display for Frozen[T]
 
 A frozen buffer renders as the sequence it holds, as a `Buf` does.
 
-### Display for FrozenWalk[T]
+### Display for FrozenWalk\[T\]
 
 ```sysl
 impl[T] Display for FrozenWalk[T]
@@ -478,7 +478,7 @@ impl[T] Display for FrozenWalk[T]
 A cursor shows as how many elements it has yet to yield, `FrozenWalk(left: 2)`, rather than as the
 storage's address.
 
-### Drop for Frozen[T]
+### Drop for Frozen\[T\]
 
 ```sysl
 impl[T] Drop for Frozen[T]
@@ -488,7 +488,7 @@ The storage given back: the slice the words describe is rebuilt in a local, with
 taken, and the local going out of scope is the one release the storage gets -- which lets go of every
 element it holds.
 
-### Eq for Buf[T]
+### Eq for Buf\[T\]
 
 ```sysl
 impl[T: Eq] Eq for Buf[T]
@@ -501,7 +501,7 @@ rather than the backing slice, whose slots past `count` were never written.
 hard to explain if either answered differently, so the loop is written once, over the slice, and
 this is the growable sequence saying it is the same sequence.
 
-### Eq for Frozen[T]
+### Eq for Frozen\[T\]
 
 ```sysl
 impl[T: Eq] Eq for Frozen[T]
@@ -519,7 +519,7 @@ A buffer that grows has nothing to fail at, so the whole of implementing the lat
 it: every member of `Fallible` has a default, and a trait like that needs no block
 (`reference/traits.md § Conformance is explicit, always`).
 
-### FromIter for Buf[T]
+### FromIter for Buf\[T\]
 
 ```sysl
 impl[T] FromIter[T] for Buf[T]
@@ -527,7 +527,7 @@ impl[T] FromIter[T] for Buf[T]
 
 `collect` into a buffer: room for the walk's lower size hint first, then a `push` an element.
 
-### Hash for Buf[T]
+### Hash for Buf\[T\]
 
 ```sysl
 impl[T: Hash] Hash for Buf[T]
@@ -535,13 +535,13 @@ impl[T: Hash] Hash for Buf[T]
 
 A buffer hashes as the sequence it holds, so a `Buf` and the view it compares equal to hash alike.
 
-### Hash for Frozen[T]
+### Hash for Frozen\[T\]
 
 ```sysl
 impl[T: Hash] Hash for Frozen[T]
 ```
 
-### Index for Buf[T]
+### Index for Buf\[T\]
 
 ```sysl
 impl[T] Index[usize, T] for Buf[T]
@@ -550,13 +550,13 @@ impl[T] Index[usize, T] for Buf[T]
 Subscripting reaches the bounds-checked members rather than the storage, so `b[i]` on a `Buf`
 checks `i` against the count, and cannot read a slot past it that the backing slice still has.
 
-### Index for Frozen[T]
+### Index for Frozen\[T\]
 
 ```sysl
 impl[T] Index[usize, T] for Frozen[T]
 ```
 
-### IndexPlace for Buf[T]
+### IndexPlace for Buf\[T\]
 
 ```sysl
 impl[T] IndexPlace[usize, T] for Buf[T]
@@ -566,13 +566,13 @@ impl[T] IndexPlace[usize, T] for Buf[T]
 one field without copying the element and `ref e = b[i]` names it. Good until a `@relocates`
 member moves the storage.
 
-### IndexSet for Buf[T]
+### IndexSet for Buf\[T\]
 
 ```sysl
 impl[T] IndexSet[usize, T] for Buf[T]
 ```
 
-### Iterable for Buf[T]
+### Iterable for Buf\[T\]
 
 ```sysl
 impl[T] Iterable[T] for Buf[T]
@@ -581,13 +581,13 @@ impl[T] Iterable[T] for Buf[T]
 `b.iter()` is the cursor over the view a lazy chain starts from (`Iterable`), where `walk` stays
 the view itself so a `for` over a buffer walks it by index.
 
-### Iterate for FrozenWalk[T]
+### Iterate for FrozenWalk\[T\]
 
 ```sysl
 impl[T] Iterate for FrozenWalk[T]
 ```
 
-### Walk for Buf[T]
+### Walk for Buf\[T\]
 
 ```sysl
 impl[T] Walk for Buf[T]
@@ -602,7 +602,7 @@ gives its receiver up and is `@relocates`, and a loop reaching it would make eve
 walks a buffer count as one that may move a buffer's storage -- refusing a `ref` into a `Buf[T]`
 across any call that loops over one.
 
-### Walk for Frozen[T]
+### Walk for Frozen\[T\]
 
 ```sysl
 impl[T] Walk for Frozen[T]

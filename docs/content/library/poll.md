@@ -33,7 +33,7 @@ The read end has nothing in it, so only the write end is ready. It is the primit
 that holds thousands of connections on a few threads — kqueue on Darwin and the BSDs, epoll on Linux
 — and **it is not an event loop**: nothing here reads, writes, schedules or calls back. `wait` answers
 which descriptors would not block, and the program does the rest, as
-[`sysl.io.wait.ready`](/library/io/#waiting-with-a-time-limit-sysl-io-wait) answers it for one.
+[`sysl.io.wait.ready`](/library/io/#waiting-with-a-time-limit--sysliowait) answers it for one.
 
 ```sysl
 struct Poller
@@ -61,7 +61,7 @@ struct Waker
     wake(self) -> Result[unit, IoError]
 ```
 
-`Interest` is [`sysl.io.wait`](/library/io/#waiting-with-a-time-limit-sysl-io-wait)'s, `Readable` or
+`Interest` is [`sysl.io.wait`](/library/io/#waiting-with-a-time-limit--sysliowait)'s, `Readable` or
 `Writable`, and a registration takes a list of them — `[Readable]`, or `[Readable, Writable]` for
 both. A literal list there is laid out in the caller's frame, so registering allocates nothing either.
 
@@ -70,7 +70,7 @@ both. A literal list there is laid out in the caller's frame, so registering all
 `wait` writes at most `events.len` events into the slice it is handed and answers how many. The kernel
 uses the same storage as its scratch before the events are written into it, so **a server's loop runs
 without the heap** — and the compiler holds `wait` to that: it is declared
-[`@no_alloc`](/reference/attributes/#no-alloc-on-a-function-one-entry-point-that-makes-no-heap-storage),
+[`@no_alloc`](/reference/attributes/#no_alloc-on-a-function--one-entry-point-that-makes-no-heap-storage),
 so a caller that promises the same may call it:
 
 ```sysl
