@@ -328,7 +328,7 @@ private gen_expr_kind(e: *Emit, x: TExpr) -> Val = *x.kind match
     TConstrainedCheck(value, target) ->
         val v = gen_expr(e, value)
 
-        emit_checks_of(e, v, value_checks(value, target))
+        emit_checks_of(e, v, value_checks(value, target), target)
         v
 
     TConstrainedValid(value, c) -> gen_constrained_valid(e, value, c)
@@ -538,7 +538,7 @@ private gen_expr_kind(e: *Emit, x: TExpr) -> Val = *x.kind match
     TLaneSet(receiver, lanes, value, _) -> gen_lane_set(e, receiver, lanes, value)
     TReduce(op, receiver, ty) -> fixed_dot_pair(e, x) match
         Some((a, b)) -> fixed_dot(e, a, b, None, None)
-        None -> gen_reduce(e, op, receiver, ty)
+        None -> gen_reduce(e, op, receiver, ty, x.span)
     TVecOp(op, operands, ty) -> gen_vec_op(e, op, operands, ty, x.span)
     TVecLoad(receiver, index, vec_ty) -> gen_vec_load(e, receiver, index, vec_ty, x.span)
     TVecStore(receiver, index, value) -> gen_vec_store(e, receiver, index, value, x.span)
@@ -894,6 +894,15 @@ private gen_binary(e: *Emit, op: string, l: TExpr, r: TExpr, ty: Type, site: Spa
                 emit(e, InBin(got, if proved then OpAddNuw else OpSubNuw, lty(e, bt), lv, rv))
                 return got
             end if
+        // A ranged lane traps on a wrapped result as the scalar does, in every build, since a wrap can
+        // land back inside the range; an unranged lane wraps, as the machine's instruction does.
+        Vector(_, lane, _) -> underlying(*lane) match
+            Integer(bits, signed, _, _) ->
+                if op == "<<" && ranged_operand(l) then return checked_lanes_shl(e, bt, lv, rv)
+
+                if overflow_checked(op, l, r, bits, signed) then
+                    return checked_lanes_arith(e, op, bt, lv, rv, arith_text(op, texpr_type(l), texpr_type(r)), site)
+            _ -> ()
         _ -> ()
 
     arith(e, op, bt, lv, rv, reassoc_at(e, site))
@@ -1028,7 +1037,13 @@ private gen_unary(e: *Emit, op: string, operand: TExpr, ty: Type, site: Span) ->
         vector_lane_of(ty) match
             Integer(bits, signed, _, _) ->
                 underlying(ty) match
-                    Vector(_, _, _) -> emit(e, InBin(r, OpSub, ety, VZero, v))
+                    Vector(_, _, _) ->
+                        // Lanes wrap in every build, and ranged ones trap where the scalar does.
+                        if is_ranged(texpr_type(operand)) && checked_at(e, site) then
+                            return checked_lanes_arith(e, "-", underlying(ty), VZero, v,
+                                                       s"-${type_show(ty)}", site)
+
+                        emit(e, InBin(r, OpSub, ety, VZero, v))
                     _ ->
                         // In a debug build, or inside a `@checked` region, negating the most
                         // negative value is the overflow it is.
@@ -1453,6 +1468,11 @@ combine(e: *Emit, op: string, ty: Type, value_ty: Type, dispatch: Option[TDispat
 
             if ((bin == "+" || bin == "-" || bin == "*") && is_ranged(ty)) || plain_checked(e, bin, bt, site)
                 return checked_arith(e, bin, bits, signed, cur, rv, arith_text(op, ty, value_ty), site)
+        Vector(_, _, _) ->
+            if bin == "<<" && is_ranged(ty) then return checked_lanes_shl(e, bt, cur, rv)
+
+            if (bin == "+" || bin == "-" || bin == "*") && is_ranged(ty) then
+                return checked_lanes_arith(e, bin, bt, cur, rv, arith_text(op, ty, value_ty), site)
         _ -> ()
 
     arith(e, bin, bt, cur, rv, reassoc_at(e, site))
@@ -1462,11 +1482,18 @@ end combine
 
 // Everything a constrained subtype asks of a value nothing is known of: the checks of every link of its
 // chain, base first (`subtype_checks.sysl`).
-emit_constraint_checks(e: *Emit, v: Val, c: Type) = emit_checks_of(e, v, all_checks(c))
+emit_constraint_checks(e: *Emit, v: Val, c: Type) = emit_checks_of(e, v, all_checks(c), c)
 
-private emit_checks_of(e: *Emit, v: Val, links: Buf[Type])
+// The checks of a run of links on a value of type `t`: of the value itself, or of every lane of a
+// vector (`emit_lane_checks.sysl`), one link asked of them all before the next.
+private emit_checks_of(e: *Emit, v: Val, links: Buf[Type], t: Type)
+    val lanes = underlying(t) match
+        Vector(n, _, _) -> Some(int(n))
+        _ -> None
+
     for link in links
-        emit_link_checks(e, v, link)
+        if lanes.is_some() then emit_lanes_link_checks(e, v, link, lanes.unwrap())
+        else emit_link_checks(e, v, link)
 end emit_checks_of
 
 // What one link asks: the `within` range, then the `where` predicate -- a synthesised `i1`-returning
@@ -1546,7 +1573,7 @@ private emit_link_checks(e: *Emit, v: Val, link: Type)
         _ -> ()
 end emit_link_checks
 
-private predicate_answer(e: *Emit, pred_fn: string, base: Type, v: Val) -> Val
+predicate_answer(e: *Emit, pred_fn: string, base: Type, v: Val) -> Val
     val r = fresh_reg(e)
 
     var args: Buf[IrArg] = buf()
@@ -2533,7 +2560,7 @@ private end_bits(r: RangeEnd) -> long = r match
     EndInfinite(negative) -> if negative then NegInfinityBits else InfinityBits
 
 // A float range's end as the constant it is compared against: a `double`, or binary128 for `f128`.
-private end_value(r: RangeEnd, quad: bool) -> Val
+end_value(r: RangeEnd, quad: bool) -> Val
     if !quad then return VFloat(end_bits(r))
 
     val (hi, lo) = r match

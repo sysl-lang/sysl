@@ -1,0 +1,198 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.math.bigint.{BigInt, from_int}
+
+// **What a register of a constrained subtype's lanes is held to** (`reference/vectors.md § Lanes`).
+//
+// Every lane is asked what a scalar of the lane type is asked (`emit_expr.sysl`'s `emit_link_checks`
+// and the ranged arithmetic of `emit_scalar.sysl`) and stops the program with the same report. A range
+// is compared over the whole register and stops at ONE branch, so what a check costs does not grow
+// with the lanes; a `where` predicate is a function of one value and is called for each.
+
+// One link of the lane type's chain, asked of all `n` lanes of `v`: its range, then its predicate on
+// lane 0, lane 1 and so on.
+emit_lanes_link_checks(e: *Emit, v: Val, link: Type, n: int)
+    link match
+        Constrained(d) ->
+            val base = underlying(d.base)
+            val inside = lanes_inside(e, v, d, base, n)
+
+            if inside.is_some() then trap_unless(e, lanes_all(e, inside.unwrap(), n), "within", d.name)
+
+            if d.pred_fn.is_some()
+                for i in 0..<n
+                    val lane = fresh_reg(e)
+
+                    emit(e, InExtractElement(lane, LVec(n, lty(e, base)), v,
+                                             ir_arg(l_i32(), VInt(from_int(long(i))))))
+                    trap_unless(e, predicate_answer(e, d.pred_fn.unwrap(), base, lane), "where", d.name)
+            end if
+        _ -> ()
+end emit_lanes_link_checks
+
+// The mask of lanes inside a subtype's range, or nothing where it states none. The ends are the ones
+// the scalar is compared with: a fixed-point one brought to the scale inward, a float one a `double`.
+private lanes_inside(e: *Emit, v: Val, d: &ConstrainedType, base: Type, n: int) -> Option[Val]
+    if d.lo.is_none() && d.hi.is_none() then return None
+
+    val below = if d.exclusive_hi then "<" else "<="
+
+    base match
+        Floating(bits, _, _) ->
+            // An `f32` lane is compared as it is where every end is an `f32`, which `0.0` and `1.0` are,
+            // and otherwise at `double`, which holds the lane and the end exactly.
+            val narrow = bits == 32 && end_is_f32(d.lo) && end_is_f32(d.hi)
+            val wide = if bits == 64 || narrow then v
+                       else cast_to(e, CastFPExt, Vector(n, base, buf()), Vector(n, real_type(), buf()), v)
+            val at = if narrow then base else real_type()
+            val lo = d.lo.map(x -> lanes_compare(e, ">=", at, n, wide, end_value(x, false)))
+            val hi = d.hi.map(x -> lanes_compare(e, below, at, n, wide, end_value(x, false)))
+
+            both_masks(e, lo, hi, n)
+        Fixed(_, frac, _) ->
+            val mode: FixRound = if d.exclusive_hi then FixCeil else FixFloor
+            val lo = d.lo.map(x -> lanes_compare(e, ">=", base, n, v,
+                                                 VInt(fixed_bound_raw(finite_end(x), frac, FixCeil))))
+            val hi = d.hi.map(x -> lanes_compare(e, below, base, n, v,
+                                                 VInt(fixed_bound_raw(finite_end(x), frac, mode))))
+
+            both_masks(e, lo, hi, n)
+        _ ->
+            val lo = d.lo.map(x -> lanes_compare(e, ">=", base, n, v, VInt(decimal_int(finite_end(x)))))
+            val hi = d.hi.map(x -> lanes_compare(e, below, base, n, v, VInt(decimal_int(finite_end(x)))))
+
+            both_masks(e, lo, hi, n)
+end lanes_inside
+
+// Whether a range's end, where it states one, is a value an `f32` holds.
+private end_is_f32(end: Option[RangeEnd]) -> bool = end.map(x -> end_value(x, false)) match
+    Some(VFloat(bits)) ->
+        val wide = real.from_bits(u64.wrap(bits))
+
+        real(f32(wide)) == wide
+    _ -> true
+
+private both_masks(e: *Emit, lo: Option[Val], hi: Option[Val], n: int) -> Option[Val]
+    if lo.is_none() then return hi
+    if hi.is_none() then return lo
+
+    val r = fresh_reg(e)
+
+    emit(e, InBin(r, OpAnd, LVec(n, l_i1()), lo.unwrap(), hi.unwrap()))
+    Some(r)
+end both_masks
+
+// Every lane of `v` compared with one value: the scalar's own comparison at the register's width.
+private lanes_compare(e: *Emit, op: string, lane: Type, n: int, v: Val, end: Val) -> Val
+    val r = fresh_reg(e)
+    val ety = lty(e, lane)
+    val vty = LVec(n, ety)
+
+    lane match
+        Floating(_, _, _) -> emit(e, InFloatCmp(r, float_pred(e, op), vty, v, VSplat(n, ety, end)))
+        _ -> emit(e, InIntCmp(r, int_pred(e, op, lane), vty, v, VSplat(n, ety, end)))
+
+    r
+end lanes_compare
+
+// Whether every lane of a mask is true.
+private lanes_all(e: *Emit, mask: Val, n: int) -> Val = reduced(e, "and", LVec(n, l_i1()), l_i1(), l_i1(), mask)
+
+// `+`, `-` or `*` over a register of ranged lanes, stopping where any lane's result does not fit the
+// type it is laid out as (`checked_arith`, over the whole register and with one branch).
+checked_lanes_arith(e: *Emit, op: string, ty: Type, lv: Val, rv: Val, what: string, site: Span) -> Val
+    val name = op match
+        "+" -> "add"
+        "-" -> "sub"
+        _ -> "mul"
+
+    val (v, lost, n) = lanes_with_overflow(e, name, ty, lv, rv)
+    val any = reduced(e, "or", LVec(n, l_i1()), l_i1(), l_i1(), lost)
+    val ok = fresh_reg(e)
+
+    emit(e, InBin(ok, OpXor, l_i1(), any, VBool(true)))
+    overflow_unless(e, ok, what, site)
+    v
+end checked_lanes_arith
+
+// The wrapped lanes, the mask of those that lost bits, and how many there are.
+private lanes_with_overflow(e: *Emit, name: string, ty: Type, lv: Val, rv: Val) -> (Val, Val, int)
+    val (n, bits, signed) = integer_lanes(ty)
+    val vty = LVec(n, LInt(bits))
+
+    // A signed 128-bit product calls a runtime function libgcc does not have (`with_overflow`), so it is
+    // made at twice the width, where it is exact.
+    if name == "mul" && signed && bits == 128
+        val wide = LVec(n, LInt(256))
+        val (l, r, exact) = (fresh_reg(e), fresh_reg(e), fresh_reg(e))
+        val (low, back, lost) = (fresh_reg(e), fresh_reg(e), fresh_reg(e))
+
+        emit(e, InCast(l, CastSExt, vty, lv, wide))
+        emit(e, InCast(r, CastSExt, vty, rv, wide))
+        emit(e, InBin(exact, OpMul, wide, l, r))
+        emit(e, InCast(low, CastTrunc, wide, exact, vty))
+        emit(e, InCast(back, CastSExt, vty, low, wide))
+        emit(e, InIntCmp(lost, INe, wide, back, exact))
+        return (low, lost, n)
+    end if
+
+    var pair: Buf[LType] = buf()
+
+    pair.push(vty)
+    pair.push(LVec(n, l_i1()))
+
+    val both = LStruct(pair)
+    val fn = llvm_with_overflow(name, signed, vty)
+
+    var params: Buf[IrParam] = buf()
+
+    params.push(ir_param(vty))
+    params.push(ir_param(vty))
+    request_intrinsic(e, ir_sig(fn, ir_fn_type(both, params)))
+
+    var args: Buf[IrArg] = buf()
+
+    args.push(ir_arg(vty, lv))
+    args.push(ir_arg(vty, rv))
+
+    val made = fresh_reg(e)
+
+    emit(e, ir_call(Some(made), both, VGlobal(fn), args))
+
+    val v = fresh_reg(e)
+    val lost = fresh_reg(e)
+
+    emit(e, InExtract(v, both, made, one_index(0)))
+    emit(e, InExtract(lost, both, made, one_index(1)))
+    (v, lost, n)
+end lanes_with_overflow
+
+// `<<` over a register of ranged lanes: every count below the width, and every lane's value back again
+// when it is shifted back (`checked_shl`).
+checked_lanes_shl(e: *Emit, ty: Type, lv: Val, sh: Val) -> Val
+    val (n, bits, signed) = integer_lanes(ty)
+    val vty = LVec(n, LInt(bits))
+    val near = fresh_reg(e)
+
+    emit(e, InIntCmp(near, IUlt, vty, sh, VSplat(n, LInt(bits), VInt(from_int(long(bits))))))
+    trap_unless(e, lanes_all(e, near, n), "overflow", "a shift by the width or more")
+
+    val r = fresh_reg(e)
+    val back = fresh_reg(e)
+    val same = fresh_reg(e)
+
+    emit(e, InBin(r, OpShl, vty, lv, sh))
+    emit(e, InBin(back, if signed then OpAShr else OpLShr, vty, r, sh))
+    emit(e, InIntCmp(same, IEq, vty, back, lv))
+    trap_unless(e, lanes_all(e, same, n), "overflow", "a left shift")
+    r
+end checked_lanes_shl
+
+// How many lanes an integer vector has, and what each is.
+private integer_lanes(ty: Type) -> (int, int, bool) = underlying(ty) match
+    Vector(n, lane, _) -> underlying(*lane) match
+        Integer(bits, signed, _, _) -> (int(n), bits, signed)
+        _ -> (int(n), 0, false)
+    _ -> (0, 0, false)
