@@ -20,7 +20,7 @@ were the middle.
 
 ## Index
 
-[`DebugDepth`](#debugdepth) [`cpu_name`](#cpu_name) [`esink`](#esink) [`f`](#f) [`s`](#s) [`sink`](#sink) [`target_name`](#target_name) [`assert`](#assert) [`assert_eq`](#assert_eq) [`assert_ne`](#assert_ne) [`assert_slice_eq`](#assert_slice_eq) [`at`](#at) [`at`](#at-1) [`caller_location`](#caller_location) [`cpu`](#cpu) [`cpu_count`](#cpu_count) [`dc`](#dc) [`dc`](#dc-1) [`debug`](#debug) [`debug_address`](#debug_address) [`debug_enter`](#debug_enter) [`debug_leave`](#debug_leave) [`debug_padded`](#debug_padded) [`debug_quoted`](#debug_quoted) [`debug_union`](#debug_union) [`display_bf16`](#display_bf16) [`display_bool`](#display_bool) [`display_char`](#display_char) [`display_digits`](#display_digits) [`display_f128`](#display_f128) [`display_f128_shortest`](#display_f128_shortest) [`display_f16`](#display_f16) [`display_f32`](#display_f32) [`display_f32_shortest`](#display_f32_shortest) [`display_fill`](#display_fill) [`display_int`](#display_int) [`display_pad`](#display_pad) [`display_part`](#display_part) [Display for bool](#display-for-bool) [`display_real`](#display_real) [`display_real_shortest`](#display_real_shortest) [`display_str`](#display_str) [`display_uint`](#display_uint) [`dmb`](#dmb) [`dsb`](#dsb) [`encode_utf8`](#encode_utf8) [`eprint`](#eprint) [`eprintln`](#eprintln) [`eprints`](#eprints) [`eputbytes`](#eputbytes) [`flush`](#flush) [`format_count_of`](#format_count_of) [`hash_bool`](#hash_bool) [`hash_run`](#hash_run) [`hash_str`](#hash_str) [`hash_u128`](#hash_u128) [`hash_u64`](#hash_u64) [`ic`](#ic) [`ic`](#ic-1) [`ic`](#ic-2) [`isb`](#isb) [`nop`](#nop) [`os`](#os) [`panic`](#panic) [`print`](#print) [`println`](#println) [`prints`](#prints) [`putbytes`](#putbytes) [`read_sysreg`](#read_sysreg) [`sev`](#sev) [`sevl`](#sevl) [`slice_iter`](#slice_iter) [`stderr`](#stderr) [`stdout`](#stdout) [`tlbi`](#tlbi) [`tlbi`](#tlbi-1) [`trap`](#trap) [`wfe`](#wfe) [`wfi`](#wfi) [`write_pstate`](#write_pstate) [`write_sysreg`](#write_sysreg) [`exit`](#exit) [`AtOp`](#atop) [`BarrierOption`](#barrieroption) [`ByAddress`](#byaddress) [`ChainIter`](#chainiter) [`Counting`](#counting) [`CountKind`](#countkind) [`Cpu`](#cpu-1) [`DcOp`](#dcop) [`DedupIter`](#dedupiter) [`DifferenceIter`](#differenceiter) [`Embedded`](#embedded) [`EnumerateIter`](#enumerateiter) [`FilterIter`](#filteriter) [`FilterMapIter`](#filtermapiter) [`FInterpolator`](#finterpolator) [`FlatMapIter`](#flatmapiter) [`FlattenIter`](#flatteniter) [`FormatSpec`](#formatspec) [`Formatting`](#formatting) [`IcOp`](#icop) [`InspectIter`](#inspectiter) [`IntersectionIter`](#intersectioniter) [`Kind`](#kind) [`Location`](#location) [`MapIter`](#mapiter) [`MergeIter`](#mergeiter) [`Option`](#option) [`Order`](#order) [`Os`](#os-1) [`PeekableIter`](#peekableiter) [`Range`](#range) [`Rendering`](#rendering) [`Result`](#result) [`RevIter`](#reviter) [`Rounding`](#rounding) [`SInterpolator`](#sinterpolator) [`SkipIter`](#skipiter) [`SkipWhileIter`](#skipwhileiter) [`SliceIter`](#sliceiter) [`Stderr`](#stderr-1) [`Stdout`](#stdout-1) [`StepByIter`](#stepbyiter) [`SymmetricDifferenceIter`](#symmetricdifferenceiter) [`TakeIter`](#takeiter) [`TakeWhileIter`](#takewhileiter) [`TlbiOp`](#tlbiop) [`UnionIter`](#unioniter) [`ZipIter`](#zipiter) [`Add`](#add) [`AnyBits`](#anybits) [`Back`](#back) [`BitAnd`](#bitand) [`BitOr`](#bitor) [`BitXor`](#bitxor) [`Building`](#building) [`Carrying`](#carrying) [`Checked`](#checked) [`Debug`](#debug-1) [`Display`](#display) [`Div`](#div) [`Drop`](#drop) [`EmbeddedFiles`](#embeddedfiles) [`Eq`](#eq) [`Fallible`](#fallible) [`FixedPoint`](#fixedpoint) [`FloatBits`](#floatbits) [`Fn0`](#fn0) [`Fn1`](#fn1) [`Fn2`](#fn2) [`Fn3`](#fn3) [`Fn4`](#fn4) [`From`](#from) [`FromIter`](#fromiter) [`FromRepr`](#fromrepr) [`Hash`](#hash) [`Index`](#index) [`IndexPlace`](#indexplace) [`IndexSet`](#indexset) [`Integer`](#integer) [`Interpolator`](#interpolator) [`Iterable`](#iterable) [`Iterate`](#iterate) [`Mul`](#mul) [`Neg`](#neg) [`Not`](#not) [`Nullable`](#nullable) [`One`](#one) [`Ord`](#ord) [`PartialOrd`](#partialord) [`Rem`](#rem) [`Send`](#send) [`Share`](#share) [`Shl`](#shl) [`Shr`](#shr) [`SimpleEnum`](#simpleenum) [`SpecBuilding`](#specbuilding) [`Sub`](#sub) [`Walk`](#walk) [`Writer`](#writer) [`Zero`](#zero) [Back for ChainIter[I, J]](#back-for-chainiteri-j) [Back for FilterIter[I, P]](#back-for-filteriteri-p) [Back for FilterMapIter[I, F, U]](#back-for-filtermapiteri-f-u) [Back for InspectIter[I, F]](#back-for-inspectiteri-f) [Back for MapIter[I, F, U]](#back-for-mapiteri-f-u) [Back for Range[T]](#back-for-ranget) [Back for RevIter[I]](#back-for-reviteri) [Back for SliceIter[T]](#back-for-sliceitert) [Building for Formatting](#building-for-formatting) [Building for Rendering](#building-for-rendering) [Debug for (..A)](#debug-for-a) [Debug for *const T](#debug-for-const-t) [Debug for []T](#debug-for-t) [Debug for [N]T](#debug-for-nt) [Debug for bf16](#debug-for-bf16) [Debug for bool](#debug-for-bool) [Debug for char](#debug-for-char) [Debug for F](#debug-for-f) [Debug for f128](#debug-for-f128) [Debug for f16](#debug-for-f16) [Debug for f32](#debug-for-f32) [Debug for never](#debug-for-never) [Debug for Option[T]](#debug-for-optiont) [Debug for real](#debug-for-real) [Debug for Result[T, E]](#debug-for-resultt-e) [Debug for string](#debug-for-string) [Debug for T](#debug-for-t-1) [Debug for T](#debug-for-t-2) [Debug for unit](#debug-for-unit) [Debug for weak T](#debug-for-weak-t) [Display for (..A)](#display-for-a) [Display for []T](#display-for-t) [Display for [N]T](#display-for-nt) [Display for bf16](#display-for-bf16) [Display for char](#display-for-char) [Display for Embedded](#display-for-embedded) [Display for f128](#display-for-f128) [Display for f16](#display-for-f16) [Display for f32](#display-for-f32) [Display for Location](#display-for-location) [Display for never](#display-for-never) [Display for Option[T]](#display-for-optiont) [Display for Range[T]](#display-for-ranget) [Display for real](#display-for-real) [Display for Result[T, E]](#display-for-resultt-e) [Display for string](#display-for-string) [Display for T](#display-for-t-1) [Display for T](#display-for-t-2) [Display for unit](#display-for-unit) [EmbeddedFiles for []const Embedded](#embeddedfiles-for-const-embedded) [Eq for (..A)](#eq-for-a) [Eq for []T](#eq-for-t) [Eq for [N]T](#eq-for-nt) [Eq for ByAddress[T]](#eq-for-byaddresst) [Eq for never](#eq-for-never) [Eq for Option[T]](#eq-for-optiont) [Eq for Result[T, E]](#eq-for-resultt-e) [Eq for unit](#eq-for-unit) [Fallible for Counting](#fallible-for-counting) [Fallible for Rendering](#fallible-for-rendering) [Fallible for Stderr](#fallible-for-stderr) [Fallible for Stdout](#fallible-for-stdout) [FloatBits for bf16](#floatbits-for-bf16) [FloatBits for f128](#floatbits-for-f128) [FloatBits for f16](#floatbits-for-f16) [FloatBits for f32](#floatbits-for-f32) [FloatBits for real](#floatbits-for-real) [FromIter for []T](#fromiter-for-t) [FromIter for string](#fromiter-for-string) [FromRepr for E](#fromrepr-for-e) [Hash for (..A)](#hash-for-a) [Hash for []T](#hash-for-t) [Hash for [N]T](#hash-for-nt) [Hash for bool](#hash-for-bool) [Hash for ByAddress[T]](#hash-for-byaddresst) [Hash for char](#hash-for-char) [Hash for never](#hash-for-never) [Hash for Option[T]](#hash-for-optiont) [Hash for string](#hash-for-string) [Hash for T](#hash-for-t-1) [Hash for unit](#hash-for-unit) [Interpolator for FInterpolator](#interpolator-for-finterpolator) [Interpolator for SInterpolator](#interpolator-for-sinterpolator) [Iterable for []const T](#iterable-for-const-t) [Iterate for ChainIter[I, J]](#iterate-for-chainiteri-j) [Iterate for DedupIter[I, T]](#iterate-for-dedupiteri-t) [Iterate for DifferenceIter[I, J, T]](#iterate-for-differenceiteri-j-t) [Iterate for EnumerateIter[I]](#iterate-for-enumerateiteri) [Iterate for FilterIter[I, P]](#iterate-for-filteriteri-p) [Iterate for FilterMapIter[I, F, U]](#iterate-for-filtermapiteri-f-u) [Iterate for FlatMapIter[I, F, J]](#iterate-for-flatmapiteri-f-j) [Iterate for FlattenIter[I, J]](#iterate-for-flatteniteri-j) [Iterate for InspectIter[I, F]](#iterate-for-inspectiteri-f) [Iterate for IntersectionIter[I, J, T]](#iterate-for-intersectioniteri-j-t) [Iterate for MapIter[I, F, U]](#iterate-for-mapiteri-f-u) [Iterate for MergeIter[I, J, T]](#iterate-for-mergeiteri-j-t) [Iterate for PeekableIter[I, T]](#iterate-for-peekableiteri-t) [Iterate for Range[T]](#iterate-for-ranget) [Iterate for RevIter[I]](#iterate-for-reviteri) [Iterate for SkipIter[I]](#iterate-for-skipiteri) [Iterate for SkipWhileIter[I, P]](#iterate-for-skipwhileiteri-p) [Iterate for SliceIter[T]](#iterate-for-sliceitert) [Iterate for StepByIter[I]](#iterate-for-stepbyiteri) [Iterate for SymmetricDifferenceIter[I, J, T]](#iterate-for-symmetricdifferenceiteri-j-t) [Iterate for TakeIter[I]](#iterate-for-takeiteri) [Iterate for TakeWhileIter[I, P]](#iterate-for-takewhileiteri-p) [Iterate for UnionIter[I, J, T]](#iterate-for-unioniteri-j-t) [Iterate for ZipIter[I, J]](#iterate-for-zipiteri-j) [Nullable for *const T](#nullable-for-const-t) [Nullable for *T](#nullable-for-t) [One for bf16](#one-for-bf16) [One for f16](#one-for-f16) [One for f32](#one-for-f32) [One for real](#one-for-real) [Ord for (..A)](#ord-for-a) [Ord for []T](#ord-for-t) [Ord for [N]T](#ord-for-nt) [Ord for never](#ord-for-never) [Ord for unit](#ord-for-unit) [PartialOrd for (..A)](#partialord-for-a) [PartialOrd for []T](#partialord-for-t) [PartialOrd for [N]T](#partialord-for-nt) [PartialOrd for never](#partialord-for-never) [PartialOrd for unit](#partialord-for-unit) [PeekableIter[I, T]](#peekableiteri-t) [SpecBuilding for Formatting](#specbuilding-for-formatting) [Writer for Counting](#writer-for-counting) [Writer for Rendering](#writer-for-rendering) [Writer for Stderr](#writer-for-stderr) [Writer for Stdout](#writer-for-stdout) [Zero for bf16](#zero-for-bf16) [Zero for f16](#zero-for-f16) [Zero for f32](#zero-for-f32) [Zero for real](#zero-for-real)
+[`DebugDepth`](#debugdepth) [`cpu_name`](#cpu_name) [`esink`](#esink) [`f`](#f) [`s`](#s) [`sink`](#sink) [`target_name`](#target_name) [`assert`](#assert) [`assert_eq`](#assert_eq) [`assert_ne`](#assert_ne) [`assert_slice_eq`](#assert_slice_eq) [`at`](#at) [`at`](#at-1) [`caller_location`](#caller_location) [`cpu`](#cpu) [`cpu_count`](#cpu_count) [`dc`](#dc) [`dc`](#dc-1) [`debug`](#debug) [`debug_address`](#debug_address) [`debug_enter`](#debug_enter) [`debug_leave`](#debug_leave) [`debug_padded`](#debug_padded) [`debug_quoted`](#debug_quoted) [`debug_union`](#debug_union) [`display_bf16`](#display_bf16) [`display_bool`](#display_bool) [`display_char`](#display_char) [`display_digits`](#display_digits) [`display_f128`](#display_f128) [`display_f128_shortest`](#display_f128_shortest) [`display_f16`](#display_f16) [`display_f32`](#display_f32) [`display_f32_shortest`](#display_f32_shortest) [`display_fill`](#display_fill) [`display_int`](#display_int) [`display_pad`](#display_pad) [`display_part`](#display_part) [Display for bool](#display-for-bool) [`display_real`](#display_real) [`display_real_shortest`](#display_real_shortest) [`display_str`](#display_str) [`display_uint`](#display_uint) [`dmb`](#dmb) [`dsb`](#dsb) [`encode_utf8`](#encode_utf8) [`eprint`](#eprint) [`eprintln`](#eprintln) [`eprints`](#eprints) [`eputbytes`](#eputbytes) [`flush`](#flush) [`format_count_of`](#format_count_of) [`hash_bool`](#hash_bool) [`hash_run`](#hash_run) [`hash_str`](#hash_str) [`hash_u128`](#hash_u128) [`hash_u64`](#hash_u64) [`ic`](#ic) [`ic`](#ic-1) [`ic`](#ic-2) [`isb`](#isb) [`nop`](#nop) [`os`](#os) [`panic`](#panic) [`print`](#print) [`println`](#println) [`prints`](#prints) [`putbytes`](#putbytes) [`read_sysreg`](#read_sysreg) [`sev`](#sev) [`sevl`](#sevl) [`slice_iter`](#slice_iter) [`stderr`](#stderr) [`stdout`](#stdout) [`tlbi`](#tlbi) [`tlbi`](#tlbi-1) [`trap`](#trap) [`wfe`](#wfe) [`wfi`](#wfi) [`write_pstate`](#write_pstate) [`write_sysreg`](#write_sysreg) [`exit`](#exit) [`AtOp`](#atop) [`BarrierOption`](#barrieroption) [`ByAddress`](#byaddress) [`ChainIter`](#chainiter) [`Counting`](#counting) [`CountKind`](#countkind) [`Cpu`](#cpu-1) [`DcOp`](#dcop) [`DedupIter`](#dedupiter) [`DifferenceIter`](#differenceiter) [`Embedded`](#embedded) [`EnumerateIter`](#enumerateiter) [`FilterIter`](#filteriter) [`FilterMapIter`](#filtermapiter) [`FInterpolator`](#finterpolator) [`FlatMapIter`](#flatmapiter) [`FlattenIter`](#flatteniter) [`FormatSpec`](#formatspec) [`Formatting`](#formatting) [`IcOp`](#icop) [`InspectIter`](#inspectiter) [`IntersectionIter`](#intersectioniter) [`Kind`](#kind) [`Location`](#location) [`MapIter`](#mapiter) [`MergeIter`](#mergeiter) [`Option`](#option) [`Order`](#order) [`Os`](#os-1) [`PeekableIter`](#peekableiter) [`Range`](#range) [`Rendering`](#rendering) [`Result`](#result) [`RevIter`](#reviter) [`Rounding`](#rounding) [`SInterpolator`](#sinterpolator) [`SkipIter`](#skipiter) [`SkipWhileIter`](#skipwhileiter) [`SliceIter`](#sliceiter) [`Stderr`](#stderr-1) [`Stdout`](#stdout-1) [`StepByIter`](#stepbyiter) [`SymmetricDifferenceIter`](#symmetricdifferenceiter) [`TakeIter`](#takeiter) [`TakeWhileIter`](#takewhileiter) [`TlbiOp`](#tlbiop) [`UnionIter`](#unioniter) [`ZipIter`](#zipiter) [`Add`](#add) [`AnyBits`](#anybits) [`Back`](#back) [`BitAnd`](#bitand) [`BitOr`](#bitor) [`BitXor`](#bitxor) [`Building`](#building) [`Carrying`](#carrying) [`Checked`](#checked) [`Debug`](#debug-1) [`Display`](#display) [`Div`](#div) [`Drop`](#drop) [`EmbeddedFiles`](#embeddedfiles) [`Eq`](#eq) [`Fallible`](#fallible) [`FixedPoint`](#fixedpoint) [`FloatBits`](#floatbits) [`Fn0`](#fn0) [`Fn1`](#fn1) [`Fn2`](#fn2) [`Fn3`](#fn3) [`Fn4`](#fn4) [`From`](#from) [`FromIter`](#fromiter) [`FromRepr`](#fromrepr) [`Hash`](#hash) [`Index`](#index) [`IndexPlace`](#indexplace) [`IndexSet`](#indexset) [`Integer`](#integer) [`Interpolator`](#interpolator) [`Iterable`](#iterable) [`Iterate`](#iterate) [`Mul`](#mul) [`Neg`](#neg) [`Not`](#not) [`Nullable`](#nullable) [`One`](#one) [`Ord`](#ord) [`PartialOrd`](#partialord) [`Rem`](#rem) [`Send`](#send) [`Share`](#share) [`Shl`](#shl) [`Shr`](#shr) [`SimpleEnum`](#simpleenum) [`SpecBuilding`](#specbuilding) [`Sub`](#sub) [`Walk`](#walk) [`Writer`](#writer) [`Zero`](#zero) [Back for ChainIter\[I, J\]](#back-for-chainiteri-j) [Back for FilterIter\[I, P\]](#back-for-filteriteri-p) [Back for FilterMapIter\[I, F, U\]](#back-for-filtermapiteri-f-u) [Back for InspectIter\[I, F\]](#back-for-inspectiteri-f) [Back for MapIter\[I, F, U\]](#back-for-mapiteri-f-u) [Back for Range\[T\]](#back-for-ranget) [Back for RevIter\[I\]](#back-for-reviteri) [Back for SliceIter\[T\]](#back-for-sliceitert) [Building for Formatting](#building-for-formatting) [Building for Rendering](#building-for-rendering) [Debug for (..A)](#debug-for-a) [Debug for \*const T](#debug-for-const-t) [Debug for \[\]T](#debug-for-t) [Debug for \[N\]T](#debug-for-nt) [Debug for bf16](#debug-for-bf16) [Debug for bool](#debug-for-bool) [Debug for char](#debug-for-char) [Debug for F](#debug-for-f) [Debug for f128](#debug-for-f128) [Debug for f16](#debug-for-f16) [Debug for f32](#debug-for-f32) [Debug for never](#debug-for-never) [Debug for Option\[T\]](#debug-for-optiont) [Debug for real](#debug-for-real) [Debug for Result\[T, E\]](#debug-for-resultt-e) [Debug for string](#debug-for-string) [Debug for T](#debug-for-t-1) [Debug for T](#debug-for-t-2) [Debug for unit](#debug-for-unit) [Debug for weak T](#debug-for-weak-t) [Display for (..A)](#display-for-a) [Display for \[\]T](#display-for-t) [Display for \[N\]T](#display-for-nt) [Display for bf16](#display-for-bf16) [Display for char](#display-for-char) [Display for Embedded](#display-for-embedded) [Display for f128](#display-for-f128) [Display for f16](#display-for-f16) [Display for f32](#display-for-f32) [Display for Location](#display-for-location) [Display for never](#display-for-never) [Display for Option\[T\]](#display-for-optiont) [Display for Range\[T\]](#display-for-ranget) [Display for real](#display-for-real) [Display for Result\[T, E\]](#display-for-resultt-e) [Display for string](#display-for-string) [Display for T](#display-for-t-1) [Display for T](#display-for-t-2) [Display for unit](#display-for-unit) [EmbeddedFiles for \[\]const Embedded](#embeddedfiles-for-const-embedded) [Eq for (..A)](#eq-for-a) [Eq for \[\]T](#eq-for-t) [Eq for \[N\]T](#eq-for-nt) [Eq for ByAddress\[T\]](#eq-for-byaddresst) [Eq for never](#eq-for-never) [Eq for Option\[T\]](#eq-for-optiont) [Eq for Result\[T, E\]](#eq-for-resultt-e) [Eq for unit](#eq-for-unit) [Fallible for Counting](#fallible-for-counting) [Fallible for Rendering](#fallible-for-rendering) [Fallible for Stderr](#fallible-for-stderr) [Fallible for Stdout](#fallible-for-stdout) [FloatBits for bf16](#floatbits-for-bf16) [FloatBits for f128](#floatbits-for-f128) [FloatBits for f16](#floatbits-for-f16) [FloatBits for f32](#floatbits-for-f32) [FloatBits for real](#floatbits-for-real) [FromIter for \[\]T](#fromiter-for-t) [FromIter for string](#fromiter-for-string) [FromRepr for E](#fromrepr-for-e) [Hash for (..A)](#hash-for-a) [Hash for \[\]T](#hash-for-t) [Hash for \[N\]T](#hash-for-nt) [Hash for bool](#hash-for-bool) [Hash for ByAddress\[T\]](#hash-for-byaddresst) [Hash for char](#hash-for-char) [Hash for never](#hash-for-never) [Hash for Option\[T\]](#hash-for-optiont) [Hash for string](#hash-for-string) [Hash for T](#hash-for-t-1) [Hash for unit](#hash-for-unit) [Interpolator for FInterpolator](#interpolator-for-finterpolator) [Interpolator for SInterpolator](#interpolator-for-sinterpolator) [Iterable for \[\]const T](#iterable-for-const-t) [Iterate for ChainIter\[I, J\]](#iterate-for-chainiteri-j) [Iterate for DedupIter\[I, T\]](#iterate-for-dedupiteri-t) [Iterate for DifferenceIter\[I, J, T\]](#iterate-for-differenceiteri-j-t) [Iterate for EnumerateIter\[I\]](#iterate-for-enumerateiteri) [Iterate for FilterIter\[I, P\]](#iterate-for-filteriteri-p) [Iterate for FilterMapIter\[I, F, U\]](#iterate-for-filtermapiteri-f-u) [Iterate for FlatMapIter\[I, F, J\]](#iterate-for-flatmapiteri-f-j) [Iterate for FlattenIter\[I, J\]](#iterate-for-flatteniteri-j) [Iterate for InspectIter\[I, F\]](#iterate-for-inspectiteri-f) [Iterate for IntersectionIter\[I, J, T\]](#iterate-for-intersectioniteri-j-t) [Iterate for MapIter\[I, F, U\]](#iterate-for-mapiteri-f-u) [Iterate for MergeIter\[I, J, T\]](#iterate-for-mergeiteri-j-t) [Iterate for PeekableIter\[I, T\]](#iterate-for-peekableiteri-t) [Iterate for Range\[T\]](#iterate-for-ranget) [Iterate for RevIter\[I\]](#iterate-for-reviteri) [Iterate for SkipIter\[I\]](#iterate-for-skipiteri) [Iterate for SkipWhileIter\[I, P\]](#iterate-for-skipwhileiteri-p) [Iterate for SliceIter\[T\]](#iterate-for-sliceitert) [Iterate for StepByIter\[I\]](#iterate-for-stepbyiteri) [Iterate for SymmetricDifferenceIter\[I, J, T\]](#iterate-for-symmetricdifferenceiteri-j-t) [Iterate for TakeIter\[I\]](#iterate-for-takeiteri) [Iterate for TakeWhileIter\[I, P\]](#iterate-for-takewhileiteri-p) [Iterate for UnionIter\[I, J, T\]](#iterate-for-unioniteri-j-t) [Iterate for ZipIter\[I, J\]](#iterate-for-zipiteri-j) [Nullable for \*const T](#nullable-for-const-t) [Nullable for \*T](#nullable-for-t) [One for bf16](#one-for-bf16) [One for f16](#one-for-f16) [One for f32](#one-for-f32) [One for real](#one-for-real) [Ord for (..A)](#ord-for-a) [Ord for \[\]T](#ord-for-t) [Ord for \[N\]T](#ord-for-nt) [Ord for never](#ord-for-never) [Ord for unit](#ord-for-unit) [PartialOrd for (..A)](#partialord-for-a) [PartialOrd for \[\]T](#partialord-for-t) [PartialOrd for \[N\]T](#partialord-for-nt) [PartialOrd for never](#partialord-for-never) [PartialOrd for unit](#partialord-for-unit) [PeekableIter\[I, T\]](#peekableiteri-t) [SpecBuilding for Formatting](#specbuilding-for-formatting) [Writer for Counting](#writer-for-counting) [Writer for Rendering](#writer-for-rendering) [Writer for Stderr](#writer-for-stderr) [Writer for Stdout](#writer-for-stdout) [Zero for bf16](#zero-for-bf16) [Zero for f16](#zero-for-f16) [Zero for f32](#zero-for-f32) [Zero for real](#zero-for-real)
 
 ## Constants
 
@@ -2787,37 +2787,37 @@ The value `x + zero() == x` holds for.
 
 ## Implementations
 
-### Back for ChainIter[I, J]
+### Back for ChainIter\[I, J\]
 
 ```sysl
 impl[I: Back, J: Back[Item = I::Item]] Back for ChainIter[I, J]
 ```
 
-### Back for FilterIter[I, P]
+### Back for FilterIter\[I, P\]
 
 ```sysl
 impl[I: Back, P: Fn1[I::Item, bool]] Back for FilterIter[I, P]
 ```
 
-### Back for FilterMapIter[I, F, U]
+### Back for FilterMapIter\[I, F, U\]
 
 ```sysl
 impl[I: Back, F: Fn1[I::Item, Option[U]], U] Back for FilterMapIter[I, F, U]
 ```
 
-### Back for InspectIter[I, F]
+### Back for InspectIter\[I, F\]
 
 ```sysl
 impl[I: Back, F: Fn1[I::Item, unit]] Back for InspectIter[I, F]
 ```
 
-### Back for MapIter[I, F, U]
+### Back for MapIter\[I, F, U\]
 
 ```sysl
 impl[I: Back, F: Fn1[I::Item, U], U] Back for MapIter[I, F, U]
 ```
 
-### Back for Range[T]
+### Back for Range\[T\]
 
 ```sysl
 impl[T: Integer] Back for Range[T]
@@ -2828,13 +2828,13 @@ inclusive range clears `inclusive` rather than stepping `hi` below it, so `0..0u
 under zero. A half-open range's `hi` is past the last element, so it steps down before answering;
 it is one of the type's values, being written as one, and the step lands on `lo` at the lowest.
 
-### Back for RevIter[I]
+### Back for RevIter\[I\]
 
 ```sysl
 impl[I: Back] Back for RevIter[I]
 ```
 
-### Back for SliceIter[T]
+### Back for SliceIter\[T\]
 
 ```sysl
 impl[T] Back for SliceIter[T]
@@ -2860,7 +2860,7 @@ impl[A: Debug] Debug for (..A)
 
 A tuple shows each element through its own `Debug`, so `(1, "a")` keeps its quotes.
 
-### Debug for *const T
+### Debug for \*const T
 
 ```sysl
 impl[T] Debug for *const T
@@ -2869,7 +2869,7 @@ impl[T] Debug for *const T
 A raw pointer is shown as its address (`debug_address`), never followed: the storage behind it may
 be gone, or not the program's to read. A `*T` reaches this block as the `*const T` it reads as.
 
-### Debug for []T
+### Debug for \[\]T
 
 ```sysl
 impl[T: Debug] Debug for []T
@@ -2877,7 +2877,7 @@ impl[T: Debug] Debug for []T
 
 A slice shows as its `Display` does, `[1, 2, 3]`, with each element through its own `Debug`.
 
-### Debug for [N]T
+### Debug for \[N\]T
 
 ```sysl
 impl[const N: usize, T: Debug] Debug for [N]T
@@ -2937,7 +2937,7 @@ impl Debug for f32
 impl Debug for never
 ```
 
-### Debug for Option[T]
+### Debug for Option\[T\]
 
 ```sysl
 impl[T: Debug] Debug for Option[T]
@@ -2952,7 +2952,7 @@ An option shows as its `Display` does -- `Some(3)`, `None` -- with the payload t
 impl Debug for real
 ```
 
-### Debug for Result[T, E]
+### Debug for Result\[T, E\]
 
 ```sysl
 impl[T: Debug, E: Debug] Debug for Result[T, E]
@@ -3021,13 +3021,13 @@ of them thrown away as soon as they were written. Running the same writes into a
 answers the same question and stores nothing, and the sink is built only where a width was asked
 for -- so an ordinary print of a tuple costs one pass and allocates nothing at all.
 
-### Display for []T
+### Display for \[\]T
 
 ```sysl
 impl[T: Display] Display for []T
 ```
 
-### Display for [N]T
+### Display for \[N\]T
 
 ```sysl
 impl[const N: usize, T: Display] Display for [N]T
@@ -3100,7 +3100,7 @@ impl Display for Location
 impl Display for never
 ```
 
-### Display for Option[T]
+### Display for Option\[T\]
 
 ```sysl
 impl[T: Display] Display for Option[T]
@@ -3114,7 +3114,7 @@ The width is honoured by rendering twice into a counter first, exactly as a slic
 the whole value, so the padding cannot be decided until the length of the whole is known, and
 measuring this way costs no allocation.
 
-### Display for Range[T]
+### Display for Range\[T\]
 
 ```sysl
 impl[T: Display] Display for Range[T]
@@ -3129,7 +3129,7 @@ the whole of it once, as a derived rendering's does.
 impl Display for real
 ```
 
-### Display for Result[T, E]
+### Display for Result\[T, E\]
 
 ```sysl
 impl[T: Display, E: Display] Display for Result[T, E]
@@ -3170,7 +3170,7 @@ impl[T: Integer] Display for T
 impl Display for unit
 ```
 
-### EmbeddedFiles for []const Embedded
+### EmbeddedFiles for \[\]const Embedded
 
 ```sysl
 impl EmbeddedFiles for []const Embedded
@@ -3182,7 +3182,7 @@ impl EmbeddedFiles for []const Embedded
 impl[A: Eq] Eq for (..A)
 ```
 
-### Eq for []T
+### Eq for \[\]T
 
 ```sysl
 impl[T: Eq] Eq for []T
@@ -3199,7 +3199,7 @@ comparison failed and neither of the two sequences that disagreed.
 
 The length test comes first, so the common refusal costs nothing.
 
-### Eq for [N]T
+### Eq for \[N\]T
 
 ```sysl
 impl[const N: usize, T: Eq] Eq for [N]T
@@ -3209,7 +3209,7 @@ Every array of an equatable element, at every length -- the whole-array view is 
 slice would have walked, so this is a delegation rather than a second copy of the loop, exactly as
 `Display for [N]T` delegates to `Display for []T`.
 
-### Eq for ByAddress[T]
+### Eq for ByAddress\[T\]
 
 ```sysl
 impl[T] Eq for ByAddress[T]
@@ -3221,7 +3221,7 @@ impl[T] Eq for ByAddress[T]
 impl Eq for never
 ```
 
-### Eq for Option[T]
+### Eq for Option\[T\]
 
 ```sysl
 impl[T: Eq] Eq for Option[T]
@@ -3232,7 +3232,7 @@ only reading that keeps `==` agreeing with `match`. The bound is on the payload 
 whole, so an `Option` of something incomparable simply is not comparable, and says so at the
 comparison rather than at the declaration.
 
-### Eq for Result[T, E]
+### Eq for Result\[T, E\]
 
 ```sysl
 impl[T: Eq, E: Eq] Eq for Result[T, E]
@@ -3303,7 +3303,7 @@ impl FloatBits for f32
 impl FloatBits for real
 ```
 
-### FromIter for []T
+### FromIter for \[\]T
 
 ```sysl
 impl[T] FromIter[T] for []T
@@ -3343,7 +3343,7 @@ and `(2, 1)` are different keys, and a plain XOR would make them the same one. T
 the FNV offset basis rather than at the first part's hash, which is what lets one loop cover every
 arity rather than treating the first position as the seed.
 
-### Hash for []T
+### Hash for \[\]T
 
 ```sysl
 impl[T: Hash] Hash for []T
@@ -3362,7 +3362,7 @@ its owner can still write can change under a table and leave its entry unfindabl
 or an array, which own their elements, or leave the storage alone while it is a key.
 `[]T` and `[]const T` are one membership.
 
-### Hash for [N]T
+### Hash for \[N\]T
 
 ```sysl
 impl[const N: usize, T: Hash] Hash for [N]T
@@ -3376,7 +3376,7 @@ Every array of a hashable element, delegating to the slice as `Eq` does.
 impl Hash for bool
 ```
 
-### Hash for ByAddress[T]
+### Hash for ByAddress\[T\]
 
 ```sysl
 impl[T] Hash for ByAddress[T]
@@ -3394,7 +3394,7 @@ impl Hash for char
 impl Hash for never
 ```
 
-### Hash for Option[T]
+### Hash for Option\[T\]
 
 ```sysl
 impl[T: Hash] Hash for Option[T]
@@ -3443,91 +3443,91 @@ impl Interpolator for FInterpolator
 impl Interpolator for SInterpolator
 ```
 
-### Iterable for []const T
+### Iterable for \[\]const T
 
 ```sysl
 impl[T] Iterable[T] for []const T
 ```
 
-### Iterate for ChainIter[I, J]
+### Iterate for ChainIter\[I, J\]
 
 ```sysl
 impl[I: Iterate, J: Iterate[Item = I::Item]] Iterate for ChainIter[I, J]
 ```
 
-### Iterate for DedupIter[I, T]
+### Iterate for DedupIter\[I, T\]
 
 ```sysl
 impl[I: Iterate[Item = T], T: Eq] Iterate for DedupIter[I, T]
 ```
 
-### Iterate for DifferenceIter[I, J, T]
+### Iterate for DifferenceIter\[I, J, T\]
 
 ```sysl
 impl[I: Iterate[Item = T], J: Iterate[Item = T], T: Ord] Iterate for DifferenceIter[I, J, T]
 ```
 
-### Iterate for EnumerateIter[I]
+### Iterate for EnumerateIter\[I\]
 
 ```sysl
 impl[I: Iterate] Iterate for EnumerateIter[I]
 ```
 
-### Iterate for FilterIter[I, P]
+### Iterate for FilterIter\[I, P\]
 
 ```sysl
 impl[I: Iterate, P: Fn1[I::Item, bool]] Iterate for FilterIter[I, P]
 ```
 
-### Iterate for FilterMapIter[I, F, U]
+### Iterate for FilterMapIter\[I, F, U\]
 
 ```sysl
 impl[I: Iterate, F: Fn1[I::Item, Option[U]], U] Iterate for FilterMapIter[I, F, U]
 ```
 
-### Iterate for FlatMapIter[I, F, J]
+### Iterate for FlatMapIter\[I, F, J\]
 
 ```sysl
 impl[I: Iterate, F: Fn1[I::Item, J], J: Iterate] Iterate for FlatMapIter[I, F, J]
 ```
 
-### Iterate for FlattenIter[I, J]
+### Iterate for FlattenIter\[I, J\]
 
 ```sysl
 impl[I: Iterate[Item = J], J: Iterate] Iterate for FlattenIter[I, J]
 ```
 
-### Iterate for InspectIter[I, F]
+### Iterate for InspectIter\[I, F\]
 
 ```sysl
 impl[I: Iterate, F: Fn1[I::Item, unit]] Iterate for InspectIter[I, F]
 ```
 
-### Iterate for IntersectionIter[I, J, T]
+### Iterate for IntersectionIter\[I, J, T\]
 
 ```sysl
 impl[I: Iterate[Item = T], J: Iterate[Item = T], T: Ord] Iterate for IntersectionIter[I, J, T]
 ```
 
-### Iterate for MapIter[I, F, U]
+### Iterate for MapIter\[I, F, U\]
 
 ```sysl
 impl[I: Iterate, F: Fn1[I::Item, U], U] Iterate for MapIter[I, F, U]
 ```
 
-### Iterate for MergeIter[I, J, T]
+### Iterate for MergeIter\[I, J, T\]
 
 ```sysl
 impl[I: Iterate[Item = T], J: Iterate[Item = T], T: Ord] Iterate for MergeIter[I, J, T]
 ```
 
-### Iterate for PeekableIter[I, T]
+### Iterate for PeekableIter\[I, T\]
 
 ```sysl
 impl[I: Iterate[Item = T], T] Iterate for PeekableIter[I, T]
 ```
 
-### Iterate for Range[T]
+### Iterate for Range\[T\]
 
 ```sysl
 impl[T: Integer] Iterate for Range[T]
@@ -3548,73 +3548,73 @@ So on yielding the element equal to `hi` this clears `inclusive` and leaves `lo`
 half-open test then stops the next call, and nothing is ever incremented past the end — which is
 also what keeps `Neg(-6)..Neg(-5)` from making the `-4` that is no `Neg`.
 
-### Iterate for RevIter[I]
+### Iterate for RevIter\[I\]
 
 ```sysl
 impl[I: Back] Iterate for RevIter[I]
 ```
 
-### Iterate for SkipIter[I]
+### Iterate for SkipIter\[I\]
 
 ```sysl
 impl[I: Iterate] Iterate for SkipIter[I]
 ```
 
-### Iterate for SkipWhileIter[I, P]
+### Iterate for SkipWhileIter\[I, P\]
 
 ```sysl
 impl[I: Iterate, P: Fn1[I::Item, bool]] Iterate for SkipWhileIter[I, P]
 ```
 
-### Iterate for SliceIter[T]
+### Iterate for SliceIter\[T\]
 
 ```sysl
 impl[T] Iterate for SliceIter[T]
 ```
 
-### Iterate for StepByIter[I]
+### Iterate for StepByIter\[I\]
 
 ```sysl
 impl[I: Iterate] Iterate for StepByIter[I]
 ```
 
-### Iterate for SymmetricDifferenceIter[I, J, T]
+### Iterate for SymmetricDifferenceIter\[I, J, T\]
 
 ```sysl
 impl[I: Iterate[Item = T], J: Iterate[Item = T], T: Ord] Iterate for SymmetricDifferenceIter[I, J, T]
 ```
 
-### Iterate for TakeIter[I]
+### Iterate for TakeIter\[I\]
 
 ```sysl
 impl[I: Iterate] Iterate for TakeIter[I]
 ```
 
-### Iterate for TakeWhileIter[I, P]
+### Iterate for TakeWhileIter\[I, P\]
 
 ```sysl
 impl[I: Iterate, P: Fn1[I::Item, bool]] Iterate for TakeWhileIter[I, P]
 ```
 
-### Iterate for UnionIter[I, J, T]
+### Iterate for UnionIter\[I, J, T\]
 
 ```sysl
 impl[I: Iterate[Item = T], J: Iterate[Item = T], T: Ord] Iterate for UnionIter[I, J, T]
 ```
 
-### Iterate for ZipIter[I, J]
+### Iterate for ZipIter\[I, J\]
 
 ```sysl
 impl[I: Iterate, J: Iterate] Iterate for ZipIter[I, J]
 ```
 
-### Nullable for *const T
+### Nullable for \*const T
 
 ```sysl
 impl[T] Nullable for *const T
 ```
 
-### Nullable for *T
+### Nullable for \*T
 
 ```sysl
 impl[T] Nullable for *T
@@ -3650,13 +3650,13 @@ impl One for real
 impl[A: Ord] Ord for (..A)
 ```
 
-### Ord for []T
+### Ord for \[\]T
 
 ```sysl
 impl[T: Ord] Ord for []T
 ```
 
-### Ord for [N]T
+### Ord for \[N\]T
 
 ```sysl
 impl[const N: usize, T: Ord] Ord for [N]T
@@ -3690,7 +3690,7 @@ to fall through to; the loop has no such case.
 A tuple is partially ordered when its parts are, and **totally ordered exactly when every part
 is** -- so `(int, string)` is `Ord` and `(real, int)` is only `PartialOrd`.
 
-### PartialOrd for []T
+### PartialOrd for \[\]T
 
 ```sysl
 impl[T: PartialOrd] PartialOrd for []T
@@ -3706,7 +3706,7 @@ it), or the two agree and the next position decides. All-tied then falls through
 so `[1, 2]` is less than `[1, 2, 3]` and two equal sequences are each at most the other. A slice
 is `Ord` exactly when its element is, and `PartialOrd` when its element is only that.
 
-### PartialOrd for [N]T
+### PartialOrd for \[N\]T
 
 ```sysl
 impl[const N: usize, T: PartialOrd] PartialOrd for [N]T
@@ -3727,7 +3727,7 @@ impl PartialOrd for never
 impl PartialOrd for unit
 ```
 
-### PeekableIter[I, T]
+### PeekableIter\[I, T\]
 
 ```sysl
 impl[I: Iterate[Item = T], T] PeekableIter[I, T]

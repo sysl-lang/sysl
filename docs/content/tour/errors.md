@@ -152,7 +152,7 @@ config file unreadable
 ```
 
 Without such a block the `?` is rejected, and the diagnostic names the `impl` to write;
-[the reference](/reference/errors/#a-converts-through-from) has the details.
+[the reference](/reference/errors/#a--converts-through-from) has the details.
 
 The conveniences on both types are **ordinary members in the library**, not built into the compiler:
 `is_some`, `is_none` and `unwrap_or` on an `Option`; `is_ok`, `is_err` and `unwrap_err` on a
@@ -173,7 +173,7 @@ Two features make this ordinary code. A diverging arm has the type `never`, so `
 beside `Some(v) -> v` and the `match` still has the payload's type. And stopping is a plain call: the
 library declares C's `abort() -> never` as an `extern`. (The library's own version also names the
 line that called `unwrap`, and tells the [`sysl_trap`
-hook](/reference/errors/#reporting-a-failure-to-an-embedder-sysl-trap) first.)
+hook](/reference/errors/#reporting-a-failure-to-an-embedder-sysl_trap) first.)
 
 ## `defer`: releasing what reference counting does not
 

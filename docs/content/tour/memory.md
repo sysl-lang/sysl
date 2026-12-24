@@ -237,7 +237,7 @@ chain: 6
 A location deep inside a structure can be given a shorter name with `ref`, which binds the storage
 itself rather than a copy of its contents and keeps the checks a `*T` would bypass. It is a local
 declaration, never a type, which is why it works without a borrow checker;
-[the reference](/reference/memory/#ref-a-name-for-a-place) describes it, along with `volatile` for
+[the reference](/reference/memory/#ref--a-name-for-a-place) describes it, along with `volatile` for
 storage that something other than the program also writes.
 
 ## What this costs

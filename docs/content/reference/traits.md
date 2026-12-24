@@ -240,7 +240,7 @@ println(tagged(4))
 ```
 
 Without the marker a body is still expected (`indent expected`). The library's
-[`AnyBits`](/library/core/#anybits-storage-whose-every-bit-pattern-is-a-value) is such a trait, and
+[`AnyBits`](/library/core/#anybits--storage-whose-every-bit-pattern-is-a-value) is such a trait, and
 the compiler decides its membership.
 
 ### A member may leave out what its trait declares
@@ -447,7 +447,7 @@ table slot, the escape summary) finds an ordinary function and needs no knowledg
 
 An implementation may write the member itself instead of taking the trait's body, and when it does
 it says so. Replacing a default is the same act as
-[replacing an implementation](#override-when-the-overlap-is-deliberate), and takes the same keyword:
+[replacing an implementation](#override--when-the-overlap-is-deliberate), and takes the same keyword:
 
 ```sysl
 trait Retry
@@ -724,7 +724,7 @@ through another block over the call family, and the two would cover some callabl
 ```
 
 A callable type's own block for the trait meets the family's block, so it is written `override impl`
-([`override`](#override-when-the-overlap-is-deliberate)), and it replaces the family's block for that
+([`override`](#override--when-the-overlap-is-deliberate)), and it replaces the family's block for that
 one type.
 
 ### A block over every simple enum
@@ -1301,7 +1301,7 @@ This is Rust's orphan rule, and it leaves the common cases open:
   for []Point` is valid in the module that declares `Point`, while a block for `[]int` names nothing
   outside the library and has no home. (It says `override` because the library implements `Display`
   for every slice. The two rules are separate, and a slice of your own struct needs both: coherence
-  to give the block a home, and [`override`](#override-when-the-overlap-is-deliberate) to take
+  to give the block a home, and [`override`](#override--when-the-overlap-is-deliberate) to take
   precedence over the block already covering it);
 - **a type parameter is not a local type**, so `impl[T: Display] Display for []T` is refused however
   its bound is written. Making every printable slice printable is the library's job;
@@ -1804,7 +1804,7 @@ it. `"hi".bytes` is a `[]const u8` and is covered, as the next rule explains.
 #### Both views of a slice are one shape
 
 `[]T` and `[]const T` are one type with a flag rather than two types
-([`arrays.md`](/reference/arrays/#const-t-a-view-that-may-not-be-written)), and they share one
+([`arrays.md`](/reference/arrays/#const-t--a-view-that-may-not-be-written)), and they share one
 shape. A block written for either subject therefore reaches a receiver of either view:
 
 ```sysl
@@ -2204,9 +2204,9 @@ println(1)
 [`derive` member](#a-trait-says-how-it-is-derived): the same mechanism a program's own trait uses, so
 the compiler treats the four specially only in what the clause refuses up front. The derived
 `Display` writes the name and each part directly to the destination; where a width is requested, it
-first renders into a [`Counting`](/library/core/#counting-the-width-without-the-bytes) sink to learn
+first renders into a [`Counting`](/library/core/#counting--the-width-without-the-bytes) sink to learn
 the width, pads once, and then renders for real. A derived rendering therefore
-[builds no string](/library/core/#a-specifier-is-the-whole-value-s-field), and an ordinary `println` of
+[builds no string](/library/core/#a-specifier-is-the-whole-values-field), and an ordinary `println` of
 one takes a single pass. A shape with no parts, such as a fieldless struct or an enum whose variants
 carry nothing, renders as its name.
 
@@ -2762,7 +2762,7 @@ true false Green
 
 It takes no `override`. Nothing in the library covers a type you declared, so there is no more
 general block for a derived one to take precedence over; where one is needed, an
-[`override impl`](#override-when-the-overlap-is-deliberate) is written by hand, and the two forms do
+[`override impl`](#override--when-the-overlap-is-deliberate) is written by hand, and the two forms do
 not need to combine.
 
 Derivation is **all or nothing per trait**. A derived block cannot have one of its methods replaced,
@@ -5340,7 +5340,7 @@ ownership**.
 **A `*Trait` stays in its domain.** It is not the raw tier a `*T` is: a call through it runs a member
 over a value that may hold a string or a `&T`, whose counts are not atomic, and the object no longer
 says which type that was. So a `*Trait` is neither
-[`Send` nor `Share`](/reference/memory/#send-and-share-the-rule-given-a-name): a `&sync Fn` may not
+[`Send` nor `Share`](/reference/memory/#send-and-share--the-rule-given-a-name): a `&sync Fn` may not
 capture one, a thread's state may not hold one, a channel does not take one, and a `&sync T` may not
 hold one in a field.
 
@@ -5407,7 +5407,7 @@ a Label reached through a '*sync Area' may be reached from two domains at once, 
 
 **Through a `*sync Trait`, a `*self` receiver is a `&sync`.** Every thread holding the object
 reaches the one value it was taken of, so a member taking `*self` may write that value only as a
-[`&sync T`'s member may](/reference/memory/#send-and-share-the-rule-given-a-name): through an
+[`&sync T`'s member may](/reference/memory/#send-and-share--the-rule-given-a-name): through an
 `Atomic`, a `Mutex`, a field a `@guards` names, a raw pointer, or a type promising
 `@unchecked(Share)`. Where the value is erased, every slot of its table is asked — a member the
 program never calls through the object and a default member of the trait as well. The receiver is

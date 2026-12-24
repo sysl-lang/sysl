@@ -44,8 +44,8 @@ println(maybe.unwrap_or(0), "— and not one import above this line")
 | a three-way comparison | `Order` (`Less`, `Equal`, `Greater`), which `Ord.compare` answers | [cmp](/library/cmp/) |
 | their identities | `Zero`, `One` | [expressions](/reference/expressions/), and [math](/library/math/) |
 | storage whose every bit pattern is a value | `AnyBits` | below |
-| crossing a concurrency domain | `Send`, `Share` | [the memory model](/reference/memory/#send-and-share-the-rule-given-a-name) |
-| conversion between two types | `From` | [errors and contracts](/reference/errors/#a-converts-through-from) |
+| crossing a concurrency domain | `Send`, `Share` | [the memory model](/reference/memory/#send-and-share--the-rule-given-a-name) |
+| conversion between two types | `From` | [errors and contracts](/reference/errors/#a--converts-through-from) |
 | a range as a value | `Range` | [expressions](/reference/expressions/), and [seq](/library/seq/) |
 | subscripting and walking | `Index`, `IndexSet`, `Iterate`, `Walk` | below |
 | calling | `Fn0` … `Fn4`, and `FnN` at every wider arity | below |
@@ -89,7 +89,7 @@ A type may implement it **several times over** — the two blocks above are one 
 sources — and a call says which it means by the argument it wrote.
 
 **`?` is the one thing in the language that reads it**, and it is what makes two layers of error type
-compose; see [errors](/reference/errors/#a-converts-through-from). Everywhere else it is an ordinary
+compose; see [errors](/reference/errors/#a--converts-through-from). Everywhere else it is an ordinary
 trait a program declares and calls for itself.
 
 ## `AnyBits` — storage whose every bit pattern is a value
@@ -187,7 +187,7 @@ is what lets it sit in one arm of a `match` whose other arms produce values, exa
 does.
 
 **The message is optional, because a failure names the line it happened on.** Both are
-[`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line), so
+[`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line), so
 `report_tail` asks `caller_location()` and is told the line that called `assert` — and where that
 call is in a `@track_caller` function of your own, the line that called *it*. Write a message where
 it says something the condition does not; leave it out where the condition speaks for itself.
@@ -493,7 +493,7 @@ true
 **`cpu_name` and `target_name` are the same facts as text**, for a sentence: `cpu_name` is the word
 `#if` tests (`"aarch64"`, `"thumb"`), and `target_name` is the name `--target` takes
 (`"thumb-freestanding"`), which is the compiler's
-[`__TARGET__`](/reference/lexical/#target-is-the-target-s-name). Both are constants, so they fold —
+[`__TARGET__`](/reference/lexical/#__target__-is-the-targets-name). Both are constants, so they fold —
 in an `if const`, a `compile_error`, a `const` function — and cost a bare-metal build nothing.
 
 ```sysl
@@ -524,7 +524,7 @@ is the name it is written with.
 answer is something the compiler already holds: there is nothing to look up at run time, and a
 freestanding target pays exactly as much for them as a hosted one, which is nothing.
 
-**What they add over [`#if`](/reference/attributes/#if-gating-lines-before-the-lexer) is expression
+**What they add over [`#if`](/reference/attributes/#if--gating-lines-before-the-lexer) is expression
 position.** A `#if` gates *lines*, before the lexer, so a program could already define a different
 `val` per platform — what it could not do is compare a platform, pass one to a function, or `match`
 on one. That is the whole of the difference, and it is why these exist beside a directive that has
@@ -1483,7 +1483,7 @@ a key.
 [`sysl.slices.equal`](/library/slices/#comparing-and-rearranging) answers the same question as a free function and is not
 going anywhere: it takes `[]const T`, it lives in an `@no_alloc` module a freestanding target can
 reach, and a caller holding two slices that wants a `bool` still wants it. What `==` adds is every
-generic bounded by `Eq` — [`assert_eq`](#assert-eq-the-assertion-that-says-what-the-values-were)
+generic bounded by `Eq` — [`assert_eq`](#assert_eq--the-assertion-that-says-what-the-values-were)
 above all, which prints both sequences when they disagree where a bare `bool` prints neither.
 
 ### Saying how a slice of *your* type renders
@@ -1605,7 +1605,7 @@ keys that differ only in their high ones.
 **No hash here is seeded.** A key hashes to the same number in every run and on every machine, so a
 table fed keys chosen by an adversary can be made to collide. A table that must stand up to that
 wraps its key in a type whose `Hash` mixes in a secret — [`sysl.checksum`'s
-`hash64`](/library/checksum/#hash64-a-seeded-hash-for-tables) is a seeded hash over bytes to mix it
+`hash64`](/library/checksum/#hash64--a-seeded-hash-for-tables) is a seeded hash over bytes to mix it
 with.
 
 A `bool` gets its own mixer because one bit does not widen to a number in this language; a `string`

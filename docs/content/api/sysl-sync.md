@@ -20,7 +20,7 @@ them exactly as much as a hosted one that shares it with a thread.
 
 ## Index
 
-[`load_relaxed`](#load_relaxed) [`spin_hint`](#spin_hint) [`store_relaxed`](#store_relaxed) [`Atomic`](#atomic) [`Guarded`](#guarded) [`IrqLock`](#irqlock) [`Ordering`](#ordering) [`SeqLock`](#seqlock) [`SpinLock`](#spinlock) [`Lock`](#lock) [Display for Atomic[T]](#display-for-atomict) [Display for Guarded[L, T]](#display-for-guardedl-t) [Display for IrqLock](#display-for-irqlock) [Display for SeqLock[T]](#display-for-seqlockt) [Lock for IrqLock](#lock-for-irqlock) [Lock for SpinLock](#lock-for-spinlock)
+[`load_relaxed`](#load_relaxed) [`spin_hint`](#spin_hint) [`store_relaxed`](#store_relaxed) [`Atomic`](#atomic) [`Guarded`](#guarded) [`IrqLock`](#irqlock) [`Ordering`](#ordering) [`SeqLock`](#seqlock) [`SpinLock`](#spinlock) [`Lock`](#lock) [Display for Atomic\[T\]](#display-for-atomict) [Display for Guarded\[L, T\]](#display-for-guardedl-t) [Display for IrqLock](#display-for-irqlock) [Display for SeqLock\[T\]](#display-for-seqlockt) [Lock for IrqLock](#lock-for-irqlock) [Lock for SpinLock](#lock-for-spinlock)
 
 ## Functions
 
@@ -356,7 +356,7 @@ that never waits -- one that masks interrupts on a single processor -- answers `
 
 ## Implementations
 
-### Display for Atomic[T]
+### Display for Atomic\[T\]
 
 ```sysl
 impl[T: Display] Display for Atomic[T]
@@ -365,7 +365,7 @@ impl[T: Display] Display for Atomic[T]
 An atomic shows as the value it holds, read with a `Relaxed` load: `Atomic(5)`. A specifier
 describes the whole rendering, so a width is measured against `Atomic(5)` and not against `5`.
 
-### Display for Guarded[L, T]
+### Display for Guarded\[L, T\]
 
 ```sysl
 impl[L: Lock, T] Display for Guarded[L, T]
@@ -382,7 +382,7 @@ impl Display for IrqLock
 
 A lock shows as its name: the interrupt state it saved is the processor's, not text of its own.
 
-### Display for SeqLock[T]
+### Display for SeqLock\[T\]
 
 ```sysl
 impl[T: Plain] Display for SeqLock[T]
