@@ -204,7 +204,7 @@ processor keep it too.
 LSE extension does a read-modify-write in one instruction (`ldadd`, `swp`, `cas`), and without it in
 a load-exclusive/store-exclusive loop; an Armv8.0 row assumes the loop, and a project whose cores all
 have LSE says so in its manifest, `codegen { extensions = ["lse"] }`
-([packages](/reference/packages/#a-processor-s-extensions)). The orderings mean the same either way.
+([packages](/reference/packages/#a-processors-extensions)). The orderings mean the same either way.
 
 ## `Atomic[T]`
 
@@ -579,13 +579,13 @@ println(total, busy, lk.held)
 
 `lock` and `unlock` stay for the hold a block cannot express — a scheduler's run-queue lock taken on
 one thread and released on the next, after the switch. A spinlock hands out no address, so unlike
-[`Mutex[T]`](/library/threads/#mutex-t) there is nothing the raw pair could let outlive the hold.
+[`Mutex[T]`](/library/threads/#mutext) there is nothing the raw pair could let outlive the hold.
 
 ### Three things it will not do for you
 
 **It guards nothing by construction.** A spinlock is a flag beside the data, and what the data is
 stays the programmer's to remember. That is the difference against
-[`Mutex[T]`](/library/threads/#mutex-t), which owns what it protects — and it is deliberate, because
+[`Mutex[T]`](/library/threads/#mutext), which owns what it protects — and it is deliberate, because
 the code that needs a spinlock is code that is also reaching through raw pointers, where a type that
 owned its contents would have nothing coherent to own.
 
@@ -621,7 +621,7 @@ while atomic_swap(&self.held, 1, Acquire) != 0
 A read-modify-write has to take the cache line exclusively every time round, so waiters spinning on
 the exchange itself fight each other for the line — and worse, they fight the holder trying to write
 the release, which is the one thread whose progress everybody is waiting on. A relaxed load spins in
-a shared line and costs nobody anything, and [`spin_hint()`](#spin-hint) on each round tells the
+a shared line and costs nobody anything, and [`spin_hint()`](#spin_hint) on each round tells the
 processor that is what it is doing.
 
 ## Armv6-M changes nothing atomically
@@ -894,7 +894,7 @@ atomic is a spelling the compiler checks, and it lives on [memory](/reference/me
 any alias — so `&sync Mutex[T]` and `&sync Atomic[i32]` are how shared mutable state is actually
 reached.
 
-**The channel is [`sysl.threads`](/library/threads/#channel-t)**, not this module, and the split
+**The channel is [`sysl.threads`](/library/threads/#channelt)**, not this module, and the split
 is the one everything else here follows: a channel has to *wait*, so it needs a scheduler to sleep on,
 and this module requires nothing. What it is for is the message-passing half of the model — where the
 rule about which values may cross a domain boundary is asked of a **value** rather than of an address,

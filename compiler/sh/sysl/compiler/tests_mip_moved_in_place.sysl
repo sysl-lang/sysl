@@ -1,0 +1,401 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A callee that moves a value between two fields of the storage it was handed lets nothing out of that
+// storage, whether or not the caller can name it (`keeps.sysl`'s `moved_in_place`): the pointer here comes
+// out of a call through an object, bound by a pattern, as a wrapping canvas hands on the covers of the one
+// it wraps. The neighbours are the moves that do leave: into module storage, and into the slots of a
+// buffer that lasts longer.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private mip_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-mip").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end mip_outcome
+
+private mip_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = mip_outcome(text)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end mip_prints
+
+private mip_refused(text: string, part: string)
+    if xvr_no_library() then return
+
+    val out = mip_outcome(text)
+
+    assert_eq(out.1, -1, out.0)
+    assert(out.0.index_of(part).is_some(), out.0)
+end mip_refused
+
+// -- a canvas wrapped by another --------------------------------------------------------------------
+
+// Views raised on a canvas and taken from it, the covers of the last frame, and a canvas that wraps
+// another and answers the covers of the one it wraps.
+private const mip_canvas: string = raw"""
+    import sysl.buf.*
+
+    trait View
+        @keeps(self)
+        paint(&self, c: *Canvas)
+
+    struct Overlay
+        view: &View
+        at: int
+
+    struct Covers
+        last: Buf[&View]
+        next: Buf[&View]
+
+        enter(*self, o: Overlay)
+            self.next.push(o.view)
+
+        finish(*self)
+            self.last = self.next
+            self.next = buf()
+
+    trait Canvas
+        fill(*self, x: int)
+
+        @keeps(v)
+        raise_above(*self, v: &View, at: int)
+
+        take_overlays(*self) -> Buf[Overlay]
+        covering(*self) -> Option[*Covers] = None
+
+    struct Recorder
+        covers: Covers
+        raised: Buf[Overlay]
+        drew: int
+
+    impl Canvas for Recorder
+        fill(*self, x: int)
+            self.drew += x
+
+        raise_above(*self, v: &View, at: int)
+            self.raised.push(Overlay(v, at))
+
+        take_overlays(*self) -> Buf[Overlay]
+            val out = self.raised
+
+            self.raised = buf()
+            out
+        end take_overlays
+
+        override covering(*self) -> Option[*Covers] = Some(&self.covers)
+
+    struct Survey
+        inner: *Canvas
+        raised: Buf[Overlay]
+        drew: int
+
+    impl Canvas for Survey
+        fill(*self, x: int)
+            self.drew += x
+
+        raise_above(*self, v: &View, at: int)
+            self.raised.push(Overlay(v, at))
+
+        take_overlays(*self) -> Buf[Overlay]
+            val out = self.raised
+
+            self.raised = buf()
+            out
+        end take_overlays
+
+        override covering(*self) -> Option[*Covers] = self.inner.covering()
+
+    struct Leaf
+        n: int
+
+    impl View for Leaf
+        paint(&self, c: *Canvas) = c.fill(self.n)
+
+    struct Raiser
+        child: &View
+
+    impl View for Raiser
+        paint(&self, c: *Canvas) = c.raise_above(self.child, 1)
+
+    var total = 0
+
+    // A view holding an address, so that an object of the trait may hold one.
+    struct Counting
+        n: *int
+
+    impl View for Counting
+        paint(&self, c: *Canvas) = *self.n += 1
+
+    main()
+        var r = Recorder(Covers(buf(), buf()), buf(), 0)
+        val v: &View = Raiser(Leaf(7))
+
+        render(v, &r)
+        render(Counting(&total), &r)
+        println(s"${snapshot(v, &r)} ${r.drew} ${r.covers.last.len()} $total")
+    end main
+
+    """
+
+private const mip_render: string = raw"""
+    render(v: &View, c: *Canvas)
+        v.paint(c)
+
+        val raised = c.take_overlays()
+        val p = raised.view()
+
+        for i in 0..<p.len
+            c.covering() match
+                Some(k) -> k.enter(p[i])
+                None -> ()
+
+            p[i].view.paint(c)
+        end for
+
+        c.covering() match
+            Some(k) -> k.finish()
+            None -> ()
+    end render
+
+    """
+
+private const mip_snapshot: string = raw"""
+    snapshot(v: &View, c: *Canvas) -> int
+        var s = Survey(c, buf(), 0)
+
+        render(v, &s)
+        s.drew
+    end snapshot
+
+    """
+
+@test("a canvas wrapping the one it was handed is rendered through")
+mip_wrapped_canvas()
+    mip_prints(mip_canvas + mip_render + mip_snapshot, "7 7 1 1\n")
+
+@test("a canvas wrapping one that wraps the one it was handed is rendered through")
+mip_wrapped_twice()
+    mip_prints(mip_canvas + mip_render + raw"""
+        snapshot(v: &View, c: *Canvas) -> int
+            var s = Survey(c, buf(), 0)
+
+            twice(v, &s)
+            s.drew
+        end snapshot
+
+        twice(v: &View, c: *Canvas)
+            var s = Survey(c, buf(), 0)
+
+            render(v, &s)
+            c.fill(s.drew)
+        end twice
+        """, "7 7 1 1\n")
+
+@test("covers answered once, tested with 'is' and unwrapped, are finished in place")
+mip_bound_other_ways()
+    mip_prints(mip_canvas + mip_snapshot + raw"""
+        render(v: &View, c: *Canvas)
+            val covering = c.covering()
+
+            v.paint(c)
+
+            for o in c.take_overlays()
+                if covering is Some(k) then k.enter(o)
+
+                o.view.paint(c)
+            end for
+
+            if covering.is_some() then covering.unwrap().finish()
+        end render
+        """, "7 7 1 1\n")
+
+@test("a wrapped canvas a raised view holds, kept in the covers, is refused")
+mip_view_holds_the_canvas()
+    mip_refused(mip_canvas + mip_snapshot + raw"""
+        struct Peek
+            on: *Canvas
+
+        impl View for Peek
+            paint(&self, c: *Canvas) = self.on.fill(1)
+
+        render(v: &View, c: *Canvas)
+            v.paint(c)
+
+            c.covering() match
+                Some(k) -> k.enter(Overlay(Peek(c), 1))
+                None -> ()
+        end render
+        """, "'render' keeps its parameter 'c' (it is passed to 'enter', which keeps it), and '&s' holds the address")
+
+@test("what a wrapped canvas answers of itself, kept in module storage, is refused")
+mip_overlays_stored()
+    mip_refused(mip_canvas + mip_snapshot + raw"""
+        var stash: Buf[Overlay] = buf()
+
+        render(v: &View, c: *Canvas)
+            v.paint(c)
+            stash = c.take_overlays()
+        end render
+        """, "'render' keeps its parameter 'c' (it is stored in 'stash'), and '&s' holds the address")
+
+// -- one address moved ------------------------------------------------------------------------------
+
+private const mip_cell: string = raw"""
+    import sysl.buf.*
+
+    var spare = 7
+    var kept: Buf[*int] = buf()
+
+    struct Cell
+        last: *int
+        next: *int
+        shared: Buf[*int]
+
+        finish(*self)
+            self.last = self.next
+
+        tell(*self)
+            kept.push(self.next)
+
+        share(*self)
+            self.shared.push(self.next)
+    end Cell
+
+    trait Holder
+        mine(*self) -> Option[*Cell]
+
+    struct Own
+        cell: Cell
+
+    impl Holder for Own
+        mine(*self) -> Option[*Cell] = Some(&self.cell)
+
+    """
+
+private const mip_run: string = raw"""
+    f(p: *int) -> int
+        var o = Own(Cell(&spare, p, kept))
+
+        move(&o)
+        *o.cell.last
+    end f
+
+    main()
+        var x = 5
+
+        println(s"${f(&x)}")
+    end main
+    """
+
+@test("an address moved between two fields of storage a call answered stays there")
+mip_address_moved()
+    mip_prints(mip_cell + mip_run + raw"""
+        move(h: *Holder)
+            h.mine() match
+                Some(k) -> k.finish()
+                None -> ()
+        """, "5\n")
+
+@test("an address moved from storage a call answered to module storage is refused")
+mip_address_told()
+    mip_refused(mip_cell + mip_run + raw"""
+        move(h: *Holder)
+            h.mine() match
+                Some(k) -> k.tell()
+                None -> ()
+        """, "'f' keeps its parameter 'p' (it is passed to 'move', which lets what it reads through it out)")
+
+@test("an address moved into the slots of a buffer that lasts longer is refused")
+mip_address_shared()
+    mip_refused(mip_cell + mip_run + raw"""
+        move(h: *Holder)
+            h.mine() match
+                Some(k) -> k.share()
+                None -> ()
+        """, "'f' keeps its parameter 'p' (it is passed to 'move', which lets what it reads through it out)")
+
+// TODO: un-ignore when a callee's move between two fields is followed in the frame that lent the storage.
+@test(ignore: "a frame does not follow its address when a callee moves it to another field of storage it was handed")
+mip_address_taken_back()
+    mip_refused(mip_cell + raw"""
+        move(h: *Holder)
+            h.mine() match
+                Some(k) -> k.finish()
+                None -> ()
+
+        g(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            move(o)
+            o.cell.next = &spare
+        end g
+
+        main()
+            var o = Own(Cell(&spare, &spare, buf()))
+
+            g(&o)
+            println(s"${*o.cell.last}")
+        end main
+        """, "the address of a local of 'g'")
+
+// -- a buffer a call answered -----------------------------------------------------------------------
+
+// TODO: un-ignore when a view of a buffer a call answered is followed to what the buffer holds.
+@test(ignore: "a view of a buffer a call answered is not followed to what the buffer holds")
+mip_view_of_an_answered_buffer()
+    mip_refused(raw"""
+        import sysl.buf.*
+
+        var stash: Buf[*int] = buf()
+
+        one(p: *int) -> Buf[*int]
+            var b: Buf[*int] = buf()
+
+            b.push(p)
+            b
+        end one
+
+        keep(p: *int)
+            val b = one(p)
+            val v = b.view()
+
+            stash.push(v[0])
+        end keep
+
+        f()
+            var x = 41
+
+            keep(&x)
+        end f
+
+        main()
+            f()
+            println(s"${*stash[0]}")
+        end main
+        """, "'keep' keeps its parameter 'p'")

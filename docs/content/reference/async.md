@@ -27,7 +27,7 @@ println(block_on(average(1, 3)))
 **The language supplies the keywords and the contract, but no scheduler.** `block_on` above runs one
 task to completion on the calling thread. Anything that interleaves tasks, such as an event loop, a
 run queue or a timer wheel, is an ordinary program written against four builtins
-([the executor contract](#the-executor-contract-step-park-and-yield-now)). Neither the language nor
+([the executor contract](#the-executor-contract-step-park-and-yield_now)). Neither the language nor
 the standard library contains an executor ([where the executors live](#where-the-executors-live)).
 
 ## Calling an async function makes a task, and runs nothing
@@ -1274,7 +1274,7 @@ a closure shared between two domains may be called from either, so every count i
 
 **In a kernel, the other domain is usually the interrupt that completes a request**, and the obvious
 first design is a waker stored in module storage and called from the handler. Marked
-[`@domain(interrupt)`](/reference/attributes/#domain-interrupt-a-function-entered-on-top-of-whatever-was-running),
+[`@domain(interrupt)`](/reference/attributes/#domaininterrupt--a-function-entered-on-top-of-whatever-was-running),
 the handler is checked against everything it reaches, and the waker is what it reaches:
 
 ```sysl build=c target=aarch64-freestanding

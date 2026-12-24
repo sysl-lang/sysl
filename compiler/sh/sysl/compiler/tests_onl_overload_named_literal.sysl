@@ -1,0 +1,288 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A bare literal given by name is as untyped as one given by position**
+// (`reference/declarations.md § Overloading`): a name says which parameter an argument fills and
+// nothing about its type, so `g(n = 3)` over a `u32` and a `u64` is the ambiguity `g(3)` is, told in
+// the same words, and wherever `g(3)` is decided `g(n = 3)` means the same declaration.
+
+private onl_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end onl_ready
+
+// What a program prints, built and run.
+private onl_ran(text: string) -> string
+    val root = make_temp_dir("sysl-onl").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end onl_ran
+
+// Everything a source has to say for itself, taken through the lowering.
+private onl_err(text: string) -> string
+    val root = make_temp_dir("sysl-onl").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end onl_err
+
+// The message of a refusal, without the place it points at, which is in another column where the
+// call is spelled another way.
+private onl_message(report: string) -> string = report.split("--> ")[0].trim()
+
+// That a call by position is ambiguous over some declarations, and that each spelling of it by name
+// is refused with that very message.
+private onl_as_ambiguous(decls: string, positional: string, named: []const string)
+    val said = onl_message(onl_err(s"$decls\nprintln($positional)\n"))
+
+    assert(said.contains("is ambiguous here"), s"$positional: $said")
+
+    for call in named
+        assert_eq(onl_message(onl_err(s"$decls\nprintln($call)\n")), said, s"$call")
+end onl_as_ambiguous
+
+private onl_widths() -> string = "g(n: u32) -> int = 1\ng(n: u64) -> int = 2\nconst K = 3\n"
+
+@test("a bare integer given by name over two unsigned widths is refused as by position")
+onl_integers()
+    if !onl_ready() then return
+
+    onl_as_ambiguous(onl_widths(), "g(3)", ["g(n = 3)", "g(n = K)", "g(n = 60 * 52)", "g(n = (3))"])
+    onl_as_ambiguous("g(n: i8) -> int = 1\ng(n: i16) -> int = 2", "g(-3)", ["g(n = -3)", "g(n = ~3)"])
+    onl_as_ambiguous("g(n: u8) -> int = 1\ng(n: f32) -> int = 2", "g(3)", ["g(n = 3)"])
+
+@test("a bare float given by name over f32 and f128 is refused as by position")
+onl_floats()
+    if !onl_ready() then return
+
+    onl_as_ambiguous("g(n: f32) -> int = 1\ng(n: f128) -> int = 2", "g(1.5)",
+                     ["g(n = 1.5)", "g(n = -1.5)", "g(n = 2.0 * 3)", "g(n = 2)"])
+
+@test("bare literals in a tuple, an array or a constructor given by name are refused as by position")
+onl_inside_a_literal()
+    if !onl_ready() then return
+
+    onl_as_ambiguous("g(x: []const u8) -> int = 1\ng(x: []const u16) -> int = 2", "g([1, 2])",
+                     ["g(x = [1, 2])", "g(x = [0; 4])", "g(x = [])"])
+    onl_as_ambiguous("g(x: (u8, long)) -> int = 1\ng(x: (u16, long)) -> int = 2", "g((1, 2))",
+                     ["g(x = (1, 2))"])
+    onl_as_ambiguous("struct Two[A]\n    a: A\n    b: int\ng(x: Two[u8]) -> int = 1\ng(x: Two[u16]) -> int = 2",
+                     "g(Two(1, 2))", ["g(x = Two(1, 2))", "g(Two(a = 1, b = 2))", "g(x = Two(b = 2, a = 1))"])
+end onl_inside_a_literal
+
+@test("positional and named arguments together, in any order, are refused as by position")
+onl_mixed()
+    if !onl_ready() then return
+
+    onl_as_ambiguous("g(s: string, n: u32) -> int = 1\ng(s: string, n: u64) -> int = 2", "g(\"a\", 3)",
+                     ["g(\"a\", n = 3)", "g(s = \"a\", n = 3)", "g(n = 3, s = \"a\")"])
+    // The names stand in another order in each declaration.
+    onl_as_ambiguous("g(s: string, n: u32) -> int = 1\ng(n: u64, s: string) -> int = 2\n" +
+                     "h(n: u32) -> int = 1\nh(n: u64) -> int = 2", "h(3)", ["h(n = 3)"])
+
+    val said = onl_err("g(s: string, n: u32) -> int = 1\ng(n: u64, s: string) -> int = 2\nprintln(g(n = 3, s = \"a\"))\n")
+
+    assert(said.contains("'g' is ambiguous here — 2 of its declarations"), said)
+end onl_mixed
+
+@test("a parameter left to its default does not make a literal given by name typed")
+onl_defaults()
+    if !onl_ready() then return
+
+    val decls = "g(n: u32, k: int = 0) -> int = 1\ng(n: u64, k: int = 0) -> int = 2"
+
+    onl_as_ambiguous(decls, "g(3)", ["g(n = 3)"])
+    onl_as_ambiguous(decls, "g(3, 1)", ["g(3, k = 1)", "g(k = 1, n = 3)"])
+    // Each declaration has a default of its own that the call leaves out.
+    onl_as_ambiguous("g(n: u32, k: int = 0) -> int = 1\ng(n: u64, s: string = \"\", z: int = 0) -> int = 2",
+                     "g(3)", ["g(n = 3)"])
+end onl_defaults
+
+@test("generic candidates, and a call writing its type arguments, are refused as by position")
+onl_generic()
+    if !onl_ready() then return
+
+    val decls = "g[T](n: u32, t: T) -> int = 1\ng[T](n: u64, t: T) -> int = 2"
+
+    onl_as_ambiguous(decls, "g(3, \"a\")", ["g(n = 3, t = \"a\")", "g(t = \"a\", n = 3)", "g(3, t = \"a\")"])
+    onl_as_ambiguous(decls, "g[string](3, \"a\")", ["g[string](n = 3, t = \"a\")", "g[string](t = \"a\", n = 3)"])
+    onl_as_ambiguous("g[T](x: []const T) -> int = 1\ng(x: []const u16) -> int = 2", "g([1, 2])", ["g(x = [1, 2])"])
+end onl_generic
+
+@test("where the literal by position means one declaration, by name it means the same one")
+onl_same_declaration()
+    if !onl_ready() then return
+
+    assert_eq(onl_ran(raw"""
+        i(x: int) -> string = "int"
+        i(x: u8) -> string = "u8"
+        l(x: long) -> string = "long"
+        l(x: u64) -> string = "u64"
+        r(x: real) -> string = "real"
+        r(x: f32) -> string = "f32"
+        c(x: char) -> string = "char"
+        c(x: u32) -> string = "u32"
+        t(x: string) -> string = "string"
+        t(x: []const u8) -> string = "bytes"
+        d(x: int, k: int = 0) -> string = "int"
+        d(x: long, k: int = 0) -> string = "long"
+        f(x: f32, y: f32) -> string = "f32"
+        f(x: f128, y: f128) -> string = "f128"
+
+        val q: f32 = 2
+        val b: u8 = 1
+
+        println(i(3), i(x = 3), i(x = -(-3)), i(x = 3u8), i(x = b))
+        println(l(3), l(x = 3), l(x = 60 * 52), l(x = 3u64))
+        println(r(1.5), r(x = 1.5), r(x = 2), r(x = q))
+        println(c('a'), c(x = 'a'), t("a"), t(x = "a"), t(x = b"a"))
+        println(d(3), d(x = 3), d(k = 1, x = 3), d(x = 3, k = 1), d(x = 3i64))
+        println(f(q, 100.0), f(q, y = 100.0), f(y = 100.0, x = q))
+        """), "int int int u8 u8\nlong long long u64\nreal real real f32\nchar char string string bytes\n" +
+              "int int int int long\nf32 f32 f32\n")
+end onl_same_declaration
+
+@test("a parameter left to its default takes no part in the choice between the arguments' types")
+onl_defaults_weigh_nothing()
+    if !onl_ready() then return
+
+    assert_eq(onl_ran(raw"""
+        d(x: int, k: int = 0) -> string = "int"
+        d(x: long, k: int = 0) -> string = "long"
+        f(x: f32, y: f32, k: int = 0) -> string = "f32"
+        f(x: f128, y: f128, k: int = 0) -> string = "f128"
+        w[T](x: T, k: int = 0) -> string = "generic"
+        w(x: int, k: string = "") -> string = "written"
+
+        struct S
+            n: int
+
+            m(self, x: int, k: int = 0) -> string = "int"
+            m(self, x: long, k: string = "") -> string = "long"
+
+        val b: u8 = 1
+        val i: int = 1
+        val q: f32 = 2
+        val s = S(1)
+
+        println(d(b), d(i), d(3i64), d(x = b), d(x = i), d(x = 3i64), d(b, 1))
+        println(f(q, 1.5), f(y = 1.5, x = q), w(i), w(x = i), w("a"))
+        println(s.m(b), s.m(i), s.m(3i64), s.m(3))
+        """), "int int long int int long int\nf32 f32 written written generic\nint int long int\n")
+end onl_defaults_weigh_nothing
+
+@test("a 'const' parameter's argument is weighed at its own parameter, and never past the end")
+onl_const_parameters()
+    if !onl_ready() then return
+
+    assert_eq(onl_ran(raw"""
+        c(const n: int, x: int) -> string = s"int $n"
+        c(const n: int, x: long) -> string = s"long $n"
+
+        val b: u8 = 1
+
+        println(c(3, 4), c(3, b), c(3, 4i64), c(3, x = 4), c(n = 3, x = 4), c(x = 4, n = 3))
+        """), "int 3 int 3 long 3 int 3 int 3 int 3\n")
+    onl_as_ambiguous("c(const n: int, x: u32) -> int = 1\nc(const n: int, x: u64) -> int = 2", "c(3, 4)",
+                     ["c(3, x = 4)", "c(n = 3, x = 4)", "c(x = 4, n = 3)"])
+end onl_const_parameters
+
+@test("a value its position types, given by name, is as ambiguous as by position")
+onl_position_typed()
+    if !onl_ready() then return
+
+    val kinds = "enum Colour\n    Red\n    Ripe\nenum Fruit\n    Ripe\n    Fig\n"
+
+    onl_as_ambiguous(kinds + "g(c: Colour) -> int = 1\ng(c: Fruit) -> int = 2", "g(.Ripe)", ["g(c = .Ripe)"])
+    onl_as_ambiguous("g(p: *int) -> int = 1\ng(p: *u8) -> int = 2", "g(null)", ["g(p = null)"])
+end onl_position_typed
+
+@test("a method's owners are weighed with a name as without one")
+onl_owners()
+    if !onl_ready() then return
+
+    val decls = raw"""
+        trait Tk[A]
+            tk(self, x: A) -> string
+
+        struct B[T]
+            n: T
+
+        impl[T] Tk[u32] for B[T]
+            tk(self, x: u32) -> string = "u32"
+
+        impl Tk[u64] for B[int]
+            tk(self, x: u64) -> string = "u64"
+
+        """
+
+    onl_as_ambiguous(decls, "B(1).tk(3)", ["B(1).tk(x = 3)"])
+    assert_eq(onl_ran(decls + raw"""
+        println(B(1).tk(3u32), B(1).tk(x = 3u32), B(1).tk(x = 3u64), B("a").tk(x = 3))
+        """), "u32 u32 u64 u32\n")
+end onl_owners
+
+@test("a type's own overloads still refuse a name, whatever the literal")
+onl_own_members()
+    if !onl_ready() then return
+
+    val decls = "struct S\n    n: int\n\n    g(self, x: u32) -> int = 1\n    g(self, x: u64) -> int = 2\n" +
+                "    make(x: u32) -> int = 1\n    make(x: u64) -> int = 2\n\n"
+
+    for call in ["S(1).g(x = 3)", "S.make(x = 3)"]
+        val said = onl_err(decls + s"println($call)\n")
+
+        assert(said.contains("an argument given by name leaves nothing to tell them apart"), s"$call: $said")
+end onl_own_members
+
+@test("a constructor's named fields, and a function with one declaration, take a bare literal as they did")
+onl_not_overloaded()
+    if !onl_ready() then return
+
+    assert_eq(onl_ran(raw"""
+        struct P
+            n: u32
+            r: f32
+
+        one(n: u64) -> u64 = n
+
+        val p = P(r = 1.5, n = 3)
+
+        println(p.n, p.r, one(n = 3))
+        """), "3 1.5 3\n")
+end onl_not_overloaded

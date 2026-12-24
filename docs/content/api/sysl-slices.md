@@ -30,7 +30,7 @@ between the two; only what it costs does.
 
 ## Index
 
-[`INSERTION_LIMIT`](#insertion_limit) [`align_down`](#align_down) [`align_up`](#align_up) [`align_up`](#align_up-1) [`align_up`](#align_up-2) [`align_up_wrapping`](#align_up_wrapping) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`binary_search_by_key`](#binary_search_by_key) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dedup`](#dedup) [`dedup_by`](#dedup_by) [`dedup_by_key`](#dedup_by_key) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_aligned`](#is_aligned-1) [`is_partitioned`](#is_partitioned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`is_sorted_by_key`](#is_sorted_by_key) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max`](#max) [`max_by`](#max_by) [`max_by_key`](#max_by_key) [`max_index`](#max_index) [`median_sorted`](#median_sorted) [`merge`](#merge) [`merge_by`](#merge_by) [`min`](#min) [`min_by`](#min_by) [`min_by_key`](#min_by_key) [`min_index`](#min_index) [`partition`](#partition) [`partition_point`](#partition_point) [`percentile_sorted`](#percentile_sorted) [`reverse`](#reverse) [`rotate_left`](#rotate_left) [`rotate_right`](#rotate_right) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_by_key`](#sort_by_key) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`sort_stable_by_key`](#sort_stable_by_key) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for []const E](#elements-for-const-e) [Elements for [N]E](#elements-for-ne)
+[`INSERTION_LIMIT`](#insertion_limit) [`align_down`](#align_down) [`align_up`](#align_up) [`align_up`](#align_up-1) [`align_up`](#align_up-2) [`align_up_wrapping`](#align_up_wrapping) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`binary_search_by_key`](#binary_search_by_key) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dedup`](#dedup) [`dedup_by`](#dedup_by) [`dedup_by_key`](#dedup_by_key) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_aligned`](#is_aligned-1) [`is_partitioned`](#is_partitioned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`is_sorted_by_key`](#is_sorted_by_key) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max`](#max) [`max_by`](#max_by) [`max_by_key`](#max_by_key) [`max_index`](#max_index) [`median_sorted`](#median_sorted) [`merge`](#merge) [`merge_by`](#merge_by) [`min`](#min) [`min_by`](#min_by) [`min_by_key`](#min_by_key) [`min_index`](#min_index) [`partition`](#partition) [`partition_point`](#partition_point) [`percentile_sorted`](#percentile_sorted) [`reverse`](#reverse) [`rotate_left`](#rotate_left) [`rotate_right`](#rotate_right) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_by_key`](#sort_by_key) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`sort_stable_by_key`](#sort_stable_by_key) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for \[\]const E](#elements-for-const-e) [Elements for \[N\]E](#elements-for-ne)
 
 ## Constants
 
@@ -862,7 +862,7 @@ members answer, the written-out type hiding the shape at the same parameters.
 
 ## Implementations
 
-### Elements for []const E
+### Elements for \[\]const E
 
 ```sysl
 impl[E: Eq] Elements[E] for []const E
@@ -871,7 +871,7 @@ impl[E: Eq] Elements[E] for []const E
 Written for `[]const E`, so a `[]E` reaches it too: a writable view is accepted wherever a
 read-only one is wanted, and nothing here writes.
 
-### Elements for [N]E
+### Elements for \[N\]E
 
 ```sysl
 impl[const N: usize, E: Eq] Elements[E] for [N]E

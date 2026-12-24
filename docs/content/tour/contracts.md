@@ -291,7 +291,7 @@ it. The other two test traps: `@test(should_trap)` **passes if the program stops
 test a trap, since a trap cannot be caught; the test runner observes it from outside the program.
 
 `assert(cond)` traps when the condition is false and reports the file and line where it failed. It
-is [`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line),
+is [`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line),
 so the line is yours rather than the library's — and a checking helper of your own marked
 `@track_caller` too reports the line that called the helper.
 
