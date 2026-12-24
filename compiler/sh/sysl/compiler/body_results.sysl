@@ -26,7 +26,8 @@ struct BodyTerms
     stmts: Buf[Stmt]
     subst: Buf[Binding]
     at_definition: bool
-    // The types of the parameters and captures, with the shape of every closure named among them.
+    // The types of the parameters and captures and those the bindings give, with the shape of every
+    // closure named among them.
     types: Buf[Type]
     // Whether each capture is a binding still waiting for the use that fixes its type.
     open: Buf[bool]
@@ -56,6 +57,11 @@ struct NestedAnswer
     numbered: Option[usize]
     result: Type
 
+    // What the reading fixed of the bindings around it, in the order it did. The first use to fix a
+    // binding is the one that counts, so a reading that takes the answer files them where it stands.
+    fixes: Buf[VarFix]
+end NestedAnswer
+
 // The terms a closure's body is read under.
 closure_terms(cx: &Analyzer, body: Buf[Stmt], ptypes: Buf[Type], st: &StructType,
               captured: Buf[string]) -> BodyTerms
@@ -71,6 +77,10 @@ closure_terms(cx: &Analyzer, body: Buf[Stmt], ptypes: Buf[Type], st: &StructType
 
     for name in captured
         open.push(cx.lookup(name).map(l -> cx.open_first.has(l.unique)).unwrap_or(false))
+
+    push_bound(cx.subst, direct)
+
+    if cx.yield_seed.is_some() then push_bound(cx.yield_seed.unwrap().known, direct)
 
     BodyTerms(body, cx.subst, cx.at_definition, with_closure_shapes(cx.an, direct), open, cx.yield_seed)
 end closure_terms
@@ -88,8 +98,14 @@ nested_terms(a: &Analysis, f: &NestedFrame, d: FuncDecl, subst: Buf[Binding], at
     for l in f.locals
         open.push(l.is_some() && f.open.any(o -> o.unique == l.unwrap().unique))
 
+    push_bound(subst, direct)
     BodyTerms(d.body, subst, at_definition, with_closure_shapes(a, direct), open, None)
 end nested_terms
+
+// The types a substitution gives, whose closures' shapes tell two of one number apart.
+private push_bound(bound: Buf[Binding], out: Buf[Type])
+    for b in bound
+        out.push(b.ty)
 
 // Whether an answer may be taken or kept here: only where the reading's refusals are its own. In a
 // region already given up over a mistake a refusal is not told, and on a loop of results a type is
@@ -119,8 +135,10 @@ known_closure(cx: &Analyzer, terms: BodyTerms) -> Option[ClosureSettled]
     None
 end known_closure
 
-keep_closure(cx: &Analyzer, terms: BodyTerms, settled: ClosureSettled)
-    if terms.stmts.is_empty() || !answers_hold(cx.an) then return
+// `met` is how many loops of results had been met when the reading began: one that met another is
+// read again, since it is the reading that finds the loop and says where it stands.
+keep_closure(cx: &Analyzer, terms: BodyTerms, settled: ClosureSettled, met: usize)
+    if terms.stmts.is_empty() || !answers_hold(cx.an) || cx.an.results.loops_met != met then return
 
     // A result with a `?` in it is one a later reading may do better than.
     if settled.result.is_some() && mentions_unknown(settled.result.unwrap()) then return
@@ -134,31 +152,52 @@ keep_closure(cx: &Analyzer, terms: BodyTerms, settled: ClosureSettled)
     cx.body_results.closures.put(at, all)
 end keep_closure
 
-known_nested(a: &Analysis, results: &BodyResults, terms: BodyTerms) -> Option[Type]
+known_nested(a: &Analysis, f: &NestedFrame, terms: BodyTerms) -> Option[Type]
     if !answers_hold(a) then return None
 
-    val found = results.nested.get(body_id(terms.stmts))
+    val found = f.results.nested.get(body_id(terms.stmts))
 
     if found.is_none() then return None
 
     for answer in found.unwrap()
-        if numbered_here(a, answer.numbered) && same_terms(answer.terms, terms) then
+        if numbered_here(a, answer.numbered) && same_terms(answer.terms, terms)
+            file_fixes(f, answer.fixes)
             return Some(answer.result)
 
     None
 end known_nested
 
-keep_nested(a: &Analysis, results: &BodyResults, terms: BodyTerms, result: Type)
-    if !answers_hold(a) then return
+// `logged` is how long the frame's log of fixes was when the reading began, and `met` as for a closure.
+keep_nested(a: &Analysis, f: &NestedFrame, terms: BodyTerms, result: Type, logged: usize, met: usize)
+    if !answers_hold(a) || a.results.loops_met != met then return
 
     val at = body_id(terms.stmts)
-    val answer = NestedAnswer(terms, numbering(a, result), result)
+    var fixes: Buf[VarFix] = buf()
 
-    var all = results.nested.get(at).unwrap_or(buf())
+    for k in logged..<f.fix_log.len()
+        fixes.push(f.fix_log[k])
+
+    val answer = NestedAnswer(terms, numbering(a, result), result, fixes)
+
+    var all = f.results.nested.get(at).unwrap_or(buf())
 
     all.push(answer)
-    results.nested.put(at, all)
+    f.results.nested.put(at, all)
 end keep_nested
+
+// Files an earlier reading's fixes of the frame's open bindings as reading the body again would: a
+// binding a use has already fixed keeps that fix.
+private file_fixes(f: &NestedFrame, fixes: Buf[VarFix])
+    for fix in fixes
+        for o in f.open
+            if o.at == fix.at && !fix_filed(f.fix_log, o.since, fix) then f.fix_log.push(fix)
+
+private fix_filed(log: Buf[VarFix], since: usize, fix: VarFix) -> bool
+    for k in since..<log.len()
+        if log[k].at == fix.at && (log[k].fits || log[k].use.start == fix.use.start) then return true
+
+    false
+end fix_filed
 
 private body_id(body: Buf[Stmt]) -> usize = usize(&*body[0].kind)
 
