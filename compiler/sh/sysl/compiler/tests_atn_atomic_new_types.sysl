@@ -1,0 +1,342 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// The atomic operations at a word whose type is a `new` type over an integer (`library/sync.md §
+// What T may be`): they take values of that type and answer one, through `Atomic[T]` and through the
+// raw forms alike, and a value of the base or of another `new` type is no operand.
+//
+// Axes: the member and the raw form; every width and both signs; a `new` type alone, with a range,
+// over another `new` type, with type parameters, under an alias, and a subtype over one; what is
+// accepted, what is refused while compiling, and what stops the program; debug and `--release`.
+
+private atn_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end atn_ready
+
+private atn_head() -> string = raw"""
+    import sysl.sync.*
+
+    type Id = new u32
+    type Other = new u32
+    type Stamp = new i64
+    type Slot = new u8 within 0..<8
+    type Score = new int
+    type Low = Score within 0..10
+    type NewId = new Id
+    type Alias = Id
+    type Key[T] = new u64
+    type Small = int within 0..9
+
+    struct Cell
+        n: int
+
+    """
+
+// What the program prints, built the way `flag` says, or `!` and why it was not built. A program that
+// stops answers `stopped: ` and its report.
+private atn_run(text: string, flag: string) -> string
+    val root = make_temp_dir("sysl-atn").unwrap()
+
+    write_text(s"$root/main.sysl", atn_head() + text).unwrap()
+
+    var flags: [1]string = [flag]
+
+    assert_eq(took_search_flag(flags[..], 0), 1)
+
+    val exe = s"$root/built"
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe))
+
+    reset_search_paths()
+
+    if built.is_err()
+        val why = failure_text(built.unwrap_err())
+
+        remove_dir_all(root).unwrap_or(())
+        return s"!$why"
+    end if
+
+    val out = capture(exe, [], "", [], true).unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+
+    if out.status.ok() then out.text.trim() else s"stopped: ${out.text}${out.err.unwrap_or("")}"
+end atn_run
+
+private atn_prints(text: string, want: string)
+    if !atn_ready() then return
+
+    for flag in ["--debug", "--release"]
+        val said = atn_run(text, flag)
+
+        assert(said == want, s"$flag: $said")
+end atn_prints
+
+// Each program prints nothing and stops with a report holding its second half.
+private atn_stops(cases: []const (string, string))
+    if !atn_ready() then return
+
+    for flag in ["--debug", "--release"]
+        for c in cases
+            val said = atn_run(c.0 + "\nprintln(\"went on\")\n", flag)
+
+            assert(said.starts_with("stopped: ") && said.contains(c.1) && !said.contains("went on"),
+                   s"$flag ${c.0}: $said")
+end atn_stops
+
+// The module's text, or the report of a program that is refused.
+private atn_ir(text: string) -> string
+    val root = make_temp_dir("sysl-atn").unwrap()
+
+    write_text(s"$root/main.sysl", atn_head() + text).unwrap()
+
+    val said = emit_llvm_text(s"$root/main.sysl", None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end atn_ir
+
+private atn_refused(cases: []const (string, string))
+    if !atn_ready() then return
+
+    for c in cases
+        val said = atn_ir(c.0 + "\n")
+
+        assert(said.contains(c.1), s"${c.0}: $said")
+end atn_refused
+
+@test("every operation of an Atomic takes and answers a new type over an integer of any width and sign")
+atn_every_operation()
+    val bases: []const string = ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "usize"]
+    var text = ""
+    var want = ""
+
+    for b in bases
+        text = text + s"type N_$b = new $b\n\n" + s"run_$b()\n" +
+            s"    var a: Atomic[N_$b] = Atomic(12)\n" +
+            s"    val seen: N_$b = a.load()\n" +
+            s"    a.store(N_$b(10))\n" +
+            s"    val swapped: N_$b = a.swap(N_$b(9))\n" +
+            s"    val won: N_$b = a.cas(N_$b(9), N_$b(20))\n" +
+            s"    val lost: N_$b = a.cas(9, 1)\n" +
+            s"    val added: N_$b = a.add(N_$b(5))\n" +
+            s"    val taken: N_$b = a.sub(1)\n" +
+            s"    val anded: N_$b = a.and(N_$b(8))\n" +
+            s"    val ored: N_$b = a.or(3)\n" +
+            s"    val xored: N_$b = a.xor(N_$b(1))\n\n" +
+            "    println(seen, swapped, won, lost, added, taken, anded, ored, xored, a.load(), a)\n\n"
+
+        want = want + "12 10 9 20 20 25 24 8 11 10 Atomic(10)\n"
+    end for
+
+    for b in bases
+        text = text + s"run_$b()\n"
+
+    atn_prints(text, want.trim())
+end atn_every_operation
+
+@test("the raw forms take and answer the new type their address points at")
+atn_raw_forms()
+    atn_prints(raw"""
+        var w = Id(12)
+        val p = &w
+        val seen: Id = atomic_load(p, Acquire)
+
+        atomic_store(p, Id(10), Release)
+
+        val swapped: Id = atomic_swap(p, 9, AcqRel)
+        val won: Id = atomic_cas(p, Id(9), 20, SeqCst)
+        val lost: Id = atomic_cas(p, 9, Id(1), Relaxed)
+        val added: Id = atomic_add(p, Id(5), Relaxed)
+        val taken: Id = atomic_sub(p, 1, SeqCst)
+        val anded: Id = atomic_and(p, Id(8), SeqCst)
+        val ored: Id = atomic_or(p, 3, SeqCst)
+        val xored: Id = atomic_xor(p, Id(1), SeqCst)
+
+        println(seen, swapped, won, lost, added, taken, anded, ored, xored, w)
+        println(atomic_load(p, SeqCst) + Id(1), u32(atomic_load(p, SeqCst)) + 1)
+        """, "12 10 9 20 20 25 24 8 11 10\n11 11")
+end atn_raw_forms
+
+// The word goes past its ends as the instruction does, at the base's width and sign.
+@test("an atomic step past the ends of a new type's base wraps")
+atn_wraps()
+    atn_prints(raw"""
+        type B = new u8
+        type S = new i8
+
+        var b = Atomic(B(250))
+        var s = Atomic(S(-128))
+
+        println(b.add(10), b.load(), b.sub(5), b.load(), s.sub(1), s.load(), s.add(1), s.load())
+        """, "250 4 4 255 -128 127 127 -128")
+end atn_wraps
+
+@test("a new type over another, with type parameters, under an alias, and through a generic body")
+atn_shapes()
+    atn_prints(raw"""
+        bump[T: Integer](a: *Atomic[T], by: T) -> T = a.add(by)
+        raw_bump[T](p: *T, by: T) -> T = atomic_add(p, by, SeqCst)
+
+        struct Ids
+            next: Atomic[Id]
+
+            fresh(*self) -> Id = self.next.add(1, Relaxed)
+
+        made() -> Id
+            var a = Atomic(Id(3))
+
+            a.add(4)
+            a.load()
+
+        const folded: u32 = u32(made())
+
+        var n = Atomic(NewId(Id(1)))
+        val n1: NewId = n.add(2)
+        var k: Atomic[Key[Cell]] = Atomic(Key[Cell](5))
+        val k1: Key[Cell] = k.swap(6)
+        var al: Atomic[Alias] = Atomic(7)
+        val a1: Id = al.add(Id(1))
+        var i = Atomic(Id(1))
+        var w = Stamp(-5)
+        val shared: &sync Atomic[Id] = Atomic(Id(30))
+        var ids = Ids(Atomic(100))
+
+        println(n1, n.load(), k1, k.load(), a1, al.load(), folded)
+        println(bump(&i, 4), i.load(), raw_bump(&w, Stamp(2)), w)
+        println(shared.add(2), shared.load(), ids.fresh(), ids.fresh())
+        """, "1 3 5 6 7 8 7\n1 5 -5 -3\n30 32 100 101")
+end atn_shapes
+
+@test("a pointer to a new type is atomic, and a new type through a volatile pointer is the type")
+atn_pointers()
+    atn_prints(raw"""
+        var x = Id(1)
+        var y = Id(2)
+        var p: Atomic[*Id] = Atomic(&x)
+        val was: *Id = p.swap(&y)
+        val found: *Id = p.cas(&y, &x)
+        var v: volatile Id = Id(8)
+        val held: Id = atomic_add(&v, 1, SeqCst)
+
+        println(*was, *found, *p.load(), held, atomic_load(&v, SeqCst))
+        """, "1 2 1 8 9")
+end atn_pointers
+
+@test("a word of a new type that checks its values, and of a subtype over a new type, is updated inside its range")
+atn_checked_admitted()
+    atn_prints(raw"""
+        var s = Atomic(Slot(4))
+        val a: Slot = s.add(3)
+        val b: Slot = s.sub(5)
+        val c: Slot = s.or(Slot(4))
+        val d: Slot = s.swap(1)
+        var l: Atomic[Low] = Atomic(Low(4))
+        val e: Low = l.add(5)
+        val f: Score = l.cas(9, 10)
+        var r = Slot(2)
+        val g: Slot = atomic_add(&r, 5, SeqCst)
+        val h: Slot = atomic_swap(&r, Slot(3), SeqCst)
+
+        println(a, b, c, d, s.load(), e, f, l.load(), g, h, r)
+        """, "4 7 2 6 1 4 9 10 2 7 3")
+end atn_checked_admitted
+
+@test("a value a new type refuses stops the program at the operation that would leave it in the word")
+atn_checked_stops()
+    val slot = "value outside the range of 'Slot'"
+    val low = "value outside the range of 'Low'"
+    val one = "var one = 1\n"
+
+    atn_stops([
+        ("var a = Atomic(Slot(4))\na.add(5)", slot),
+        ("var a = Atomic(Slot(4))\na.xor(Slot(4))\na.or(7)\na.add(1)", slot),
+        ("var a = Atomic(Slot(1))\na.sub(2)", "overflow"),
+        (one + "var a = Atomic(Slot(1))\na.store(Slot(one + 7))", slot),
+        (one + "var w = Slot(1)\natomic_swap(&w, Slot(one + 7), SeqCst)", slot),
+        (one + "var w = Slot(1)\natomic_store(&w, Slot(one + 5) + Slot(one + 1), SeqCst)", slot),
+        ("var w = Slot(4)\natomic_add(&w, 5, SeqCst)", slot),
+        ("var a: Atomic[Low] = Atomic(Low(4))\na.add(7)", low),
+        (one + "var w = Low(4)\natomic_store(&w, Score(one + 10), SeqCst)", low),
+        (one + "var w = Low(4)\natomic_cas(&w, 4, Score(one + 10), SeqCst)", low)])
+end atn_checked_stops
+
+// A subtype that is not `new` is its base: its operands are read there, so an amount added is no
+// value of the subtype, and what is answered is of the subtype, as `*p` is.
+@test("a subtype that is not new takes its base's values and answers its own")
+atn_transparent()
+    atn_prints(raw"""
+        var w: Small = 9
+        val n = -7
+        val was: Small = atomic_add(&w, n, SeqCst)
+        val m: int = atomic_load(&w, SeqCst)
+
+        println(was, m, atomic_cas(&w, 200, 3, SeqCst), w)
+        """, "9 2 2 2")
+
+    atn_stops([("var w: Small = 4\nvar x = atomic_load(&w, SeqCst)\nx = m()\n\nm() -> int = 12\n",
+                "value outside the range of 'Small'")])
+end atn_transparent
+
+@test("a value of the base or of another new type is no operand of a raw form, and what one answers is no value of the base")
+atn_raw_refused()
+    val w = "var w = Id(5)\nvar n = 7u32\n"
+    val uint_2 = "operates at the type its address points at, so argument 2 is a Id — this one is a uint"
+
+    atn_refused([
+        (w + "atomic_store(&w, n, SeqCst)", s"'atomic_store' $uint_2"),
+        (w + "atomic_swap(&w, n, SeqCst)", s"'atomic_swap' $uint_2"),
+        (w + "atomic_add(&w, n, SeqCst)", s"'atomic_add' $uint_2"),
+        (w + "atomic_xor(&w, n, SeqCst)", s"'atomic_xor' $uint_2"),
+        (w + "atomic_cas(&w, n, Id(1), SeqCst)", s"'atomic_cas' $uint_2"),
+        (w + "atomic_cas(&w, Id(1), n, SeqCst)", "so argument 3 is a Id — this one is a uint"),
+        (w + "atomic_store(&w, Other(1), SeqCst)", "so argument 2 is a Id — this one is a Other"),
+        (w + "atomic_store(&n, Id(1), SeqCst)", "so argument 2 is a uint — this one is a Id"),
+        (w + "val r: u32 = atomic_load(&w, SeqCst)", "cannot initialize 'r': declared uint but the value is Id"),
+        (w + "println(atomic_load(&w, SeqCst) + n)", "'+' needs matching types, got Id and uint")])
+end atn_raw_refused
+
+@test("an Atomic of a new type refuses the base, another new type, and what the type itself does not do")
+atn_member_refused()
+    val a = "var a = Atomic(Id(5))\nvar n = 7u32\n"
+
+    atn_refused([
+        (a + "a.store(n)", "Id"),
+        (a + "a.add(Other(1))", "Other"),
+        (a + "a.cas(n, Id(1))", "uint"),
+        (a + "val r: u32 = a.load()", "cannot initialize 'r': declared uint but the value is Id"),
+        (a + "println(a.load() * a.load())", "'*' over two Id is refused"),
+        (a + "a.mul(Id(2))", "mul")])
+end atn_member_refused
+
+@test("a new type over what no atomic instruction reaches is refused at the line that names it")
+atn_element_refused()
+    atn_refused([
+        ("type M = new f64\nvar a = Atomic(M(1.5))\nprintln(a.load())", "'Atomic[M]' cannot be made: a machine's atomic " +
+                                                                        "instructions work on integers and pointers, and M is a float"),
+        ("type W = new u12\nvar a = Atomic(W(1))\nprintln(a.load())", "'Atomic[W]' cannot be made: a machine has one atomic " +
+                                                                      "instruction for 8, 16, 32 and 64 bits, and W is 12"),
+        ("type C = new char\nvar a = Atomic(C('x'))\nprintln(a.load())", "'Atomic[C]' cannot be made"),
+        ("type F = new bool\nvar f = F(true)", "a constrained subtype's base must be an integer, a float, or 'char', not bool")])
+end atn_element_refused
+
+@test("a new type that checks nothing keeps the one instruction, and one that checks compares and swaps")
+atn_instructions()
+    if !atn_ready() then return
+
+    val free = atn_ir("var w = Id(1)\nprintln(atomic_add(&w, 1, SeqCst))\n")
+    val checked = atn_ir("var w = Slot(1)\nprintln(atomic_add(&w, 1, SeqCst))\n")
+
+    assert(free.contains("atomicrmw add ptr") && free.contains("i32 1 seq_cst"), free)
+    assert(checked.contains("cmpxchg ptr") && !checked.contains("atomicrmw add ptr"), checked)
+end atn_instructions

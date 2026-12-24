@@ -118,6 +118,10 @@ atomic_add / _sub / _and / _or / _xor(p, v, ord)
 atomic_fence(ord)
 ```
 
+**The values are of the type the address points at**, as they are in `*p = v`: through a `*Id`, where
+`Id` is a [`new` type](/reference/errors/#new-is-what-makes-it-a-type) over `u32`, `v` is an `Id` and
+so is the answer. A `u32` is refused there.
+
 The ordering on one of these has to be **one of `Ordering`'s names, spelled there**, because it
 becomes a keyword in the emitted instruction rather than a value the instruction reads. An ordering
 held in a variable is well-typed sysl that cannot be lowered:
@@ -357,6 +361,41 @@ println(wide.load())
 is written, so no thread ever reads one the type refuses. That is a compare-and-swap, tried again
 where another thread wrote the word in between, rather than the one instruction; a type that checks
 nothing keeps the instruction.
+
+**A [`new` type](/reference/errors/#new-is-what-makes-it-a-type) over one of those is a type like any
+other here.** Each member takes and answers `Id`s, a value of the base is refused as it is anywhere
+else, and a literal is read as an `Id`. `add` and `sub` are there because `+` and `-` are operations
+a derivation [inherits](/reference/errors/#a-derivation-inherits-its-bases-behaviour-and-may-replace-none-of-it):
+
+```sysl
+import sysl.sync.*
+
+type Id = new u32
+
+var next = Atomic(Id(100))
+val mine: Id = next.add(1)
+
+println(mine, next.load())
+```
+
+```output
+100 101
+```
+
+```sysl
+import sysl.sync.*
+
+type Id = new u32
+
+var last = Id(1)
+var n = 7u32
+
+atomic_store(&last, n, SeqCst)
+```
+
+```error
+'atomic_store' operates at the type its address points at, so argument 2 is a Id — this one is a uint
+```
 
 An aggregate is refused for a different reason and with a different message, because it is a
 different mistake — there is no width to round to, and what the author wanted was a lock:
