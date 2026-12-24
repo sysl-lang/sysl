@@ -1879,18 +1879,26 @@ analyze_contract(cx: &Analyzer, at: Span, body: Buf[Stmt], upto: usize, ret: Typ
 
         *c.kind match
             Require(cond, msg) ->
-                requires.push(TClause(analyze_bool(cx, cond, at), clause_text(cx, at, msg, "require")))
+                val tc = clause_staying(cx, cond.span, analyze_bool(cx, cond, at), "require")
+
+                requires.push(TClause(tc, clause_text(cx, at, msg, "require")))
 
             Ensure(cond, msg) ->
                 cx.ensure_result = if ret == Unit then None else Some(ret)
                 cx.olds = Some(olds)
                 cx.olds_base = cx.locals.len()
 
-                val tc = analyze_bool(cx, cond, at)
+                val taken = olds.len()
+                var tc = analyze_bool(cx, cond, at)
 
                 olds = cx.olds.unwrap()
                 cx.olds = None
                 cx.ensure_result = None
+                tc = clause_staying(cx, cond.span, tc, "ensure")
+
+                for k in taken..<olds.len()
+                    olds[k] = clause_staying(cx, cond.span, olds[k], "ensure")
+
                 ensures.push(TClause(tc, clause_text(cx, at, msg, "ensure")))
 
             // The measure reads the parameters and nothing else, and **scoping is what enforces
@@ -1907,8 +1915,48 @@ analyze_contract(cx: &Analyzer, at: Span, body: Buf[Stmt], upto: usize, ret: Typ
     // Every misplaced clause has been told, and the body after them is not read for more.
     if misplaced then cx.an.poison_quietly()
 
+    cx.ensured = ensures
+
     (requires, ensures, olds, measure)
 end analyze_contract
+
+// **A clause says what must hold and leaves nowhere.** A `?` or a `return` in one would answer the
+// caller from the middle of the check: past the body, for a `require`, and past the clauses after it,
+// for an `ensure`. A closure written in a clause is a body of its own, whose `return` is its own.
+//
+// A refused program is lowered all the same, for what only the lowering can refuse, and a way out of a
+// clause checks the clauses, this one among them. So the clause is answered without what left it.
+private clause_staying(cx: &Analyzer, at: Span, clause: TExpr, word: string) -> TExpr
+    val found: &LeavingClause = LeavingClause(None, "")
+
+    walk_texpr(clause, expr_walk(true, x -> *x.kind match
+        TTry(_, _, _, _, _, _, _) -> found.note(x.span, "?")
+        _ -> ()))
+    walk_texpr(clause, stmt_walk(true, s -> s match
+        TReturn(_) -> found.note(at, "return")
+        TBecome(_) -> found.note(at, "become")
+        _ -> ()))
+
+    if found.at.is_none() then return clause
+
+    val article = if word == "ensure" then "an" else "a"
+    val cure = if found.what == "?" then "Test the value instead, with 'is' or 'match'" else "Leave from the body"
+
+    cx.fault(found.at.unwrap(), s"a '${found.what}' in $article '$word' would leave the function from the middle " +
+             s"of the check — a clause says what must hold, and answers nothing. $cure")
+    bad_expr(clause.span)
+end clause_staying
+
+private struct LeavingClause
+    at: Option[Span]
+    what: string
+
+    note(*self, at: Span, what: string)
+        if self.at.is_none()
+            self.at = Some(at)
+            self.what = what
+    end note
+end LeavingClause
 
 private unmeasured_variant() -> string =
     "a 'variant' is a top-level function's — the measure is checked where a call to the same body " +

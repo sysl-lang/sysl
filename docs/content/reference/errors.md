@@ -3000,8 +3000,9 @@ println(half(10), half(7))
 ```
 
 `require` is checked **on entry**. `ensure` is checked **before every return**, including early
-ones: an early `return` that violates the postcondition traps exactly as the fall-through path
-would. Both take an optional message after a comma.
+ones and a `?` handing a failure back: an early `return` that violates the postcondition traps exactly
+as the fall-through path would. It is checked [last of all](#when-an-ensure-is-checked), once the
+function's `defer`s have run. Both take an optional message after a comma.
 
 **The message is any `string` the compiler can compute**, the same reading an `@assert`'s message
 gets: a literal, a `const`, a `val` that folds, a concatenation of them, a name from another module.
@@ -3141,6 +3142,147 @@ reverse(xs: []int)
 
 ```error
 'k' is bound inside this 'ensure', and 'old' is evaluated on entry, before 'k' exists
+```
+
+### When an `ensure` is checked
+
+**A postcondition describes what the caller gets, so it is checked when nothing else is left to
+happen**: the value being returned is worked out, the function's `defer`s have run, its locals have been
+let go of and their destructors have run, and then the clauses are read, in the order they are written.
+A `defer` that undoes what a clause promises therefore breaks the promise:
+
+```sysl
+struct Lock
+    held: int
+
+    enter(*self)
+        ensure self.held == 1
+
+        self.held = 1
+
+        defer self.held = 0
+
+var l = Lock(0)
+
+println("entering")
+l.enter()
+```
+
+```output trap
+entering
+```
+
+And one that restores what a clause promises keeps it:
+
+```sysl
+struct Lock
+    held: int
+    turns: int
+
+    with_lock(*self) -> int
+        ensure self.held == 0 && result == self.turns
+
+        self.held = 1
+
+        defer self.held = 0
+
+        self.turns += 1
+        self.turns
+
+var l = Lock(0, 0)
+
+println(l.with_lock(), l.held)
+```
+
+```output
+1 0
+```
+
+**Every way out that answers a caller is checked**: the body's last value, a `return` from any depth of
+nested blocks and loops, and a `?` that hands a failure back — where `result` is that failure. A
+promise about a success alone says so:
+
+```sysl
+struct Tank
+    level: int
+
+    fill(*self, n: int) -> Result[int, string]
+        ensure result.is_err() || self.level > old(self.level)
+
+        val more = checked(n)?
+
+        self.level += more
+
+        Ok(self.level)
+
+checked(n: int) -> Result[int, string] = if n > 0 then Ok(n) else Err("nothing to add")
+
+var t = Tank(2)
+
+println(t.fill(3))
+println(t.fill(0))
+```
+
+```output
+Ok(5)
+Err(nothing to add)
+```
+
+In an [`async`](/reference/async/) function the check runs as the task finishes, not at the call that
+made it. A way out with no caller to answer checks nothing: a call to an
+[`@abandons`](/reference/declarations/) function, and a task let go of before it finished. A `become` is
+refused in a function with an `ensure`, and a call in tail position there is an ordinary call.
+
+**What a clause may name** is what exists before the body does, since the clauses stand above it: the
+parameters, `result`, `old(…)`, and a module's own names. No local of the body is in scope there, so
+none can be read after it is gone. What a clause reads is kept until the last clause has read it:
+
+- **A parameter reads as the body left it.** One the body assigned reads its last value; `old(n)` is
+  the value it arrived with.
+- **A parameter the clauses name, and what `old` kept, are let go of after the check.** Where this
+  function holds the last share, a destructor runs then, and it is the one thing of the function's that
+  a clause does not see. A parameter no clause names goes with the locals, before the check.
+- **`result` holds its own count**, so a reference or a view it carries is alive while a clause reads it,
+  whatever the function let go of.
+- **A parameter the body gave away cannot be read.** A [`@unique`](/reference/memory/) value handed on by
+  value, or one a [`@consumes`](/reference/attributes/) member emptied, holds nothing by the time the
+  clauses run, on any path that gave it away. A clause can say what it was with `old`:
+
+```sysl
+@unique
+struct Handle
+    fd: int
+
+shut(h: Handle) -> int = h.fd
+
+finish(h: Handle) -> int
+    ensure h.fd > 0
+
+    shut(h)
+
+println(finish(Handle(3)))
+```
+
+```error
+'h' is read here after it was moved into
+```
+
+**A clause says what must hold, and leaves nowhere.** A `?` or a `return` inside a `require` or an
+`ensure` would answer the caller from the middle of the check, so each is refused:
+
+```sysl
+parse(s: string) -> Result[int, string] = if s == "" then Err("empty") else Ok(int(s.len))
+
+size(s: string) -> Result[int, string]
+    require parse(s)? < 100
+
+    parse(s)
+
+println(size("abc"))
+```
+
+```error
+a '?' in a 'require' would leave the function from the middle of the check
 ```
 
 Like a constraint, a violated contract **traps**, and contracts are checked in **every** build. There
