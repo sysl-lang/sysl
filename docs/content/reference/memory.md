@@ -2597,8 +2597,40 @@ val r: int = scope((s) ->
 
 **What the compiler cannot see into is refused where something is lent**: a call through a closure or
 a trait object in a library, which can be handed one whose body it never saw; a call through a
-function pointer; inline assembly that writes memory. A program sees every closure and every table it
-made, so there such a call is judged by the bodies it may run. A foreign call writes what it is handed
+function pointer; an `asm` block that says `clobbers "memory"`. A program sees every closure and every
+table it made, so there such a call is judged by the bodies it may run. **An `asm` block that says
+nothing of memory is judged by its operands**: it may write what a writable pointer it is handed leads
+to, and what a pointer stored there leads to in turn, so it is refused where that may be what is lent,
+or holds a reference, a string or a view, whose count it could change. A `*const` pointer is read
+through, and an integer is a number even where it was made from an address. A block that says
+`preserves memory` or `avoids memory` writes nothing.
+
+```sysl target=aarch64-macos
+import sysl.threads.scope
+
+struct Counter
+    hits: i64
+
+bump(p: *i64)
+    asm
+        [aarch64]
+            "ldr x9, [{p}]"
+            "add x9, x9, #1"
+            "str x9, [{p}]"
+            in p : reg
+            clobbers "x9"
+        [x86_64, riscv64, riscv32, thumb, craft, wasm32] unavailable "aarch64 only here"
+
+val c: &Counter = Counter(0)
+
+scope((s) -> s.spawn(() -> bump(&c.hits)).join())
+```
+
+```error
+this 'bump' writes through 'c.hits', which reaches what 'c' does, and 'c' is lent to the threads of this scope, which may be reading it at the same moment
+```
+
+A foreign call writes what it is handed
 a writable pointer to, and what C can call back into — except where it cannot call back: a symbol the
 program exports itself runs only that function, and the standard library's output (every `println`
 and `eprints`) and a scoped thread's join and lock waits run no code of the program's, so a child that

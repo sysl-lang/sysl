@@ -305,8 +305,11 @@ private amc_claims() -> [4](string, bool) =
 amc_local_claims()
     if !amc_ready() then return
 
+    // What the walk takes with no block in it: the shares of its own parameters.
+    val none = amc_retains(amc_local(""), "walk")
+
     for c in amc_claims()
-        val n = if c.1 then 1usize else 0usize
+        val n = if c.1 then none + 1 else none
         val callee = "@noinline\nquiet()\n" + amc_quiet(c.0) + "\n"
 
         assert_eq(amc_retains(amc_local(amc_quiet(c.0)), "walk"), n, s"inline, '${c.0}'")
@@ -317,8 +320,10 @@ end amc_local_claims
 amc_lent_claims()
     if !amc_ready() then return
 
+    val none = amc_retains(amc_lent(""), "walk")
+
     for c in amc_claims()
-        val n = if c.1 then 1usize else 0usize
+        val n = if c.1 then none + 1 else none
         val callee = "@noinline\nquiet()\n" + amc_quiet(c.0) + "\n"
 
         assert_eq(amc_retains(amc_lent(amc_quiet(c.0)), "walk"), n, s"inline, '${c.0}'")
@@ -356,7 +361,7 @@ private amc_quiet_at(claim: string, pad: string) -> string
 end amc_quiet_at
 
 // A block that names memory is refused wherever the scope runs it; one that says it writes none is run,
-// and so is one that says nothing (`lend_check.sysl`'s `says_it_writes`).
+// and so is one that says nothing and is handed nothing (`lend_check.sysl`'s `asm_writes`).
 @test("a block that clobbers memory is refused in a child, in the scope's body and in what either calls")
 amc_scope_claims()
     if !amc_ready() then return
@@ -384,7 +389,7 @@ amc_scope_outside()
 end amc_scope_outside
 
 // The library's own blocks write only what they are handed, or nothing, and claim neither: the pause
-// of a spin is a compiler barrier, and `black_box` is one by design.
+// of a spin is a compiler barrier, and `black_box` is one by design, handed a pointer it only reads.
 @test("a scope that lends may wait at a barrier, spin on a lock, multiply big integers and hide a value")
 amc_scope_library()
     if !amc_ready() then return
@@ -398,8 +403,121 @@ amc_scope_library()
     amc_lends("import sysl.hint.black_box\n" + amc_scope("        val x = black_box(b.m)\n", ""), "")
 end amc_scope_library
 
-// TODO: un-ignore when the lend check follows the pointers a block is handed.
-@test(ignore: "a block that makes no claim and is handed the address of what is lent is not refused")
+// A block of no instruction with one operand and, where there is one, a claim, `pad` in.
+private amc_takes(operand: string, claim: string, pad: string) -> string
+    val said = if claim == "" then "" else s"$pad            $claim\n"
+
+    s"${pad}asm\n$pad    [aarch64, x86_64, thumb, riscv64, riscv32, craft, wasm32]\n" +
+        s"$pad        \"\"\n$pad        $operand\n" + said
+end amc_takes
+
+// Each line of `setup`, `pad` in.
+private amc_lines(setup: string, pad: string) -> string
+    var out = ""
+
+    for line in lines_of(setup)
+        if line != "" then out += s"$pad$line\n"
+
+    out
+end amc_lines
+
+private amc_child(setup: string, operand: string, claim: string = "", after: string = "") -> string =
+    amc_scope(amc_lines(setup, "        ") + amc_takes(operand, claim, "        ") + amc_lines(after, "        "), "",
+              "struct Holder\n    at: *i64\n")
+
+private amc_through(name: string) -> string =
+    s"this 'asm' block may write through '$name', which reaches what 'b' does, and 'b' is lent to the threads of " +
+        "this scope, which may be reading it at the same moment. Say 'preserves memory' or 'avoids memory' if " +
+        "that is true of the instructions, hand the block a '*const' pointer if they only read through it, or " +
+        "run the block after the scope returns"
+
+@test("a block that makes no claim is refused where a writable pointer it is handed reaches what is lent")
+amc_operand_refused()
+    if !amc_ready() then return
+
+    val at_p = amc_through("p")
+
+    amc_lends(amc_child("val p = &b.n\n", "in p : reg"), at_p)
+    amc_lends(amc_child("val p: *Box = &*b\n", "in p : reg"), at_p)
+    amc_lends(amc_child("var p = &b.n\n", "inout p : reg"), at_p)
+    amc_lends(amc_child("val p = &b.n\nvar x: i64 = 0\nvar q = &x\n", "inout p -> q : reg"), at_p)
+
+    // A pointer the block can load from where the one it was handed leads.
+    amc_lends(amc_child("var q = &b.n\nval p = &q\n", "in p : reg"), at_p)
+    amc_lends(amc_child("var h = Holder(&b.n)\nval p = &h\n", "in p : reg"), at_p)
+
+    // One that leads to a count.
+    amc_lends(amc_child("var h = b\nval p = &h\n", "in p : reg"),
+              "this 'asm' block is handed 'p', a writable pointer to a '&Box', so it may change what 'b' reaches, " +
+              "and 'b' is lent to the threads of this scope")
+end amc_operand_refused
+
+@test("a block handed a number, a '*const' pointer or the child's own storage is accepted")
+amc_operand_accepted()
+    if !amc_ready() then return
+
+    amc_lends(amc_child("val p = b.n\n", "in p : reg"), "")
+    amc_lends(amc_child("val p = usize(&b.n)\n", "in p : reg"), "")
+    amc_lends(amc_child("val p: *const i64 = &b.n\n", "in p : reg"), "")
+    amc_lends(amc_child("var x: i64 = 0\nval p = &x\n", "in p : reg"), "")
+    amc_lends(amc_child("var x: i64 = 0\nvar p = &x\n", "inout p : reg"), "")
+    amc_lends(amc_child("val c: &Box = Box(3, 4)\nval p = &c.n\n", "in p : reg"), "")
+    amc_lends(amc_child("var x: i64 = 0\nvar q = &x\n", "out q : reg"), "")
+end amc_operand_accepted
+
+// What a block leaves in a pointer may be the address of anything, as a foreign function's answer may.
+@test("a write through a pointer a block left is refused where something is lent")
+amc_operand_left()
+    if !amc_ready() then return
+
+    for operand in ["out q : reg", "inout q : reg"]
+        amc_lends(amc_child("var x: i64 = 0\nvar q = &x\n", operand, "", "*q = 1\n"),
+                  "and 'b' is lent to the threads of this scope")
+
+    // Handed on to another block, it is what that one may write.
+    amc_lends(amc_child("var x: i64 = 0\nvar q = &x\n", "inout q : reg", "",
+                        "val p = q\n" + amc_takes("in p : reg", "", "")), amc_through("p"))
+end amc_operand_left
+
+@test("a block handed what is lent is judged by its claim in a child, in the scope's body and in what either calls")
+amc_handed_places()
+    if !amc_ready() then return
+
+    for c in amc_claims()
+        val direct = if !c.1 then "" elif c.0 == "" then "may write through 'p'" else "says 'clobbers \"memory\"'"
+        val called = if !c.1 then "" elif c.0 == "" then "writes through 'b.n'" else "may run code the compiler cannot"
+        val calls = "@noinline\ntakes(p: *i64)\n" + amc_takes("in p : reg", c.0, "    ") +
+            "\n@noinline\nthrough(p: *i64)\n    takes(p)\n"
+
+        amc_lends(amc_scope("        val p = &b.n\n" + amc_takes("in p : reg", c.0, "        "), ""), direct)
+        amc_lends(amc_scope("", "    val p = &b.n\n" + amc_takes("in p : reg", c.0, "    ")),
+                  if c.0 == "" then "or run the block before the scope or after it returns" else direct)
+
+        for f in ["takes", "through"]
+            amc_lends(amc_scope(s"        $f(&b.n)\n", "", calls), called)
+            amc_lends(amc_scope("", s"    $f(&b.n)\n", calls), called)
+
+            // The child's own.
+            amc_lends(amc_scope(s"        var x: i64 = 0\n        $f(&x)\n", "", calls),
+                      if c.0.starts_with("clobbers") then called else "")
+        end for
+    end for
+end amc_handed_places
+
+@test("a scope that lends may send on a channel, hide what it lends and multiply a big integer it lends")
+amc_scope_library_lent()
+    if !amc_ready() then return
+
+    amc_lends("import sysl.threads.channel\n" +
+              amc_scope("        c.send(1)\n", "    c.receive()\n",
+                        "var slots: [4]int = [0; 4]\nvar ch = channel(slots[..])\nval c = &ch\n"), "")
+    amc_lends("import sysl.hint.black_box\n" + amc_scope("        val x = black_box(b).m\n", ""), "")
+    amc_lends("import sysl.math.bigint.from_int\n" +
+              amc_scope("        val x = g * g + g - from_int(3)\n        assert(x > g)\n", "",
+                        "val g = from_int(123456789) * from_int(987654321)\n"), "")
+end amc_scope_library_lent
+
+@test("a block that stores what it is handed is refused through the function that holds it")
 amc_scope_handed()
     if !amc_ready() then return
 

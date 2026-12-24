@@ -745,6 +745,10 @@ Without the claim `sum` reads `*p` twice, since the block might have written it;
 A reference, string or buffer read out of storage is likewise counted while a block that may write
 memory runs, here or in a function called: the block may overwrite what kept it alive.
 
+In a [scope that lends](/reference/memory/#a-scoped-thread-may-be-lent-a-reference) the claim decides
+what may run. `clobbers "memory"` is refused there; a block that says nothing is refused only where a
+writable pointer it is handed may lead to what is lent; one that makes either memory claim is accepted.
+
 **A claim never lets the block be dropped.** A block that claims everything is still run, where it
 is written and as many times as it is written: two `wfi` in a row that avoid memory and preserve
 the flags are two instructions in the program.
