@@ -520,6 +520,7 @@ private nested_body_in(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl
     inner.body = fname
     inner.owner = f.owner
     inner.var_fix_log = f.fix_log
+    inner.body_results = f.results
 
     // A generic one's bounds say which trait's member a name on its parameters meant, as a top-level
     // generic's do -- beside whatever the frame's own signature promised.
@@ -718,6 +719,9 @@ struct NestedFrame
     // capture.
     depth: int
     homes: Buf[int]
+
+    // What the bodies written in the outermost body around the group were found to hand back.
+    results: &BodyResults
 end NestedFrame
 
 private nested_frame(cx: &Analyzer, span: Span, st: &StructType, captured: Buf[string],
@@ -745,7 +749,8 @@ private nested_frame(cx: &Analyzer, span: Span, st: &StructType, captured: Buf[s
 
     NestedFrame(span, cx.scope, tbounds, cx.func_name, cx.decl_name, nested_owner(cx), st,
                 captured, locals, by_name, siblings, outer_nested_of(cx, siblings), declares,
-                cx.open_vars.copy(), cx.var_fix_log, cx.unchecked, cx.no_fuse, cx.frame_depth, homes)
+                cx.open_vars.copy(), cx.var_fix_log, cx.unchecked, cx.no_fuse, cx.frame_depth, homes,
+                cx.body_results)
 end nested_frame
 
 // A generic nested function, kept until a call settles its type parameters: the declaration, what
@@ -821,6 +826,14 @@ nested_result_type(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl,
     val made = a.closure_funcs.len()
     val subst = if generic then abstract_subst(a, f.scope, d.tparams, d.bounds, d.tvalues, d.tpacks, outer)
     else outer
+    val terms = nested_terms(a, f, d, subst, generic)
+    val known = known_nested(a, f.results, terms)
+
+    if known.is_some()
+        a.release(trial)
+        return known.unwrap()
+    end if
+
     val settled_before = a.settled
     val reading_before = a.results.for_body
 
@@ -841,7 +854,10 @@ nested_result_type(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl,
     a.closure_count = closure_rewind(a, lowered)
     a.closure_funcs.truncate(made)
 
-    if clean then read.body.ty else Unknown
+    val result = if clean then read.body.ty else Unknown
+
+    keep_nested(a, f.results, terms, result)
+    result
 end nested_result_type
 
 // What a frame's type parameters stand for, less the ones a nested declaration names again: its own

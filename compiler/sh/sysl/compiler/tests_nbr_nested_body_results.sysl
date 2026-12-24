@@ -1,0 +1,250 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.str_builder
+
+// Bodies written inside one another, each with its result read off it (`body_results.sysl`). Such a
+// body is read on trial and again held to what the trial found, and the body around it is read twice
+// too, so every level doubled the work: twelve closures deep took minutes' worth of a check. What an
+// inner body hands back is now found once for the terms it is read under.
+//
+// The axes: **the body** (a closure with an open `return`, a closed one or a `?`, a nested function
+// with one or with none, a closure at a generic call, an alternative of an `if`) × **depth** (deep
+// enough that doubling never ends) × **what differs between two readings of one body** (a parameter's
+// type, a capture's, a capture's that a later use fixes, a captured closure's result, a type
+// parameter, a `for const` copy), where an answer kept from the first would be wrong for the second.
+
+// Far past what doubling at each level could finish.
+private val NbrDeep = 30
+
+private nbr_prints(text: string, expected: string)
+    if !rng_ready() then return
+
+    rng_prints(text, expected)
+
+private nbr_says(text: string, want: string)
+    if !lbr_ready() then return
+
+    assert_eq(isc_diags(text), want)
+
+private nbr_pad(depth: int) -> string
+    var b = str_builder()
+
+    for _ in 0..<depth
+        b.push("    ")
+
+    b.finish()
+end nbr_pad
+
+// `depth` bodies, each opened by what `open` writes and beginning with what `first` does, around
+// `last`; each but the outermost is called where the body around it ends.
+private nbr_nest(depth: int, open: int -> string, first: int -> string, last: string) -> string
+    var b = str_builder()
+
+    b.push("run(k: int)\n")
+
+    for d in 0..<depth
+        b.push(s"${nbr_pad(d + 1)}${open(d)}\n")
+        b.push(s"${nbr_pad(d + 2)}${first(d)}\n")
+    end for
+
+    b.push(s"${nbr_pad(depth + 1)}$last\n")
+
+    for back in 1..depth
+        val d = depth - back
+
+        b.push(s"${nbr_pad(d + 1)}${if d == 0 then "println(g0(50))" else s"g$d(50)"}\n")
+    end for
+
+    b.push("\nrun(3)\n")
+    b.finish()
+end nbr_nest
+
+private nbr_closure(d: int) -> string = s"val g$d = (i$d: int) ->"
+
+private nbr_function(d: int) -> string = s"g$d(i$d: int) ="
+
+@test("closures nested thirty deep, each with an early 'return', are checked at once")
+nbr_deep_closures()
+    nbr_prints(nbr_nest(NbrDeep, nbr_closure, d -> s"if i$d == $d then return None", "Some(k)"), "Some(3)\n")
+    nbr_says(nbr_nest(NbrDeep, nbr_closure, d -> s"if i$d == $d then return Some($d)", "Some(k)"), "")
+end nbr_deep_closures
+
+@test("closures nested thirty deep, each with a '?', are checked at once")
+nbr_deep_try() =
+    nbr_says("half(n: int) -> Option[int] = if n % 2 == 0 then Some(n) else None\n\n" +
+             nbr_nest(NbrDeep, nbr_closure, d -> s"val v$d = half(i$d)?", "Some(k)"), "")
+
+@test("nested functions thirty deep, each with its result read off it, are checked at once")
+nbr_deep_functions()
+    nbr_prints(nbr_nest(NbrDeep, nbr_function, d -> s"if i$d == $d then return None", "Some(k)"), "Some(3)\n")
+    nbr_says(nbr_nest(NbrDeep, nbr_function, d -> s"val v$d = i$d + $d", "k"), "")
+end nbr_deep_functions
+
+@test("nested functions and closures by turns, thirty deep, are checked at once")
+nbr_deep_mixed() =
+    nbr_says(nbr_nest(NbrDeep, d -> if d % 2 == 0 then nbr_closure(d) else nbr_function(d),
+                      d -> s"if i$d == $d then return None", "Some(k)"), "")
+
+@test("a mistake in the innermost of thirty closures is told once, where it stands")
+nbr_deep_mistake() =
+    nbr_says(nbr_nest(NbrDeep, nbr_closure, d -> s"if i$d == $d then return None", "Some(gone)"),
+             "62:130 undefined name 'gone'\n")
+
+@test("one closure read at two parameter types hands back what each of them does")
+nbr_two_parameter_types() =
+    nbr_prints(raw"""
+        twice[T](v: T, f: T -> Option[T]) -> Option[T] = f(v)
+
+        pick(f: int -> int) -> string = s"int ${f(4)}"
+        pick(f: string -> string) -> string = s"string ${f("a")}"
+
+        outer[T](v: T) -> Option[T]
+            twice(v, x ->
+                val g = (c: bool) ->
+                    if c then return None
+                    Some(x)
+
+                g(false))
+
+        println(outer(3), outer("s"), outer(1.5))
+        println(pick((x: string) ->
+            val g = () ->
+                if x == "b" then return x
+                x
+
+            g()))
+        """, "Some(3) Some(s) Some(1.5)\nstring a\n")
+
+@test("a captured 'var' whose type a later use fixes is read again at that type")
+nbr_capture_fixed_later() =
+    nbr_prints(raw"""
+        takes(n: u8) = println(s"u8 $n")
+
+        run()
+            val outer = (c: bool) ->
+                var n = 7
+                val g = (d: bool) ->
+                    if d then return None
+                    Some(n)
+
+                takes(n)
+
+                if c then return g(true)
+                g(false)
+
+            val got: Option[u8] = outer(false)
+
+            println(got, outer(true))
+        end run
+
+        run()
+        """, "u8 7\nu8 7\nSome(7) None\n")
+
+@test("a captured closure whose result a later use changes is told apart from the one of its number")
+nbr_captured_closure_changes() =
+    nbr_prints(raw"""
+        takes(n: u8) = println(s"u8 $n")
+
+        run()
+            val outer = (c: bool) ->
+                var n = 7
+                val h = () -> n
+                val g = (d: bool) ->
+                    if d then return None
+                    Some(h())
+
+                takes(n)
+
+                if c then return g(true)
+                g(false)
+
+            val got: Option[u8] = outer(false)
+
+            println(got)
+        end run
+
+        run()
+        """, "u8 7\nSome(7)\n")
+
+@test("a generic nested function's closures are read at each instantiation")
+nbr_generic_nested() =
+    nbr_prints(raw"""
+        run()
+            wrap[T](v: T, c: bool) =
+                val g = (d: bool) ->
+                    inner(e: bool) =
+                        if e then return None
+                        Some(v)
+
+                    if d then return None
+                    inner(false)
+
+                g(c)
+
+            println(wrap(1, false), wrap("s", false), wrap(2.5, true), wrap(9, true))
+        end run
+
+        run()
+        """, "Some(1) Some(s) None None\n")
+
+@test("each copy of a 'for const' reads the closures in it at its own value")
+nbr_for_const() =
+    nbr_prints(raw"""
+        run()
+            val outer = (c: bool) ->
+                for const N in 1..3
+                    val g = (d: bool) ->
+                        if d then return [0; N]
+                        [7; N]
+
+                    println(g(c).len)
+
+                if c then return 1
+                2
+
+            println(outer(false))
+        end run
+
+        run()
+        """, "1\n2\n3\n2\n")
+
+@test("a nested closure whose values disagree is refused in the words it was, once")
+nbr_disagreement() =
+    nbr_says(raw"""
+        run()
+            val outer = (c: bool) ->
+                val g = (d: bool) ->
+                    if d then return Some("a")
+                    Some(1)
+
+                if c then return None
+                g(c)
+
+            println(outer(true).is_none())
+        end run
+        """, "5:39 'value' of 'Some' is int, but string was given\n")
+
+@test("a '?' of two errors in a nested closure is refused once")
+nbr_clash() =
+    nbr_says(raw"""
+        enum A
+            Bad
+
+        enum B
+            Worse
+
+        one() -> Result[int, A] = Ok(1)
+        two() -> Result[int, B] = Ok(2)
+
+        run()
+            val outer = (c: bool) ->
+                val g = () -> Ok(one()? + two()?)
+
+                if c then return 0
+                g()
+                1
+
+            println(outer(true))
+        end run
+        """, "")
