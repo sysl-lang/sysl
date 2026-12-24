@@ -49,7 +49,7 @@ so leaving them out costs a later release nothing.
 
 ## Index
 
-[`max_unix_path`](#max_unix_path) [`ipv4`](#ipv4) [`ipv6`](#ipv6) [`peer_closed`](#peer_closed) [`resolve`](#resolve) [`resolve_passive`](#resolve_passive) [`socket`](#socket) [`timed_out`](#timed_out) [`udp_socket`](#udp_socket) [`unix`](#unix) [`unix_connect`](#unix_connect) [`unix_listen`](#unix_listen) [`would_block`](#would_block) [`Address`](#address) [`Family`](#family) [`PeerCredentials`](#peercredentials) [`Shutdown`](#shutdown) [`Socket`](#socket-1) [`UdpSocket`](#udpsocket) [`UnixAddress`](#unixaddress) [`UnixListener`](#unixlistener) [Display for Address](#display-for-address) [Display for Socket](#display-for-socket) [Display for UdpSocket](#display-for-udpsocket) [Display for UnixAddress[P]](#display-for-unixaddressp) [Display for UnixListener](#display-for-unixlistener)
+[`max_unix_path`](#max_unix_path) [`ipv4`](#ipv4) [`ipv6`](#ipv6) [`peer_closed`](#peer_closed) [`resolve`](#resolve) [`resolve_passive`](#resolve_passive) [`socket`](#socket) [`timed_out`](#timed_out) [`udp_socket`](#udp_socket) [`unix`](#unix) [`unix_connect`](#unix_connect) [`unix_listen`](#unix_listen) [`would_block`](#would_block) [`Address`](#address) [`Family`](#family) [`PeerCredentials`](#peercredentials) [`Shutdown`](#shutdown) [`Socket`](#socket-1) [`UdpSocket`](#udpsocket) [`UnixAddress`](#unixaddress) [`UnixListener`](#unixlistener) [Display for Address](#display-for-address) [Display for Socket](#display-for-socket) [Display for UdpSocket](#display-for-udpsocket) [Display for UnixAddress\[P\]](#display-for-unixaddressp) [Display for UnixListener](#display-for-unixlistener)
 
 ## Constants
 
@@ -422,7 +422,7 @@ impl Display for Socket
 impl Display for UdpSocket
 ```
 
-### Display for UnixAddress[P]
+### Display for UnixAddress\[P\]
 
 ```sysl
 impl[P: PathLike] Display for UnixAddress[P]

@@ -696,6 +696,10 @@ end agreed_operand
 // `Unknown` operand, which the caller reads as already diagnosed. A scalar's own operator is not
 // dispatched, and its operand keeps the scalar rule: it widens only to the other operand's type.
 //
+// **An operand no widening reaches converts as an argument does** (`converted_heads`): an array is the
+// view an implementation takes, and a written-out list or tuple is read at its right-hand type. That
+// is asked last, of an operand that would otherwise be refused, so it changes what nothing means.
+//
 // `written` is the operand as the source wrote it, where there is one; an operand read out of a
 // carrier has none, and is not a literal.
 widened_operand(cx: &Analyzer, span: Span, op: string, subject: Type, t: TExpr,
@@ -703,14 +707,20 @@ widened_operand(cx: &Analyzer, span: Span, op: string, subject: Type, t: TExpr,
     val a = cx.an
     val spelling = core_infix(op)
 
-    if spelling.is_none() || core_builtin(spelling.unwrap(), subject) then return t
+    if spelling.is_none() then return t
+
+    val got = texpr_type(t)
+    // A scalar beside a value the machine has an instruction for is the scalar rule's; beside any
+    // other it reaches the implementations written for that scalar.
+    val machine = core_builtin(spelling.unwrap(), subject)
+
+    if machine && (got == Unknown || core_builtin(spelling.unwrap(), got)) then return t
 
     val tr_name = library_key(spelling.unwrap())
     val d = trait_decl_at(a, tr_name)
 
     if d.is_none() || d.unwrap().tparams.is_empty() then return t
 
-    val got = texpr_type(t)
     val heads = subject match
         Abstract(_, bounds) -> bound_heads(a, tr_name, subject, bounds, d.unwrap())
         _ ->
@@ -730,11 +740,10 @@ widened_operand(cx: &Analyzer, span: Span, op: string, subject: Type, t: TExpr,
     // `unsigned long` selects `Add[ulong]` as a `ulong` does, as an argument of that type selects
     // `f(v: ulong)`.
     for h in heads
-        if plain_operand(h) && type_eq(h, repr(got)) then return TExpr(t.span, TCast(t, h))
+        if !machine && plain_operand(h) && type_eq(h, repr(got)) then return TExpr(t.span, TCast(t, h))
 
     for h in heads
-
-        if implicitly_widens(got, h) || (literal && literal_fits(cx, written.unwrap(), h))
+        if !machine && (implicitly_widens(got, h) || (literal && literal_fits(cx, written.unwrap(), h)))
             var seen = false
 
             for r in reached
@@ -743,8 +752,20 @@ widened_operand(cx: &Analyzer, span: Span, op: string, subject: Type, t: TExpr,
             if !seen then reached.push(h)
         end if
 
+    val converts = reached.is_empty()
+
+    if converts
+        if got == Unknown || got == Never ||
+           satisfies(a, op_bound(a, cx.scope, tr_name, subject, Some(got)), subject) then return t
+
+        reached = converted_heads(cx, heads, t, written)
+    end if
+
     if reached.is_empty() then return t
-    if reached.len() == 1 then return operand_at(cx, t, written, literal, reached[0])
+
+    if reached.len() == 1
+        return if converts then converted_at(cx, t, written, reached[0])
+               else operand_at(cx, t, written, literal, reached[0])
 
     var declared: Buf[usize] = buf()
     var generic: Buf[bool] = buf()
@@ -764,9 +785,12 @@ widened_operand(cx: &Analyzer, span: Span, op: string, subject: Type, t: TExpr,
     args.push(written.unwrap_or(expr(t.span, Ident(""))))
     natural.push(Some(got))
 
-    val chosen = narrowed_at(cx, declared, generic, fitted, args, natural)
+    val chosen = if converts then narrowed_by_elements(cx, declared, generic, fitted, args, natural)
+                 else narrowed_at(cx, declared, generic, fitted, args, natural)
 
-    if chosen.len() == 1 then return operand_at(cx, t, written, literal, reached[chosen[0]])
+    if chosen.len() == 1
+        return if converts then converted_at(cx, t, written, reached[chosen[0]])
+               else operand_at(cx, t, written, literal, reached[chosen[0]])
 
     var shown: Buf[string] = buf()
 
@@ -775,9 +799,85 @@ widened_operand(cx: &Analyzer, span: Span, op: string, subject: Type, t: TExpr,
 
     cx.fault(span, s"'$op' between ${type_show(subject)} and ${type_show(got)} comes from " +
              s"${quantity(reached.len(), "implementation")} of one trait on ${type_show(subject)}, " +
-             s"and the operands do not say which was meant — it implements ${conjoin(shown)}")
+             s"and the operands do not say which was meant — it implements ${conjoin(shown)}" +
+             (if converts then element_note(cx, fitted, args, natural) else ""))
     bad_expr(t.span)
 end widened_operand
+
+// The right-hand types, of those an operator's implementations were written at, that an operand
+// converts to as an argument would: read at the type, it comes out at it with nothing said. Every
+// trace of the readings is put back.
+private converted_heads(cx: &Analyzer, heads: Buf[Type], t: TExpr, written: Option[Expr]) -> Buf[Type]
+    var out: Buf[Type] = buf()
+
+    for h in heads
+        var seen = h == Unknown
+
+        for o in out
+            if type_eq(o, h) then seen = true
+
+        if seen then continue
+
+        val tried = begin_trial(cx)
+        val again = converted_at(cx, t, written, h)
+        val refused = refused_since(cx, tried)
+
+        discard_trial(cx, tried)
+
+        if !refused && type_eq(repr(texpr_type(again)), repr(h)) then out.push(h)
+    end for
+
+    out
+end converted_heads
+
+// An operand read again at the right-hand type of the implementation it selected, or converted to it
+// where it is a part of a carrier and was never written.
+private converted_at(cx: &Analyzer, t: TExpr, written: Option[Expr], at: Type) -> TExpr = written match
+    Some(e) -> reread(cx, t, e, at)
+    None -> coerce(cx, t, at)
+
+// **The right-hand type a right operand with no reading of its own is read at** -- `[]`, `None`, a
+// closure -- beside a left operand whose operator is dispatched: the one type its implementations, or
+// a type parameter's bound, take on the right, as the argument of a call of the member is read at the
+// parameter. Nothing where they take several, which such an operand cannot choose between, or where
+// the pair reads it at the left operand's own type, being an implementation's right-hand type itself.
+unread_operand_head(cx: &Analyzer, op: string, subject: Type) -> Option[Type]
+    if core_infix(op).is_none() || subject == Unknown then return None
+
+    val want = subject match
+        Abstract(_, bounds) -> bound_rhs(cx.an, op, subject, bounds)
+        _ -> impl_rhs(cx.an, op, subject)
+
+    if want.is_none() || want.unwrap() == Unknown || type_eq(want.unwrap(), subject) then None else want
+end unread_operand_head
+
+// The scalars that implement an operator's trait at a right-hand type the right operand converts to
+// (`converted_heads`), beside that type: `real` and `[]const P` for a `[2]P` beside `impl
+// Mul[[]const P, string] for real`. Asked where none implements it at the operand's own type, and
+// nothing where it converts to several.
+converted_scalar_impls(cx: &Analyzer, op: string, r: Expr, tr: TExpr) -> Buf[Type]
+    val none: Buf[Type] = buf()
+    val got = texpr_type(tr)
+
+    if got == Unknown || got == Never || !scalar_impls_exist(cx.an, op) ||
+       core_builtin(core_infix(op).unwrap(), got) then return none
+
+    got match
+        Abstract(_, _) -> return none
+        _ -> ()
+
+    val tr_name = library_key(core_infix(op).unwrap())
+    val d = trait_decl_at(cx.an, tr_name).unwrap()
+    var heads: Buf[Type] = buf()
+
+    for subject in scalar_subjects(cx.an, tr_name)
+        for h in impl_heads(cx.an, tr_name, subject, d)
+            if !core_builtin(core_infix(op).unwrap(), h) then heads.push(h)
+
+    val reached = converted_heads(cx, heads, tr, Some(r))
+
+    if reached.len() == 1 then scalar_impls_at(cx.an, op, reached[0]) else none
+end converted_scalar_impls
 
 // A scalar an operand may be converted to with nothing to check.
 private plain_operand(t: Type) -> bool = t match

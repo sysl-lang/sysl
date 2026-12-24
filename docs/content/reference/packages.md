@@ -431,7 +431,7 @@ embed_roots {
 - **Each package's roots are its own.** A file is read through the roots of the package it belongs
   to, so a dependency's `@fonts` is the dependency's `fonts` directory, wherever it is used.
 - **`--embed-root <name>=<dir>` replaces a root for one build.** It reaches the project being built
-  and none of its dependencies ([the flag](/getting-started/cli/#embed-root-names-where-another-build-s-output-is)).
+  and none of its dependencies ([the flag](/getting-started/cli/#--embed-root-names-where-another-builds-output-is)).
 - **The directory need not exist when the manifest is read.** A root is usually where another build
   puts its output. An `embed` that reads through the root refuses a file that is not there, and names
   the path it tried.
@@ -1109,7 +1109,7 @@ checked_overflow = true
 
 Every plain integer `+`, `-`, `*`, unary `-`, compound assignment, `++` and `--` and every written
 integer conversion in the package's own files is then checked in every build, exactly as
-[`@checked`](/reference/attributes/#checked-integer-overflow-that-traps-in-every-build) checks one
+[`@checked`](/reference/attributes/#checked--integer-overflow-that-traps-in-every-build) checks one
 function: the same report, nothing made to wrap that did not, `+%`, `+|` and `T.wrap(n)` keeping
 their meaning, and a `const` function of the package refusing a constant whose evaluation overflows.
 
@@ -1159,7 +1159,7 @@ calls.
 The nearest one, in this order:
 
 1. `@frame_limit(n)` above the function, or `@frame_limit(none)` for none
-   ([attributes](/reference/attributes/#frame-limit-n-the-most-stack-one-call-of-a-function-may-take));
+   ([attributes](/reference/attributes/#frame_limitn--the-most-stack-one-call-of-a-function-may-take));
    a closure or nested function takes the mark of the function it is written in;
 2. the `frame_limit` key of the package the function is written in — **a dependency's key holds that
    package's functions and no others**, so a package that knows its own code needs more than its
@@ -1219,7 +1219,7 @@ lists is one this build laid out. **The standard module's precompiled functions 
 
 A frame is one function's; the stack a call needs is the frames added up the whole way down, which
 [`sysl stack`](/getting-started/cli/#stack) prints for each way into a program and
-[`@stack(n)`](/reference/attributes/#stack-a-bound-on-the-stack-a-call-needs) holds a function to.
+[`@stack(n)`](/reference/attributes/#stack--a-bound-on-the-stack-a-call-needs) holds a function to.
 
 ## Linking a freestanding image
 
@@ -1438,7 +1438,7 @@ val image_def: [5]u32 = [0xffffded3, 0x10210142, 0x000001ff, 0x00000000, 0xab123
 In this order: each `first` section at the start of its region; the vector table (`.vectors`,
 `.isr_vector`, kept) first in `code`; `.text`, ending with the copy table and the zero table;
 the sections placed in `rom` regions; `.rodata`; the thread-local template (`.tdata`, `.tbss`) and the
-[`@per_cpu`](/reference/attributes/#per-cpu-one-copy-per-processor-core) image (`.percpu`), which are read and never written, in `code`; `.data`,
+[`@per_cpu`](/reference/attributes/#per_cpu--one-copy-per-processor-core) image (`.percpu`), which are read and never written, in `code`; `.data`,
 run in `data` and stored in `code` unless the two are one region; the sections placed in RAM; `.bss`
 and `.noinit`; the stacks, core 0's lowest; the unwinding tables; and the heap, last in its region.
 
@@ -2130,7 +2130,7 @@ property of the package, not of the flag that reached it.
 ### A type aligned beyond what `malloc` promises
 
 A box, a buffer or a task's frame holding a type that asks for a wide boundary (an
-[`@align(n)`](/reference/attributes/#align-n-where-the-aggregate-begins) struct, or a `u128` on a
+[`@align(n)`](/reference/attributes/#alignn--where-the-aggregate-begins) struct, or a `u128` on a
 32-bit machine) needs nothing more from a pair the manifest names: the boundary is the `align` its
 `alloc` is handed.
 
@@ -2667,7 +2667,7 @@ package every consumer clones, builds, and — for a binding to a system library
 installed before your package will build for them at all.
 
 **A dev dependency may only be imported from a `@tests` file, a `@test` function or a
-[`@test_only`](/reference/attributes/#test-only-one-declaration-of-scaffolding) declaration** (in its
+[`@test_only`](/reference/attributes/#test_only--one-declaration-of-scaffolding) declaration** (in its
 body, as a `@test` imports one), **or by a top-level import marked `@test_only`**, which is the same
 line the resolution is drawn along: those are what an ordinary build strips, so they are exactly the
 source a consumer never compiles. A marked import is how a helper names a dev dependency's type in
@@ -2717,7 +2717,7 @@ dependencies {
 }
 ```
 
-The condition is [`#if`](/reference/attributes/#if-gating-lines-before-the-lexer)'s, in its own
+The condition is [`#if`](/reference/attributes/#if--gating-lines-before-the-lexer)'s, in its own
 language — symbols, `!`, `&&`, `||` and parentheses — so the two places a project names a machine read
 one way. It knows every symbol `#if` does (each operating system, `freestanding`, `hosted`, `posix`,
 `bsd` and each processor) and one more, **`libc`**: true where the machine has a C library under the
@@ -2811,7 +2811,7 @@ and is exactly `desktop { enables = [webview] }`**. A feature block takes these 
 | `if` | the machines the feature exists on, written as a dependency's `if` is; asking for it elsewhere is refused |
 | `enables` | the optional dependencies and other features it turns on, as the list form names them |
 | `requires` | a list of features that have to be on whenever this one is; the build is refused if one is off |
-| `targets` | the target keys the feature sets while it is on ([above](#a-feature-may-set-a-target-s-keys-again)) |
+| `targets` | the target keys the feature sets while it is on ([above](#a-feature-may-set-a-targets-keys-again)) |
 
 `macro`, `options`, `c`, `defines`, `config` and `sections` are accepted in a feature block and
 **ignored with a warning** until the C layer reads them. A key this sysl does not know is warned about
@@ -2920,7 +2920,7 @@ and the check that would have refused is never reached rather than being suppres
 
 ### Gating source on a feature
 
-An enabled feature is a symbol the [`#if`](/reference/attributes/#if-gating-lines-before-the-lexer)
+An enabled feature is a symbol the [`#if`](/reference/attributes/#if--gating-lines-before-the-lexer)
 directive reads, named by putting `feature_` in front of it:
 
 ```text
@@ -3763,7 +3763,7 @@ a fetched package of its name, whose modules carry the coordinate instead.
 
 A member that is also published may say where, with `package.repository` — **the repository the
 workspace is in** — and is then named exactly as a consumer fetching it names it ([what a
-dependency's modules are called](#what-a-dependency-s-modules-are-called)). The root package is the
+dependency's modules are called](#what-a-dependencys-modules-are-called)). The root package is the
 repository itself: with `repository = "github.com/sysl-lang/kairos"` at the root, its module is
 `github.com.sysl-lang.kairos.sh.sysl.kairos`. Any other member is the repository and its
 `package.name`, as a consumer fetching it [with `member`](#depending-on-one-member-of-another-repository)
