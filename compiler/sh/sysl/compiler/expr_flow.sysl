@@ -1144,6 +1144,39 @@ value_leaves(out: *Buf[Expr], e: Expr)
         _ -> out.push(e)
 end value_leaves
 
+// The leaves with every loop among them replaced by its results: the value of each `break` a merging
+// reading met in it (`Analyzer.loop_leaves`), which stand anywhere in its body, and its `else`'s.
+private through_loops(cx: &Analyzer, leaves: Buf[Expr]) -> Buf[Expr]
+    var out: Buf[Expr] = buf()
+
+    for leaf in leaves
+        if !is_loop(leaf)
+            out.push(leaf)
+            continue
+        end if
+
+        var inner: Buf[Expr] = buf()
+
+        for item in cx.loop_leaves
+            if item.0 == leaf.span then value_leaves(&inner, item.1)
+
+        if loop_else(leaf).is_some() then leaf_values(&inner, loop_else(leaf).unwrap())
+
+        for x in through_loops(cx, inner)
+            out.push(x)
+    end for
+
+    out
+end through_loops
+
+private is_loop(e: Expr) -> bool = *e.kind match
+    While(_, _, _, _) -> true
+    DoWhile(_, _, _, _) -> true
+    Loop(_, _) -> true
+    For(_, _, _, _, _) -> true
+    CFor(_, _, _, _, _, _) -> true
+    _ -> false
+
 // What the constructions at `leaves` settled between them, from the partial readings recorded since
 // `start`: one enum, and each of its type arguments taken from the first construction that knew it.
 // Nothing where they name two enums, or where a parameter is settled by none of them -- which is
@@ -1151,10 +1184,11 @@ end value_leaves
 //
 // A construction that settles a parameter DIFFERENTLY from an earlier one is not a reason to give
 // up: it is read against the merged type with the rest, and refused there for its own value.
-private merged_partials(cx: &Analyzer, leaves: Buf[Expr], start: usize) -> Option[Type]
+private merged_partials(cx: &Analyzer, values: Buf[Expr], start: usize) -> Option[Type]
+    val leaves = through_loops(cx, values)
     var key = ""
     var targs: Buf[Type] = buf()
-    var at = leaves[0].span
+    var at = values[0].span
     var mixed = false
 
     for leaf in leaves
@@ -1180,7 +1214,11 @@ private merged_partials(cx: &Analyzer, leaves: Buf[Expr], start: usize) -> Optio
         end if
 
     // The pool belongs to the outermost merge, whose trial readings recorded its inner ones' too.
-    if cx.merging == 0 then cx.partials.clear()
+    if cx.merging == 0
+        cx.partials.clear()
+        cx.loop_leaves.clear()
+    end if
+
     if key == "" || mixed then return None
 
     for t in targs
@@ -1414,36 +1452,187 @@ end joined_types
 // literal's value among them, read again at the type the others settle -- the reading a type
 // annotation on the loop would have given it. A loop read at a type already is told it everywhere.
 //
+// **A result its own parts leave a type argument of is settled the same way**: the `None` of `break
+// f(n)` and `else None`, an `Err` beside an `Ok` that comes from a call, an empty `[]` beside a view.
+// Where every such result knows a different part, `break Ok(n)` beside `else Err("no")`, the parts
+// are pooled as two branches' are (`merged_partials`).
+//
 // Results that know their types and differ only in a box are read again at it (`box_meet.sysl`).
 loop_reading(cx: &Analyzer, e: Expr, expected: Option[Type], discarded: bool) -> TExpr =
-    if expected.is_some() then loop_once(cx, e, expected, discarded)
-    else met_at_box(cx, e, want -> if want.is_some() then loop_once(cx, e, want, discarded)
+    if expected.is_some() then loop_offered(cx, e, expected, discarded, None)
+    else met_at_box(cx, e, want -> if want.is_some() then loop_offered(cx, e, want, discarded, None)
                                 else loop_settled(cx, e, discarded))
 
+// A loop read with nothing expected: at most a reading of its own, one that pools its results' parts,
+// one at the type they settle, and one more on its own where nothing but that type was refused.
+//
+// **The type a loop settled at is remembered while the outermost loop around it is being read**
+// (`Analyzer.loops_settled`), and a later reading of the same loop starts there: a loop whose body
+// holds a loop is read twice, and without this each level of nesting would double the readings of
+// the levels inside it.
 private loop_settled(cx: &Analyzer, e: Expr, discarded: bool) -> TExpr
+    cx.loops_open += 1
+
+    val t = loop_settling(cx, e, discarded)
+
+    cx.loops_open -= 1
+
+    if cx.loops_open == 0 then cx.loops_settled.clear()
+
+    t
+end loop_settled
+
+private loop_settling(cx: &Analyzer, e: Expr, discarded: bool) -> TExpr
+    val earlier = settled_earlier(cx, e)
+
+    if earlier.is_some()
+        val tried = begin_trial(cx)
+        val t = loop_offered(cx, e, earlier.map(s -> s.ty), discarded, earlier.map(s -> s.ty))
+
+        if !refused_since(cx, tried)
+            keep_trial(cx)
+            note_leaning(cx, e, earlier.unwrap())
+            return t
+        end if
+
+        discard_trial(cx, tried)
+    end if
+
     val outer = cx.loop_miss
 
     cx.loop_miss = None
 
     val tried = begin_trial(cx)
-    val first = loop_once(cx, e, None, discarded)
+    val first = loop_offered(cx, e, None, discarded, None)
     val miss = cx.loop_miss
 
     cx.loop_miss = outer
 
-    val want = miss.and_then(m -> sibling_type(cx, m, loop_else(e)))
-
-    if want.is_none()
+    if miss.is_none()
         keep_trial(cx)
+        return first
+    end if
 
-        if miss.is_some() then cx.box_miss = Some(known_results(cx, miss.unwrap(), loop_else(e)).0)
+    var found = sibling_type(cx, miss.unwrap(), loop_else(e))
 
+    if found.is_none() && cx.an.unsettled_since(tried.said) then
+        found = merged_loop_type(cx, e, discarded).map(t -> LoopSettled(t, true, true))
+
+    // What a box is looked for among where the results still differ in the end (`box_meet.sysl`).
+    val differ = result_types(cx, miss.unwrap(), loop_else(e))
+
+    for ty in differ.1
+        differ.0.push(ty)
+
+    if found.is_none()
+        keep_trial(cx)
+        cx.box_miss = Some(differ.0)
         return first
     end if
 
     discard_trial(cx, tried)
-    loop_once(cx, e, want, discarded)
-end loop_settled
+
+    val s = found.unwrap()
+    val again = begin_trial(cx)
+    val t = loop_offered(cx, e, Some(s.ty), discarded, Some(s.ty))
+
+    if !refused_since(cx, again)
+        keep_trial(cx)
+        cx.loops_settled.push((e, s))
+        note_leaning(cx, e, s)
+        return t
+    end if
+
+    // The complaint a result that waited for the type makes at it is the one the reader is owed. With
+    // no such result the loop's own is, about results that differ.
+    if s.waited
+        keep_trial(cx)
+        return t
+    end if
+
+    discard_trial(cx, again)
+
+    val own = loop_offered(cx, e, None, discarded, None)
+
+    cx.box_miss = Some(differ.0)
+    own
+end loop_settling
+
+// What an earlier reading of the loop settled at. **Nothing is known of a loop in a `for const` body**,
+// which is read once a copy, at types that may differ from one copy to the next.
+private settled_earlier(cx: &Analyzer, e: Expr) -> Option[LoopSettled]
+    if cx.in_const_for then return None
+
+    var i = cx.loops_settled.len()
+
+    // The latest, where a reading at an earlier one was refused and the loop settled anew.
+    while i > 0
+        i -= 1
+
+        if cx.loops_settled[i].0.kind === e.kind then return Some(cx.loops_settled[i].1)
+
+    None
+end settled_earlier
+
+// **A loop settled by results that know their type only in part leaves a binding's use the last
+// word**, as a declared default does (`var_first_use.sysl`'s `open_defaulted`): `break some(7)` beside
+// `else None` is an `Option[int]`, and an `Option[u8]` where the binding's first use asks for one.
+private note_leaning(cx: &Analyzer, e: Expr, s: LoopSettled) =
+    if s.leaning then cx.an.tparam_default_sites.push(e.span)
+
+// One reading of a loop, its results read at `offer` as a branch is read at its sibling's type
+// (`offering`): nothing is widened to it. **Only the results are read so.** The loop's condition, the
+// sequence it walks and every other statement of its body have positions of their own.
+private loop_offered(cx: &Analyzer, e: Expr, expected: Option[Type], discarded: bool,
+                     offer: Option[Type]) -> TExpr
+    val around = cx.sibling_offers
+    val was = cx.loop_offers
+    val offers = around.copy()
+
+    if offer.is_some() then offers.push(offer.unwrap())
+
+    cx.loop_offers = offers
+    cx.sibling_offers = buf()
+
+    val t = loop_once(cx, e, expected, discarded)
+
+    cx.sibling_offers = around
+    cx.loop_offers = was
+    t
+end loop_offered
+
+// A loop's `else`, which is one of its results.
+private loop_else_block(cx: &Analyzer, ctx: &LoopCtx, else_body: Option[Buf[Stmt]],
+                        expected: Option[Type], discarded: bool) -> Option[TBlock]
+    if else_body.is_none() then return None
+
+    val around = cx.sibling_offers
+
+    cx.sibling_offers = ctx.offers
+
+    val t = type_value_block(cx, else_body.unwrap(), expected, discarded)
+
+    cx.sibling_offers = around
+    Some(t)
+end loop_else_block
+
+// The type a loop's results come to by pooling what each knows of one generic enum's arguments, as a
+// match's arms do (`merged_arm_type`). Each `break`'s value is noted where it is read
+// (`Analyzer.loop_leaves`).
+private merged_loop_type(cx: &Analyzer, e: Expr, discarded: bool) -> Option[Type]
+    var leaves: Buf[Expr] = buf()
+
+    leaves.push(e)
+
+    val start = cx.partials.len()
+    val tried = begin_trial(cx)
+
+    cx.merging += 1
+    loop_offered(cx, e, None, discarded, None)
+    cx.merging -= 1
+    discard_trial(cx, tried)
+    merged_partials(cx, leaves, start)
+end merged_loop_type
 
 private loop_once(cx: &Analyzer, e: Expr, expected: Option[Type], discarded: bool) -> TExpr = *e.kind match
     While(label, cond, body, else_body) ->
@@ -1464,33 +1653,49 @@ private loop_else(e: Expr) -> Option[Buf[Stmt]] = *e.kind match
     CFor(_, _, _, _, _, else_body) -> else_body
     _ -> None
 
-// The type a loop's results that know their own settle for the ones that are a literal's value, or
-// nothing where none is one, where the rest do not meet either, or where all they settle is a
-// `unit`, a `never` or a mistake already reported.
-private sibling_type(cx: &Analyzer, m: LoopMiss, else_body: Option[Buf[Stmt]]) -> Option[Type]
-    val (known, soft) = known_results(cx, m, else_body)
+// The type a loop's results that know their own settle for the ones waiting for it -- a literal's value,
+// or one a type argument was left open of -- or nothing where none waits, where the rest do not meet
+// either, or where all they settle is a `unit`, a `never` or a mistake already reported.
+//
+// **A result that knows its type only in part** (`leaning`), `Some(7)` or `(n, 0)`, is offered what the
+// ones that know settled, and settles it for the ones waiting where none of them does.
+private sibling_type(cx: &Analyzer, m: LoopMiss, else_body: Option[Buf[Stmt]]) -> Option[LoopSettled]
+    val (known, leaning_tys, waiting) = result_types(cx, m, else_body)
+    val knows = !known.all(t -> t == Never)
+    val from = if knows then known else leaning_tys
 
-    if !soft then return None
+    if !waiting && (!knows || leaning_tys.is_empty()) then return None
 
-    meet_all(known).and_then(t -> if t == Never || t == Unit || t == Unknown then None else Some(t))
+    meet_all(from).and_then(t -> if t == Never || t == Unit || t == Unknown then None
+                                 else Some(LoopSettled(t, waiting, !knows)))
 end sibling_type
 
-// The types of a loop's results that know their own, and whether any is a literal's value.
-private known_results(cx: &Analyzer, m: LoopMiss, else_body: Option[Buf[Stmt]]) -> (Buf[Type], bool)
+// The types of a loop's results: of the ones that know their own, of the ones that know it in part,
+// and whether any waits to be told.
+private result_types(cx: &Analyzer, m: LoopMiss, else_body: Option[Buf[Stmt]]) -> (Buf[Type], Buf[Type], bool)
     var known: Buf[Type] = buf()
-    var soft = false
+    var leaning_tys: Buf[Type] = buf()
+    var waiting = false
 
     for i in 0..<m.break_tys.len()
-        if m.break_soft[i] then soft = true
+        if m.break_soft[i] || mentions_unknown(m.break_tys[i]) then waiting = true
+        else if m.break_leans[i] then leaning_tys.push(m.break_tys[i])
         else known.push(m.break_tys[i])
 
     if m.else_ty.is_some()
-        if else_body.is_some() && literal_block(cx, else_body.unwrap(), true) then soft = true
-        else known.push(m.else_ty.unwrap())
+        val ty = m.else_ty.unwrap()
+
+        if mentions_unknown(ty) || else_body.is_some() && literal_block(cx, else_body.unwrap(), true) then waiting = true
+        else if else_body.is_some() && leaning(cx, else_body.unwrap()) then leaning_tys.push(ty)
+        else known.push(ty)
     end if
 
-    (known, soft)
-end known_results
+    (known, leaning_tys, waiting)
+end result_types
+
+// Whether a `break`'s value knows its type only in part, read where the loop's body binds its names.
+leaning_value(cx: &Analyzer, e: Expr) -> bool =
+    !guesses(cx, e, nothing_bound()) && leans(cx, e, nothing_bound())
 
 // A loop's `else` is a block like any other, so a loop in statement position discards it too --
 // without which Python's own idiom, walk and set a flag in the `else` when nothing hit, would be
@@ -1509,7 +1714,7 @@ while_expr(cx: &Analyzer, span: Span, label: Option[string], cond: Expr, body: B
     close_loop(cx, ctx)
     cx.leave()
 
-    val telse = else_body.map(b -> type_value_block(cx, b, expected, discarded))
+    val telse = loop_else_block(cx, ctx, else_body, expected, discarded)
     val ty = loop_result_type(cx, span, ctx, telse)
 
     checked_loop(ctx, span, TExpr(span, TWhile(tc, tbody, telse, ty)))
@@ -1529,7 +1734,7 @@ do_while_expr(cx: &Analyzer, span: Span, label: Option[string], body: Buf[Stmt],
     close_loop(cx, ctx)
 
     val tcond = analyze_bool(cx, cond, span)
-    val telse = else_body.map(b -> type_value_block(cx, b, expected, discarded))
+    val telse = loop_else_block(cx, ctx, else_body, expected, discarded)
     val ty = loop_result_type(cx, span, ctx, telse)
 
     checked_loop(ctx, span, TExpr(span, TDoWhile(tbody, tcond, telse, ty)))
@@ -1578,7 +1783,7 @@ private c_for_once(cx: &Analyzer, span: Span, label: Option[string], init: Optio
 
     if step.is_some() then push_all(&tstep, recover_stmt(cx, step.unwrap()))
 
-    val telse = else_body.map(b -> type_value_block(cx, b, expected, discarded))
+    val telse = loop_else_block(cx, ctx, else_body, expected, discarded)
 
     cx.leave()
 
@@ -1653,7 +1858,7 @@ for_expr(cx: &Analyzer, span: Span, label: Option[string], name: string, iter: E
     close_loop(cx, ctx)
     cx.leave()
 
-    val telse = else_body.map(b -> type_value_block(cx, b, expected, discarded))
+    val telse = loop_else_block(cx, ctx, else_body, expected, discarded)
     val ty = loop_result_type(cx, span, ctx, telse)
 
     checked_loop(ctx, span, TExpr(span, TForEach(u, elem.unwrap(), seq, tb, telse, ty)))
@@ -1693,7 +1898,7 @@ private counted_for(cx: &Analyzer, span: Span, label: Option[string], name: stri
     close_loop(cx, ctx)
     cx.leave()
 
-    val telse = else_body.map(b -> type_value_block(cx, b, expected, discarded))
+    val telse = loop_else_block(cx, ctx, else_body, expected, discarded)
     val ty = loop_result_type(cx, span, ctx, telse)
 
     checked_loop(ctx, span, TExpr(span, TFor(u, counter_of(vty), tlo, thi, inclusive, tb, telse,
@@ -1769,7 +1974,7 @@ private iterated(cx: &Analyzer, span: Span, seq: TExpr, name: string, body: Buf[
     close_loop(cx, ctx)
     cx.leave()
 
-    val telse = else_body.map(b -> type_value_block(cx, b, expected, discarded))
+    val telse = loop_else_block(cx, ctx, else_body, expected, discarded)
     val ty = loop_result_type(cx, span, ctx, telse)
 
     Some(checked_loop(ctx, span, TExpr(span, TIterate(slot, cty, seq, next, bind, tb, telse, ty))))
@@ -1870,7 +2075,7 @@ private through_table(cx: &Analyzer, span: Span, seq: TExpr, cty: Type, name: st
     close_loop(cx, ctx)
     cx.leave()
 
-    val telse = else_body.map(b -> type_value_block(cx, b, expected, discarded))
+    val telse = loop_else_block(cx, ctx, else_body, expected, discarded)
     val ty = loop_result_type(cx, span, ctx, telse)
 
     Some(checked_loop(ctx, span, TExpr(span, TIterate(slot, cty, seq, next, bind, tb, telse, ty))))
@@ -2029,7 +2234,7 @@ private subtype_range_for(cx: &Analyzer, span: Span, label: Option[string], name
     close_loop(cx, ctx)
     cx.leave()
 
-    val telse = else_body.map(b -> type_value_block(cx, b, expected, discarded))
+    val telse = loop_else_block(cx, ctx, else_body, expected, discarded)
     val ty = loop_result_type(cx, span, ctx, telse)
 
     checked_loop(ctx, span, TExpr(span, TFor(u, base, tlo, thi, true, tb, telse, ty)))

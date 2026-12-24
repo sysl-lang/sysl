@@ -1704,6 +1704,31 @@ println(step(&n))
 5
 ```
 
+**The call may be of a member**, and one of `self`'s is what a state machine written as a type makes.
+The receiver is an argument like the others, so it is part of the signature that has to match:
+
+```sysl
+struct Lamp
+    step: int
+
+    on(self, n: int) -> string
+        if n <= 0 then return "on"
+
+        become self.off(n - self.step)
+
+    off(self, n: int) -> string
+        if n <= 0 then return "off"
+
+        become self.on(n - self.step)
+end Lamp
+
+println(Lamp(1).on(1000001))
+```
+
+```output
+off
+```
+
 **`become` is not a reserved word.** It is read as this form only where a call follows it, so a
 variable or a function of that name goes on working:
 

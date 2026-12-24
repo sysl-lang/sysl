@@ -1,0 +1,440 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A loop's `break` values and its `else` settle each other's type as an `if`'s arms do**
+// (`expr_flow.sysl`'s `loop_settling`): the `None` of `break f(n)` and `else None` takes the type
+// the call has, `break Ok(n)` and `else Err("no")` pool theirs, and an empty `[]` is the view beside
+// it. Before, `val i = while … break f(n) else None` was refused with "cannot infer the type
+// argument 'T' of 'None'" unless a later use of `i` said it.
+//
+// The axes: the loop form (all six), which side waits, what waits (`None`, `Ok`, `Err`, `[]`, a pair
+// holding one), whether the binding is used at a type, a loop as a branch, a loop in a loop, a label,
+// a literal among the results, and a result that knows its type only in part. The value is read by
+// `println` or a method, which fix nothing.
+
+private lbs_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end lbs_ready
+
+private lbs_fns() -> string = raw"""
+    f(n: int) -> Option[int] = Some(n)
+    r(n: int) -> Result[int, string] = Ok(n)
+    g[T](v: T) -> Option[T] = Some(v)
+    take_b(o: Option[u8]) -> int = int(o.unwrap_or(9))
+    small(b: u8) -> int = int(b)
+
+    """
+
+private lbs_ran(text: string) -> string
+    val root = make_temp_dir("sysl-lbs").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", lbs_fns() + text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end lbs_ran
+
+private lbs_err(text: string) -> string
+    val root = make_temp_dir("sysl-lbs").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, lbs_fns() + text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end lbs_err
+
+private lbs_count(report: string, what: string) -> int
+    var seen: int = 0
+    var rest = report
+
+    loop
+        rest.index_of(what) match
+            None -> break
+            Some(at) ->
+                seen += 1
+                rest = rest[(at + what.bytes.len)..<rest.bytes.len]
+
+    seen
+end lbs_count
+
+@test("a None among a loop's results takes the others' type in every loop form, with no use to say it")
+lbs_every_form()
+    if !lbs_ready() then return
+
+    assert_eq(lbs_ran(raw"""
+        main()
+            var n = 0
+            val a = while n < 5
+                n += 1
+                if n == 3 then break f(n)
+            else
+                None
+            val b = do
+                n += 1
+                if n == 5 then break None
+            while n < 9
+            else
+                f(1)
+            val c = loop
+                n += 1
+                if n == 6 then break None
+                if n == 9 then break f(n)
+            val d = for k in 0..<5
+                if k == 9 then break f(k)
+            else
+                None
+            val e = for x in [4, 5, 6]
+                if x == 5 then break f(x)
+            else
+                None
+            val h = for var k = 0; k < 5; k++
+                if k == 2 then break f(k)
+            else
+                None
+            val i = for ch in "abc".chars
+                if ch == 'b' then break f(7)
+            else
+                None
+            println(a, b, c, d, e, h, i)
+            println(a.is_some(), d.is_none())
+        """), "Some(3) None None None Some(5) Some(2) Some(7)\ntrue true\n")
+
+@test("an Ok and an Err settle each other, from a call and from their parts")
+lbs_results()
+    if !lbs_ready() then return
+
+    assert_eq(lbs_ran(raw"""
+        main()
+            var n = 0
+            val a = while n < 5
+                n += 1
+                if n == 3 then break Ok(n)
+            else
+                Err("no")
+            val b = while n < 5
+                n += 1
+                if n == 9 then break Ok(n)
+            else
+                Err("no")
+            val c = loop
+                n += 1
+                if n == 7 then break Err("seven")
+                if n == 9 then break r(n)
+            val d = for k in 0..<4
+                if k == 9 then break Err("nine")
+            else
+                if n == 7 then Ok(n) else Err("other")
+            println(a, b, c, d)
+        """), "Ok(3) Err(no) Err(seven) Ok(7)\n")
+
+@test("an empty array beside a view is the view, and a pair holding a None is the pair beside it")
+lbs_shapes()
+    if !lbs_ready() then return
+
+    assert_eq(lbs_ran(raw"""
+        cut(xs: []int, m: int) -> usize
+            val a = for k in 0..<4
+                if k == m then break xs[0..<2]
+            else
+                []
+            a.len
+
+        main()
+            println(cut([1, 2, 3], 2), cut([1, 2, 3], 9))
+            val p = for k in 0..<4
+                if k == 2 then break (f(k), k)
+            else
+                (None, 0)
+            println(p.0, p.1)
+        """), "2 0\nSome(2) 2\n")
+
+@test("a loop in a loop, in an if's arm and in a match's, and a labeled break settle the same way")
+lbs_nested()
+    if !lbs_ready() then return
+
+    assert_eq(lbs_ran(raw"""
+        pick(c: int)
+            val a = if c == 0
+                for k in 0..<3
+                    if k == 1 then break Ok(k)
+                else
+                    Err("none")
+            else
+                Err("no")
+            val b = c match
+                0 -> None
+                _ ->
+                    for k in 0..<3
+                        if k == 2 then break f(k)
+                    else
+                        None
+            println(a, b)
+
+        main()
+            pick(0)
+            pick(1)
+            val a = 'outer for i in 0..<4
+                val inner = for j in 0..<4
+                    if i * j == 6 then break 'outer f(i)
+                    if j == 3 then break None
+                else
+                    f(j_or(i))
+                if inner.is_some() then break inner
+            else
+                None
+            println(a)
+            val b = for i in 0..<4
+                if i == 2 then break if i == 3 then None else f(i)
+            else
+                for j in 0..<4
+                    if j == 9 then break f(j)
+                else
+                    None
+            println(b)
+
+        j_or(i: int) -> int = i
+        """), "Ok(1) None\nErr(no) Some(2)\nSome(2)\nSome(2)\n")
+
+// Each level is read at most once more than the one around it. Read twice for each reading of the one
+// around it, the innermost would be read 65,536 times, and the runner's timeout would say so.
+@test("sixteen loops, each in the body of the last, are settled without reading the inner ones over")
+lbs_deep()
+    if !lbs_ready() then return
+
+    var head = "main()\n"
+    var foot = ""
+    var pad = "    "
+
+    for i in 0..<16
+        head += s"${pad}val v$i = for k$i in 0..<2\n"
+        foot = s"$pad    if v${i + 1}.is_some() then break f($i)\n${pad}else\n$pad    None\n" + foot
+        pad += "    "
+
+    val text = head + s"${pad}val v16 = if k0 == 1 then f(1) else None\n" + foot + "    println(v0)\n"
+
+    assert_eq(lbs_ran(text), "Some(0)\n")
+
+@test("a result that knows its type only in part gives way to one that knows it, and to a use")
+lbs_leaning()
+    if !lbs_ready() then return
+
+    assert_eq(lbs_ran(raw"""
+        main()
+            var b: u8 = 200
+            val a = for k in 0..<3
+                if k == 9 then break g(b)
+            else
+                Some(7)
+            println(a, take_b(a))
+            val c = for k in 0..<3
+                if k == 1 then break Some(7)
+            else
+                None
+            println(c)
+            val d = for k in 0..<3
+                if k == 1 then break g(7)
+            else
+                None
+            println(take_b(d))
+            val e = for k in 0..<3
+                if k == 9 then break None
+                if k == 1 then break Some(b)
+            else
+                Some(3)
+            println(take_b(e))
+        """), "Some(7) 7\nSome(7)\n7\n200\n")
+
+@test("a statement in a branch or a loop's body widens as it does anywhere else")
+lbs_statements_widen()
+    if !lbs_ready() then return
+
+    // The type a branch or a loop is read at is its value's. It was refused in a branch: "declared int
+    // but the value is u8".
+    assert_eq(lbs_ran(raw"""
+        twice(n: int) -> int = n * 2
+
+        branch(c: bool, b: u8) -> Option[int]
+            val r = if c
+                val wide: int = b
+                val two = twice(b)
+                Some(wide + two)
+            else
+                None
+            r
+
+        walk(b: u8) -> Option[int]
+            val r = for k in 0..<twice(b)
+                val wide: int = b
+                if k == twice(b) - 1 then break f(wide + k)
+            else
+                None
+            r
+
+        main()
+            println(branch(true, 3), branch(false, 3), walk(3))
+        """), "Some(9) None Some(8)\n")
+
+@test("results that disagree, and one nothing settles, are refused once each where they stand")
+lbs_refused()
+    if !lbs_ready() then return
+
+    val differ = lbs_err(raw"""
+        main()
+            var b: u8 = 1
+            val a = for k in 0..<3
+                if k == 1 then break f(k)
+                if k == 2 then break None
+            else
+                g(b)
+            println(a)
+        """)
+
+    assert(differ.contains("break values and its 'else' must have the same type") ||
+           differ.contains("cannot infer the type argument"), differ)
+
+    val wrong = lbs_err(raw"""
+        main()
+            var b: u8 = 1
+            val a = for k in 0..<3
+                if k == 1 then break r(k)
+            else
+                Err(b)
+            println(a)
+        """)
+
+    assert_eq(lbs_count(wrong, "error: "), 1)
+    assert(wrong.contains("string"), wrong)
+
+    val open = lbs_err(raw"""
+        main()
+            val a = for k in 0..<3
+                if k == 1 then break None
+            else
+                None
+            println(a.is_some())
+        """)
+
+    assert_eq(lbs_count(open, "cannot infer the type argument 'T' of 'None'"), 2)
+    assert_eq(lbs_count(open, "error: "), 2)
+
+    val half = lbs_err(raw"""
+        main()
+            val a = for k in 0..<3
+                if k == 1 then break Ok(k)
+            else
+                Ok(9)
+            println(a.is_ok())
+        """)
+
+    assert(half.contains("cannot infer the type argument"), half)
+
+    val unnamed = lbs_err(raw"""
+        main()
+            val a = for k in 0..<3
+                if k == 1 then break nope
+            else
+                None
+            println(a)
+        """)
+
+    assert_eq(lbs_count(unnamed, "undefined"), 1)
+
+@test("a loop that settles calls a closure and a nested function in its body once each")
+lbs_registered_once()
+    if !lbs_ready() then return
+
+    assert_eq(lbs_ran(raw"""
+        main()
+            var hits = 0
+            val a = for k in 0..<5
+                bump(n: int) -> int = n + 1
+                val add = (x: int) -> x + k
+                hits += 1
+                if add(1) == 3 then break f(bump(k))
+            else
+                None
+            println(a, hits)
+        """), "Some(3) 3\n")
+
+// What a loop settled at is remembered while a loop around it is read, and a `for const` body is one
+// tree read at a type a copy: the `u8` field's loop is no `Option[int]` for coming second.
+@test("a loop in a 'for const' body settles at each copy's own type")
+lbs_const_copies()
+    if !lbs_ready() then return
+
+    assert_eq(lbs_ran(raw"""
+        struct Two
+            a: int
+            b: u8
+
+        named[T](o: Option[T]) -> string = T::Name
+
+        each[T](t: T) -> int = loop
+            for const f in T::Fields
+                val m = for k in 0..<3
+                    if k == 1 then break g(t.(f))
+                else
+                    None
+                println(named(m), m)
+            break 1
+
+        main()
+            println(each(Two(4, 5)))
+        """), "int Some(4)\nbyte Some(5)\n1\n")
+
+@test("a None beside results that meet at a box is read at the box they meet at")
+lbs_at_a_box()
+    if !lbs_ready() then return
+
+    assert_eq(lbs_ran(raw"""
+        struct Cell
+            v: int
+
+        kept(c: &Cell) -> Option[&Cell] = Some(c)
+
+        first(r: &Cell, at: int) -> int
+            val a = for k in 0..<4
+                if k == at then break Some(Cell(9))
+                if k == 2 then break kept(r)
+            else
+                None
+
+            a.unwrap().v
+        end first
+
+        main()
+            val r: &Cell = Cell(3)
+
+            println(first(r, 1), first(r, 7))
+        """), "9 3\n")

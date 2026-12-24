@@ -1,0 +1,131 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **`become` opens its form before anything that begins an expression and could not carry one on from
+// a name** (`parse_stmt.sysl`'s `at_become`): `become self.on(x)` is the call a state machine written
+// as members makes, and it was refused with "newline expected" where `val me = self` and `become
+// me.on(x)` was read. What could carry an expression on leaves `become` a name.
+//
+// The axes: what the callee begins with (`self`, a literal, a quoted name, a parenthesis), how the
+// receiver is taken (`self`, `*self`), where the `become` stands (a statement, an arm), the build
+// (`-O0`, where nothing is a jump by luck, and the default level), and every token after a value
+// called `become`.
+
+private bks_ran(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-bks").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end bks_ran
+
+private bks_everywhere(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization]
+        assert_eq(bks_ran(text, level), want)
+
+@test("a member becomes another member of self, a million levels deep, by value and by address")
+bks_self()
+    bks_everywhere(raw"""
+        struct Lamp
+            step: int
+            seen: int
+
+            on(self, n: int) -> int
+                if n <= 0 then return self.step
+
+                become self.off(n - self.step)
+
+            off(self, n: int) -> int =
+                if n <= 0 then 0 else become self.on(n - self.step)
+
+            up(*self, n: int) -> int
+                self.seen += 1
+
+                n match
+                    0 -> self.seen
+                    _ -> become self.down(n - 1)
+
+            down(*self, n: int) -> int
+                self.seen += 1
+
+                if n == 0 then return -self.seen
+
+                become self.up(n - 1)
+        end Lamp
+
+        main()
+            var l = Lamp(1, 0)
+
+            println(l.on(1000000), l.off(1000000))
+            println(l.up(1000000), l.seen)
+        """, "1 0\n1000001 1000001\n")
+
+@test("a literal's member, a quoted name and a parenthesis are read as the call")
+bks_other_heads()
+    assert_eq(pf("become self.on(x)\n"), "(become (call (field self on) x))")
+    assert_eq(pf("become self(x)\n"), "(become (call self x))")
+    assert(pf("become \"abc\".on(x)\n").starts_with("(become (call "), pf("become \"abc\".on(x)\n"))
+    assert(pf("become true.on(x)\n").starts_with("(become (call "), pf("become true.on(x)\n"))
+    assert(pf("become `on`(x)\n").starts_with("(become (call "), pf("become `on`(x)\n"))
+    assert(pf("become (on)(x)\n").starts_with("(become (call "), pf("become (on)(x)\n"))
+
+@test("a become of self that is no call is told so")
+bks_not_a_call()
+    assert(pf_err("become self\n").contains("'become' takes a call"), pf_err("become self\n"))
+    assert(pf_err("become 1\n").contains("'become' takes a call"), pf_err("become 1\n"))
+
+@test("a value called become is one before every token that carries it on")
+bks_a_name()
+    bks_everywhere(raw"""
+        struct P
+            x: int
+
+        at(become: []int) -> int
+            become[0] = 5
+            become[0] - 1
+
+        less(become: int) -> int
+            become - 1
+
+        times(become: int) -> int
+            become * 2
+
+        test(become: int) -> bool
+            become < 3
+
+        field(become: P) -> int
+            become.x
+
+        run(become: *P) -> int
+            become.x += 1
+            become.x
+
+        main()
+            var become = 41
+            var xs = [1, 2]
+            var p = P(7)
+
+            become += 1
+            become++
+            println(become, at(xs[..]), less(4), times(4), test(2), field(p), run(&p))
+        """, "43 4 3 8 true 7 8\n")
