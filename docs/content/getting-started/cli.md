@@ -755,6 +755,11 @@ the form that clang was actually handed. A program with a function marked
 [`@stack(n)`](/reference/attributes/#stack--a-bound-on-the-stack-a-call-needs) is the one exception: that
 bound is checked against the frames clang lays out, so it needs clang here as every build does.
 
+**A clang you run on this text yourself needs `-fno-global-isel` on AArch64**, which every build here
+passes. Without it, clang at `-O0` uses two instruction selectors in one file, and on macOS they
+disagree about where the small fields of a struct passed by value go, so a call can hand its callee
+the wrong values.
+
 ### `stack`
 
 ```bash
@@ -1851,7 +1856,7 @@ sysl: 1 source file(s) under hello.sysl
 sysl:   read hello.sysl
 sysl: standard module linked from ~/Library/Caches/sysl/<version>+…/std.syslib
 sysl: allocator: malloc / free (the C default)
-sysl: link: clang --target=arm64-apple-macosx -Wno-override-module -O1 -Wl,-dead_strip hello.ll ~/Library/Caches/sysl/<version>+…/std.syslib -o hello
+sysl: link: clang --target=arm64-apple-macosx -Wno-override-module -O1 -fno-global-isel -Wl,-dead_strip hello.ll ~/Library/Caches/sysl/<version>+…/std.syslib -o hello
 wrote hello
 ```
 
