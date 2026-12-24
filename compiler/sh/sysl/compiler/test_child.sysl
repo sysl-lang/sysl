@@ -479,8 +479,19 @@ struct StashedBuild
     archives: Buf[string]
     tests: Buf[TTest]
 
-    // Every file the build's C read, which the run cache keys the binary on (`c_object_cache.sysl`).
+    // Every file the build's C read and what each held as it was read, which the run cache keys the
+    // binary on (`c_object_cache.sysl`).
     files_read: Buf[string]
+    digests: Buf[string]
+
+    // **The key the suite was compiled under**, which the linked binary is kept under. The link child
+    // never works it out for itself: the files may have been edited since, and the key it came to would
+    // name a text this suite was not compiled from.
+    key: Option[string]
+
+    // What the compiling process read, which the link child holds its own readings to
+    // (`build_reads.sysl`).
+    reads: Buf[string]
 
     // How many `@tests` files `--file` left out of the build (`TestBuild.dropped_files`), which picks
     // the key the linked binary is kept under.
@@ -505,14 +516,24 @@ stash_written(plan: string, s: StashedBuild, note: string -> unit) -> int
     val at = stash_of(plan)
     var b = str_builder()
 
+    // The archives the text was compiled against go with it, since what this process holds ends with it.
+    // Named after this stash, since a suite's shards write theirs in one directory.
+    var archives: Buf[string] = buf()
+
+    for item in s.archives
+        archives.push(archive_beside(item, at, archives.len()))
+
     plan_list(&b, s.links)
-    plan_list(&b, s.archives)
+    plan_list(&b, archives)
     plan_field(&b, s"${s.tests.len()}")
 
     for t in s.tests
         plan_test(&b, t)
 
     plan_list(&b, s.files_read)
+    plan_list(&b, s.digests)
+    plan_field(&b, s.key.unwrap_or(""))
+    plan_list(&b, s.reads)
     plan_field(&b, s"${s.dropped_files}")
 
     val wrote = write_text(s"$at.ll", s.text).is_ok() && write_text_atomic(at, b.finish()).is_ok()
@@ -536,11 +557,15 @@ stash_read(at: string) -> Option[StashedBuild]
         tests.push(r.test())
 
     val files = r.fields()
+    val digests = r.fields()
+    val key = r.next()
+    val reads = r.fields()
     val dropped = r.number()
 
-    if !r.ok || r.at != record.bytes.len || dropped < 0 then return None
+    if !r.ok || r.at != record.bytes.len || dropped < 0 || digests.len() != files.len() then return None
 
-    Some(StashedBuild(text, links, archives, tests, files, usize(dropped)))
+    Some(StashedBuild(text, links, archives, tests, files, digests, if key == "" then None else Some(key), reads,
+                      usize(dropped)))
 end stash_read
 
 private plan_list(b: *StrBuilder, items: Buf[string])

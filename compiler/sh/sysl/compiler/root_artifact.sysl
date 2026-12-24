@@ -174,15 +174,17 @@ private root_linked(program: Compilation, project: string, libs: Buf[string], at
             Some(key) ->
                 val place = s"$dir/$key$SyslibExtension"
 
+                // Held from here to the link (`held_files.sysl`): the program is about to be compiled to
+                // declare what the entry defines, so the entry may not go in between.
                 root_entry_matching(place, key, t) match
-                    Ok(symbols) ->
+                    Ok(symbols) if hold_archive(place) ->
                         root_hits += 1
                         in_use(place)
                         touch_used(listed)
                         trace(s"source root ${libs[at]}: linked from $place")
                         take(out, symbols, place)
                         return Ok(())
-                    Err(_) -> ()
+                    _ -> ()
 
     // **A miss**: the root analyzed with only what it can see -- every unit of this compilation but
     // the project's -- and every body of its own typed.
@@ -203,15 +205,18 @@ private root_linked(program: Compilation, project: string, libs: Buf[string], at
     // What its analysis read through C decides the second key, and is written beside the first.
     val read = files_read_sorted(mark)
 
-    val key = files_key(first, read) match
-        Some(k) -> k
-        None -> return Err("a file its C read was gone before it could be kept")
+    if build_moves() > 0 then return Err(moved_reason().unwrap_or(""))
+
+    // Of what its probes read, as they read it, and not of the files as they are by now.
+    val key = noted_key(first, read)
 
     make_dir_all(dir).unwrap_or(())
     keep_list(listed, join(read.view(), "\n"))
 
     val place = s"$dir/$key$SyslibExtension"
     val symbols = write_root_artifact(built, place, key, t, level)?
+
+    if !hold_archive(place) then return Err(s"$place was removed as soon as it was written")
 
     keep_sum(place)?
     root_built += 1

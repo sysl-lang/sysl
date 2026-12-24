@@ -2,7 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
-import sysl.fs.{canonicalize, entries, exists, is_dir, metadata, read_bytes}
+import sysl.fs.{canonicalize, entries, exists, is_dir, metadata}
 import sysl.path.{is_valid_pattern, matches}
 import sysl.slices.sort_by
 import sysl.text.{from_utf8_unchecked, split, Search}
@@ -84,7 +84,7 @@ embed_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) -> TExpr
         return cx.err(arg.span, s"cannot embed '$rel': there is no file at '$at' — " +
                       where_read(rel))
 
-    read_bytes(at) match
+    build_bytes(at) match
         Ok(bytes) -> TExpr(span, TEmbed(at, bytes, int(boundary)))
         Err(why) -> cx.err(arg.span, s"cannot embed '$at': ${why.message()}")
 end embed_call
@@ -238,7 +238,7 @@ private embed_dir_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
     for name in found
         val file = s"$at/$name"
 
-        val bytes = read_bytes(file) match
+        val bytes = build_bytes(file) match
             Ok(b) -> b
             Err(why) -> return cx.err(arg.span, s"cannot embed '$file': ${why.message()}")
 
@@ -257,12 +257,23 @@ end embed_dir_call
 // is asked by is made of exactly the files the build embedded.
 dir_listing(dir: string, pattern: string) -> Result[Buf[string], string]
     val glob = if pattern == "" then "**" else pattern
+
+    // One listing for the whole build, so what the key counted is what is embedded.
+    val held = s"embed_dir:$dir:$glob"
+
+    names_held(held) match
+        Some(names) -> return Ok(names)
+        None -> ()
     var out: Buf[string] = buf()
     var above: Buf[string] = buf()
 
     above.push(canonicalize(dir).unwrap_or(dir))
     list_into(&out, &above, dir, "", glob, glob_depth(glob), dotted_part(glob))?
     sort_by(out.view_mut(), (a, b) -> bytes_before(a.bytes, b.bytes))
+
+    if holds_absent(dir) then build_moved(s"'$dir' appeared while the build was under way")
+
+    hold_names(held, out)
     Ok(out)
 end dir_listing
 
@@ -473,7 +484,10 @@ incbin_line(cx: &Analyzer, span: Span, line: string) -> string
                  "relative path is read from the directory of the file the 'asm' block is written in")
         return line
 
-    val bytes = read_bytes(at) match
+    // The assembler reads the file again, from the path the line names.
+    held_on_disk(at)
+
+    val bytes = build_bytes(at) match
         Ok(b) -> b
         Err(why) ->
             cx.fault(span, s"cannot include '$at' with '.incbin': ${why.message()}")
@@ -562,8 +576,8 @@ private push_input(out: *Buf[(string, string)], file: string, written: string, p
             out.push((s"embed:unresolved:$written", "absent"))
             return
 
-    val mark = if is_dir(at) || !exists(at) then "absent"
-    else read_bytes(at) match
+    // Asked for rather than looked for first, so that a file missing here is missing for the whole build.
+    val mark = build_bytes(at) match
         Ok(bytes) -> bytes_fingerprint(bytes)
         Err(_) -> "absent"
 
@@ -586,6 +600,8 @@ private push_dir_input(out: *Buf[(string, string)], file: string, written: strin
         Ok(names) -> listing_fingerprint(at, names)
         Err(_) -> "absent"
 
+    if mark == "absent" then note_absent(at)
+
     out.push((s"embed_dir:$at:$glob", mark))
 end push_dir_input
 
@@ -593,7 +609,7 @@ private listing_fingerprint(at: string, names: Buf[string]) -> string
     var all: Buf[u8] = buf()
 
     for name in names
-        val mark = read_bytes(s"$at/$name") match
+        val mark = build_bytes(s"$at/$name") match
             Ok(bytes) -> bytes_fingerprint(bytes)
             Err(_) -> "absent"
 

@@ -1,0 +1,298 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fs.{entries, InvalidUtf8, IoError, is_file, metadata, read_bytes, remove_file, write_text}
+import sysl.text.{from_utf8, join}
+
+// **One build reads each file once.**
+//
+// A build is kept under a key worked out from its files (`run_cache.sysl`), and the compilation after
+// the key reads the same files. Were they read from the disk twice, an edit in between would put one
+// text's program under the other text's key: an entry sealed and whole, and wrong. So while a build is
+// under way the first reading of a file is the only one: the key, the compilation and every kept half
+// are handed the same bytes, and there is no second text for a key to disagree with.
+//
+// **A tool reads the disk whatever is held here** -- clang a C file and its headers, the assembler an
+// `.incbin`, the link a profile. What it read is compared with what the key was made from
+// (`tool_read`, `held_on_disk`), and a build whose two readings differ has MOVED: it is linked and run
+// like any other, and nothing of it is kept.
+//
+// **`sysl test` compiles in one process and links in another** (`test_child.sysl`). The first hands
+// its readings over as digests (`reads_handed`), and the second holds its own to them.
+
+private var reading: bool = false
+
+// The bytes, the directory listings and the absences this build has met, by absolute path.
+private var texts: Map[string, []u8] = map()
+private var listings: Map[string, Buf[string]] = map()
+private var absences: Map[string, bool] = map()
+
+// What the process that compiled this suite read, by `reading_name`.
+private var expected: Map[string, string] = map()
+
+// The files a tool reads for itself, and when each last changed as the build first read it.
+private var held: Map[string, long] = map()
+
+private var moves: usize = 0
+private var moved_why: string = ""
+
+// Whether a command compiles a tree it does not write, and may keep some of what it makes.
+keeps_builds(command: string) -> bool = command match
+    "build" | "build-c" | "build-lib" | "emit-llvm" | "run" | "stack" | "test" -> true
+    _ -> false
+
+// A build begins: whatever an earlier one read is forgotten, and from here each file is read once.
+begin_build_reads()
+    end_build_reads()
+    reading = true
+end begin_build_reads
+
+// The build is over, and a file is read from the disk again.
+end_build_reads()
+    reading = false
+    texts = map()
+    listings = map()
+    absences = map()
+    expected = map()
+    held = map()
+    moves = 0
+    moved_why = ""
+end end_build_reads
+
+// This build's inputs were not one reading of the tree, so nothing it makes may be kept.
+build_moved(why: string)
+    if !reading then return
+    if moves == 0 then moved_why = why
+
+    moves += 1
+end build_moved
+
+// How many times the build has been found to have moved, the files a tool reads for itself looked at
+// again now. A kept half compares the count before its own work and after.
+build_moves() -> usize
+    var changed: Buf[string] = buf()
+
+    for item in held
+        if changed_at(item.0) != item.1 then changed.push(item.0)
+
+    for file in changed
+        build_moved(s"'$file' changed while the build was reading it")
+        held.put(file, changed_at(file))
+
+    moves
+end build_moves
+
+// What moved first, or nothing where the build is of one tree.
+moved_reason() -> Option[string] = if build_moves() == 0 then None else Some(moved_why)
+
+// --- the readings -----------------------------------------------------------------------------------
+
+// A file's bytes, as this build first read them.
+build_bytes(file: string) -> Result[[]u8, IoError]
+    if !reading then return read_bytes(file)
+
+    val at = absolute_path(file)
+
+    texts.get(at) match
+        Some(had) -> return Ok(had)
+        None -> ()
+
+    read_bytes(file) match
+        Err(why) ->
+            note_absent(at)
+            Err(why)
+        Ok(bytes) ->
+            if absences.has(at) then build_moved(s"'$file' appeared while the build was under way")
+
+            hold_to(s"b$at", () -> bytes_mark(bytes), file)
+            texts.put(at, bytes)
+            Ok(bytes)
+end build_bytes
+
+// The same as text, refused where it is not.
+build_text(file: string) -> Result[string, IoError]
+    val bytes = build_bytes(file)?
+
+    from_utf8(bytes) match
+        Ok(text) -> Ok(text)
+        Err(e) -> Err(InvalidUtf8(e.offset))
+end build_text
+
+// The names in a directory, as this build first listed it. The list is the caller's own to change.
+build_names(dir: string) -> Result[Buf[string], IoError]
+    names_held(dir) match
+        Some(names) -> return Ok(names)
+        None -> ()
+
+    val names = entries(dir)?
+
+    hold_names(dir, names)
+    Ok(names)
+end build_names
+
+// A listing this build has already made under `name`, copied out.
+names_held(name: string) -> Option[Buf[string]] = listings.get(name) match
+    Some(names) -> Some(copied(names))
+    None -> None
+
+// A listing made now, kept under `name` for the rest of the build.
+hold_names(name: string, names: Buf[string])
+    if !reading then return
+
+    hold_to(s"n$name", () -> names_mark(names), name)
+    listings.put(name, copied(names))
+end hold_names
+
+// A listing's mark. The order a directory answers in is not part of what it holds.
+private names_mark(names: Buf[string]) -> string = bytes_mark(join(sort_names(copied(names)).view(), "\n").bytes)
+
+// What this build has already read a path as: a directory it listed (true), a file it read (false), or
+// nothing where it has read neither. **Asked before the disk is, wherever a build asks what a path
+// is**: a source removed since the key was made would otherwise be left out of the compile with
+// nothing said, and the smaller program kept under the key of the whole.
+read_as_directory(path: string) -> Option[bool]
+    if !reading then return None
+    if listings.has(path) then return Some(true)
+    if texts.has(absolute_path(path)) then return Some(false)
+
+    None
+end read_as_directory
+
+// Whether a path is a file to this build: one it has read, or one on the disk.
+is_build_file(path: string) -> bool = read_as_directory(path) match
+    Some(dir) -> !dir
+    None -> is_file(path)
+
+// The build asked for this file and there was none, so one there later is another tree.
+note_absent(file: string)
+    if reading then absences.put(absolute_path(file), true)
+
+// Whether this build has already asked for this path and found nothing.
+holds_absent(file: string) -> bool = reading && absences.has(absolute_path(file))
+
+private copied(names: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for n in names
+        out.push(n)
+
+    out
+end copied
+
+// Bytes as a reading is compared and handed on: how many, and their digest.
+bytes_mark(bytes: []const u8) -> string = s"${bytes.len}:${bytes_fingerprint(bytes)}"
+
+// Where the compiling process read something else of this name, the build has moved. The mark is
+// worked out only where there is one to hold it to, which an ordinary build has not.
+private hold_to(name: string, mark: () -> string, said: string)
+    if expected.is_empty() then return
+
+    expected.get(name) match
+        Some(was) -> if was != mark() then build_moved(s"'$said' changed between the compile and the link")
+        None -> ()
+end hold_to
+
+// --- what a tool read -------------------------------------------------------------------------------
+
+// The mark of a file a tool read, held to the text the key was made from where it was made from one.
+tool_read(file: string, mark: string)
+    if !reading then return
+
+    val at = absolute_path(file)
+
+    texts.get(at) match
+        Some(had) -> if bytes_mark(had) != mark then build_moved(s"'$file' changed before it was compiled")
+        None -> hold_to(s"b$at", () -> mark, file)
+end tool_read
+
+// This file is handed to a tool by name after the build has read it, so it has to stay as it is until
+// the build is done. Called BEFORE the reading, so an edit between the two is seen.
+held_on_disk(file: string)
+    if !reading then return
+
+    val at = absolute_path(file)
+
+    if !held.has(at) then held.put(at, changed_at(at))
+end held_on_disk
+
+// When a file's bytes or its place last changed, in microseconds; zero where it is not there. The
+// change time is the one no program can set back, so a file rewritten under its old modification time
+// is seen.
+private changed_at(file: string) -> long = metadata(file) match
+    Ok(m) -> m.changed.us
+    Err(_) -> 0
+
+// The moment before a tool starts, by the clock the files themselves are stamped with: `file` is
+// written empty and asked when it changed. Zero where it cannot be written, which every file is after.
+tool_start(file: string) -> long
+    if write_text(file, "").is_err() then return 0
+
+    changed_at(file)
+end tool_start
+
+// `tool_start` where the tool writes no file of its own to be asked: the file is made and taken away.
+tool_start_beside(file: string) -> long
+    val at = s"$file.start"
+    val since = tool_start(at)
+
+    remove_file(at).unwrap_or(())
+    since
+end tool_start_beside
+
+// Whether a file changed after a tool that read it started, so which text the tool had is not known.
+changed_since(file: string, start: long) -> bool = changed_at(file) > start
+
+// --- the hand-over ---------------------------------------------------------------------------------
+
+// Everything this build has read, for the process that links it: a name and a mark by turns.
+reads_handed() -> Buf[string]
+    var out: Buf[string] = buf()
+
+    moved_reason() match
+        Some(why) ->
+            out.push("m")
+            out.push(why)
+        None -> ()
+
+    for item in texts
+        out.push(s"b${item.0}")
+        out.push(bytes_mark(item.1))
+
+    for item in listings
+        out.push(s"n${item.0}")
+        out.push(names_mark(item.1))
+
+    for item in absences
+        out.push(s"a${item.0}")
+        out.push("")
+
+    for item in held
+        out.push(s"h${item.0}")
+        out.push(s"${item.1}")
+
+    out
+end reads_handed
+
+// Another process's readings taken on: what this one reads is held to them.
+take_reads(handed: Buf[string])
+    var i: usize = 0
+
+    while i + 1 < handed.len()
+        val name = handed[i]
+        val mark = handed[i + 1]
+
+        if name == "m" then build_moved(mark)
+        else if name.starts_with("a") then absences.put(name[1..], true)
+        else if name.starts_with("h")
+            val at = name[1..]
+            val now = changed_at(at)
+
+            held.put(at, now)
+
+            if s"$now" != mark then build_moved(s"'$at' changed between the compile and the link")
+        else expected.put(name, mark)
+
+        i += 2
+    end while
+end take_reads
