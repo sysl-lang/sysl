@@ -1,0 +1,485 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// The arguments a call goes on with on the last line of a block that is one of its arguments
+// (`reference/lexical.md § Except where a block opens inside them`). `big, once = true)` used to be
+// read as an assignment to `big` and `once` whatever the call was, so a named argument could follow
+// a block only where the block's value was no place, or from a line of its own.
+
+private bna_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end bna_ready
+
+private bna_ran(text: string) -> string
+    val root = make_temp_dir("sysl-bna").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end bna_ran
+
+private bna_err(text: string) -> string
+    val root = make_temp_dir("sysl-bna").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end bna_err
+
+private bna_f() -> string = raw"""
+    f(g: &Fn(int) -> bool, n: int = 0, once: bool = false, twice: int = 0) =
+        println(g(3), n, once, twice)
+
+    """
+
+private bna_pair() -> string = raw"""
+    pair(n: int) -> (int, int) = (n, n * 2)
+    call(f: () -> unit) = f()
+    var a = 1
+    var b = 2
+
+    """
+
+@test("a named argument after a block ending in a name")
+bna_the_reported_case()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(bna_f() + raw"""
+        f(x ->
+            val big = x > 0
+            big, once = true)
+        """), "true 0 true 0\n")
+
+@test("several named arguments after a block, on its line and on the lines after it")
+bna_several_named()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(bna_f() + raw"""
+        val flag = true
+        f(x ->
+            val big = x > 0
+            big, once = flag, twice = 2)
+        f(x ->
+            val big = x > 0
+            big, twice = 2, once = true, n = 1)
+        f(x ->
+            val big = x > 0
+            big, once = true,
+            twice = 4)
+        f(x ->
+            val big = x > 0
+            big, once = true, // and then
+            twice = 5
+        )
+        f(x ->
+            val big = x > 0
+            big, once = true,
+        )
+        """), "true 0 true 2\ntrue 1 true 2\ntrue 0 true 4\ntrue 0 true 5\ntrue 0 true 0\n")
+
+@test("a positional argument between the block and the named one")
+bna_positional_then_named()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(bna_f() + raw"""
+        val m = 6
+        val ms = [7, 8]
+        f(x ->
+            val big = x > 0
+            big, 3, once = true)
+        f(x ->
+            val big = x > 0
+            big, m, once = true)
+        f(x ->
+            val big = x > 0
+            big, ms[1], once = true, twice = 1)
+        f(x ->
+            val big = x > 0
+            big, m * 2, once = true)
+        f(x ->
+            val big = x > 0
+            big, if m > 5 then 1 else 2, once = true)
+        """), "true 3 true 0\ntrue 6 true 0\ntrue 8 true 1\ntrue 12 true 0\ntrue 1 true 0\n")
+
+@test("a word that begins no place ends the block: a literal, a test, an array")
+bna_words_that_are_no_place()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(raw"""
+        g(f: () -> int, on: bool, k: int = 0) = println(f(), on, k)
+        h(f: () -> int, xs: []const int, k: int = 0) = println(f(), xs.len, k)
+        val t: Option[int] = None
+        val one = 1
+        g(() ->
+            val v = one
+            v, true, k = 2)
+        g(() ->
+            val v = one
+            v, t is None, k = 3)
+        h(() ->
+            val v = one
+            v, [4, 5, 6], k = 4)
+        """), "1 true 2\n1 true 3\n1 3 4\n")
+
+@test("a method call, a constructor and a quoted name")
+bna_methods_and_constructors()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(raw"""
+        struct S
+            k: int
+
+            run(self, f: int -> int, by: int = 1, `ref`: int = 0) -> int = f(self.k) * by + `ref`
+        end S
+
+        struct Held
+            f: &Fn(int) -> int
+            by: int
+
+        val s = S(5)
+        println(s.run(x ->
+            val y = x + 1
+            y, by = 10))
+        println(s.run(x ->
+            val y = x + 1
+            y, by = 10, `ref` = 3))
+        println(s.run(x ->
+            val y = x + 1
+            y, 2, `ref` = 4))
+
+        val h = Held(x ->
+            val y = x * 3
+            y, by = 7)
+        println((h.f)(2), h.by)
+        """), "60\n63\n16\n6 7\n")
+
+@test("a 'match' as the argument, and an 'if' at the end of a closure")
+bna_match_and_if()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(raw"""
+        show(n: int, plus: int = 0) = println(n + plus)
+        run(f: int -> int, plus: int = 0) = println(f(1) + plus)
+        val k = 3
+        show(k match
+            1 -> 0
+            _ ->
+                val w = k * 2
+                w, plus = 100)
+        show(k match
+            1 -> 0
+            _ -> k, plus = 200)
+        run(x ->
+            val y = x + 1
+            if y > 9
+                0
+            else
+                y, plus = 300)
+        """), "106\n203\n302\n")
+
+@test("nested calls, each with a block and a named argument")
+bna_nested_calls()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(raw"""
+        run(f: int -> int, plus: int = 0) -> int = f(1) + plus
+        println(run(x ->
+            val y = run(z ->
+                val w = z + x
+                w, plus = 10)
+            y, plus = 100))
+        println(run(x ->
+            val w = x
+            w, plus = run(z ->
+                val v = z
+                v, plus = 1000)))
+        """), "112\n1002\n")
+
+@test("a named argument whose value is itself a block")
+bna_a_block_after_a_block()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(raw"""
+        both(f: int -> int, then_do: int -> int, k: int = 0) = println(then_do(f(1)) + k)
+        both(x ->
+            val y = x + 1
+            y, then_do = z ->
+                val w = z * 10
+                w, k = 5)
+        both(x ->
+            val y = x + 1
+            y, then_do = z ->
+                z * 10)
+        both(x ->
+            val y = x + 1
+            y, then_do = _ * 7)
+        """), "25\n20\n14\n")
+
+@test("an assignment with a value for each place stays the block's last statement")
+bna_several_values()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(bna_pair() + raw"""
+        var c = 3
+        var xs = [0, 0]
+        call(() ->
+            a, b = b, a)
+        println(a, b)
+        call(() ->
+            a, b, c = 7, 8, 9
+        )
+        println(a, b, c)
+        call(() ->
+            xs[0], a = 4, 5)
+        println(xs[0], a)
+        call(() ->
+            a, b += 1, 1)
+        println(a, b)
+        """), "2 1\n7 8 9\n4 5\n6 9\n")
+
+@test("one tuple taken apart as the last statement: parentheses, a line break, or a written tuple")
+bna_one_tuple()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(bna_pair() + raw"""
+        call(() ->
+            (a, b) = pair(3))
+        println(a, b)
+        call(() ->
+            a, b = pair(4)
+        )
+        println(a, b)
+        call(() ->
+            a, b = (b, a))
+        println(a, b)
+        call(() ->
+            a, b = pair(5)
+            println(a + b))
+        """), "3 6\n4 8\n8 4\n15\n")
+
+@test("a last place that names no parameter is a place")
+bna_places_that_name_nothing()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(bna_pair() + raw"""
+        struct P
+            x: int
+        var p = P(0)
+        var xs = [0, 0]
+        val pb = &b
+        call(() ->
+            a, xs[1] = pair(3))
+        println(a, xs[1])
+        call(() ->
+            a, p.x = pair(4))
+        println(a, p.x)
+        call(() ->
+            a, *pb = pair(5))
+        println(a, b)
+        call(() ->
+            a, _ = pair(6))
+        call(() ->
+            _, b = pair(7))
+        println(a, b)
+        """), "3 6\n4 8\n5 10\n6 14\n")
+
+@test("an indexed or a field place in front of a name is the block's value")
+bna_indexed_first()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(raw"""
+        struct P
+            x: int
+        run(f: int -> int, plus: int = 0) = println(f(1) + plus)
+        val xs = [5, 6]
+        val p = P(8)
+        val at = &xs[0]
+        run(i ->
+            val j = i
+            xs[j], plus = 10)
+        run(i ->
+            val j = i
+            p.x, plus = j_of(3))
+        run(i ->
+            val j = i
+            *at, plus = 30)
+        j_of(n: int) -> int = n * 10
+        """), "16\n38\n35\n")
+
+@test("a list, a group and a 'with' hold no named arguments, so the line is the assignment")
+bna_other_brackets()
+    if !bna_ready() then return
+
+    assert_eq(bna_ran(bna_pair() + raw"""
+        each(fs: []const &Fn() -> unit)
+            for g in fs
+                g()
+
+        each([() ->
+            a, b = pair(3)])
+        println(a, b)
+        call((() ->
+            a, b = pair(4)))
+        println(a, b)
+
+        struct H
+            f: &Fn() -> unit
+            k: int
+        val h = H(() -> println("old"), 1) with { k = 2, f = () ->
+            a, b = pair(5) }
+        (h.f)()
+        println(a, b, h.k)
+        """), "3 6\n4 8\n5 10 2\n")
+
+@test("the assignment written on the call's own line is told its spelling")
+bna_told_the_parentheses()
+    if !bna_ready() then return
+
+    val said = bna_err(bna_pair() + raw"""
+        call(() ->
+            a, b = pair(3))
+        """)
+
+    assert(said.contains("declares no parameter named 'b'"), said)
+    assert(said.contains("To assign to several places on a block's last line, write the places in " +
+                         "parentheses, '(a, b) = …'"), said)
+
+    // A named argument that no line could have meant as an assignment is told nothing more.
+    val plain = bna_err(bna_pair() + raw"""
+        call(() -> a, b = 3)
+        """)
+
+    assert(plain.contains("declares no parameter named 'b'"), plain)
+    assert(!plain.contains("several places"), plain)
+
+@test("a call through a value names no parameters, and says how the assignment is written")
+bna_through_a_value()
+    if !bna_ready() then return
+
+    val said = bna_err(bna_pair() + raw"""
+        val through: &Fn(() -> unit) -> unit = g -> ()
+        through(() ->
+            a, b = pair(3))
+        """)
+
+    assert(said.contains("'(a, b) = …'"), said)
+
+@test("a tuple that fits both readings is refused rather than passed on")
+bna_fits_both()
+    if !bna_ready() then return
+
+    val head = raw"""
+        pair(n: int) -> (int, int) = (n, n * 2)
+        both[R](f: () -> R, b: (int, int) = (0, 0))
+            f()
+            println(b.0, b.1)
+        var a = 1
+        var b = 2
+
+        """
+    val said = bna_err(head + raw"""
+        both(() ->
+            a, b = pair(3))
+        """)
+
+    assert(said.contains("'a, b = …' can be read as an assignment to 2 places or as the argument 'b'"), said)
+    assert(said.contains("write '(a, b) = …' for the assignment, or start a new line at 'b = …' for the " +
+                         "argument"), said)
+
+    // Each of the two spellings it offers is the reading it says.
+    assert_eq(bna_ran(head + raw"""
+        both(() ->
+            (a, b) = pair(3))
+        println(a, b)
+        both(() ->
+            a,
+            b = pair(4))
+        println(a, b)
+        """), "0 0\n3 6\n4 8\n3 6\n")
+
+@test("three places and a method call are refused the same way")
+bna_fits_both_elsewhere()
+    if !bna_ready() then return
+
+    val three = bna_err(raw"""
+        triple() -> (int, int, int) = (1, 2, 3)
+        both[R](f: () -> R, n: int = 0, c: (int, int, int) = (0, 0, 0)) = f()
+        var a = 1
+        var b = 2
+        var c = 3
+        both(() ->
+            a, b, c = triple())
+        """)
+
+    assert(three.contains("'a, b, c = …' can be read as an assignment to 3 places or as the argument 'c'"), three)
+
+    val method = bna_err(raw"""
+        struct S
+            k: int
+
+            both[R](self, f: () -> R, b: (int, int) = (0, 0)) = f()
+        end S
+
+        pair(n: int) -> (int, int) = (n, n * 2)
+        var a = 1
+        var b = 2
+        S(1).both(() ->
+            a, b = pair(3))
+        """)
+
+    assert(method.contains("'a, b = …' can be read as an assignment to 2 places or as the argument 'b'"), method)
+
+@test("a line break before the call's ')' keeps the assignment, and its refusal names the argument")
+bna_told_the_new_line()
+    if !bna_ready() then return
+
+    val said = bna_err(bna_f() + raw"""
+        f(x ->
+            val big = x > 0
+            big, once = true
+        )
+        """)
+
+    assert(said.contains("this assignment has 2 places on the left, and one bool is not something to take " +
+                         "apart — only a tuple is. To pass 'once' to the call this block is an argument " +
+                         "of, start a new line at 'once = …', after the ','"), said)
+
+    // Outside a call there is no argument to speak of.
+    val alone = bna_err("var a = 1\nvar b = 2\na, b = 3\n")
+
+    assert(alone.contains("only a tuple is"), alone)
+    assert(!alone.contains("To pass"), alone)

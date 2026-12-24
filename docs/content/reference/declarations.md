@@ -2425,7 +2425,9 @@ println(box(3), box(2, 2), box(2, fill = "#"))
 An assignment written `=` yields nothing, so it is never an argument, and `name = value` there is
 always the named argument. A store whose value is passed on is written
 [`:=`](/reference/expressions/#assignment), which reads as no parameter's name: `f(n := 1)` stores to
-`n` and passes what it stored.
+`n` and passes what it stored. A named argument may follow a block on the block's last line,
+`big, once = true)`; [where a block opens inside brackets](/reference/lexical/#except-where-a-block-opens-inside-them)
+says how that line is told from an assignment to two places.
 
 A default is read at **the type its parameter declares**, so a value that says nothing about its own
 type needs no annotation beside it: written where an `Option[int]` is wanted, `None` is that

@@ -1299,13 +1299,18 @@ end scan_punct
 // comma is among the places). A place is a name, `self`, a field or tuple index, a subscript and a
 // `*`; anything else on the line -- an operator, a call, a literal -- makes it an expression, whose
 // comma ends the block as before.
+//
+// **After a value, a comma that `name =` or the end of the line follows is the bracket's**, since no
+// value of the statement is written either way: `big, once = true, twice = 3)` is a block and two
+// arguments. Whether the `big, once = true` in front of it was the statement or an argument already
+// is the parser's to say, which has the whole line (`parse_stmt.sysl`'s `arguments_after_block`).
 private in_a_multi_assignment(s: *Scanner, lay: *Layout, out: *Buf[Spanned[Tok]]) -> bool
     if !comma_closes_a_block(lay) then return false
 
     line_start(out) match
         None -> false
         Some(from) -> line_so_far(out, from) match
-            ValueList -> true
+            ValueList -> !argument_ahead(s.rest())
             NoPlaceList -> false
             PlaceList -> assigns_ahead(s.rest())
 end in_a_multi_assignment
@@ -1409,9 +1414,14 @@ end line_so_far
 
 // Whether the rest of the line, from just past a comma, is more places and then an assignment
 // operator -- read off the bytes, since the tokens are not there yet.
+//
+// `before` is the last byte that was not a blank, outside any subscript, and a word may begin only
+// after a `,`, a `.` or a `*`. So `3`, `true`, `if c then d` and `t is None` are no places, and the
+// comma in front of one ends the block.
 private assigns_ahead(rest: []const u8) -> bool
     var i: usize = 0
     var depth: usize = 0
+    var before = u8(',')
 
     while i < rest.len
         val c = rest[i]
@@ -1424,6 +1434,9 @@ private assigns_ahead(rest: []const u8) -> bool
         end if
 
         if c == u8('[') || (depth > 0 && (c == u8('(') || c == u8('{')))
+            // A `[` after a comma is an array rather than a subscript.
+            if depth == 0 && before != u8('a') then return false
+
             depth += 1
         elif depth > 0 && (c == u8(']') || c == u8(')') || c == u8('}'))
             depth -= 1
@@ -1435,6 +1448,9 @@ private assigns_ahead(rest: []const u8) -> bool
                     j += 1
 
                 if j - i == 1 && c == u8('*')
+                    if before != u8(',') && before != u8('*') then return false
+
+                    before = c
                     i = j
                     continue
                 end if
@@ -1442,12 +1458,20 @@ private assigns_ahead(rest: []const u8) -> bool
                 return is_assign_run(rest[i..<j])
             end if
 
-            if c == u8('`')
-                i = past_backtick(rest, i)
+            if c == u8('`') || is_name_byte(c)
+                if before != u8(',') && before != u8('.') && before != u8('*') then return false
+
+                val j = if c == u8('`') then past_backtick(rest, i) else past_name(rest, i)
+
+                if before != u8('.') && !begins_a_place(rest[i..<j]) then return false
+
+                before = u8('a')
+                i = j
                 continue
             end if
 
-            if !is_place_byte(c) then return false
+            if c == u8('.') || c == u8(',') then before = c
+            elif c != u8(' ') && c != u8('\t') then return false
         end if
 
         i += 1
@@ -1455,6 +1479,53 @@ private assigns_ahead(rest: []const u8) -> bool
 
     false
 end assigns_ahead
+
+// Whether a word, bare or in backquotes, may begin a place: no number does, and no reserved word but
+// `self`.
+private begins_a_place(word: []const u8) -> bool
+    if word[0] >= u8('0') && word[0] <= u8('9') then return false
+
+    val w = from_utf8_unchecked(word)
+
+    w == "self" || !is_reserved(w)
+end begins_a_place
+
+// Whether what follows a comma is no value of a statement: the end of the line, or a named
+// argument's `name =`.
+private argument_ahead(rest: []const u8) -> bool
+    val i = past_blanks(rest, 0)
+
+    if i >= rest.len || rest[i] == u8('\n') || rest[i] == u8('\r') then return true
+    if rest[i] == u8('/') && i + 1 < rest.len && rest[i + 1] == u8('/') then return true
+
+    val quoted = rest[i] == u8('`')
+
+    if !quoted && !is_name_byte(rest[i]) then return false
+
+    val after = past_blanks(rest, if quoted then past_backtick(rest, i) else past_name(rest, i))
+
+    after < rest.len && rest[after] == u8('=') &&
+        (after + 1 == rest.len || !is_operator_byte(rest[after + 1]))
+end argument_ahead
+
+private past_blanks(rest: []const u8, at: usize) -> usize
+    var i = at
+
+    while i < rest.len && (rest[i] == u8(' ') || rest[i] == u8('\t'))
+        i += 1
+
+    i
+end past_blanks
+
+// The index just past the bare name or the digits beginning at `at`.
+private past_name(rest: []const u8, at: usize) -> usize
+    var i = at
+
+    while i < rest.len && is_name_byte(rest[i])
+        i += 1
+
+    i
+end past_name
 
 // The index just past the quoted literal opening at `at`, its escapes stepped over.
 private past_quote(rest: []const u8, at: usize) -> usize
@@ -1485,10 +1556,10 @@ private is_operator_byte(c: u8) -> bool =
         c == u8('&') || c == u8('|') || c == u8('^') || c == u8('<') || c == u8('>') || c == u8('!') ||
         c == u8('~') || c == u8('?') || c == u8(':')
 
-// A byte a list of places may hold outside its subscripts: a name's, a `.`, a `,` and blanks.
-private is_place_byte(c: u8) -> bool =
+// A byte of a bare name, past its first character as well as at it.
+private is_name_byte(c: u8) -> bool =
     (c >= u8('a') && c <= u8('z')) || (c >= u8('A') && c <= u8('Z')) || (c >= u8('0') && c <= u8('9')) ||
-        c == u8('_') || c >= 128 || c == u8('.') || c == u8(',') || c == u8(' ') || c == u8('\t')
+        c == u8('_') || c >= 128
 
 // Whether a run of operator bytes is exactly an assignment operator.
 private is_assign_run(run: []const u8) -> bool
