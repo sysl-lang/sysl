@@ -57,6 +57,19 @@ import sysl.math.bigint.from_int
 // Both are unchecked: the caller promises that a taken slot is live and a put one is empty. Rust's
 // `ptr::read` and `ptr::write` are the same pair.
 //
+// And one moves a value out of a buffer's prefix, at its end:
+//
+// - `slot_pop(xs, n) -> T` answers what the last live slot, `n`, holds, and gives the slot up. Where the
+//   storage has one holder and `n` ends the prefix, the prefix shortens by one and the slot's share
+//   becomes the result's: no count is taken or given back. **Anywhere else it is a read of the slot
+//   followed by `slot_vacate(xs, n)`**, which is what a view handed out earlier needs: it goes on reading
+//   the slot, so the result takes a share of its own.
+//
+// **`slot_spent(place)` is the program's word that what `place` holds is held elsewhere as well**, so
+// letting go of it there lets go of nothing: a container that copied its elements into new storage says
+// it of the old, before writing over it. It emits nothing, and only the checks of what a body lets go of
+// (`let_goes.sysl`) hear it.
+//
 // **Two answer a refusal instead of trapping on it**, for the fallible members of the containers
 // (`sysl.alloc`, `reference/memory.md § An allocation that may fail`):
 //
@@ -91,19 +104,21 @@ import sysl.math.bigint.from_int
 //   handed to a copy. It places the part for the check and emits nothing; what is then read of it is
 //   the program's to get right, as a slot past a buffer's live run is.
 
-// The ten names, whatever claims them.
+// The names, whatever claims them.
 slot_form_word(name: string) -> bool =
     name == "slot_storage" || name == "slot_place" || name == "slot_place_run" ||
         name == "slot_vacate" || name == "slot_take" || name == "slot_put" ||
-        name == "try_slot_storage" || name == "try_heap" || name == "slot_empty" || name == "slot_vouch"
+        name == "try_slot_storage" || name == "try_heap" || name == "slot_empty" || name == "slot_vouch" ||
+        name == "slot_pop" || name == "slot_spent"
 
 // The form that makes an empty local. Every analysis asks this rather than naming it: it makes no
 // storage of its own and writes none, so to each of them it is a value nothing is in.
 empty_form(op: string) -> bool = op == "slot_empty"
 
-// The form that speaks for a part of an empty local. It reads nothing, writes nothing and emits
-// nothing, so to every analysis but the placement check it is no operation at all.
-vouch_form(op: string) -> bool = op == "slot_vouch"
+// The forms that only say something: `slot_vouch` to the placement check, and `slot_spent` to the checks
+// of what a body lets go of. They read nothing, write nothing and emit nothing, so to every other
+// analysis they are no operation at all.
+vouch_form(op: string) -> bool = op == "slot_vouch" || op == "slot_spent"
 
 // The two forms that make new storage of slots: the trapping one and the one that answers an empty
 // view where the heap refused. Every analysis asks this rather than naming either.
@@ -119,7 +134,8 @@ slot_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr], expected: Op
     if storage_form(name) then return slot_storage_call(cx, span, name, args, expected)
     if name == "try_heap" then return try_heap_call(cx, span, args)
     if empty_form(name) then return slot_empty_call(cx, span, args, expected)
-    if vouch_form(name) then return slot_vouch_call(cx, span, args)
+    if name == "slot_vouch" then return slot_vouch_call(cx, span, args)
+    if name == "slot_spent" then return slot_spent_call(cx, span, args)
     if name == "slot_take" || name == "slot_put" then return slot_move_call(cx, span, name, args)
 
     slot_write_call(cx, span, name, args)
@@ -279,6 +295,23 @@ private slot_vouch_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
     TExpr(span, TSlots("slot_vouch", one_texpr(p), texpr_type(place.unwrap()), Unit))
 end slot_vouch_call
 
+// `slot_spent(place)` -- a local, or a field reached from one, whose value is held elsewhere as well.
+private slot_spent_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
+    if args.len() != 1 then
+        return cx.err(span, s"'slot_spent' takes 1 argument — the local or the field whose value is held " +
+                      s"elsewhere too — but ${supplied(args.len(), "argument")}")
+
+    val place = type_expr_bare(cx, args[0])
+
+    if texpr_type(place) == Unknown then return bad_expr(span)
+
+    if path_root(place).is_none() then
+        return cx.err(args[0].span, "'slot_spent' speaks for a local or a field reached from one, written " +
+                      "as itself — 'name', 'self.field'")
+
+    TExpr(span, TSlots("slot_spent", one_texpr(place), texpr_type(place), Unit))
+end slot_spent_call
+
 // Whether a place is an empty local or a part of it named by fields and constant indexes.
 private vouched_part(cx: &Analyzer, place: TExpr) -> bool = *place.kind match
     TLoad(n, _) -> holds_name(cx.empty_locals, n)
@@ -368,7 +401,7 @@ private try_heap_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
         _ -> bad_expr(span)
 end try_heap_call
 
-// `slot_place(xs, i, v)`, `slot_place_run(xs, at, src)` and `slot_vacate(xs, n)`.
+// `slot_place(xs, i, v)`, `slot_place_run(xs, at, src)`, `slot_vacate(xs, n)` and `slot_pop(xs, n)`.
 private slot_write_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) -> TExpr
     val place = name == "slot_place"
     val run = name == "slot_place_run"
@@ -415,7 +448,7 @@ private slot_write_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]
 
     if run then all.push(slot_run(cx, args[2], elem, xt))
 
-    TExpr(span, TSlots(name, all, elem, Unit))
+    TExpr(span, TSlots(name, all, elem, if name == "slot_pop" then elem else Unit))
 end slot_write_call
 
 // The run `slot_place_run` fills from: a view of the element type, read-only or not, or anything
@@ -483,6 +516,7 @@ gen_slots(e: *Emit, op: string, args: Buf[TExpr], elem: Type, ty: Type) -> Val
     if op == "try_slot_storage" then return gen_try_slot_storage(e, args[0], elem, ty)
     if op == "try_heap" then return gen_try_heap(e, args[0], ty)
     if op == "slot_take" then return gen_slot_take(e, args[0], elem)
+    if op == "slot_pop" then return gen_slot_pop(e, args[0], args[1], elem)
 
     // The empty slot's contents: `slot_take`'s zero where the element holds a count, so the local's
     // release at the end of its block gives back nothing, and otherwise nothing at all -- a store of
@@ -1270,8 +1304,74 @@ private gen_slot_vacate(e: *Emit, xs: TExpr, from: TExpr, elem: Type)
     emit(e, InIntCmp(within, IUle, word_lty(e), n, view.2))
     trap_unless(e, within, "bounds")
 
-    if !contains_counted(elem) then return
+    if contains_counted(elem) then vacate_from(e, view, n, elem)
+end gen_slot_vacate
 
+// The last live slot, `at`, moved out where nothing else reads it: the value is loaded once, and the two
+// ways differ in whose share it owns -- the slot's, which the shortened prefix no longer covers, or one
+// taken for it before the slot is vacated the ordinary way.
+private gen_slot_pop(e: *Emit, xs: TExpr, at: TExpr, elem: Type) -> Val
+    val view = slot_view(e, xs)
+    val n = widen_index(e, at, at.span, BoundsCountTooWide)
+    val within = fresh_reg(e)
+
+    emit(e, InIntCmp(within, IUlt, word_lty(e), n, view.2))
+    trap_unless(e, within, "bounds")
+
+    if zero_sized(elem) then return zero_of(e, elem)
+
+    val slot = slot_at(e, elem, view.1, n)
+    val v = fresh_reg(e)
+
+    emit(e, InLoad(v, lty(e, elem), slot, AccPlain, None))
+
+    if !contains_counted(elem) then return v
+
+    val buffer_l = fresh_label(e, "pop.buffer")
+    val sole_l = fresh_label(e, "pop.sole")
+    val move_l = fresh_label(e, "pop.move")
+    val share_l = fresh_label(e, "pop.share")
+    val done_l = fresh_label(e, "pop.end")
+
+    buffer_test(e, elem, view.0, buffer_l, share_l, AccPlain)
+    emit_label(e, buffer_l)
+
+    val strong = load_strong_count(e, view.0, AccPlain, None, true)
+    val sole = fresh_reg(e)
+
+    emit(e, InIntCmp(sole, IEq, word_lty(e), strong, VInt(from_int(1))))
+    emit_term(e, InCondBr(sole, sole_l, share_l))
+    emit_label(e, sole_l)
+
+    val lp = slot_header(e, elem, view.0, header_fields())
+    val live = fresh_reg(e)
+
+    emit(e, InLoad(live, word_lty(e), lp, AccPlain, None))
+
+    // The prefix may still cover slots a vacate left while a view was out; only the slot that ends it
+    // can be given up by shortening it.
+    val edge = slot_at(e, elem, slot_header(e, elem, view.0, buf_elems_field(e, elem)), live)
+    val ends = fresh_reg(e)
+
+    emit(e, InIntCmp(ends, IEq, LPtr, slot_at(e, elem, slot, VInt(from_int(1))), edge))
+    emit_term(e, InCondBr(ends, move_l, share_l))
+    emit_label(e, move_l)
+
+    val fewer = fresh_reg(e)
+
+    emit(e, InBin(fewer, OpSub, word_lty(e), live, VInt(from_int(1))))
+    emit(e, InStore(word_lty(e), fewer, lp, AccPlain, None))
+    emit_term(e, InBr(done_l))
+    emit_label(e, share_l)
+    retain_value(e, elem, v)
+    vacate_from(e, view, n, elem)
+    emit_term(e, InBr(done_l))
+    emit_label(e, done_l)
+    own_temp(e, v, elem)
+end gen_slot_pop
+
+// Every live slot from `n` on let go of, where the storage is a slot buffer nothing else holds.
+private vacate_from(e: *Emit, view: (Val, Val, Val), n: Val, elem: Type)
     val buffer_l = fresh_label(e, "slot.buffer")
     val sole_l = fresh_label(e, "slot.sole")
     val drop_l = fresh_label(e, "slot.drop")
@@ -1313,7 +1413,7 @@ private gen_slot_vacate(e: *Emit, xs: TExpr, from: TExpr, elem: Type)
     each_element_release(e, elem, cut, gone)
     emit_term(e, InBr(kept_l))
     emit_label(e, kept_l)
-end gen_slot_vacate
+end vacate_from
 
 // The owner, the first element and the length of a view.
 private slot_view(e: *Emit, xs: TExpr) -> (Val, Val, Val)

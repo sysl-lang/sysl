@@ -84,6 +84,10 @@ value_parts(e: TExpr) -> Buf[TExpr]
             out.push(updated_value(TWrite(place, op, v, dispatch, buf(), check)))
         TIncDec(place, _, _, _, _) -> out.push(place)
 
+        // What a slot is moved out of answers is what a read of the slot would; the other forms make
+        // storage nothing is in yet, or answer nothing.
+        TSlots(op, args, elem, _) -> slot_part(&out, e, op, args, elem)
+
         // The value of whichever way was taken.
         TSeq(exprs) -> if !exprs.is_empty() then out.push(exprs[exprs.len() - 1])
         TBlockExpr(b) -> block_part(&out, b)
@@ -103,7 +107,7 @@ value_parts(e: TExpr) -> Buf[TExpr]
         TCheckedLoop(_, _, loop_expr) -> out.push(loop_expr)
 
         // Read out of storage, the address of storage, or a call's answer: each walk's own question.
-        TLoad(_, _) | TGlobal(_, _, _) | TDeref(_, _) | TIndex(_, _, _) | TAddrOf(_, _) | TSlots(_, _, _, _) |
+        TLoad(_, _) | TGlobal(_, _, _) | TDeref(_, _) | TIndex(_, _, _) | TAddrOf(_, _) |
         TAtomic(_, _, _, _, _, _) | TVecLoad(_, _, _) | TVaArg(_, _) | TResult(_) | TOld(_, _) |
         TCall(_, _, _, _) | TCallPtr(_, _, _, _) | TVCall(_, _, _, _, _) -> ()
 
@@ -120,6 +124,17 @@ value_parts(e: TExpr) -> Buf[TExpr]
 
     out
 end value_parts
+
+// The read `slot_take(p)` and `slot_pop(xs, n)` answer the value of: the place `p` is written as the
+// address of, or what it points at, and `xs[n]`.
+private slot_part(out: *Buf[TExpr], e: TExpr, op: string, args: Buf[TExpr], elem: Type)
+    if op == "slot_take" && args.len() == 1
+        *args[0].kind match
+            TAddrOf(place, _) -> out.push(place)
+            _ -> out.push(TExpr(e.span, TDeref(args[0], elem)))
+    else if op == "slot_pop" && args.len() == 2
+        out.push(TExpr(e.span, TIndex(args[0], args[1], elem)))
+end slot_part
 
 private block_part(out: *Buf[TExpr], b: TBlock) = if b.result.is_some() then out.push(b.result.unwrap())
 

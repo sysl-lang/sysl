@@ -798,6 +798,8 @@ check_decl_capabilities(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtable
     check_needs_names(a)
 
     val core = capability_core()
+    var ghosts: Buf[string] = buf()
+    var graph: Buf[TFunc] = buf()
 
     // One walk per capability rather than one per declaration: what a reader has to change is the
     // reference, and a reference refused for two capabilities at once is one line with one fix.
@@ -808,7 +810,15 @@ check_decl_capabilities(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtable
         // one with nothing to ask pays nothing for it.
         if seeds.is_empty() then continue
 
-        val walk = reaches_over(funcs, vtables, seeds)
+        // Made once for every capability asked about, since it reads each body.
+        if graph.is_empty()
+            ghosts = ghost_names(a, funcs)
+            graph = with_clauses(funcs, ghosts)
+        end if
+
+        val released = let_goes(a, funcs, graph, vals, vtables, seeds)
+        val walk = released.walk
+        val hidden: &Hidden = Hidden(ghosts, released.points)
 
         for i in 0..<funcs.len()
             val f = funcs[i]
@@ -834,8 +844,12 @@ check_decl_capabilities(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtable
 
             if !lacks(a, scope, module_name, cap, scaffolding) then continue
 
-            blame_needs(a, walk, scope, f.body, cap,
-                        why_lacking(a, scope, module_name, cap, scaffolding))
+            val why = why_lacking(a, scope, module_name, cap, scaffolding)
+
+            blame_needs(a, walk, scope, f.body, cap, why)
+
+            for run in hidden_runs(hidden, f)
+                blame_needs(a, walk, scope, run.body, cap, why + run.said)
 
         for i in 0..<vals.len()
             val v = vals[i]
@@ -849,8 +863,12 @@ check_decl_capabilities(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtable
 
             if !lacks(a, scope, module_name, cap, scaffolding) then continue
 
-            blame_needs_expr(a, walk, scope, v.init.unwrap(), cap,
-                             why_lacking(a, scope, module_name, cap, scaffolding))
+            val why = why_lacking(a, scope, module_name, cap, scaffolding)
+
+            blame_needs_expr(a, walk, scope, v.init.unwrap(), cap, why)
+
+            for run in let_go_runs(hidden, initializer_key(v.symbol), TBlock(buf(), None, Unit, None))
+                blame_needs(a, walk, scope, run.body, cap, why + run.said)
 end check_decl_capabilities
 
 // Each node is asked with the tables its whole body erases into (`reaches.sysl`'s `reached_tables`),
@@ -860,15 +878,28 @@ private blame_needs(a: &Analysis, walk: &Reaches, scope: Scope, b: TBlock, cap: 
     val tables = reached_tables(walk, refs_of_block(b))
 
     walk_block_stmts(b, TWalk(false, e -> blame_needs_one(a, walk, tables, scope, e, cap, why),
-                              w -> (), st -> ()))
+                              w -> blame_needs_write(a, walk, scope, w, cap, why), st -> ()))
 end blame_needs
+
+// A write's own names -- its operator, the invariant and the predicate it runs -- reported at the place
+// it writes, as `no_alloc.sysl`'s `blame_write` reports them.
+private blame_needs_write(a: &Analysis, walk: &Reaches, scope: Scope, w: TWrite, cap: string, why: string)
+    val refs = no_refs()
+
+    write_refs(refs, w)
+
+    val mine = named_reach(walk, refs)
+
+    if mine.is_some() && !refused_as_module(a, scope, w.place.span, cap) then
+        needs_fault(a, scope, w.place.span, mine.unwrap(), cap, why)
+end blame_needs_write
 
 private blame_needs_expr(a: &Analysis, walk: &Reaches, scope: Scope, e: TExpr, cap: string,
                          why: string)
     val tables = reached_tables(walk, refs_of_expr(e))
 
-    walk_texpr(e, TWalk(false, n -> blame_needs_one(a, walk, tables, scope, n, cap, why), w -> (),
-                        st -> ()))
+    walk_texpr(e, TWalk(false, n -> blame_needs_one(a, walk, tables, scope, n, cap, why),
+                        w -> blame_needs_write(a, walk, scope, w, cap, why), st -> ()))
 end blame_needs_expr
 
 private blame_needs_one(a: &Analysis, walk: &Reaches, tables: Buf[string], scope: Scope, e: TExpr,
@@ -879,14 +910,18 @@ private blame_needs_one(a: &Analysis, walk: &Reaches, tables: Buf[string], scope
     if reaches_a_seed(walk, with_tables(strict_refs(e), tables)) then return
     if refused_as_module(a, scope, e.span, cap) then return
 
-    // What the reader's code reached is named, and the declaration that asked for the capability
-    // after it where the two differ (`reaches.sysl`'s `named_reach`).
-    val (who, seed) = mine.unwrap()
+    needs_fault(a, scope, e.span, mine.unwrap(), cap, why)
+end blame_needs_one
+
+// What the reader's code reached is named, and the declaration that asked for the capability after it
+// where the two differ (`reaches.sysl`'s `named_reach`).
+private needs_fault(a: &Analysis, scope: Scope, at: Span, named: (string, string), cap: string, why: string)
+    val (who, seed) = named
     val through = if who == seed then "" else s" through '${seed_shown(a, scope, seed)}'"
 
-    a.fault(scope, e.span, s"this reaches '${seed_shown(a, scope, who)}', which needs '$cap'$through, " +
-            s"and $why")
-end blame_needs_one
+    a.fault(scope, at, s"${reached_phrase(a, who, seed_shown(a, scope, who))}, which needs '$cap'$through, " +
+            s"and $why${hidden_way_out(a, who)}")
+end needs_fault
 
 // Whether `check_gated_modules` already refused a reference inside `span` for `cap`.
 //

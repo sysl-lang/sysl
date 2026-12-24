@@ -202,10 +202,9 @@ check_no_alloc(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
     var seeds: Buf[string] = buf()
     var made: Buf[(string, string)] = buf()
 
-    // A body that lets go of a `@unique` value reaches its destructor, which the drop glue calls
-    // without a word in the body (`unique_moves.sysl`'s `with_value_drops`).
-    val bodies = with_value_drops(a, funcs)
-    val graph = with_abstract_callees(a, bodies)
+    val ghosts = ghost_names(a, funcs)
+    val called = with_abstract_callees(a, funcs)
+    val graph = with_clauses(called, ghosts)
 
     for item in graph
         first_allocation(a, item.body) match
@@ -214,26 +213,28 @@ check_no_alloc(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
                 made.push((item.name, what))
             None -> ()
 
-    var walk = reaches_over(graph, vtables, seeds)
+    val first = reaches_over(graph, vtables, seeds)
 
     // **A body holding an interpolation that renders onto the heap makes that string itself**, as it
     // did when the compiler built it: a caller's refusal names that body as where the string is made,
     // not the library's buffer three calls further on. Which literal renders onto the heap is a
     // question of what its builder reaches, so it is asked of the first walk.
-    var renderers = 0
+    var renderers: Buf[string] = buf()
 
     for item in graph
-        if holds_string(seeds, item.name) then continue
+        if !holds_string(seeds, item.name) && renders_onto_heap(a, first, item.body) then renderers.push(item.name)
 
-        if renders_onto_heap(a, walk, item.body)
-            seeds.push(item.name)
-            made.push((item.name, RendersAs))
-            renderers += 1
+    for name in renderers
+        seeds.push(name)
+        made.push((name, RendersAs))
 
-    if renderers > 0 then walk = reaches_over(graph, vtables, seeds)
+    // And with what each body lets go of: a destructor runs there without a word in the body.
+    val released = let_goes(a, with_written_bodies(a, called), graph, vals, vtables, seeds)
+    val walk = released.walk
+    val hidden: &Hidden = Hidden(ghosts, released.points)
 
-    for i in 0..<bodies.len()
-        val f = bodies[i]
+    for i in 0..<funcs.len()
+        val f = funcs[i]
 
         // **A GENERIC IS ANSWERED FOR BY THE BODY IT WAS WRITTEN AS, AND AN INSTANTIATION OF ONE BY
         // NOBODY** (`reference/modules.md § A generic answers for what it wrote, not for what its
@@ -275,6 +276,7 @@ check_no_alloc(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
             Some(held) ->
                 scan_allocations(a, scope, f.body, held.why)
                 blame_block(a, walk, scope, f.body, held)
+                blame_hidden(a, walk, scope, f, hidden, held)
             None -> ()
 
     // **And the generic declarations, by the body each was written as.** The loop above passed every
@@ -303,9 +305,10 @@ check_no_alloc(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
             Some(held) ->
                 scan_allocations(a, scope, f.body, held.why)
                 blame_block(a, walk, scope, f.body, held)
+                blame_hidden(a, walk, scope, named, hidden, held)
             None -> ()
 
-    check_instances(a, walk, funcs, from, NoAllocWord, made, false)
+    check_instances(a, walk, funcs, hidden, from, NoAllocWord, made, false)
 
     // The module storage is code like any other: an initializer that makes heap storage makes it in
     // the module that wrote the declaration.
@@ -331,6 +334,7 @@ check_no_alloc(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
         walk_texpr(v.init.unwrap(), expr_walk(false, e -> scan_one(a, scope, skip, kept, e, why)))
         walk_texpr(v.init.unwrap(), TWalk(false, e -> blame_one(a, walk, scope, e, held, said),
                                           w -> blame_write(a, walk, scope, w, held, said), st -> ()))
+        blame_let_goes(a, walk, scope, v, hidden, held)
 end check_no_alloc
 
 // The word `@no_alloc` is recorded under on a function's marks: what follows `no_`.
@@ -437,7 +441,7 @@ end unchosen
 // in the declaration's file is skipped, so a `str(42)` in the body is one refusal, not one per type.
 // A module's clause is not followed here -- an instance of a generic answers to nobody's module
 // (`reference/modules.md § A generic answers for what it wrote`); only the declaration's own word is.
-check_instances(a: &Analysis, walk: &Reaches, funcs: Buf[TFunc], from: usize, word: string,
+check_instances(a: &Analysis, walk: &Reaches, funcs: Buf[TFunc], hidden: &Hidden, from: usize, word: string,
                 made: Buf[(string, string)], blocking: bool)
     for i in 0..<funcs.len()
         val f = funcs[i]
@@ -452,18 +456,40 @@ check_instances(a: &Analysis, walk: &Reaches, funcs: Buf[TFunc], from: usize, wo
         val why = s"'${qualified_name(origin.unwrap())}' declared '@no_$word' (instance " +
                   s"'${qualified_name(f.name)}')"
         val held = Promised(why, Some(f.name), made, blocking, "")
-        val said = blamed()
-        val deferred: &Deferred = Deferred(buf(), true)
 
-        if !blocking
-            walk_block_stmts(f.body, scan_walk(a, scope, skip, deferred, why))
+        blame_instance(a, walk, scope, f.body, skip, held)
 
-        walk_block_stmts(f.body, TWalk(false,
-                                       e -> if !skip.covers(e.span) then blame_one(a, walk, scope, e, held, said),
-                                       w -> if !skip.covers(w.place.span) then
-                                                blame_write(a, walk, scope, w, held, said),
-                                       st -> ()))
+        for run in hidden_runs(hidden, f)
+            blame_instance(a, walk, scope, run.body, skip, held with { why = why + run.said })
 end check_instances
+
+private blame_instance(a: &Analysis, walk: &Reaches, scope: Scope, b: TBlock, skip: &Skipped, held: Promised)
+    val said = blamed()
+    val deferred: &Deferred = Deferred(buf(), true)
+
+    if !held.blocking then walk_block_stmts(b, scan_walk(a, scope, skip, deferred, held.why))
+
+    walk_block_stmts(b, TWalk(false, e -> if !skip.covers(e.span) then blame_one(a, walk, scope, e, held, said),
+                              w -> if !skip.covers(w.place.span) then blame_write(a, walk, scope, w, held, said),
+                              st -> ()))
+end blame_instance
+
+// Holds the hidden calls of a body -- the clauses it runs, the destructors -- to the promise it made, each
+// as a block of its own.
+blame_hidden(a: &Analysis, walk: &Reaches, scope: Scope, f: TFunc, hidden: &Hidden, held: Promised)
+    for run in hidden_runs(hidden, f)
+        val why = held.why + run.said
+
+        if !held.blocking then scan_allocations(a, scope, run.body, why)
+
+        blame_block(a, walk, scope, run.body, held with { why = why })
+end blame_hidden
+
+// The same of the destructors an initializer of module storage runs.
+blame_let_goes(a: &Analysis, walk: &Reaches, scope: Scope, v: TVal, hidden: &Hidden, held: Promised)
+    for run in let_go_runs(hidden, initializer_key(v.symbol), TBlock(buf(), None, Unit, None))
+        blame_block(a, walk, scope, run.body, held with { why = held.why + run.said })
+end blame_let_goes
 
 // The spans of the errors reported in one file since the `from`th.
 private reported_since(a: &Analysis, from: usize, file: string) -> Buf[(usize, usize)]
@@ -498,8 +524,10 @@ with_abstract_callees(a: &Analysis, funcs: Buf[TFunc]) -> Buf[TFunc]
 
     var named: Buf[string] = buf()
 
-    for i in 0..<a.tables.abstracts.len()
-        val calls = refs_of_block(a.tables.abstracts[i].body).calls
+    // Its clauses call other generics as its statements do, a `@ghost` one's among them: a name with no
+    // caller in the graph is a body nothing arrives at.
+    for f in with_clauses(a.tables.abstracts, buf())
+        val calls = refs_of_block(f.body).calls
 
         for c in calls
             if holds_string(named, c) || !c.contains("{") then continue
@@ -515,6 +543,19 @@ with_abstract_callees(a: &Analysis, funcs: Buf[TFunc]) -> Buf[TFunc]
 
     out
 end with_abstract_callees
+
+// The bodies of the call graph, and beside them every generic by the body it was written as, under its key.
+with_written_bodies(a: &Analysis, funcs: Buf[TFunc]) -> Buf[TFunc]
+    var out: Buf[TFunc] = buf()
+
+    for f in funcs
+        out.push(f)
+
+    for f in a.tables.abstracts
+        out.push(f with { name = abstract_key(a, f) })
+
+    out
+end with_written_bodies
 
 // The key a generic body is called by, and the one its instances name as their origin: it is filed
 // under its bare name in its own file (`free`), where every call to it says the module (`thing$free`).
@@ -735,7 +776,8 @@ private reaches_fault(a: &Analysis, walk: &Reaches, scope: Scope, at: Span, refs
     end if
 
     val far = qualified_name(reader_side(a, who))
-    val through = if who == seed then "" else s" through '${qualified_name(reader_side(a, seed))}'"
+    val through = if who == seed then ""
+    else s" through ${hidden_body(a, seed).unwrap_or(s"'${qualified_name(reader_side(a, seed))}'")}"
 
     // **A blocking refusal names what the reader called and the declaration marked '@blocks' it
     // arrives at**, and no chain: the far end is where the waiting is, and the near end the line to
@@ -749,14 +791,14 @@ private reaches_fault(a: &Analysis, walk: &Reaches, scope: Scope, at: Span, refs
         val near = qualified_name(declared_as(a, who))
         val via = if who == seed then "" else s" through '${qualified_name(declared_as(a, seed))}'"
 
-        a.fault(scope, at, s"this reaches '$near', which blocks$via, and ${held.why} — a $holder " +
-                "that may not block may only call what never does")
+        a.fault(scope, at, s"${reached_phrase(a, who, near)}, which blocks$via, and ${held.why} — a $holder " +
+                s"that may not block may only call what never does${hidden_way_out(a, who)}")
         return
     end if
 
     if held.func.is_none()
-        a.fault(scope, at, s"this reaches '$far', which makes heap storage$through, and ${held.why} " +
-                "— an allocator-free module may only call what is allocator-free itself")
+        a.fault(scope, at, s"${reached_phrase(a, who, far)}, which makes heap storage$through, and ${held.why} " +
+                s"— an allocator-free module may only call what is allocator-free itself${hidden_way_out(a, who)}")
         return
     end if
 
@@ -776,11 +818,11 @@ private reaches_fault(a: &Analysis, walk: &Reaches, scope: Scope, at: Span, refs
         route = s", by the call path '${qualified_name(held.func.unwrap())}'"
 
         for step in chain
-            route = route + s" → '${qualified_name(reader_side(a, step))}'"
+            route = route + s" → ${hidden_body(a, step).unwrap_or(s"'${qualified_name(reader_side(a, step))}'")}"
     end if
 
-    a.fault(scope, at, s"this reaches '$far', which makes $what$route, and ${held.why} — an " +
-            "allocator-free function may only call what is allocator-free itself")
+    a.fault(scope, at, s"${reached_phrase(a, who, far)}, which makes $what$route, and ${held.why} — an " +
+            s"allocator-free function may only call what is allocator-free itself${hidden_way_out(a, who)}")
 end reaches_fault
 
 // The library member a symbol is a copy of, where that member is one of the two that render a value
@@ -831,9 +873,10 @@ end handle_side
 
 // The core a handle holds, with the handle's own base: a struct of one field, that field a counted
 // reference to another struct -- which is not itself a handle. A struct wrapping a `Buf` (`ByteSink`)
-// has that shape too, `Buf` being a reference, but `Buf` is what a program writes and never a core.
+// has that shape too, `Buf` being a reference, but `Buf` is what a program writes and never a core. Nor
+// is what a struct of the program's own holds: its reader can name both.
 private held_core(t: Type) -> Option[(string, string)] = t match
-    Struct(d) if d.fields.len() == 1 -> d.fields[0].1 match
+    Struct(d) if d.fields.len() == 1 && in_library(d.base) -> d.fields[0].1 match
         Ref(inner, _, _) -> *inner match
             Struct(c) -> if held_core(*inner).is_some() then None else Some((d.base, c.base))
             _ -> None
