@@ -1077,6 +1077,38 @@ main()
 42
 ```
 
+**A buffer answered holding an address lends what is read out of it as well**: an element, one popped,
+one a loop hands out, one read through a `view()` or a cut of the view, is what the call put there.
+
+```sysl
+import sysl.buf.*
+
+var stash: Buf[*int] = buf()
+
+one(p: *int) -> Buf[*int]
+    var b: Buf[*int] = buf()
+
+    b.push(p)
+    b
+end one
+
+keep(p: *int)
+    val v = one(p).view()
+
+    stash.push(v[0])
+end keep
+
+run()
+    var x = 41
+
+    keep(&x)
+end run
+```
+
+```error
+'keep' keeps its parameter 'p' (it is passed to 'push', which keeps it), and '&x' is the address of a local of 'run'
+```
+
 A pointer the callee **read out of** what it was handed — `q.first()` answering `self.head` — is
 somebody else's address, and is the caller's to keep.
 
@@ -1224,8 +1256,12 @@ one C programs live by — **a pointer handed to a call is borrowed for the call
   written**: an `impl` method keeping what its trait's declaration does not name, a closure keeping its
   parameter, a function whose address is taken keeping one. The declaration of an `extern` is trusted:
   a C function holding a pointer past the call without saying so is a wrong declaration.
-- **There is no whole-program answer**: no table of the bodies a call through an object or a pointer
-  may land in is consulted, since which one it lands in is decided when the program runs.
+- **What a call keeps has no whole-program answer**: no table of the bodies a call through an object or
+  a pointer may land in is consulted, since which one it lands in is decided when the program runs.
+- **Whether a function that keeps an object's answer keeps the object is read off the
+  implementations**: `drain(s: *Source)` storing an element of `s.give()` keeps what `s` holds where some
+  implementation's `give` answers with it, and not where every one answers with something else. A
+  `build-lib` asks the implementations it sees, and the program that brings another asks again.
 
 ```sysl
 @answers(s)

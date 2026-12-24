@@ -1,0 +1,529 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A buffer a call answered, holding an address the call was handed: what is read out of its slots --
+// an element, one popped, one read through a view of it or a cut of that view, one a loop hands out --
+// is that address, for the parameter a body keeps and for the storage a frame lends (`keeps.sysl`'s
+// `reads_held_buffer`, `held_buffer_core`). Beside each is a near miss: a buffer of numbers, one the call
+// filled from module storage, an element kept no longer than the frame.
+//
+// Through a trait's object the answer is made of the object where a body behind it says so
+// (`bodies_behind`), so a canvas whose overlays hold nothing of it is not kept by who keeps them.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private vab_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-vab").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end vab_outcome
+
+private const vab_head: string = raw"""
+    import sysl.buf.*
+
+    var spare = 5
+    var stash: Buf[*int] = buf()
+
+    one(p: *int) -> Buf[*int]
+        var b: Buf[*int] = buf()
+
+        b.push(p)
+        b
+    end one
+
+    """
+
+private const vab_tail: string = raw"""
+
+    f()
+        var x = 41
+
+        keep(&x)
+    end f
+
+    main()
+        f()
+        println(stash.len())
+    end main
+    """
+
+// `keep`, handed a local's address by `f`, is refused as keeping it.
+private vab_keeps(body: string)
+    if xvr_no_library() then return
+
+    val out = vab_outcome(vab_head + body + vab_tail)
+
+    assert_eq(out.1, -1, out.0)
+    assert(out.0.index_of("'keep' keeps its parameter 'p'").is_some(), out.0)
+end vab_keeps
+
+// The same program is accepted, and `kept` addresses are in module storage once it has run.
+private vab_accepts(body: string, kept: int)
+    if xvr_no_library() then return
+
+    val out = vab_outcome(vab_head + body + vab_tail)
+
+    assert_eq(out.0, s"$kept\n")
+    assert_eq(out.1, 0)
+end vab_accepts
+
+private const vab_frame_tail: string = raw"""
+
+    main()
+        f()
+        println(stash.len())
+    end main
+    """
+
+// `f` itself puts what its own local's address went into where it outlives the call.
+private vab_frame_refused(body: string)
+    if xvr_no_library() then return
+
+    val out = vab_outcome(vab_head + body + vab_frame_tail)
+
+    assert_eq(out.1, -1, out.0)
+    assert(out.0.index_of("the address of a local of 'f'").is_some(), out.0)
+end vab_frame_refused
+
+private vab_frame_accepts(body: string, kept: int)
+    if xvr_no_library() then return
+
+    val out = vab_outcome(vab_head + body + vab_frame_tail)
+
+    assert_eq(out.0, s"$kept\n")
+    assert_eq(out.1, 0)
+end vab_frame_accepts
+
+// -- a parameter, through a buffer a call answered -------------------------------------------------
+
+@test("an element of a view of an answered buffer is what the call was handed")
+vab_view()
+    vab_keeps(raw"""
+        keep(p: *int)
+            val v = one(p).view()
+
+            stash.push(v[0])
+        end keep
+        """)
+    vab_keeps("keep(p: *int) = stash.push(one(p).view()[0])")
+
+@test("so is an element of the buffer itself, and one popped from it")
+vab_element()
+    vab_keeps("keep(p: *int) = stash.push(one(p)[0])")
+    vab_keeps(raw"""
+        keep(p: *int)
+            var b = one(p)
+
+            stash.push(b.pop().unwrap())
+        end keep
+        """)
+
+@test("so is an element of a cut of the view")
+vab_cut()
+    vab_keeps(raw"""
+        keep(p: *int)
+            val v = one(p).view()
+            val w = v[0..<1]
+
+            stash.push(w[0])
+        end keep
+        """)
+
+@test("so is what a loop hands out, over the buffer, over the view, or by index")
+vab_loops()
+    vab_keeps(raw"""
+        keep(p: *int)
+            for q in one(p)
+                stash.push(q)
+        end keep
+        """)
+    vab_keeps(raw"""
+        keep(p: *int)
+            for q in one(p).view()
+                stash.push(q)
+        end keep
+        """)
+    vab_keeps(raw"""
+        keep(p: *int)
+            val v = one(p).view()
+
+            for i in 0..<v.len
+                stash.push(v[i])
+        end keep
+        """)
+
+@test("so is one read out of a buffer in a struct, a tuple or an 'Option'")
+vab_held_buffers()
+    vab_keeps(raw"""
+        struct Bag
+            items: Buf[*int]
+            n: int
+
+        bag(p: *int) -> Bag = Bag(one(p), 1)
+
+        keep(p: *int)
+            val g = bag(p)
+            val v = g.items.view()
+
+            stash.push(v[0])
+        end keep
+        """)
+    vab_keeps(raw"""
+        two(p: *int) -> (Buf[*int], int) = (one(p), 1)
+
+        keep(p: *int)
+            val t = two(p)
+            val v = t.0.view()
+
+            stash.push(v[0])
+        end keep
+        """)
+    vab_keeps(raw"""
+        maybe(p: *int) -> Option[Buf[*int]] = Some(one(p))
+
+        keep(p: *int)
+            maybe(p) match
+                Some(b) ->
+                    val v = b.view()
+
+                    stash.push(v[0])
+                None -> ()
+        end keep
+        """)
+
+@test("so is a pointer inside an element")
+vab_inside_an_element()
+    vab_keeps(raw"""
+        struct Cell
+            at: *int
+            n: int
+
+        cells(p: *int) -> Buf[Cell]
+            var b: Buf[Cell] = buf()
+
+            b.push(Cell(p, 1))
+            b
+        end cells
+
+        keep(p: *int)
+            val v = cells(p).view()
+
+            stash.push(v[0].at)
+        end keep
+        """)
+
+@test("a method and a function reading the view answer what it holds")
+vab_answered_on()
+    vab_keeps(raw"""
+        struct Bag
+            items: Buf[*int]
+            n: int
+
+            first(self) -> *int
+                val v = self.items.view()
+
+                v[0]
+            end first
+
+        bag(p: *int) -> Bag = Bag(one(p), 1)
+
+        keep(p: *int) = stash.push(bag(p).first())
+        """)
+    vab_keeps(raw"""
+        pick(b: Buf[*int]) -> *int
+            val v = b.view()
+
+            v[0]
+        end pick
+
+        keep(p: *int) = stash.push(pick(one(p)))
+        """)
+
+@test("a function handed the buffer, or the view, that keeps an element keeps what it holds")
+vab_handed_on()
+    vab_keeps(raw"""
+        take(b: Buf[*int])
+            val v = b.view()
+
+            stash.push(v[0])
+        end take
+
+        keep(p: *int) = take(one(p))
+        """)
+    vab_keeps(raw"""
+        take(v: []const *int) = stash.push(v[0])
+
+        keep(p: *int) = take(one(p).view())
+        """)
+
+@test("numbers read out of an answered buffer, and pointers kept no longer than the call, are free")
+vab_near_misses()
+    vab_accepts(raw"""
+        var last = 0
+
+        keep(p: *int)
+            val v = one(p).view()
+            var mine: Buf[*int] = buf()
+
+            mine.push(v[0])
+            last = *v[0] + int(v.len)
+
+            for q in v
+                last += *q
+        end keep
+        """, 0)
+    vab_accepts(raw"""
+        fresh(p: *int) -> Buf[*int]
+            var b: Buf[*int] = buf()
+
+            *p += 1
+            b.push(&spare)
+            b
+        end fresh
+
+        keep(p: *int)
+            val v = fresh(p).view()
+
+            stash.push(v[0])
+        end keep
+        """, 1)
+
+// -- through a trait's object ----------------------------------------------------------------------
+
+private const vab_source: string = raw"""
+    trait Source
+        give(*self) -> Buf[*int]
+
+    struct Has
+        p: *int
+        mine: Buf[*int]
+
+    drain(s: *Source)
+        val v = s.give().view()
+
+        stash.push(v[0])
+    end drain
+
+    keep(p: *int)
+        var h = Has(p, one(&spare))
+
+        drain(&h)
+    end keep
+
+    """
+
+@test("an object whose answer is built of what it holds is kept by who keeps the answer's elements")
+vab_object_answers()
+    vab_keeps(vab_source + raw"""
+        impl Source for Has
+            give(*self) -> Buf[*int] = one(self.p)
+        """)
+
+@test("an object whose answer holds nothing of it is not")
+vab_object_answers_other()
+    vab_accepts(vab_source + raw"""
+        impl Source for Has
+            give(*self) -> Buf[*int] = one(&spare)
+        """, 1)
+
+@test("one implementation of several is enough")
+vab_object_one_of_two()
+    vab_keeps(vab_source + raw"""
+        struct Plain
+            n: int
+
+        impl Source for Plain
+            give(*self) -> Buf[*int] = one(&spare)
+
+        impl Source for Has
+            give(*self) -> Buf[*int] = one(self.p)
+
+        plain()
+            var a = Plain(1)
+
+            drain(&a)
+        end plain
+        """)
+
+@test("a boxed object's answer is made of what the box holds")
+vab_boxed_object()
+    vab_keeps(raw"""
+        trait Source
+            give(&self) -> Buf[*int]
+
+        struct Has
+            p: *int
+
+        impl Source for Has
+            give(&self) -> Buf[*int] = one(self.p)
+
+        drain(s: &Source)
+            val v = s.give().view()
+
+            stash.push(v[0])
+        end drain
+
+        keep(p: *int) = drain(Has(p))
+        """)
+
+@test("an argument the declaration says a call answers with is in the buffer it answers")
+vab_object_argument()
+    vab_keeps(raw"""
+        trait Source
+            @answers(p)
+            give(*self, p: *int) -> Buf[*int]
+
+        struct Has
+            n: int
+
+        impl Source for Has
+            give(*self, p: *int) -> Buf[*int] = one(p)
+
+        put(s: *Source, p: *int)
+            val v = s.give(p).view()
+
+            stash.push(v[0])
+        end put
+
+        keep(p: *int)
+            var h = Has(1)
+
+            put(&h, p)
+        end keep
+        """)
+
+@test("an object holding what is tracked in one field, answering with another, is not kept")
+vab_object_other_field()
+    vab_accepts(vab_source + raw"""
+        impl Source for Has
+            give(*self) -> Buf[*int] = self.mine
+        """, 1)
+
+// -- in the frame the storage belongs to -----------------------------------------------------------
+
+@test("a frame that keeps an element of a buffer answered for its own local is refused")
+vab_frame_elements()
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+            val v = one(&x).view()
+
+            stash.push(v[0])
+        end f
+        """)
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+            val w = one(&x).view()[0..<1]
+
+            stash.push(w[0])
+        end f
+        """)
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+
+            stash.push(one(&x)[0])
+        end f
+        """)
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+
+            stash.push(one(&x).pop().unwrap())
+        end f
+        """)
+
+@test("and so is one a loop hands out")
+vab_frame_loops()
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+
+            for q in one(&x).view()
+                stash.push(q)
+        end f
+        """)
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+
+            for q in one(&x)
+                stash.push(q)
+        end f
+        """)
+
+@test("a frame reads its own buffer's elements and keeps another's")
+vab_frame_near_misses()
+    vab_frame_accepts(raw"""
+        f()
+            var x = 41
+            val v = one(&x).view()
+
+            x += *v[0]
+
+            for q in v
+                x += *q
+
+            stash.push(one(&spare).view()[0])
+        end f
+        """, 1)
+
+// -- what is not followed yet ----------------------------------------------------------------------
+
+// TODO: un-ignore when a walk of anything read at any depth tells a buffer refilled in place from one
+// whose elements are moved somewhere else.
+@test(ignore: "an implementation keeping an element of a buffer its object holds is not refused")
+vab_implementation_keeps_an_element()
+    vab_frame_refused(raw"""
+        trait Leaker
+            leak(*self)
+
+        struct Has
+            items: Buf[*int]
+
+        impl Leaker for Has
+            leak(*self) = stash.push(self.items.view()[0])
+
+        run(l: *Leaker) = l.leak()
+
+        f()
+            var x = 41
+            var h = Has(one(&x))
+
+            run(&h)
+        end f
+        """)
+
+// TODO: un-ignore when the names a pattern binds are followed in the frame that lent the storage.
+@test(ignore: "a frame does not follow its address into a name a pattern binds")
+vab_frame_pattern()
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+
+            Some(&x) match
+                Some(q) -> stash.push(q)
+                None -> ()
+        end f
+        """)
