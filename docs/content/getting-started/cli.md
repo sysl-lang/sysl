@@ -1874,8 +1874,9 @@ lines. `--verbose` reports what the build did, not how long it took; for phase t
 compile a large program as several clangs at once, and `test` also runs one process per test and,
 for a very large suite, builds several shards at once. Each of those pools is sized by the processor
 count. `--max-mem <size>` also holds each to what fits the budget: a child starts only where the
-ones already running, plus it, fit at the pool's estimate of one child, in what is left of the budget
-once the command's own memory is taken out of it. So a pool runs as many at
+ones already running, plus it, fit in what is left of the budget once the command's own memory is taken
+out of it. Each one running is counted at the most it has been seen to hold, or at what it is expected to
+hold where that is more, and the new one at the pool's estimate. So a pool runs as many at
 once as the fewer of the processors and the budget allow. At least one always runs, so a budget
 smaller than any child makes the run slower, never stuck. The size is a whole number with a binary
 unit — `K`, `M`, `G` or `T`, in either case:
@@ -1886,10 +1887,21 @@ sysl build . --max-mem=512M
 ```
 
 Anything else, `0G` included, is refused before the command starts. The estimate of one child begins at a
-deliberately high figure — 2 GiB for a clang, 1 GiB for a test, 6 GiB for a shard's build — until
-the first child has ended, then becomes the mean of the peaks of the children that have ended, so it
-comes down to what the run really uses. A clang's or test's peak is the most of its resident memory
-seen while it ran; a process it starts in turn is counted on its own, not in its parent's figure.
+deliberately high figure — 2 GiB for a clang, 1 GiB for a test, 6 GiB for a shard's build — and
+then follows the peaks of the children that have ended, their mean plus their usual distance from it, so
+it comes down to what the run really uses.
+
+**A test is judged by how long it has run and how far it has grown.** Most tests of a
+suite end in milliseconds and hold next to nothing, and the few that compile a program or start a server
+run for seconds. So a test still running is counted at what the tests that ran as long as it has, or grew
+as large, came to, or at 1 GiB where none has yet, and one about to start at 1 GiB too, or just under half
+the budget where that is less. A run of small tests therefore never makes room for a dozen large ones to start together.
+
+**A child's peak counts the processes it started, and theirs in turn**, for a clang as for a test: a test that
+runs a compiler or a server is charged what the whole tree of them held at once. It is sampled while the
+test runs, so the budget is a target and not a wall: children that grow together after they were let in
+can pass it until one ends, and nothing more starts until they are back under it. One child always runs,
+and a single child larger than the budget is not stopped.
 
 **Each test process and each shard's build is handed its share of the budget**, as
 `MARSHAL_MEM_BYTES` in its environment: the budget, less the command's own memory, divided among the
