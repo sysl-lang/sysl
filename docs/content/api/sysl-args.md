@@ -30,7 +30,7 @@ leaf that needs nothing, which is what a platform module should be.
 
 ## Index
 
-[`widest_label`](#widest_label) [`args_of`](#args_of) [`byte_args_of`](#byte_args_of) [`dash_flag`](#dash_flag) [`dash_option`](#dash_option) [`flag`](#flag) [`help`](#help) [`long_flag`](#long_flag) [`long_option`](#long_option) [`option`](#option) [`options`](#options) [`parse`](#parse) [`parse_or_exit`](#parse_or_exit) [`prefix_option`](#prefix_option) [`scan`](#scan) [`scan_all`](#scan_all) [`short_flag`](#short_flag) [`short_option`](#short_option) [`usage_line`](#usage_line) [`Arg`](#arg) [`ArgError`](#argerror) [`Item`](#item) [`Opt`](#opt) [`Options`](#options-1) [`Outcome`](#outcome) [`Parsed`](#parsed) [`Scan`](#scan-1) [Display for ArgError](#display-for-argerror) [Display for Scan[A]](#display-for-scana)
+[`widest_label`](#widest_label) [`args_of`](#args_of) [`byte_args_of`](#byte_args_of) [`dash_flag`](#dash_flag) [`dash_option`](#dash_option) [`flag`](#flag) [`help`](#help) [`long_flag`](#long_flag) [`long_option`](#long_option) [`option`](#option) [`options`](#options) [`parse`](#parse) [`parse_or_exit`](#parse_or_exit) [`prefix_option`](#prefix_option) [`scan`](#scan) [`scan_all`](#scan_all) [`short_flag`](#short_flag) [`short_option`](#short_option) [`usage_line`](#usage_line) [`Arg`](#arg) [`ArgError`](#argerror) [`Item`](#item) [`Opt`](#opt) [`Options`](#options-1) [`Outcome`](#outcome) [`Parsed`](#parsed) [`Scan`](#scan-1) [Display for ArgError](#display-for-argerror) [Display for Scan\[A\]](#display-for-scana)
 
 ## Constants
 
@@ -436,7 +436,7 @@ impl Display for ArgError
 
 So that `println(e)` and `f"$e%s"` say the sentence rather than the shape of the value.
 
-### Display for Scan[A]
+### Display for Scan\[A\]
 
 ```sysl
 impl[A: PathLike] Display for Scan[A]
