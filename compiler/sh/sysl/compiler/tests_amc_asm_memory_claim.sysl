@@ -1,0 +1,326 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{Search, cstring}
+
+// **An `asm` block that says nothing of memory may write it, as one that says `clobbers "memory"`
+// may** (`ast_stmts.sysl`'s `asm_may_write`; `reference/inline-assembly.md § What the block
+// destroys`). A count left off a value read out of storage is safe only while nothing cuts the storage's
+// own count of it, and a block that swaps two references does cut it: the object the walk reads
+// moves into a cell that is then let go of, and is freed under the reader.
+//
+// The axes: which check leaves the count off (a local read out of a field, `plus0_locals.sysl`; an
+// argument lent out of one, `borrowing.sysl`'s summary), where the block is (in the reader, in a
+// function it calls, in one two calls down), what is read (a `&T`, a `string`, a `Buf`'s element), and
+// the claim (none, `clobbers "memory"`, `preserves memory`, `avoids memory`). A block that swaps
+// may only truthfully make the first two claims, so those programs run, at both ends of the optimizer
+// and under AddressSanitizer, and the last two are asked with an instruction that touches nothing
+// whether the count is left off.
+
+private extern "setenv" amc_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" amc_c_unsetenv(name: *u8) -> int
+
+private amc_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end amc_ready
+
+private struct AmcRun
+    ok: bool
+    out: string
+    err: string
+    hooks: usize
+
+private amc_run(text: string, level: string, asan: bool) -> AmcRun
+    val root = make_temp_dir("sysl-amc").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    if asan then amc_c_setenv(name.ptr, flags.ptr, 1) else force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    if asan then amc_c_unsetenv(name.ptr) else force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return AmcRun(false, failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> AmcRun(false, "could not be started", "", 0)
+        Ok(o) -> AmcRun(o.status.ok(), o.text, o.err.unwrap_or(""), hooks)
+end amc_run
+
+// Printed exactly `expected` at both ends of the optimizer, giving back all it allocated, and again
+// under AddressSanitizer with the instrumentation in the binary.
+private amc_prints(text: string, expected: string)
+    if !amc_ready() then return
+
+    for level in ["0", "2"]
+        val run = amc_run(text, level, false)
+
+        assert(run.ok, s"-O$level: ${run.out}${run.err}")
+        assert_eq(run.out, expected, s"-O$level")
+        assert(alloc_count_reported(run.err) == 0, s"-O$level: ${run.err}")
+
+    val asan = amc_run(text, "0", true)
+
+    assert(asan.hooks > 0, "the AddressSanitizer build carries no instrumentation")
+    assert(asan.ok, s"asan: ${asan.out}${asan.err}")
+    assert_eq(asan.out, expected)
+end amc_prints
+
+// -- the programs ---------------------------------------------------------------------------------
+
+private amc_head() -> string = """
+    struct Item
+        v: int
+        w: int
+
+    struct Cell
+        item: &Item
+        name: string
+
+    struct Hold
+        c: &Cell
+
+    @noinline
+    item(v: int) -> &Item = Item(v, v)
+
+    @noinline
+    cell(v: int) -> &Cell = Cell(item(v), s"a name long enough to be on the heap: $v")
+
+    // Lets go of the cell the block swapped into, and fills what that freed.
+    @noinline
+    let_go(h: &Hold) -> int
+        h.c = cell(99)
+        val x = item(55)
+        val y = item(56)
+        val z = cell(57)
+        x.v + y.v + z.item.v - 57
+
+    """
+
+// A block that swaps the `n` bytes at `p` and `q`, eight at a time, with a line of `claim` where there
+// is one. The three are its caller's variables, which it moves along.
+private amc_swap(claim: string) -> string
+    val said = if claim == "" then "" else s"            $claim\n"
+
+    "    asm\n" +
+        "        [aarch64]\n" +
+        "            \"1:\"\n" +
+        "            \"ldr x9, [{p}]\"\n" +
+        "            \"ldr x10, [{q}]\"\n" +
+        "            \"str x10, [{p}], #8\"\n" +
+        "            \"str x9, [{q}], #8\"\n" +
+        "            \"sub {n}, {n}, #8\"\n" +
+        "            \"cbnz {n}, 1b\"\n" +
+        "            inout p : reg\n" +
+        "            inout q : reg\n" +
+        "            inout n : reg\n" +
+        "            clobbers \"x9\", \"x10\"\n" + said +
+        "        [x86_64]\n" +
+        "            \"1:\"\n" +
+        "            \"movq ({p}), %rax\"\n" +
+        "            \"xchgq %rax, ({q})\"\n" +
+        "            \"movq %rax, ({p})\"\n" +
+        "            \"addq $8, {p}\"\n" +
+        "            \"addq $8, {q}\"\n" +
+        "            \"subq $8, {n}\"\n" +
+        "            \"jnz 1b\"\n" +
+        "            inout p : reg\n" +
+        "            inout q : reg\n" +
+        "            inout n : reg\n" +
+        "            clobbers \"rax\"\n" + said +
+        "        [riscv64, riscv32, thumb, craft, wasm32] unavailable \"swapped on the hosts\"\n"
+end amc_swap
+
+// `place` of the cell a walk reads and of the one that is let go of, swapped.
+private amc_swapped(place: string, ty: string, claim: string) -> string =
+    s"    var p = &a.$place\n    var q = &h.c.$place\n    var n: usize = sizeof($ty)\n" + amc_swap(claim)
+
+private amc_exchange(ty: string, claim: string) -> string =
+    s"@noinline\nexchange(x: *$ty, y: *$ty)\n    var p = x\n    var q = y\n" +
+        s"    var n: usize = sizeof($ty)\n" + amc_swap(claim) + "\n" +
+        s"@noinline\nthrough(x: *$ty, y: *$ty)\n    exchange(x, y)\n\n"
+
+private amc_main() -> string = """
+    run()
+        val a: &Cell = cell(1)
+        val h: &Hold = Hold(cell(2))
+        println(walk(a, h), a.item.v, h.c.item.v)
+
+    run()
+    """
+
+// The claims a block that writes may truthfully make.
+private amc_writes() -> [2]string = ["", "clobbers \"memory\""]
+
+// -- a local that holds no count ------------------------------------------------------------------
+
+private amc_local(block: string, before: string = "") -> string =
+    amc_head() + before + "@noinline\nwalk(a: &Cell, h: &Hold) -> int\n    val cur = a.item\n" + block +
+        "    val z = let_go(h)\n    cur.v * 1000 + z\n\n" + amc_main()
+
+@test("a local read out of a field a block swaps is counted, whether or not the block names memory")
+amc_local_inline()
+    for claim in amc_writes()
+        amc_prints(amc_local(amc_swapped("item", "&Item", claim)), "1111 2 99\n")
+
+@test("and where the block is in a function the reader calls, and in one that function calls")
+amc_local_callee()
+    for claim in amc_writes()
+        for f in ["exchange", "through"]
+            amc_prints(amc_local(s"    $f(&a.item, &h.c.item)\n", amc_exchange("&Item", claim)), "1111 2 99\n")
+
+private amc_string(block: string, before: string = "") -> string =
+    amc_head() + before + "@noinline\nwalk(a: &Cell, h: &Hold) -> string\n    val cur = a.name\n" + block +
+        "    val z = let_go(h)\n    s\"$cur|$z\"\n\n" + amc_main()
+
+@test("a string read out of a field a block swaps is counted, inline and in a callee")
+amc_local_string()
+    val want = "a name long enough to be on the heap: 1|111 1 99\n"
+
+    for claim in amc_writes()
+        amc_prints(amc_string(amc_swapped("name", "string", claim)), want)
+        amc_prints(amc_string("    exchange(&a.name, &h.c.name)\n", amc_exchange("string", claim)), want)
+
+@test("an element read out of a buffer whose slot a block swaps is counted")
+amc_local_element()
+    for claim in amc_writes()
+        val text = "import sysl.buf.{Buf, buf}\n\n" + amc_head() + amc_exchange("&Item", claim) + """
+            struct Row
+                items: Buf[&Item]
+
+            @noinline
+            walk(r: &Row, h: &Hold) -> int
+                val cur = r.items[1]
+                exchange(&r.items[1], &h.c.item)
+                val z = let_go(h)
+                cur.v * 1000 + z
+
+            run()
+                val r: &Row = Row(buf())
+                val h: &Hold = Hold(cell(2))
+                r.items.push(item(7))
+                r.items.push(item(1))
+                println(walk(r, h), r.items[1].v, h.c.item.v)
+
+            run()
+            """
+
+        amc_prints(text, "1111 2 99\n")
+    end for
+end amc_local_element
+
+// -- an argument lent without a count -------------------------------------------------------------
+
+private amc_lent(block: string, before: string = "") -> string =
+    amc_head() + before + "@noinline\nread(x: &Item, a: &Cell, h: &Hold) -> int\n" + block +
+        "    val z = let_go(h)\n    x.v * 1000 + z\n\n" +
+        "@noinline\nwalk(a: &Cell, h: &Hold) -> int = read(a.item, a, h)\n\n" + amc_main()
+
+@test("an argument read out of a field its callee's block swaps is counted")
+amc_lent_inline()
+    for claim in amc_writes()
+        amc_prints(amc_lent(amc_swapped("item", "&Item", claim)), "1111 2 99\n")
+
+@test("and where the block is one call and two calls below the callee")
+amc_lent_callee()
+    for claim in amc_writes()
+        for f in ["exchange", "through"]
+            amc_prints(amc_lent(s"    $f(&a.item, &h.c.item)\n", amc_exchange("&Item", claim)), "1111 2 99\n")
+
+// -- what the claims are for ----------------------------------------------------------------------
+
+private amc_ir(text: string) -> string
+    val root = make_temp_dir("sysl-amc").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None, "0") match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end amc_ir
+
+// How many times `name`'s body takes a count.
+private amc_retains(text: string, name: string) -> usize
+    var inside = false
+    var found = false
+    var n: usize = 0
+    val out = amc_ir(text)
+
+    for line in lines_of(out)
+        if line.starts_with("define ") && line.contains(s"@$name$$$$sysl")
+            inside = true
+            found = true
+        elif line == "}"
+            inside = false
+        elif inside && line.contains("call void @arc.retain")
+            n += 1
+        end if
+
+    assert(found, s"no definition of '$name' in:\n$out")
+    n
+end amc_retains
+
+// A block of an instruction that touches nothing, with `claim`.
+private amc_quiet(claim: string) -> string
+    val said = if claim == "" then "" else s"            $claim\n"
+
+    "    asm\n        [aarch64, x86_64, thumb, riscv64, riscv32]\n            \"nop\"\n" + said +
+        "        [craft, wasm32] unavailable \"not this test's business\"\n"
+end amc_quiet
+
+// Every claim beside whether a block making it may write memory.
+private amc_claims() -> [4](string, bool) =
+    [("", true), ("clobbers \"memory\"", true), ("preserves memory", false), ("avoids memory", false)]
+
+@test("a local read across a block takes a count exactly where the block may write memory")
+amc_local_claims()
+    if !amc_ready() then return
+
+    for c in amc_claims()
+        val n = if c.1 then 1usize else 0usize
+        val callee = "@noinline\nquiet()\n" + amc_quiet(c.0) + "\n"
+
+        assert_eq(amc_retains(amc_local(amc_quiet(c.0)), "walk"), n, s"inline, '${c.0}'")
+        assert_eq(amc_retains(amc_local("    quiet()\n", callee), "walk"), n, s"a callee, '${c.0}'")
+end amc_local_claims
+
+@test("an argument lent to a function with a block takes a count exactly where the block may write memory")
+amc_lent_claims()
+    if !amc_ready() then return
+
+    for c in amc_claims()
+        val n = if c.1 then 1usize else 0usize
+        val callee = "@noinline\nquiet()\n" + amc_quiet(c.0) + "\n"
+
+        assert_eq(amc_retains(amc_lent(amc_quiet(c.0)), "walk"), n, s"inline, '${c.0}'")
+        assert_eq(amc_retains(amc_lent("    quiet()\n", callee), "walk"), n, s"a callee, '${c.0}'")
+end amc_lent_claims
