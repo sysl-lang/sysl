@@ -315,7 +315,7 @@ value gets. `trunc` goes towards zero, which is what a cast already does.
 (`sysl.fenv`) — C's two functions of those names, and an Arm core's `vrintr` and `vrintx`. They differ
 only in a flag: `rint` raises inexact when the answer is not the operand, and `nearbyint` raises
 nothing. The mode is read only in a
-[`@strict_fp`](/reference/attributes/#strict-fp-floating-point-that-follows-the-environment-it-runs-in)
+[`@strict_fp`](/reference/attributes/#strict_fp--floating-point-that-follows-the-environment-it-runs-in)
 body; anywhere else it is the default mode, and both give what `round_even` gives.
 
 `round_even` is one instruction where the machine has one (AArch64, WebAssembly, an Arm unit that
@@ -583,7 +583,7 @@ It is the machine's fused instruction where the unit has one at that width, and 
 where it does not — slower, still rounded once — so the answer is the same on every machine. That is
 the difference from [contraction](/reference/expressions/#a-multiply-feeding-an-add-is-fused-where-the-machine-fuses),
 which fuses `x * a + b` only where the machine fuses cheaply. In a
-[`@strict_fp`](/reference/attributes/#strict-fp-floating-point-that-follows-the-environment-it-runs-in)
+[`@strict_fp`](/reference/attributes/#strict_fp--floating-point-that-follows-the-environment-it-runs-in)
 body it rounds in the mode in force and raises its flags: `infinity * 0 + b` raises invalid and
 answers a NaN, as the product alone would.
 

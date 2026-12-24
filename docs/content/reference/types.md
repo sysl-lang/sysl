@@ -143,7 +143,7 @@ cannot hold its value (`u8(n)` with `n` at 300). The mode is never the reason a 
 code that means to wrap says so — and a conversion that means the bit pattern is
 [`u8.wrap(n)`](/reference/expressions/#a-wrapping-conversion-keeps-the-bit-pattern), unchecked in every build.
 Code whose overflow is a fault in every build says that too: a
-[`@checked`](/reference/attributes/#checked-integer-overflow-that-traps-in-every-build) function or
+[`@checked`](/reference/attributes/#checked--integer-overflow-that-traps-in-every-build) function or
 block, or a package's [`checked_overflow = true`](/reference/packages/#overflow-that-traps-in-every-build),
 checks it in a release build as well.
 
@@ -724,11 +724,11 @@ true 3.597739657143681911483769068908388
 ```
 
 A `c const` may be declared `f128`; it is measured as a `long double`, with every bit kept
-([ffi](/reference/ffi/#c-const-a-value-only-the-c-compiler-can-work-out)). An `f128` passes through a
+([ffi](/reference/ffi/#c-const--a-value-only-the-c-compiler-can-work-out)). An `f128` passes through a
 variadic `...` and is read back with `va_arg`, by each machine's own convention. It cannot be a
 [vector](/reference/vectors/) lane. **C's `long double` is not the same as `f128`**: it is binary128
 on AArch64 Linux, RISC-V and WebAssembly, a `double` on Apple's arm64 and on Windows, and x87's
-80-bit format on x86. A [`c type`](/reference/ffi/#c-type-a-width-only-the-c-compiler-can-work-out)
+80-bit format on x86. A [`c type`](/reference/ffi/#c-type--a-width-only-the-c-compiler-can-work-out)
 measured as `"long double"` is the one spelling that matches it on every machine.
 
 ## `usize` and `isize`
@@ -960,7 +960,7 @@ println(first(&n) + 1)
 42
 ```
 
-[The raw tier](/reference/memory/#const-t-a-pointer-that-is-read-through-and-not-written) covers both
+[The raw tier](/reference/memory/#const-t--a-pointer-that-is-read-through-and-not-written) covers both
 in full.
 
 ## `string`
@@ -1396,7 +1396,7 @@ evaluation while compiling reads a union only through the field it was built wit
 ```
 
 `@byte_order(big)` or `(little)` on a union orders every integer of every field, as on a struct
-([`@byte_order`](/reference/attributes/#byte-order-big-and-byte-order-little-the-order-a-struct-s-integers-keep-their-bytes-in)), including the fields of its anonymous members.
+([`@byte_order`](/reference/attributes/#byte_orderbig-and-byte_orderlittle--the-order-a-structs-integers-keep-their-bytes-in)), including the fields of its anonymous members.
 `sysl prove` refuses a union by name, because WhyML has no model of bytes with which to define a
 read through another field.
 
@@ -2020,7 +2020,7 @@ println(apply(echo[int], 7), g("x", 2).0)
 **A callable whose result only gains a `const` stands where the `const` result is asked.** A function
 type is covariant in its result for exactly the widening a value gets — a `[]int` read as a
 `[]const int`, a `[][]int` as a `[]const []const int`
-(§ [the read-only view](/reference/arrays/#const-t-a-view-that-may-not-be-written)) — and nowhere
+(§ [the read-only view](/reference/arrays/#const-t--a-view-that-may-not-be-written)) — and nowhere
 else: the parameters are the ones asked, and a result is never given a licence to write it did not
 have. A closure kept in a `val`, a declared function named, and a closure literal written at the call
 all meet a bare arrow, a written `Fn1` bound and a `&Fn` alike:
@@ -2272,7 +2272,7 @@ println(N(20).apply(n -> n + 1), reach(N(21)))
 A callable borrows what it is handed for the call, as a C function does, so a closure that stores a
 pointer it was handed is refused ([memory](/reference/memory/#where-no-body-is-in-sight-the-call-borrows)).
 **`@keeps` in front of a parameter of the type says the callable may keep it**, exactly as an
-`extern`'s [`@keeps(p)`](/reference/ffi/#keeps-a-c-function-that-holds-on-to-a-pointer) says it of a C
+`extern`'s [`@keeps(p)`](/reference/ffi/#keeps--a-c-function-that-holds-on-to-a-pointer) says it of a C
 function. It is written in `Fn(…)`, in a bare arrow's parameters, and through an alias, a generic
 type and a struct field like any other part of the type:
 

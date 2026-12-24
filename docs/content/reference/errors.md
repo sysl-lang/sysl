@@ -202,7 +202,7 @@ main()
 Some(ab) None
 ```
 
-**`?` converts between error types through [`From`](#a-converts-through-from)**, so `map_err` is for
+**`?` converts between error types through [`From`](#a--converts-through-from)**, so `map_err` is for
 a transformation the type system does not know about, such as rewording a message or renumbering a
 code, rather than for joining two layers of a program. Where the two error types are not related by
 a `From` block, write `step().map_err(to_mine)?`.
@@ -220,7 +220,7 @@ unwrap(self) -> T = self match
 
 `unwrap_failed` writes `panic:`, the words and `caller_location()` to standard error, and calls
 `abort()` ([what stopping looks like](#what-stopping-looks-like)). The
-[`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line) on
+[`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line) on
 both is what makes the location the line that called `unwrap`.
 
 So "a bug stops the program" does not require the compiler to know every way of stopping. Two
@@ -316,7 +316,7 @@ unseen — handle it ('?', 'match', '.unwrap()'), or write '_ = …' to drop it 
 **Reading the value in any way is what silences it**: `?`, a `match`, a binding, a method call such as
 `.unwrap()` or `.is_ok()`, passing it to a function, returning it. Where dropping it really is
 meant — a temporary file removed on the way out, where a removal that fails changes nothing — **`_ =`
-drops it on purpose** ([`_` discards a part](/reference/expressions/#discards-a-part)), and the call
+drops it on purpose** ([`_` discards a part](/reference/expressions/#_-discards-a-part)), and the call
 still runs:
 
 ```sysl
@@ -341,7 +341,7 @@ count 0
 count 1
 ```
 
-The rule follows the position, not the form, as [statement position](/reference/expressions/#statement-position-discards-a-block-s-value)
+The rule follows the position, not the form, as [statement position](/reference/expressions/#statement-position-discards-a-blocks-value)
 does: a branch of an `if` or an arm of a `match` in statement position, a loop body, a `defer`ed
 call and the last line of a function returning nothing each drop what they compute, and each is
 told at the call. A generic body is told once, where it is written, when what it drops is a
@@ -450,7 +450,7 @@ A body yielding something a `?` cannot carry is told so in the words a declared 
 `(n: int) -> half(n)? + 1` yields an `int`, and its `?` "may only be used in a function returning
 Option, not int". **`?`s propagating two different errors name neither**, since nothing says which
 the closure returns. Where the body names it — its last line a call returning `Result[int, Fault]`,
-say — each `?` converts into it [through `From`](#a-converts-through-from); where nothing does, you
+say — each `?` converts into it [through `From`](#a--converts-through-from); where nothing does, you
 write the type where the closure is stored or passed:
 
 ```sysl
@@ -695,7 +695,7 @@ error return trace (origin first):
 ### What records a site
 
 - **A `?` on a `Result` that takes its failure arm** records the position of the `?`, after any
-  [`From` conversion](#a-converts-through-from) — the conversion is part of the hop, not a frame of
+  [`From` conversion](#a--converts-through-from) — the conversion is part of the hop, not a frame of
   its own.
 - **An `Err(...)` a function hands back as its result** is the origin: the body's value, the value
   of a `return`, or an arm of an `if` or a `match` in either place, as deeply as they nest. A
@@ -864,7 +864,7 @@ reports its whole chain when it is switched back in.
   before a store is made current, never to the current one. What a store holds is read only through
   `sysl.debug` while it is current.
 - **On a freestanding target the switch is one store of a pointer**, and recording or pruning pays
-  one call to the [hook](#a-trace-per-core-or-inside-the-task-s-own-map) that answers it — never a
+  one call to the [hook](#a-trace-per-core-or-inside-the-tasks-own-map) that answers it — never a
   `?` that succeeds. A kernel's switch code written in assembly may write
   `sysl_error_trace_current` itself. On a hosted target the trace stays the thread's own object, so
   recording pays nothing for the switch: `use_error_trace` copies the live trace out to the store
@@ -926,7 +926,7 @@ println(parse("").expect("a number"))
 ```
 
 prints `panic: a number: "empty input" (main.sysl:3:22)` — the line that called `expect`, since it
-is [`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line)
+is [`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line)
 — and then
 
 ```text
@@ -1002,7 +1002,7 @@ before the program stops. So `defer` is for releasing a resource, not for restor
 | `T::Succ` past `T::Last`, `T::Pred` below `T::First` | below |
 | overflow of `+`, `-`, `*` where an operand came through a ranged type | below |
 | in a **debug build**, overflow of a plain `+`, `-`, `*`, a unary `-`, or a written integer conversion | `i8(200)`, `x * 2` past the width |
-| the same in **every build**, inside a [`@checked`](/reference/attributes/#checked-integer-overflow-that-traps-in-every-build) function or block, or in a package that says [`checked_overflow = true`](/reference/packages/#overflow-that-traps-in-every-build) | `x * 2` past the width |
+| the same in **every build**, inside a [`@checked`](/reference/attributes/#checked--integer-overflow-that-traps-in-every-build) function or block, or in a package that says [`checked_overflow = true`](/reference/packages/#overflow-that-traps-in-every-build) | `x * 2` past the width |
 
 **A build is debug or release, and the one difference is integer overflow.** `sysl test` and `sysl
 run` build in debug; `sysl build` and every other command build in release; `--debug` and
@@ -1141,7 +1141,7 @@ does [`T::Make(p)`](/reference/reflection/#building-a-value-a-field-at-a-time) m
 value with a field still `None`: `'P' was made from a partial value whose field 'P.y' is None
 (main.sysl:8:8)`. So does an integer overflow, naming the operation and its types — `integer
 overflow: int * int (main.sysl:3:13)`, `integer overflow: -i8`, `integer overflow: u8(int)`; inside
-a [`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line)
+a [`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line)
 function it names the caller's line, as a bounds check there does. On a freestanding target the
 report needs no allocator and no formatter: the text is a constant, and the trap follows.
 
@@ -1149,7 +1149,7 @@ report needs no allocator and no formatter: the text is a constant, and the trap
 `Ring`'s count — by subscript or `remove` — is reported as an array's index is and then
 traps; an `insert` past the count says `insertion index 5 is past length 3`. **Their report names
 the caller's line, as an array's does**: the members are
-[`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line), so
+[`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line), so
 `b[5]` on line 4 reports `index 5 out of bounds for length 3 (main.sysl:4:6)`, the bracket's column
 as an array's report gives it.
 
@@ -1157,7 +1157,7 @@ The location is the bracket's line and column, with the file named by its path i
 fetched package's file by its coordinate), so no build directory appears in it. The exit status is
 still the trap's, so a [`should_trap`](/reference/attributes/#a-test-passes-by-returning) test
 recognises it, and can also check the message. The report goes through a weak function a program
-may replace ([below](#reporting-a-failure-to-an-embedder-sysl-trap)); the trap still follows
+may replace ([below](#reporting-a-failure-to-an-embedder-sysl_trap)); the trap still follows
 whatever it does. The locations cost
 one string per check in the image; `bounds_locations = false` in the manifest, or
 `--no-bounds-locations` on the command line, leaves them out and keeps the values:
@@ -1363,7 +1363,7 @@ println(Ec.try(e.ec).is_none())
 true
 ```
 
-[`attributes.md`](/reference/attributes/#bitfields-an-in-field-in-exactly-n-bits) has the field
+[`attributes.md`](/reference/attributes/#bitfields--an-in-field-in-exactly-n-bits) has the field
 rule. A value of the enum obtained any other way is already one of its variants, so `try` accepts
 only an integer or such a field. `try` is a library member of every [simple
 enum](/reference/traits/#a-block-over-every-simple-enum); a data enum has none.
@@ -1943,7 +1943,7 @@ every other member.
 ### Except rendering, which a derivation may replace
 
 The second refusal above applies only to an *unmarked* block. Write
-[`override`](/reference/traits/#override-when-the-overlap-is-deliberate) and the block replaces the
+[`override`](/reference/traits/#override--when-the-overlap-is-deliberate) and the block replaces the
 inherited one:
 
 ```sysl
@@ -2715,7 +2715,7 @@ does not have. It has four parts, and **none of them applies to a program that d
 invariants**, since each concerns a clause.
 
 This is a separate question from whether two parameters may overlap at all, which is what a
-function's [`@disjoint(...)`](/reference/attributes/#disjoint-parameters-whose-memory-nothing-else-reaches)
+function's [`@disjoint(...)`](/reference/attributes/#disjoint--parameters-whose-memory-nothing-else-reaches)
 promises the optimizer; the two rules are independent.
 
 **A pointer whose target is constrained by a clause it cannot see is refused where it is created:**

@@ -5,7 +5,7 @@ weight: 77
 ---
 
 `sysl.cpu` asks the processor a program is **running** on which instruction-set extensions it has.
-It is the other half of [`@extensions`](/reference/attributes/#extensions-a-body-compiled-for-instructions-the-build-does-not-promise):
+It is the other half of [`@extensions`](/reference/attributes/#extensions--a-body-compiled-for-instructions-the-build-does-not-promise):
 a function marked `@extensions("sha3")` is compiled for an instruction some processors of its
 architecture lack, and a call of it from code the build does not promise `sha3` to is accepted only
 inside an `@unchecked("sha3")` block — the program's word that it has asked first. This module is the
@@ -82,8 +82,8 @@ answered from `cpuid` alone, as LLVM's own `__builtin_cpu_supports` answers it.
 ## The names are `@extensions`'s
 
 A name is the extension as LLVM names the feature — the names
-[`@extensions`](/reference/attributes/#extensions-a-body-compiled-for-instructions-the-build-does-not-promise)
-and [`codegen.extensions`](/reference/packages/#a-processor-s-extensions) take — so the name in the
+[`@extensions`](/reference/attributes/#extensions--a-body-compiled-for-instructions-the-build-does-not-promise)
+and [`codegen.extensions`](/reference/packages/#a-processors-extensions) take — so the name in the
 `if` is the name in the block under it. A literal no processor of the target's kind can be asked about
 is refused while compiling, and the refusal lists the ones there are:
 
@@ -143,7 +143,7 @@ one, and on `aarch64-macos` — built for the M1 — `crc`, `aes`, `sha3` and `d
 ## Only a hosted program asks
 
 A bare-metal image has no operating system to ask, and is built for one processor, which its build
-already names: [`codegen.extensions`](/reference/packages/#a-processor-s-extensions) or `--cpu` says
+already names: [`codegen.extensions`](/reference/packages/#a-processors-extensions) or `--cpu` says
 what that processor has, and a function compiled for an extension the build promises is called with
 no `@unchecked` block and no branch at all. So a call of `has` there is refused at the program's own
 line, as a [`sysl.fenv`](/library/fenv/) call is refused where there is no floating-point unit:

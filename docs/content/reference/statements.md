@@ -476,7 +476,7 @@ The rule is one rule for every form whose alternatives share a type: the branche
 body's last line and its early `return`s where [its result is read off
 it](/reference/declarations/#the-result-type), and the elements of an
 [array literal](/reference/arrays/). It is also the rule for
-[a generic call's arguments](/reference/generics/#from-the-expected-type).
+[a generic call's arguments](/reference/generics/#inference-is-bidirectional).
 
 It reaches inside a construction, part by part, as `Some(Cell(k))` shows. It does not reach inside a
 variable: one that already holds an `Option[Cell]` is not an `Option[&Cell]`, and the two disagree.

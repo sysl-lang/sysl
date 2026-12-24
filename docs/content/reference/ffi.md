@@ -346,7 +346,7 @@ into a running remainder over the Castagnoli polynomial, with no inversion eithe
 `sysl.checksum`'s `crc32c` to add. **They are optional on both machines**, and a back end asked for
 one in a body not compiled for it has no instruction to emit. So each declaration is compiled for its
 extension — `crc` on AArch64, `sse4.2` on x86-64 — as a function marked
-[`@extensions`](/reference/attributes/#extensions-a-body-compiled-for-instructions-the-build-does-not-promise)
+[`@extensions`](/reference/attributes/#extensions--a-body-compiled-for-instructions-the-build-does-not-promise)
 is, and each call is held to that rule: accepted where the build promises the extension (the `#if`
 symbol `crc32c`, [attributes](/reference/attributes/#the-symbols-are-derived-from-the-target-and-the-set-is-closed)),
 inside a function marked with it, or inside `@unchecked("crc")`. Where the whole program may use the
@@ -456,7 +456,7 @@ language with no manual free says who frees it.
 [holds them in its own words](/reference/strings/#a-string-of-a-few-bytes-holds-them-in-itself), and
 C has no notion of that form, so such a string crosses as three long-shaped words whose pointer is a
 copy in the caller's frame — good until the call returns. A C function that keeps the string past the
-call is declared [`@keeps`](#keeps-a-c-function-that-holds-on-to-a-pointer) and gets a heap copy
+call is declared [`@keeps`](#keeps--a-c-function-that-holds-on-to-a-pointer) and gets a heap copy
 instead. A raw pointer taken of a string's bytes (`as_ptr(s.bytes)`) follows the same rule and is
 refused where it would outlive the frame; lend it at the call. C that reads a `string` through memory
 — a field of a struct it holds a pointer to — reads the form itself, laid out on the strings page.
@@ -558,7 +558,7 @@ error: 'p' of the 'extern' 'take' is Pad, which holds no data but occupies 16 by
 Give the struct a field, or keep it out of what C is handed. Used only inside sysl it is unaffected,
 and so is `@align(1)`, which asks for nothing and leaves a plain empty struct.
 
-**A [function pointer](#a-function-s-address-extern-a-b-r) whose signature carries such a struct by
+**A [function pointer](#a-functions-address--externa-b---r) whose signature carries such a struct by
 value is refused on the same target, for the same reason**: a call through a `*extern(A) -> R` is an
 `extern` call, and C calls through one it was handed under its own layout of `A`. The type itself is
 refused, wherever the program mentions it — an `extern`'s parameter, a struct's field, module
@@ -625,7 +625,7 @@ below.
 **C state that points into itself is declared `@pinned`.** A library handed the address of its state
 — littlefs's `lfs_t`, which keeps a pointer to its configuration and a list of open files threaded
 through itself — goes on writing through that address after the call returns, so the struct sysl
-lays it out in is marked [`@pinned`](/reference/attributes/#pinned-on-a-struct-a-value-c-holds-pointers-into),
+lays it out in is marked [`@pinned`](/reference/attributes/#pinned-on-a-struct--a-value-c-holds-pointers-into),
 kept in module storage or a `&T` box, and passed to C as `&fs`. The compiler then refuses every copy of
 it.
 
@@ -670,7 +670,7 @@ compared with `null`.
 
 ### A pointer C never makes null
 
-**A [`*nonnull T`](/reference/memory/#nonnull-t-a-pointer-that-is-never-null) is a plain `T *` in
+**A [`*nonnull T`](/reference/memory/#nonnull-t--a-pointer-that-is-never-null) is a plain `T *` in
 every position, and an `Option[*nonnull T]` is the same one word, `NULL` for `None`.** So a binding
 can say which kind each C pointer is: never null, or maybe null and matched. The header spells both
 `T *`:
@@ -1286,7 +1286,7 @@ int main(void) {
 ```
 
 **A C program that defines `sysl_trap` itself replaces the report, not the stop**
-([`sysl_trap`](/reference/errors/#reporting-a-failure-to-an-embedder-sysl-trap)). Its definition is
+([`sysl_trap`](/reference/errors/#reporting-a-failure-to-an-embedder-sysl_trap)). Its definition is
 called with the failure in place of the default line, and when it returns the check traps as it
 would have, so an embedder may log a failure its own way but cannot make the export return. The
 older `sysl_bounds_fail` does the same for the bounds and overflow forms. A host's definition
@@ -1657,7 +1657,7 @@ int32_t mylib_fail(int32_t code);
 
 **An `extern` naming the symbol elsewhere in the program is the same object.** A module that reads
 `errno` through `extern errno: i32` and the module that exports it link to one definition, as
-[a module may supply another module's `extern`](#a-module-may-supply-another-module-s-extern)
+[a module may supply another module's `extern`](#a-module-may-supply-another-modules-extern)
 function:
 
 ```sysl
@@ -1733,8 +1733,8 @@ the one the attribute names. **A `private` one is published hidden** and left ou
 header defines as `_Thread_local` for C and `thread_local` for C++; a target with no thread-local
 storage refuses `@thread_local` whether or not it is exported, and a bare AArch64 machine has it once
 its manifest names the thread pointer
-([`codegen.thread_pointer`](/reference/attributes/#thread-local)). **A
-[`@per_cpu`](/reference/attributes/#per-cpu-one-copy-per-processor-core) one is refused**: a symbol names one object, and per-core
+([`codegen.thread_pointer`](/reference/attributes/#thread_local)). **A
+[`@per_cpu`](/reference/attributes/#per_cpu--one-copy-per-processor-core) one is refused**: a symbol names one object, and per-core
 storage is a copy per core, so the only thing the symbol could name is the `.percpu` image no core
 reads or writes — a function C calls is how it reaches this core's copy:
 
@@ -1860,14 +1860,14 @@ fd_of_stdout() -> i32 = stdout.fd + i32(*stdout_flags)
 Three addresses are not constants, and storage holding one stays code, filled before the program's
 statements like any other computed initializer: the address of `@thread_local` or `@per_cpu`
 storage, which is a different one on every thread or core; an element of a view or through a pointer
-whose value is not a constant device address, which is a load before it is an address — an [`embed`](/reference/arrays/#a-file-s-bytes-embedded)
+whose value is not a constant device address, which is a load before it is an address — an [`embed`](/reference/arrays/#a-files-bytes-embedded)
 included, which is a view, though the bytes it views are data; and an index the array does not have,
 which would trap where it ran — so it is left to run, and trap, as it would have.
 
 **A `c"…"` literal is constant data**: it is the address of the literal's bytes in read-only data,
 a relocation like `&files[1]`. C's `char *tzname[2] = {"UTC", "UTC"};` is therefore written as it
 reads, bare, in an array or in a struct constructor, exported or not. It is the same data where a
-[`*nonnull u8`](/reference/memory/#nonnull-t-a-pointer-that-is-never-null) is wanted, the type
+[`*nonnull u8`](/reference/memory/#nonnull-t--a-pointer-that-is-never-null) is wanted, the type
 promising what an address already is:
 
 ```sysl build=c target=thumbv7em-freestanding
@@ -2466,7 +2466,7 @@ not a warning:
 | `*const T` | `const T *`, and `uint8_t * const *` for a `*const *u8` |
 | `*unit` | `void *` — the opaque pointer an allocator or a context argument is |
 | a `*[N]T` parameter | `T name[N]`, the array C's caller passes by name; `const T name[N]` for `*const [N]T` |
-| a [`c type`](#c-type-a-width-only-the-c-compiler-can-work-out) | its C name, with the headers its file `@include`s included |
+| a [`c type`](#c-type--a-width-only-the-c-compiler-can-work-out) | its C name, with the headers its file `@include`s included |
 
 ```sysl build=c
 module terndb
@@ -2661,7 +2661,7 @@ wall_us() -> long = 1700000000000000
 on this page is: a block here is compiled as a whole program, so a seam — which needs a declaring
 module, a supplier and a consumer that names only the first — has no single-file form. What *is* run
 on this site is the standard library's own instance of it, on the
-[time page](/library/time/#reading-a-clock-sysl-posix-time).
+[time page](/library/time/#reading-a-clock--syslposixtime).
 
 Without this rule that definition is pruned — nothing imports `rtc`, so by the previous section it
 contributes nothing — and the build then fails at the link, naming a symbol no line of the program
@@ -2780,7 +2780,7 @@ publishes spells the pointer `T *` whichever way the declarations say it.
 The standard library ships as a prebuilt artifact on a hosted target, and it was compiled whole — so
 a module in it that both declares a seam and supplies it has already been bound, and a package
 supplying the same symbol later cannot displace it. `sysl.time`'s clock is the worked example: on a
-host, [`sysl.posix.time`](/library/time/#reading-a-clock-sysl-posix-time) answers it out of the
+host, [`sysl.posix.time`](/library/time/#reading-a-clock--syslposixtime) answers it out of the
 artifact and you get the host clock without asking.
 
 Where a board is served there is no such artifact: `sysl build-c` and every freestanding target
@@ -3871,7 +3871,7 @@ variadic function does not travel as an `__int128` does — on x86-64 it may str
 sits on eight bytes of stack rather than sixteen. Such a caller casts to `__int128`, which `va_arg` reads
 as an `i128`.
 
-**A [`c type`](#c-type-a-width-only-the-c-compiler-can-work-out) is read as what C measured it
+**A [`c type`](#c-type--a-width-only-the-c-compiler-can-work-out) is read as what C measured it
 as**, the same way it is passed. `long` is four bytes on a 32-bit Arm machine and eight on an LP64
 one, so `va_arg` into a `Long` reads whichever the target says, which is what a `printf` taking `%ld`,
 `%lu` or `%zu` needs:
@@ -5005,7 +5005,7 @@ println(half(1.0))
 'x' of the 'extern' 'half' is f128, and C on 'aarch64-macos' has no binary128 type to spell it with
 ```
 
-A [function pointer](#a-function-s-address-extern-a-b-r) whose signature takes or answers one is
+A [function pointer](#a-functions-address--externa-b---r) whose signature takes or answers one is
 refused on the same machines, wherever the program mentions its type, since C calls through it under
 that signature:
 
@@ -5154,7 +5154,7 @@ is still a person's.
 | absent | instead |
 |---|---|
 | an `fn(int) -> int` type for sysl's own callables | the `Fn` trait; `*extern` exists only where the representation is somebody else's to choose |
-| a C header parser in the compiler | [`sysl import-c`](#sysl-import-c-the-declarations-read-out-of-the-header) asks clang for a header's declarations and writes the module of `extern`s, records and `c const`s, with `--shim` for the wrappers a `static inline` function or a function-like macro needs; nothing reads C at build time but clang, through `c const` and `c type` |
+| a C header parser in the compiler | [`sysl import-c`](#sysl-import-c--the-declarations-read-out-of-the-header) asks clang for a header's declarations and writes the module of `extern`s, records and `c const`s, with `--shim` for the wrappers a `static inline` function or a function-like macro needs; nothing reads C at build time but clang, through `c const` and `c type` |
 | a calling convention on an export | open — `@export` implies C's, and `interrupt` already built the shape a second one would take |
 | a capability gate on an extern | open — an extern reaching libc plausibly needs `os`, and does not yet say so |
 
