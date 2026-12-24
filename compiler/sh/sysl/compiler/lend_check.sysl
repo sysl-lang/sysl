@@ -25,8 +25,10 @@ import sysl.container.{Map, map, Set, set}
 // is stored (`field_fresh`).
 //
 // **A call the check cannot read is refused** where something is lent: a call through a closure or a
-// trait in a build that cannot see every table, a function pointer, inline assembly that writes memory,
-// a body not in the build. A foreign call writes what it is handed a writable pointer to, and what C
+// trait in a build that cannot see every table, a function pointer, inline assembly that says
+// `clobbers "memory"`, a body not in the build. A block of assembly that says nothing of memory writes
+// what the writable pointers it is handed reach (`§ what a block of assembly writes`), and one that says
+// `preserves memory` or `avoids memory` writes none. A foreign call writes what it is handed a writable pointer to, and what C
 // can call back into (`c_entered`) -- but one the program answers runs only the function it exports
 // under that symbol, and one of the standard library's that runs no code but its own (`c_sink`: the
 // output, a thread's join and the futex) calls back into nothing.
@@ -857,12 +859,15 @@ end foreign_into
 // -- one function, read against the answers so far ------------------------------------------------
 
 // What a reading of one body settled: each local's fact, the `ref` names and the places they stand
-// for, and the body's answer.
+// for, the body's answer, and what the facts were solved from: the writes read of the body, and the
+// locals a lend may have captured.
 private struct FnRead
     f: TFunc
     locals: Map[string, Fact]
     aliases: Map[string, TExpr]
     sum: &LendSum
+    sink: &DefSink
+    early: Set[string]
 end FnRead
 
 // One write of a local: the local, what is written into it, where, and whether it declares it. A
@@ -877,48 +882,28 @@ private struct LocalDef
 end LocalDef
 
 // What `early_locals` reads of a body: its locals' writes, its `ref` names, the locals one write or
-// call may put into one another, and where each lend the body starts is started.
+// call may put into one another, and where each lend the body starts is started. Beside them, the
+// pointers each block of assembly leaves, by local and where the block is.
 private struct DefSink
     defs: Buf[LocalDef]
     aliases: Map[string, TExpr]
     groups: Buf[Buf[string]]
     starts: Buf[usize]
+    blocks: Buf[(string, usize)]
 end DefSink
 
 // `plain` reads each local as what is written into it, early or not: where a capture came from.
 private read_function(cx: &LendCx, f: TFunc, plain: bool = false) -> &FnRead
-    val r: &FnRead = FnRead(f, map(), map(), lend_sum_none(f.params.len()))
-    val sink: &DefSink = DefSink(buf(), map(), buf(), buf())
+    val sink: &DefSink = DefSink(buf(), map(), buf(), buf(), buf())
 
     walk_block_stmts(f.body, with_hidden(cx, TWalk(true, e -> note_def_expr(cx, sink, e),
                                                    w -> note_def_write(sink, w.place, w.value),
                                                    s -> note_def_stmt(sink, s))))
 
-    r.aliases = sink.aliases
-
-    for i in 0..<f.params.len()
-        r.locals.put(f.params[i].0, fact_param(i))
-
     val early: Set[string] = if plain then set() else early_locals(sink)
+    val r: &FnRead = FnRead(f, map(), sink.aliases, lend_sum_none(f.params.len()), sink, early)
 
-    for d in sink.defs
-        if !r.locals.has(d.name) then r.locals.put(d.name, fact_clean())
-
-    // Each local is everything written into it; one made before a lend this body starts, that flows
-    // into what the lend captures, is the lend's.
-    loop
-        var changed = false
-
-        for d in sink.defs
-            val old = r.locals.get(d.name).unwrap()
-            val got = if d.wild then fact_unknown() else eval(cx, r, d.value)
-            val now = fact_join(old, if early.has(d.name) then fact_join(got, fact_lent()) else got)
-
-            if !fact_same(now, old)
-                r.locals.put(d.name, now)
-                changed = true
-
-        if !changed then break
+    solve_locals(cx, r, None)
 
     walk_whole(f, with_hidden(cx, TWalk(true, e -> read_node(cx, r, e), w -> read_write(cx, r, w.place, w.value),
                                         s -> read_stmt(cx, r, s))))
@@ -931,9 +916,50 @@ private read_function(cx: &LendCx, f: TFunc, plain: bool = false) -> &FnRead
     r
 end read_function
 
+// Each local as everything written into it; one made before a lend this body starts, that flows into
+// what the lend captures, is the lend's. A pointer a block of assembly leaves may lead anywhere, as a
+// foreign function's answer may -- but for the block at `but`, where one is named.
+private solve_locals(cx: &LendCx, r: &FnRead, but: Option[usize])
+    for i in 0..<r.f.params.len()
+        r.locals.put(r.f.params[i].0, fact_param(i))
+
+    for item in r.sink.blocks
+        if but.is_none() || item.1 != but.unwrap() then r.locals.put(item.0, fact_unknown())
+
+    for d in r.sink.defs
+        if !r.locals.has(d.name) then r.locals.put(d.name, fact_clean())
+
+    loop
+        var changed = false
+
+        for d in r.sink.defs
+            val old = r.locals.get(d.name).unwrap()
+            val got = if d.wild then fact_unknown() else eval(cx, r, d.value)
+            val now = fact_join(old, if r.early.has(d.name) then fact_join(got, fact_lent()) else got)
+
+            if !fact_same(now, old)
+                r.locals.put(d.name, now)
+                changed = true
+
+        if !changed then return
+end solve_locals
+
 private note_def_stmt(sink: &DefSink, s: TStmt) = s match
     TVarDecl(name, _, init, _) -> sink.defs.push(LocalDef(name, init, init.span.start, true, false))
     TRefDecl(name, _, place) -> sink.aliases.put(name, place)
+    TAsm(_, operands, _, at) ->
+        for item in asm_pointers_out(s)
+            sink.blocks.push((item.0, at.start))
+
+        // One pointer handed to a block may be put into what another leads to, as a call's may.
+        var group: Buf[string] = buf()
+
+        for op in operands
+            if pointee_of_raw(op.ty).is_some()
+                group.push(op.slot)
+                group.push(op.into_slot)
+
+        sink.groups.push(group)
     _ -> ()
 
 private note_def_write(sink: &DefSink, place: TExpr, value: TExpr) = frame_root(place) match
@@ -1268,8 +1294,18 @@ end read_write
 private read_stmt(cx: &LendCx, r: &FnRead, s: TStmt) = s match
     TReturn(value) -> if value.is_some() then r.sum.answer = fact_join(r.sum.answer, eval(cx, r, value.unwrap()))
     TVarDecl(_, ty, _, _) -> read_release(cx, r, ty)
-    TAsm(_, _, effects, _) ->
-        if says_it_writes(effects) && r.sum.opaque == "" then r.sum.opaque = "inline assembly may write any memory"
+    TAsm(_, operands, effects, at) ->
+        if says_it_writes(effects)
+            if r.sum.opaque == "" then r.sum.opaque = "inline assembly may write any memory"
+
+            return
+        end if
+
+        for item in asm_writes(cx, r, operands, effects, at)
+            if item.counted.is_none() then note_write(r.sum, item.fact, item.key)
+            elif r.sum.opaque == "" then
+                r.sum.opaque = s"inline assembly is handed a writable pointer to a '${type_show(item.counted.unwrap())}'"
+        end for
     _ -> ()
 
 private read_node(cx: &LendCx, r: &FnRead, e: TExpr) = *e.kind match
@@ -1574,10 +1610,82 @@ private judge_write_in(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope
                        window: Option[Span], w: TWrite) =
     if in_window(window, w.place.span) then judge_write(cx, r, lent, is_body, scope, said, w.place, w.op)
 
-// Whether a block says `clobbers "memory"`, which is what this check reads as able to write what is lent.
-// **A block that makes no claim is not refused here**, though the count checks take it to write
-// (`asm_may_write`): a barrier's and a channel's spin, a spinlock's, `black_box` and the multi-word
-// arithmetic of a `BigInt` are such blocks, and a scope that lends anything may call them all.
+// -- what a block of assembly writes ------------------------------------------------------------------
+//
+// **A block is judged by its claim.** One that says `clobbers "memory"` may write anything. One that says
+// `preserves memory` or `avoids memory` writes nothing. **One that says nothing is judged as a foreign
+// call is**: it writes what the writable pointers it is handed reach, and is refused outright where one
+// leads to something holding a count, whose references it could change. The count checks take such a
+// block to write any memory (`asm_may_write`), which costs a count where they are wrong; here it would
+// refuse a program, and a spin's pause and the multi-word arithmetic of a `BigInt` are such blocks.
+//
+// An operand is handed over where the block reads it: `in`, or either form of `inout`. **An integer is
+// a number, whatever it was made from** (`reference/memory.md § An address as an integer leaves the
+// analysis`), as one handed to C is, and a `*const` pointer is read through. No reference, view or
+// struct is an operand (`asm.sysl`'s `fits_place`), but what a pointer leads to may hold more pointers,
+// and the block may load one and write through it; where those lead, nobody can say.
+
+// One thing a block may write: through which operand, what may point at it, its key, and -- where it
+// holds a count -- its type.
+private struct AsmWrite
+    op: TAsmOperand
+    fact: Fact
+    key: string
+    counted: Option[Type]
+end AsmWrite
+
+private asm_writes(cx: &LendCx, r: &FnRead, operands: Buf[TAsmOperand], effects: AsmEffects, at: Span) -> Buf[AsmWrite]
+    var out: Buf[AsmWrite] = buf()
+
+    if !asm_may_write(effects.memory) then return out
+
+    // A pointer the block moves along is handed to it where it stood before.
+    var before = r
+
+    for op in operands
+        if op.dir == InOut && pointee_of_raw(op.ty).is_some()
+            before = FnRead(r.f, map(), r.aliases, r.sum, r.sink, r.early)
+            solve_locals(cx, before, Some(at.start))
+            break
+
+    for op in operands
+        if op.dir == Out then continue
+
+        var seen: Set[string] = set()
+
+        writes_through(cx, op, op.ty, eval(cx, before, TExpr(op.name_at, TLoad(op.slot, op.ty))), &out, &seen)
+
+    out
+end asm_writes
+
+// What a block may write through a value of `t`, and through every writable pointer that leads to.
+private writes_through(cx: &LendCx, op: TAsmOperand, t: Type, fact: Fact, out: *Buf[AsmWrite], seen: *Set[string])
+    underlying(t) match
+        Ptr(inner, read_only, _) ->
+            if read_only then return
+
+            val key = deref_key(cx, t, *inner)
+
+            if contains_counted(*inner)
+                out.push(AsmWrite(op, fact, key, Some(*inner)))
+                return
+            end if
+
+            out.push(AsmWrite(op, fact, key, None))
+
+            if seen.add(mangle(*inner)) then writes_through(cx, op, *inner, fact_unknown(), out, seen)
+        Array(_, elem, _) -> writes_through(cx, op, *elem, fact, out, seen)
+        Struct(d) ->
+            for item in d.fields
+                writes_through(cx, op, item.1, fact, out, seen)
+        Enum(d) ->
+            for variant in d.variants
+                for item in variant.fields
+                    writes_through(cx, op, item.1, fact, out, seen)
+        _ -> ()
+end writes_through
+
+// Whether a block says `clobbers "memory"`.
 private says_it_writes(effects: AsmEffects) -> bool
     for item in effects.clobbers
         if item == "memory" then return true
@@ -1586,9 +1694,12 @@ private says_it_writes(effects: AsmEffects) -> bool
 end says_it_writes
 
 // A block of assembly written in the scope itself, judged as a call to a function holding it is.
-private judge_asm_in(cx: &LendCx, lent: Lent, scope: Scope, said: &Said, window: Option[Span], s: TStmt) = s match
-    TAsm(_, _, effects, at) ->
-        if !said.done && says_it_writes(effects) && in_window(window, at)
+private judge_asm_in(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: Scope, said: &Said,
+                     window: Option[Span], s: TStmt) = s match
+    TAsm(_, operands, effects, at) ->
+        if said.done || !in_window(window, at) then return
+
+        if says_it_writes(effects)
             val o = hit_origin(lent, "")
 
             cx.a.fault(scope, at, "this 'asm' block says 'clobbers \"memory\"', so it may write what " +
@@ -1596,8 +1707,32 @@ private judge_asm_in(cx: &LendCx, lent: Lent, scope: Scope, said: &Said, window:
                        "memory' or 'avoids memory' if that is true of the instructions, or run the block after " +
                        "the scope returns")
             said.done = true
+            return
         end if
+
+        for item in asm_writes(cx, r, operands, effects, at)
+            if item.counted.is_none() && !lent_hit(lent, item.fact, item.key) then continue
+
+            refuse_asm(cx, lent, is_body, scope, item)
+            said.done = true
+            return
+        end for
     _ -> ()
+
+// A block refused for what it is handed, naming the operand.
+private refuse_asm(cx: &LendCx, lent: Lent, is_body: bool, scope: Scope, w: AsmWrite)
+    val o = hit_origin(lent, w.key)
+    val does = w.counted match
+        Some(t) -> s"is handed '${w.op.name}', a writable pointer to a '${type_show(t)}', so it may change what " +
+                   s"'${o.0}' reaches"
+        None -> s"may write through '${w.op.name}', which reaches what '${o.0}' does"
+    val later = if is_body then "before the scope or after it returns" else "after the scope returns"
+
+    cx.a.fault(scope, w.op.name_at, s"this 'asm' block $does, and '${o.0}' is lent to the threads of this scope, " +
+               "which may be reading it at the same moment. Say 'preserves memory' or 'avoids memory' if that is " +
+               "true of the instructions, hand the block a '*const' pointer if they only read through it, or run " +
+               s"the block $later")
+end refuse_asm
 
 // One body of the scope checked, only inside `window` where there is one; whether it was refused.
 private check_root(cx: &LendCx, f: TFunc, lent: Lent, is_body: bool, window: Option[Span]) -> bool
@@ -1607,7 +1742,7 @@ private check_root(cx: &LendCx, f: TFunc, lent: Lent, is_body: bool, window: Opt
 
     walk_block_stmts(f.body, TWalk(true, e -> judge_node_in(cx, r, lent, is_body, scope, said, window, e),
                                    w -> judge_write_in(cx, r, lent, is_body, scope, said, window, w),
-                                   s -> judge_asm_in(cx, lent, scope, said, window, s)))
+                                   s -> judge_asm_in(cx, r, lent, is_body, scope, said, window, s)))
 
     // The calls the tree does not show, where nothing it does show was refused: the operator an `impl`
     // answers is named as the program wrote it.
