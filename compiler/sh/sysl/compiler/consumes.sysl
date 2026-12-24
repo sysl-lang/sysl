@@ -81,8 +81,18 @@ check_consumes(cx: &Analyzer, block: TBlock)
 
     val w: &ConsumeWalk = ConsumeWalk(cx.consume_calls, buf(), buf(), cx)
 
-    flow_seq(w, block.stmts, block.result, flow_live())
+    flow_ensured(w, flow_seq(w, block.stmts, block.result, flow_live()))
 end check_consumes
+
+// What the body `ensure`s is read as it is left, after everything it consumed.
+private flow_ensured(w: &ConsumeWalk, f: ConsumeFlow)
+    if f.dead || f.gone.is_empty() then return
+
+    for item in w.cx.ensured
+        walk_texpr(item.cond, expr_walk(true, x -> *x.kind match
+            TLoad(unique, _) -> flow_read(w, x.span, unique, f)
+            _ -> ()))
+end flow_ensured
 
 // -- states -----------------------------------------------------------------------------------------
 
@@ -240,8 +250,7 @@ private flow_stmt(w: &ConsumeWalk, s: TStmt, f: ConsumeFlow) -> ConsumeFlow = s 
     TWriteStmt(write) -> flow_write(w, write, f)
     TMultiAssign(writes) -> flow_writes(w, writes, f)
     TReturn(value) ->
-        if value.is_some() then flow_expr(w, value.unwrap(), f)
-
+        flow_ensured(w, if value.is_some() then flow_expr(w, value.unwrap(), f) else f)
         flow_dead()
     TBecome(call) ->
         flow_expr(w, call, f)
@@ -321,6 +330,13 @@ private flow_expr(w: &ConsumeWalk, e: TExpr, f: ConsumeFlow) -> ConsumeFlow
         TIterate(_, _, _, _, _, _, _, _) -> flow_loop(w, e, f)
         TCheckedLoop(_, _, loop_expr) -> flow_expr(w, loop_expr, f)
         TQuantifier(_, _, _, _, _, _, _) -> f
+
+        // A failure leaves the body from here.
+        TTry(_, _, _, _, _, _, _) ->
+            val g = flow_all(w, texpr_children(e), f)
+
+            flow_ensured(w, g)
+            g
         _ -> flow_all(w, texpr_children(e), f)
 
     if texpr_type(e) == Never then return flow_dead()

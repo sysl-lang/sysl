@@ -128,7 +128,7 @@ private arrival_graph(funcs: Buf[TFunc], seeds: Buf[string], addresses: bool) ->
 
     for f in funcs
         val refs = no_refs()
-        val v = TWalk(true, e -> hidden_and_named(refs, e, addresses), w -> hidden_and_named_write(refs, w), st -> ())
+        val v = TWalk(true, e -> hidden_and_named(refs, e, addresses), w -> write_refs(refs, w), st -> ())
 
         walk_block_stmts(f.body, v)
 
@@ -159,12 +159,7 @@ private hidden_and_named(out: &Refs, e: TExpr, addresses: bool)
         _ -> ()
 
     node_refs(out, e)
-    predicate_refs(out, e)
 end hidden_and_named
-
-private hidden_and_named_write(out: &Refs, w: TWrite)
-    write_refs(out, w)
-    predicate_write_refs(out, w)
 
 // Adds every function that calls one of `out`, until nothing new joins.
 private close_over(calls: Buf[(string, Buf[string])], out: Set[string])
@@ -240,20 +235,61 @@ struct Abandoning
     named: Set[string]
     strict: Set[string]
 
-    // The body being walked: its name, what it `ensure`s, what its open blocks undo as they are left,
-    // where in that each open loop begins, and how many branches and loops deep the walk is.
+    // The body being walked: its name, what it `ensure`s, what it held as it began, what its open blocks
+    // undo as they are left, where in that each open loop begins, and how many branches and loops deep
+    // the walk is.
     func: string
     ensures: Buf[TClause]
+
+    entered: string
     undone: Buf[&Undone]
     loops: Buf[usize]
     depth: int
+
+    // What the body lets go of is collected here rather than asked about, for the checks of what a body
+    // promised (`let_goes.sysl`); nothing is refused then.
+    watched: Option[&Watched]
 end Abandoning
 
 private walk_state(seeds: Set[string], maybe: Set[string], graph: ArrivalGraph, vtables: Buf[TVtable],
                    fiber: bool) -> &Abandoning =
     Abandoning(seeds, maybe, graph.reach, vtables, empty_scope(), false, set(), fiber, set(), set(), set(),
                false, buf(), set(), "", Releases(map(), map(), map()), map(), false, false, set(), set(), "",
-               buf(), buf(), buf(), 0)
+               buf(), "", buf(), buf(), 0, None)
+
+// The same walk, collecting where each body lets go of a value whose destructor is among `reach`.
+watching_releases(a: &Analysis, funcs: Buf[TFunc], reach: Set[string], vtables: Buf[TVtable],
+                  watched: &Watched) -> &Abandoning
+    val cx = walk_state(set(), set(), ArrivalGraph(buf(), reach), vtables, false)
+    var dtors: Map[string, string] = map()
+
+    for item in destructors_of(a)
+        dtors.put(item.0, item.1)
+
+    for f in funcs
+        cx.funcs.put(f.name, f)
+
+    cx.releases = Releases(dtors, tables_by_trait(vtables), map())
+    cx.noting = true
+    cx.watched = Some(watched)
+    cx
+end watching_releases
+
+// What one body, or one initializer of module storage, lets go of, noted in `cx.watched`.
+watch_body(a: &Analysis, cx: &Abandoning, f: TFunc)
+    cx.watched.unwrap().begin()
+    scan_body(a, cx, f, "")
+
+watch_initializer(a: &Analysis, cx: &Abandoning, e: TExpr)
+    cx.watched.unwrap().begin()
+    cx.func = ""
+    cx.undone = buf()
+    cx.loops = buf()
+    cx.depth = 0
+    cx.ensures = buf()
+    cx.entered = ""
+    scan(a, cx, e, "")
+end watch_initializer
 
 // A refusal `check_switch_holds` keeps until the lowering has answered: the frame of `func` holds its
 // parameter `key` across the call at `at` only if a body of it keeps a count of its own for it after
@@ -588,7 +624,7 @@ private follow_releases(a: &Analysis, cx: &Abandoning, funcs: Buf[TFunc], graph:
     cx.noting = false
 end follow_releases
 
-private in_library(name: string) -> bool = qualified_name(name).starts_with("sysl.")
+in_library(name: string) -> bool = qualified_name(name).starts_with("sysl.")
 
 // A value of type `t` is let go of at `at`, with `held` still held.
 //
@@ -600,6 +636,11 @@ private release_at(a: &Analysis, cx: &Abandoning, t: Type, at: Span, held: strin
     if found.is_none() then return
 
     val run = found.unwrap()
+
+    if cx.watched.is_some()
+        cx.watched.unwrap().note(run.name, t, at)
+        return
+    end if
 
     cx.noted = true
 
@@ -750,18 +791,18 @@ private variant_holds(a: &Analysis, cx: &Abandoning, v: EnumVariant) -> bool
     false
 end variant_holds
 
-// Leaving the body with an answer: what its scopes owe, and then what it `ensure`s, which is read while
-// the body's locals are still held.
-private leave_with(a: &Analysis, cx: &Abandoning, from: usize, value: Option[TExpr], held: string, whole: bool)
+// Leaving a block with an answer: what its scopes owe, and then, where the body itself is left, what it
+// `ensure`s -- read once its locals are gone, with the answer in hand (`leave_ensured.sysl`).
+private leave_with(a: &Analysis, cx: &Abandoning, from: usize, value: Option[TExpr], whole: bool)
     // Almost every block owes nothing, and its answer is then not read again.
     if cx.undone.len() == from && (!whole || cx.ensures.is_empty()) then return
 
     val ok = if value.is_some() && answer_holds(a, cx, value.unwrap()) then Answered else ""
 
-    if whole then scan_clauses(a, cx, cx.ensures, if held != "" then held else ok)
-
     leave_to(a, cx, from, value, ok,
              if whole && value.is_some() && failure_holds(a, cx, value.unwrap()) then Failure else "", whole)
+
+    if whole then scan_clauses(a, cx, cx.ensures, if cx.entered != "" then cx.entered else ok)
 end leave_with
 
 private scan_clauses(a: &Analysis, cx: &Abandoning, clauses: Buf[TClause], held: string)
@@ -770,7 +811,9 @@ private scan_clauses(a: &Analysis, cx: &Abandoning, clauses: Buf[TClause], held:
 
 // One body, with everything it runs that is not a statement of it: what it `require`s at entry, what it
 // `ensure`s on the way out, and the letting go of the parameters it owns.
-private scan_body(a: &Analysis, cx: &Abandoning, f: TFunc, held: string)
+private scan_body(a: &Analysis, cx: &Abandoning, f: TFunc, on_entry: string)
+    var held = on_entry
+
     cx.func = f.name
     cx.undone = buf()
     cx.loops = buf()
@@ -779,8 +822,13 @@ private scan_body(a: &Analysis, cx: &Abandoning, f: TFunc, held: string)
 
     scan_clauses(a, cx, f.requires, held)
 
+    // A snapshot is held from here until the last clause has read it.
     for item in f.olds
         scan(a, cx, item, held)
+
+        if held == "" && held_here(a, cx, texpr_type(item)) then held = "what an 'old' in its contract kept"
+
+    cx.entered = held
 
     if !cx.releases.dtors.is_empty()
         val foreign = foreign_callable(f) || f.marks.is_async()
@@ -802,9 +850,12 @@ private scan_body(a: &Analysis, cx: &Abandoning, f: TFunc, held: string)
 
     if f.body.result.is_some()
         scan(a, cx, f.body.result.unwrap(), h)
-        leave_with(a, cx, 0, f.body.result, h, true)
+
+        if f.ret_ty == Unit then release_unasked(a, cx, f.body.result.unwrap(), h)
+
+        leave_with(a, cx, 0, f.body.result, true)
     else if !leaves_at_end(f.body.stmts)
-        leave_with(a, cx, 0, None, h, true)
+        leave_with(a, cx, 0, None, true)
 
     cx.undone = buf()
 end scan_body
@@ -870,20 +921,24 @@ private release_operands(a: &Analysis, cx: &Abandoning, e: TExpr, ks: Buf[TExpr]
         val taken = keeps_operands(e) || calls_by_name(e) && !run.unwrap().boxed && !(i == 0 && lent_self)
 
         if taken then note_moved(cx, ks[i])
-        if taken || !made_here(ks[i]) then continue
+        if taken || !made_here(ks[i]) || only_lent(a, cx, ks[i]) then continue
 
         var h = if held != "" then held else if held_here(a, cx, texpr_type(e)) then Answered else ""
 
         for j in 0..<ks.len()
             if j != i then h = with_temp(cx, h, ks[j])
 
-        release_at(a, cx, texpr_type(ks[i]), ks[i].span, h)
+        release_at(a, cx, let_go_type(cx, ks[i], texpr_type(ks[i])), ks[i].span, h)
     end for
 
     *e.kind match
-        TStore(place, _, _, _) -> release_at(a, cx, texpr_type(place), place.span, held)
-        TUpdate(place, _, _, _, _, _, _) -> release_at(a, cx, texpr_type(place), place.span, held)
-        TSlots(op, _, elem, _) -> if op == "slot_vacate" then release_at(a, cx, elem, e.span, held)
+        TStore(place, _, _, _) -> release_written(a, cx, place, held)
+        TUpdate(place, _, _, _, _, _, _) -> release_written(a, cx, place, held)
+        TSlots(op, _, elem, _) ->
+            // `slot_pop` hands on what the slot held. What it may let go of besides is a slot an earlier
+            // vacate left covered while a view was out, which a walk about a lost frame has to count.
+            if op == "slot_vacate" || op == "slot_pop" && cx.watched.is_none() then
+                release_at(a, cx, elem, e.span, held)
         _ -> ()
 end release_operands
 
@@ -985,9 +1040,12 @@ private scan_block(a: &Analysis, cx: &Abandoning, b: TBlock, held: string)
 
     if b.result.is_some()
         scan(a, cx, b.result.unwrap(), h)
-        leave_with(a, cx, from, b.result, h, false)
+
+        if b.ty == Unit then release_unasked(a, cx, b.result.unwrap(), h)
+
+        leave_with(a, cx, from, b.result, false)
     else if !leaves_at_end(b.stmts)
-        leave_with(a, cx, from, None, h, false)
+        leave_with(a, cx, from, None, false)
 
     cx.undone.truncate(from)
     cx.depth -= 1
@@ -998,7 +1056,7 @@ private scan_stmts(a: &Analysis, cx: &Abandoning, stmts: Buf[TStmt], held: strin
     val from = cx.undone.len()
     val h = scan_list(a, cx, stmts, None, buf(), held)
 
-    if !leaves_at_end(stmts) then leave_with(a, cx, from, None, h, false)
+    if !leaves_at_end(stmts) then leave_with(a, cx, from, None, false)
 
     cx.undone.truncate(from)
     h
@@ -1011,14 +1069,21 @@ private scan_list(a: &Analysis, cx: &Abandoning, stmts: Buf[TStmt], result: Opti
                   held: string) -> string
     var h = held
 
+    if cx.watched.is_some() then cx.watched.unwrap().spent(stmts, result)
+
     for i in 0..<stmts.len()
         stmts[i] match
             TVarDecl(name, ty, init, _) ->
                 scan(a, cx, init, h)
                 note_moved(cx, init)
 
-                if runs_on_release(cx.releases, cx.reach, ty).is_some() then
-                    cx.undone.push(Undone(name, ty, init.span, buf(), false, h, cx.depth, false))
+                val again = cx.watched.is_some() && rebound(cx, stmts, i + 1, result, after, name)
+                val kept = if again then ty else let_go_type(cx, init, ty)
+
+                if !again && only_lent(a, cx, init) then cx.watched.unwrap().lent.add(name)
+                else if runs_on_release(cx.releases, cx.reach, kept).is_some() &&
+                        !(cx.watched.is_some() && cx.watched.unwrap().lent.has(name)) then
+                    cx.undone.push(Undone(name, kept, init.span, buf(), false, h, cx.depth, false))
 
                 if cx.promoted.has(name)
                     if h == "" then h = s"the array '${shown_local(name)}' (promoted to the heap, because a view of it outlives the frame)"
@@ -1030,8 +1095,7 @@ private scan_list(a: &Analysis, cx: &Abandoning, stmts: Buf[TStmt], result: Opti
                     h = s"'${shown_local(name)}'"
             TExprStmt(e) ->
                 scan(a, cx, e, h)
-
-                if made_here(e) then release_at(a, cx, texpr_type(e), e.span, h)
+                release_unasked(a, cx, e, h)
             TInvariant(cond, _) -> scan(a, cx, cond, h)
             TVariantCheck(_, _, e) -> scan(a, cx, e, h)
             TRefDecl(_, _, place) -> scan(a, cx, place, h)
@@ -1046,7 +1110,7 @@ private scan_list(a: &Analysis, cx: &Abandoning, stmts: Buf[TStmt], result: Opti
             TReturn(value) ->
                 if value.is_some() then scan(a, cx, value.unwrap(), h)
 
-                leave_with(a, cx, 0, value, h, true)
+                leave_with(a, cx, 0, value, true)
 
             // A `become` gives the frame back before it jumps, so the call it makes holds nothing;
             // only what its arguments do on the way, and what giving the frame back does with the
@@ -1063,8 +1127,8 @@ private scan_list(a: &Analysis, cx: &Abandoning, stmts: Buf[TStmt], result: Opti
             TBreak(value, depth) ->
                 if value.is_some() then scan(a, cx, value.unwrap(), h)
 
-                leave_with(a, cx, loop_start(cx, depth), value, h, false)
-            TContinue(depth) -> leave_with(a, cx, loop_start(cx, depth), None, h, false)
+                leave_with(a, cx, loop_start(cx, depth), value, false)
+            TContinue(depth) -> leave_with(a, cx, loop_start(cx, depth), None, false)
 
             // A deferred statement runs when the block is left, so the frame owes it from here on --
             // and it is itself read with what the block holds by then: this, since everything declared
@@ -1101,10 +1165,24 @@ private scan_write(a: &Analysis, cx: &Abandoning, w: TWrite, held: string)
     val refs = no_refs()
 
     write_refs(refs, w)
-    predicate_write_refs(refs, w)
     check_names(a, cx, refs.calls, w.value.span, with_temp(cx, held, w.value))
-    release_at(a, cx, texpr_type(w.place), w.place.span, held)
+    release_written(a, cx, w.place, held)
 end scan_write
+
+// A value nobody asked for: a statement's, or the last line's of a block that answers nothing. One made
+// there is let go of there.
+private release_unasked(a: &Analysis, cx: &Abandoning, x: TExpr, held: string)
+    if made_here(x) && !only_lent(a, cx, x) then
+        release_at(a, cx, let_go_type(cx, x, texpr_type(x)), x.span, held)
+end release_unasked
+
+// What a write lets go of: what the place held, unless that was only ever a share of what something
+// else still holds.
+private release_written(a: &Analysis, cx: &Abandoning, place: TExpr, held: string)
+    if cx.watched.is_some() && cx.watched.unwrap().keeps(place) then return
+
+    release_at(a, cx, texpr_type(place), place.span, held)
+end release_written
 
 // One expression and everything under it.
 private scan(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
@@ -1133,7 +1211,7 @@ private scan(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
                 scan_block(a, cx, arm.body, h)
 
             // What was matched is let go of when the arm is done, and so is what an arm took out of it.
-            if made_here(scrutinee) || holds_by_value(cx, sty) then
+            if made_here(scrutinee) && !only_lent(a, cx, scrutinee) || holds_by_value(cx, sty) then
                 release_at(a, cx, sty, scrutinee.span,
                            if held == "" && answer_holds(a, cx, e) then Answered else held)
         TBlockExpr(block) -> scan_block(a, cx, block, held)
@@ -1175,7 +1253,7 @@ private scan(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
 
             if else_block.is_some() then scan_block(a, cx, else_block.unwrap(), h)
 
-            leave_with(a, cx, from, None, h, false)
+            leave_with(a, cx, from, None, false)
             cx.undone.truncate(from)
             cx.depth -= 1
         TForEach(name, elem_ty, seq, body, else_block, _) ->
@@ -1185,7 +1263,10 @@ private scan(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
 
             if h == "" && held_here(a, cx, elem_ty) then h = s"'${shown_local(name)}'"
 
-            release_at(a, cx, elem_ty, seq.span, with_temp(cx, held, seq))
+            // An element is the sequence's, and what is let go of each turn a share of it.
+            if cx.watched.is_none() || !lendable(a, elem_ty) then
+                release_at(a, cx, elem_ty, seq.span, with_temp(cx, held, seq))
+
             scan_loop(a, cx, body, h)
 
             if made_here(seq) then release_at(a, cx, texpr_type(seq), seq.span, held)
@@ -1201,7 +1282,8 @@ private scan(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
 
             // Each turn lets go of what `next` answered, with the cursor in hand, and the end of the
             // loop of the cursor.
-            release_at(a, cx, texpr_type(next), next.span, h)
+            if !only_lent(a, cx, next) then release_at(a, cx, texpr_type(next), next.span, h)
+
             release_at(a, cx, cursor_ty, init.span, held)
 
             if h == "" && binds_counted(cx, bind, texpr_type(next)) then h = "a binding this loop took a share of"
@@ -1235,8 +1317,8 @@ private scan_kids(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
         TTry(_, _, _, _, fail, _, _) ->
             val failed = if variant_holds(a, cx, fail) then Failure else ""
 
-            scan_clauses(a, cx, cx.ensures, if held != "" then held else failed)
             leave_to(a, cx, 0, None, failed, failed, true)
+            scan_clauses(a, cx, cx.ensures, if cx.entered != "" then cx.entered else failed)
         _ -> ()
 end scan_kids
 
@@ -1259,7 +1341,7 @@ private scan_terms(a: &Analysis, cx: &Abandoning, terms: Buf[TCondTerm], held: s
             TCondIs(subject, patterns, _) ->
                 scan(a, cx, subject, h)
 
-                if made_here(subject) || holds_by_value(cx, texpr_type(subject)) then
+                if made_here(subject) && !only_lent(a, cx, subject) || holds_by_value(cx, texpr_type(subject)) then
                     release_at(a, cx, texpr_type(subject), subject.span, h)
 
                 h = with_temp(cx, h, subject)
@@ -1366,7 +1448,7 @@ private rebound(cx: &Abandoning, stmts: Buf[TStmt], from: usize, result: Option[
                 name: string) -> bool
     val found: &Rebinding = Rebinding(false)
     val v: &TWalk = TWalk(false, e -> rebinds_in_expr(cx, found, name, e),
-                          w -> if names_local(w.place, name) && !lends_nothing(cx, w.value) then found.yes = true,
+                          w -> if names_local(w.place, name) && !settles(cx, w.value) then found.yes = true,
                           s -> rebinds_in_stmt(found, name, s))
 
     for i in from..<stmts.len()
@@ -1381,9 +1463,26 @@ end rebound
 struct Rebinding
     yes: bool
 
+// Whether a value given to a local leaves it as it was: owning no count, or, where what is let go of is
+// collected, holding only a share.
+private settles(cx: &Abandoning, value: TExpr) -> bool =
+    if cx.watched.is_some() then only_share(cx.watched.unwrap(), value) else lends_nothing(cx, value)
+
+// Whether `x` answers only a share of what something else still holds, so letting go of it runs nothing.
+// Asked only where what is let go of is collected: a walk about a parked or an abandoned frame asks what
+// a count's holder is, and never which one is the last.
+private only_lent(a: &Analysis, cx: &Abandoning, x: TExpr) -> bool =
+    cx.watched.is_some() && lendable(a, texpr_type(x)) && only_share(cx.watched.unwrap(), x)
+
+// The type to ask about where `x` is let go of: a trait object made on the spot is what was put behind
+// it, not every type the program ever puts there.
+private let_go_type(cx: &Abandoning, x: TExpr, t: Type) -> Type = *x.kind match
+    TErase(value, _, _) if cx.watched.is_some() -> texpr_type(value)
+    _ -> t
+
 private rebinds_in_expr(cx: &Abandoning, found: &Rebinding, name: string, e: TExpr) = *e.kind match
-    TStore(place, value, _, _) -> if names_local(place, name) && !lends_nothing(cx, value) then found.yes = true
-    TUpdate(place, _, value, _, _, _, _) -> if names_local(place, name) && !lends_nothing(cx, value) then found.yes = true
+    TStore(place, value, _, _) -> if names_local(place, name) && !settles(cx, value) then found.yes = true
+    TUpdate(place, _, value, _, _, _, _) -> if names_local(place, name) && !settles(cx, value) then found.yes = true
     TAddrOf(place, _) -> if roots_at_local(place, name) then found.yes = true
     _ -> ()
 
@@ -1500,12 +1599,7 @@ private check_node(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
 end check_node
 
 // What a node calls itself: what it names, and the predicate its value is held to.
-private names_of(e: TExpr) -> Buf[string]
-    val refs = own_refs(e)
-
-    predicate_refs(refs, e)
-    refs.calls
-end names_of
+private names_of(e: TExpr) -> Buf[string] = own_refs(e).calls
 
 // The calls made at `at` with `held` held.
 private check_names(a: &Analysis, cx: &Abandoning, names: Buf[string], at: Span, held: string)

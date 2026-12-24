@@ -1,0 +1,99 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
+
+// **The way out of a function that promises something** (`reference/errors.md § When an ensure is
+// checked`).
+//
+// A postcondition describes what the caller gets, so it is checked once everything the body scheduled
+// has happened: its `defer`s, the `errdefer`s of a failing exit, and the destructors of its locals.
+// Every way out that answers a caller goes through `leave_ensured` -- a `return`, the body's own end,
+// and a `?` handing its failure back -- with the value it answers already worked out and already
+// holding the count it leaves with, so nothing let go of here can end it.
+//
+// **What a clause reads is kept until it has been read**: the parameters the clauses name and the
+// snapshots `old` took (`kept_for_clauses`). They are let go of after the last clause. Everything
+// else the frame holds, a parameter no clause names included, goes before the first.
+//
+// A frame given up without answering checks nothing: a `become` and a self tail call are refused in a
+// function with an `ensure`, a call to an `@abandons` function has no caller to come back to, a task
+// destroyed while it waits answers nobody, and an allocation refused inside an export answering out of
+// memory hands back the refusal rather than an answer (`oom_boundary.sysl`).
+
+// Where a clause is being checked: how many scopes and statement regions were open when the checks
+// began. Everything those hold has been let go of, but for what the clauses read.
+struct Checking
+    scopes: usize
+    regions: usize
+
+// The slots that outlive the body, by register name: each name a clause reads, whether its storage is
+// its own slot or a buffer (`own_box`), and every `old` snapshot.
+kept_for_clauses(e: *Emit, f: TFunc) -> Set[string]
+    var out: Set[string] = set()
+
+    if e.ensures.is_empty() then return out
+
+    for name in names_read(e.ensures)
+        out.add(s"$name.addr")
+        out.add(s"$name.box")
+
+    for i in 0..<f.olds.len()
+        out.add(s"old.$i.addr")
+
+    out
+end kept_for_clauses
+
+// Every local and parameter the clauses name, each once.
+names_read(clauses: Buf[TClause]) -> Buf[string]
+    val seen: &ClauseNames = ClauseNames(set(), buf())
+    val walk = expr_walk(true, x -> *x.kind match
+        TLoad(name, _) ->
+            if seen.met.add(name) then seen.order.push(name)
+        _ -> ())
+
+    for item in clauses
+        walk_texpr(item.cond, walk)
+
+    seen.order
+end names_read
+
+private struct ClauseNames
+    met: Set[string]
+    order: Buf[string]
+
+// Lets go of everything the function holds on a way out taken as `exit` says, and checks what it
+// ensures over `result`, the value it answers.
+leave_ensured(e: *Emit, exit: ExitMode, result: Option[Val])
+    if e.ensures.is_empty()
+        release_all_as(e, exit)
+        return
+    end if
+
+    e.exit = exit
+    release_but_kept(e)
+    e.exit = Leaving
+
+    // **A way out taken inside a clause leaves only what is still held** (`release_down_to`): the
+    // clause's own temporaries and the kept slots, the rest being gone.
+    e.checking = Some(Checking(e.owned_marks.len(), e.temp_marks.len()))
+
+    // The clauses run after the deferred statements, so out of the order a guard was proved in.
+    nowrap_suspend(e)
+    emit_ensures(e, result)
+    nowrap_resume(e)
+    e.checking = None
+    release_kept(e)
+end leave_ensured
+
+// Runs every postcondition with `result` bound to the value being returned.
+emit_ensures(e: *Emit, result: Option[Val])
+    if e.ensures.is_empty() then return
+
+    e.result_ssa = result
+
+    for item in e.ensures
+        emit_contract(e, item.cond, "ensure", item.msg)
+
+    e.result_ssa = None
+end emit_ensures

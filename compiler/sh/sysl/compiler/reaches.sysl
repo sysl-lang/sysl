@@ -78,7 +78,9 @@ node_refs(out: &Refs, e: TExpr)
         TTry(_, _, _, _, _, _, convert) -> if convert.is_some() then out.call(convert.unwrap())
         TStructInvCheck(_, _, inv_fn) -> out.call(inv_fn)
         TRecheck(_, _, _, inv_fn) -> out.call(inv_fn)
-        TUpdate(_, _, _, _, dispatch, _, _) -> dispatch_ref(out, dispatch)
+        TUpdate(_, _, _, _, dispatch, check, _) ->
+            dispatch_ref(out, dispatch)
+            predicate_ref(out, check)
         TCompare(_, cmps) ->
             for cmp in cmps
                 dispatch_ref(out, cmp.dispatch)
@@ -87,42 +89,30 @@ node_refs(out: &Refs, e: TExpr)
         // putting behind the trait, and the name is the table's.
         TErase(_, vtable, _) -> out.erase(vtable)
         TVCall(receiver, slot, _, _, _) -> dynamic_ref(out, texpr_type(receiver), slot)
-        _ -> ()
 
-    if PredicatesCountEverywhere then predicate_refs(out, e)
+        // A `where` predicate runs on the value a node makes or changes, and nothing in the tree calls
+        // it: the type converted to names it, or the type of the place written. `T::Valid`, `T::Succ`
+        // and `T::Pred` compare against the range and run none.
+        TConstrainedCheck(_, target) -> predicate_ref(out, Some(target))
+        TIncDec(_, _, _, _, check) -> predicate_ref(out, check)
+        _ -> ()
 end node_refs
 
-// Whether every walk over names counts a `where` predicate as a call. While it is false only the
-// checks that ask for predicates see them (`predicate_refs`): `@abandons` and the fiber switch, where
-// a call not seen corrupts or strands memory. Made true, `@no_alloc`, `@needs`, `@blocks` and every
-// other check written over `node_refs` and `write_refs` counts them too.
-const PredicatesCountEverywhere: bool = false
+private predicate_ref(out: &Refs, checked: Option[Type])
+    val pred = checked_with(checked)
 
-// The `where` predicate ONE node runs on a value it makes or changes, which nothing in the tree calls:
-// the type it converts to names it, or the type of the place it writes.
-predicate_refs(out: &Refs, e: TExpr) = *e.kind match
-    TConstrainedCheck(_, target) -> predicate_ref(out, target)
-    TUpdate(_, _, _, _, _, check, _) -> if check.is_some() then predicate_ref(out, check.unwrap())
-    TIncDec(_, _, _, _, check) -> if check.is_some() then predicate_ref(out, check.unwrap())
-    _ -> ()
+    if pred.is_some() then out.call(pred.unwrap())
+end predicate_ref
 
-// The same for a write.
-predicate_write_refs(out: &Refs, w: TWrite)
-    if w.constraint.is_some() then predicate_ref(out, w.constraint.unwrap())
-end predicate_write_refs
-
-private predicate_ref(out: &Refs, t: Type) = t match
-    Constrained(d) -> if d.pred_fn.is_some() then out.call(d.pred_fn.unwrap())
-    _ -> ()
-
-// The same for a write, which carries its dispatched operator and its re-checks as data.
+// The same for a write, which carries its dispatched operator, its re-checks and the type of its place
+// as data.
 write_refs(out: &Refs, w: TWrite)
     dispatch_ref(out, w.dispatch)
 
     for item in w.check
         out.call(item.inv_fn)
 
-    if PredicatesCountEverywhere then predicate_write_refs(out, w)
+    predicate_ref(out, w.constraint)
 end write_refs
 
 private dispatch_ref(out: &Refs, d: Option[TDispatch])
