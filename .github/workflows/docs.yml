@@ -9,10 +9,9 @@
 # among them) and the grammar, with the pages under `docs/content/` — the same pages the compiler's
 # own gate compiles, so a page and the change it documents land in one commit.
 #
-# The site is built by juicer, which lives in its own repository and has no published launcher — so
-# this workflow checks juicer out beside the repository and runs it from its own sbt project. When
-# juicer ships a runnable artifact, the two checkout steps collapse into one and the build step loses
-# its `working-directory`.
+# The site is built by juicer, from its release for Linux on Arm: juicer publishes no x86-64 package,
+# which is why `build` asks for an Arm machine. `JUICER_VERSION` is the one place that names the
+# version, so the site changes with juicer only when that line does.
 
 name: Docs
 
@@ -41,6 +40,9 @@ on:
 permissions:
   contents: read
 
+env:
+  JUICER_VERSION: 0.5.0
+
 # **A dev build is keyed by SHA; every deploy shares one group.**
 #
 # `cancel-in-progress: false` protects a run that has STARTED and does nothing for one that is merely
@@ -57,39 +59,17 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04-arm
     steps:
       - name: Check out sysl
         uses: actions/checkout@v6
-        with:
-          path: sysl
 
-      - name: Check out juicer
-        uses: actions/checkout@v6
-        with:
-          repository: edadma/juicer
-          ref: stable
-          path: juicer
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      # actions/setup-java does NOT ship sbt — the runner image only has the
-      # JDK after the previous step.
-      - name: Set up sbt
-        uses: sbt/setup-sbt@v1
-
-      - name: Cache sbt
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.sbt
-            ~/.cache/coursier
-          key: ${{ runner.os }}-sbt-${{ hashFiles('juicer/**/build.sbt', 'juicer/project/**') }}
-          restore-keys: ${{ runner.os }}-sbt-
+      - name: Install juicer
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libavif16 liblcms2-2 libonig5 libuv1t64 libwebp7 libyaml-0-2
+          curl -fsSL "https://github.com/sysl-lang/juicer/releases/download/v$JUICER_VERSION/juicer-$JUICER_VERSION-linux-arm64.tar.gz" |
+            sudo tar -xz -C /usr/local --strip-components=1
 
       # juicer's asset pipeline shells out to `sass` and `esbuild`. Without them
       # on PATH it degrades to the committed `static/` copies and skips
@@ -103,12 +83,7 @@ jobs:
         run: npm install -g sass esbuild
 
       - name: Build the site
-        working-directory: juicer
-        run: >
-          sbt 'juicerJVM/run build
-          -s ${{ github.workspace }}/sysl/docs
-          -d ${{ github.workspace }}/_site
-          -b https://sysl.sh/'
+        run: juicer build -s docs -d _site -b https://sysl.sh/
 
       - name: Upload site artifact
         uses: actions/upload-artifact@v7
