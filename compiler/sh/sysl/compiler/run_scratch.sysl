@@ -2,8 +2,8 @@ module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
 import sysl.env.get as env_var
-import sysl.fs.{File, LockKind, create_update, entries, link_metadata, make_dir, make_temp_dir, open, remove_dir,
-                remove_dir_all, remove_file, rename, set_permissions, temp_root}
+import sysl.fs.{File, LockKind, create_update, entries, link_metadata, make_dir, make_temp_dir, open, read_text,
+                remove_dir, remove_dir_all, remove_file, rename, set_permissions, temp_root, write_text}
 import sysl.process.Var
 import sysl.sync.Atomic
 import sysl.text.cstring
@@ -21,8 +21,13 @@ import sysl.time.{millis, monotonic, sleep, whole_millis}
 //     $TMPDIR/sysl-501/            one per user, made once and left
 //         s-k3x9Qa/                a run's
 //             lock                 held, shared, for as long as the run lives
-//             t/                   the `TMPDIR` its tests are given
+//             tests                a `sysl test`'s: the name of the directory below
 //         d-Vb81zR/                a run's that has ended, being taken away
+//     $TMPDIR/tk3x9Qa/             the `TMPDIR` that run's tests are given
+//
+// **The tests' directory is beside the others for the length of its name.** A Unix socket's path has to
+// fit in 104 bytes on macOS, where `$TMPDIR` alone is 48, and a test that puts one in a directory of its
+// own has little to spare. It is found from the run's own directory, which names it before it is made.
 //
 // **What a run could not take away -- it was killed outright, or crashed -- the next one sweeps**, and
 // the lock is what tells it so: the system lets go of a lock when its last holder ends, however it
@@ -45,14 +50,15 @@ import sysl.time.{millis, monotonic, sleep, whole_millis}
 // orphaned child still counts as alive.
 //
 // **A program `sysl run` starts has the `TMPDIR` the reader had**: what it leaves is its own. A test's
-// is `t`, taken away with the run, since a test that fails is a process that ends without tidying.
+// is taken away with the run, since a test that fails is a process that ends without tidying.
 
 private const LockName: string = "lock"
 private const LivePrefix: string = "s-"
 private const DeadPrefix: string = "d-"
 
-/** The directory in a run's own that its tests are given as `TMPDIR`. */
-const TestTemp: string = "t"
+// The file in a run's directory naming its tests' one, and what every such name begins with.
+private const TestsName: string = "tests"
+private const TestsPrefix: string = "t"
 
 // How long a stopped run spends emptying its directory. A job runner that asks a process to stop kills
 // it a few seconds later, and what is left then is swept as a killed run's is.
@@ -74,8 +80,9 @@ private var scratch_state: Atomic[i32] = Atomic(0)
 // The run's lock, held by the open file: closing it would let go.
 private var scratch_lock: Option[File] = None
 
-// The `TMPDIR` a program of the reader's is started with.
+// The `TMPDIR` a program of the reader's is started with, and the one a test is.
 private var readers_temp: string = ""
+private var tests_temp: string = ""
 
 // --- one run's directory --------------------------------------------------------------------------
 
@@ -118,6 +125,45 @@ open_scratch(home: string, make: () -> Option[string]) -> Option[(string, File)]
     None
 end open_scratch
 
+/** A directory for the tests of the run that has `dir`, beside the one all runs share, or `dir` itself
+ * where it cannot be made. **`dir` names it first**, so that a run killed in between leaves nothing no
+ * sweep knows of.
+ */
+open_tests_scratch(dir: string) -> string
+    val name = s"$TestsPrefix${basename(dir)[LivePrefix.len..]}"
+    val at = s"${temp_beside(dir)}/$name"
+
+    // An ended run that had the same letters may still be going, and its directory names this one too.
+    if link_metadata(s"${parent_of(dir).unwrap_or(".")}/$DeadPrefix${basename(dir)[LivePrefix.len..]}").is_ok()
+        return dir
+    end if
+
+    if write_text(s"$dir/$TestsName", name).is_err() then return dir
+
+    if make_dir(at).is_err()
+        _ = remove_file(s"$dir/$TestsName")
+        return dir
+    end if
+
+    _ = set_permissions(at, 0o700)
+    at
+end open_tests_scratch
+
+// The temporary directory the shared directory `dir` is in was made in.
+private temp_beside(dir: string) -> string = parent_of(parent_of(dir).unwrap_or(".")).unwrap_or(".")
+
+// The tests' directory the run's directory `dir` names, where it is there and this user's.
+private tests_scratch_of(dir: string) -> Option[string]
+    val name = read_text(s"$dir/$TestsName").ok()?
+
+    if !made_name(name, TestsPrefix) then return None
+
+    val at = s"${temp_beside(dir)}/$name"
+    val m = link_metadata(at).ok()?
+
+    if m.is_dir() && m.owner == c_getuid() then Some(at) else None
+end tests_scratch_of
+
 /** Removes `dir`, a run's directory whose lock the caller holds: renamed first, which is at once and is
  * what stops a process still running from making anything more under the name it knows, then emptied,
  * `lock` last. Gives up once `monotonic` milliseconds pass `until`, where that is not zero, leaving what
@@ -133,8 +179,12 @@ take_scratch_away(dir: string, until: long = 0) -> bool
 
         if rename(dir, dead).is_ok() then at = dead
 
-    // The tests' own directory entry by entry: a large suite leaves thousands of them.
-    if !emptied(s"$at/$TestTemp", until) || !emptied(at, until) then return false
+    // The tests' first: once `at` is emptied nothing says where theirs is.
+    tests_scratch_of(at) match
+        Some(tests) -> if !emptied(tests, until) || remove_dir(tests).is_err() then return false
+        None -> ()
+
+    if !emptied(at, until) then return false
 
     _ = remove_file(s"$at/$LockName")
     remove_dir(at).is_ok()
@@ -171,7 +221,7 @@ sweep_scratch(home: string) -> int
         Err(_) -> return 0
 
     for name in names
-        if !runs_own_name(name) then continue
+        if !made_name(name, LivePrefix) && !made_name(name, DeadPrefix) then continue
 
         val dir = s"$home/$name"
 
@@ -190,27 +240,26 @@ sweep_scratch(home: string) -> int
     swept
 end sweep_scratch
 
-// `s-` or `d-` and the six letters and digits `mkdtemp` chooses.
-private runs_own_name(name: string) -> bool
-    if name.len != LivePrefix.len + 6 then return false
+// Whether `name` is `prefix` and the six letters and digits `mkdtemp` chooses.
+private made_name(name: string, prefix: string) -> bool
+    if name.len != prefix.len + 6 || !name.starts_with(prefix) then return false
 
-    if !name.starts_with(LivePrefix) && !name.starts_with(DeadPrefix) then return false
-
-    for c in name.bytes[LivePrefix.len..]
+    for c in name.bytes[prefix.len..]
         val letter = (c >= u8('a') && c <= u8('z')) || (c >= u8('A') && c <= u8('Z'))
 
         if !letter && !(c >= u8('0') && c <= u8('9')) then return false
 
     true
-end runs_own_name
+end made_name
 
 // --- this process's --------------------------------------------------------------------------------
 
 /** Gives this process a scratch directory and points `TMPDIR` at it, and starts the sweep of what
  * killed runs left. Called by the command-line program alone, while it has one thread. Where the
  * directory cannot be made nothing changes, and scratch goes straight in the temporary directory.
+ * `testing` makes one for its tests as well.
  */
-own_scratch()
+own_scratch(testing: bool)
     val root = temp_root()
 
     readers_temp = root
@@ -226,7 +275,7 @@ own_scratch()
         Some((dir, lock)) ->
             scratch_lock = Some(lock)
             set_temp(dir)
-            _ = make_dir(s"$dir/$TestTemp")
+            tests_temp = if testing then open_tests_scratch(dir) else dir
             scratch_state.store(Made)
             _ = spawn(&sweeping, &scratch_state, 1024 * 1024)
         None -> set_temp(root)
@@ -292,7 +341,7 @@ end readers_temp_vars
 test_temp_vars() -> Buf[Var]
     var out: Buf[Var] = buf()
 
-    if scratch_state.load() == Made then out.push(Var("TMPDIR", s"${temp_root()}/$TestTemp"))
+    if scratch_state.load() == Made then out.push(Var("TMPDIR", tests_temp))
 
     out
 end test_temp_vars

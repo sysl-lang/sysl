@@ -2147,7 +2147,9 @@ does.** Each run holds a lock on a file in its directory, which the system lets 
 however it ended, so a directory in use is never taken for one that was left behind. Runs may go on side
 by side.
 
-A program started by `sysl run` has the `TMPDIR` you had; what it leaves there is its own.
+The tests of a `sysl test` have a `TMPDIR` of their own, `t…` beside the others, which is removed in the
+same ways. Its name is short because the path of a Unix socket has to fit in about a hundred bytes. A
+program started by `sysl run` has the `TMPDIR` you had; what it leaves there is its own.
 
 ## Exit statuses
 

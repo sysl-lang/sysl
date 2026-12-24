@@ -25,6 +25,16 @@ import sysl.time.{sleep, millis}
 
 private srd_home() -> string = absolute_path(make_temp_dir("sysl-srd-").unwrap())
 
+// The directory all runs share, in a temporary directory of the test's own.
+private srd_shared() -> string
+    val home = s"${srd_home()}/home"
+
+    make_dir(home).unwrap()
+    home
+end srd_shared
+
+private srd_shared_gone(home: string) = remove_dir_all(parent_of(home).unwrap()).unwrap()
+
 // A run's directory under `home` with a file in it and one its tests made, its lock held by the answer.
 private srd_run(home: string, name: string) -> (string, File)
     val (dir, lock) = open_scratch(home, () ->
@@ -32,8 +42,10 @@ private srd_run(home: string, name: string) -> (string, File)
 
         if make_dir(made).is_ok() then Some(made) else None).unwrap()
 
-    make_dir_all(s"$dir/t/left-by-a-test").unwrap()
-    write_text(s"$dir/t/left-by-a-test/file", "x").unwrap()
+    val tests = open_tests_scratch(dir)
+
+    make_dir_all(s"$tests/left-by-a-test").unwrap()
+    write_text(s"$tests/left-by-a-test/file", "x").unwrap()
     make_dir_all(s"$dir/sysl-test-abc").unwrap()
     write_text(s"$dir/sysl-test-abc/tests", "x").unwrap()
     (dir, lock)
@@ -87,7 +99,7 @@ end srd_home_is_refused
 
 @test("a sweep takes a dead run's directory and leaves a live one's, whole")
 srd_sweep_tells_dead_from_live()
-    val home = srd_home()
+    val home = srd_shared()
     var (live, held) = srd_run(home, "s-live00")
     var (_, dead) = srd_run(home, "s-dead00")
 
@@ -95,19 +107,57 @@ srd_sweep_tells_dead_from_live()
     dead.close().unwrap()
     assert_eq(sweep_scratch(home), 1)
     assert_eq(srd_names(home), "s-live00")
-    assert_eq(srd_names(live), "lock sysl-test-abc t")
-    assert(exists(s"$live/t/left-by-a-test/file"))
+    assert_eq(srd_names(live), "lock sysl-test-abc tests")
+    assert_eq(srd_names(parent_of(home).unwrap()), "home tlive00")
+    assert(exists(s"${parent_of(home).unwrap()}/tlive00/left-by-a-test/file"))
 
     held.close().unwrap()
     assert_eq(sweep_scratch(home), 1)
     assert_eq(srd_names(home), "")
-    remove_dir_all(home).unwrap()
+    assert_eq(srd_names(parent_of(home).unwrap()), "home")
+    srd_shared_gone(home)
 end srd_sweep_tells_dead_from_live
+
+// The file is in a directory only this user writes in, and is still not trusted to name anything else.
+@test("a dead run's tests' directory is removed by a name a run makes, and by no other")
+srd_tests_name_is_checked()
+    val home = srd_shared()
+    val root = parent_of(home).unwrap()
+
+    make_dir(s"$root/notes").unwrap()
+    write_text(s"$root/notes/kept", "").unwrap()
+    symlink(s"$root/notes", s"$root/tlink00").unwrap()
+
+    for (run, named) in [("s-other0", "notes"), ("s-dots00", "../${basename(root)}"), ("s-link00", "tlink00"),
+                         ("s-gone00", "tgone00"), ("s-empty0", "")]
+        make_dir(s"$home/$run").unwrap()
+        write_text(s"$home/$run/tests", named).unwrap()
+        write_text(s"$home/$run/lock", "").unwrap()
+
+    assert_eq(sweep_scratch(home), 5)
+    assert_eq(srd_names(root), "home notes tlink00")
+    assert(exists(s"$root/notes/kept"))
+    srd_shared_gone(home)
+end srd_tests_name_is_checked
+
+// What is left of the old run names a directory by the same letters, so the new one does not take it.
+@test("a run whose letters an unfinished removal still has keeps its tests' files in its own directory")
+srd_same_letters()
+    val home = srd_shared()
+
+    make_dir(s"$home/d-same00").unwrap()
+    write_text(s"$home/d-same00/lock", "").unwrap()
+    write_text(s"$home/d-same00/tests", "tsame00").unwrap()
+    make_dir(s"$home/s-same00").unwrap()
+    assert_eq(open_tests_scratch(s"$home/s-same00"), s"$home/s-same00")
+    assert_eq(srd_names(parent_of(home).unwrap()), "home")
+    srd_shared_gone(home)
+end srd_same_letters
 
 // A build child holds its runner's lock beside it: the directory is in use until both have gone.
 @test("a directory two processes share is live until the second lets go")
 srd_shared_lock()
-    val home = srd_home()
+    val home = srd_shared()
     var (dir, runner) = srd_run(home, "s-pair00")
     var child = open(s"$dir/lock").unwrap()
 
@@ -116,7 +166,7 @@ srd_shared_lock()
     assert_eq(sweep_scratch(home), 0)
     child.close().unwrap()
     assert_eq(sweep_scratch(home), 1)
-    remove_dir_all(home).unwrap()
+    srd_shared_gone(home)
 end srd_shared_lock
 
 @test("a sweep looks only at names a run makes, and never through a link")
@@ -148,7 +198,7 @@ end srd_sweep_leaves_other_names
 
 @test("a run killed before it had its lock, and a removal cut short, are swept")
 srd_sweep_takes_part_made()
-    val home = srd_home()
+    val home = srd_shared()
 
     make_dir(s"$home/s-empty0").unwrap()
     make_dir(s"$home/d-empty0").unwrap()
@@ -156,12 +206,12 @@ srd_sweep_takes_part_made()
     write_text(s"$home/d-half00/lock", "").unwrap()
     assert_eq(sweep_scratch(home), 3)
     assert_eq(srd_names(home), "")
-    remove_dir_all(home).unwrap()
+    srd_shared_gone(home)
 end srd_sweep_takes_part_made
 
 @test("a removal out of time leaves a directory the next sweep takes, and no live name")
 srd_removal_out_of_time()
-    val home = srd_home()
+    val home = srd_shared()
     var (dir, lock) = srd_run(home, "s-slow00")
 
     assert(!take_scratch_away(dir, 1), "the time was long past")
@@ -170,7 +220,7 @@ srd_removal_out_of_time()
     lock.close().unwrap()
     assert_eq(sweep_scratch(home), 1)
     assert_eq(srd_names(home), "")
-    remove_dir_all(home).unwrap()
+    srd_shared_gone(home)
 end srd_removal_out_of_time
 
 // A sweep that finds the lock between its being made and its being taken holds it when the run asks.
@@ -269,7 +319,7 @@ private srd_suite(mark: string) -> string =
 // artifact was ever built with it -- having written its pid. `probe` is the name of every file the
 // compiler asks a clang questions with.
 private srd_slow_clang(p: SrdPlace) -> string
-    val at = p.file("slow-clang", "#!/bin/sh\ncase \"$*\" in\n  *probe*) exec clang \"$@\" ;;\n" +
+    val at = p.file("slow-clang", "#!/bin/sh\ncase \"$*\" in\n  *probe*|*\" -o - \"*|*\" -o -\") exec clang \"$@\" ;;\n" +
         "  *\" -o \"*) echo $$ > \"$SRD_MARK.new\"; mv \"$SRD_MARK.new\" \"$SRD_MARK\"; exec sleep 600 ;;\n" +
         "  *) exec clang \"$@\" ;;\nesac\n")
 
