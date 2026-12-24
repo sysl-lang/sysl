@@ -1,0 +1,191 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.ffi.cstring
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Var}
+
+// A condition that is a chain of `is` tests and fails part-way gives back what the tests before bound,
+// and goes where a condition that is false goes. The blocks that do so each fall into the one of an
+// earlier term, and were laid down first to last, so one reached only from a later one was taken for
+// unreachable and emptied: the program trapped, or ran the branch the condition guards.
+//
+// The axes: how many tests there are and which one fails; what the last one holds (a reference, a
+// buffer, a plain value); whether the one before is of a temporary or of storage; whether a name is
+// read; the statement (`if`, `if` with an `else`, an `if` that is a value, `while`); a plain `bool`
+// term between two tests. Every program prints its drops, runs on the counted heap at -O0 and -O2, and
+// runs under AddressSanitizer.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private extern "setenv" ich_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" ich_c_unsetenv(name: *u8) -> int
+
+private ich_run(text: string, level: string, flags: string) -> (string, int)
+    val root = make_temp_dir("sysl-ich").unwrap()
+    val exe = s"$root/built"
+    val n = cstring("SYSL_EXTRA_CFLAGS")
+    val v = cstring(flags)
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    if flags != "" then ich_c_setenv(n.ptr, v.ptr, 1)
+
+    force_alloc_counting(flags == "")
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    force_alloc_counting(false)
+
+    if flags != "" then ich_c_unsetenv(n.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    if flags != "" then
+        assert(capture("nm", ["-u", exe], "", [], true).unwrap().text.contains("__asan_report"), "not instrumented")
+
+    val said = capture(exe, [], "", [Var("ASAN_OPTIONS", "detect_stack_use_after_return=1")], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end ich_run
+
+private ich_prints(body: string, want: string)
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return
+    end if
+
+    for how in [("0", ""), ("2", ""), ("1", "-fsanitize=address -g")]
+        val out = ich_run(ich_head + body, how.0, how.1)
+
+        assert_eq(out.0, want, s"at -O${how.0} ${how.1}")
+        assert_eq(out.1, 0)
+end ich_prints
+
+// A value that prints when it is made and when it is dropped, asked for by number and refused for one.
+private val ich_head: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Loud
+        n: int
+
+    impl Drop for Loud
+        drop(*self)
+            println("drop", self.n)
+
+    get(n: int, stop: int) -> Option[&Loud]
+        if n == stop then return None
+
+        println("get", n)
+        Some(Loud(n))
+    end get
+
+    words(n: int) -> Option[Buf[string]]
+        if n == 0 then return None
+
+        var b: Buf[string] = buf()
+
+        b.push(s"word $n")
+        Some(b)
+    end words
+
+    """
+
+// -- the tests ------------------------------------------------------------------------------------
+
+@test("a chain of three tests that fails at any of them gives back what those before it bound, last first")
+ich_three_tests()
+    ich_prints(raw"""
+        three(stop: int)
+            if get(1, stop) is Some(a) && get(2, stop) is Some(b) && get(3, stop) is Some(c)
+                println("in", a.n + b.n + c.n)
+            else println("else")
+
+            println("after")
+        end three
+
+        main()
+            for stop in 0..<4
+                three(stop)
+        """, "get 1\nget 2\nget 3\nin 6\ndrop 3\ndrop 2\ndrop 1\nafter\n" +
+             "else\nafter\n" +
+             "get 1\ndrop 1\nelse\nafter\n" +
+             "get 1\nget 2\ndrop 2\ndrop 1\nelse\nafter\n")
+
+@test("the names a chain binds need not be read")
+ich_names_unread()
+    ich_prints(raw"""
+        main()
+            if get(1, 0) is Some(a) && get(2, 2) is Some(b) then println("wrong")
+            if get(3, 0) is Some(a) && words(0) is Some(b) then println("wrong")
+            println("done")
+        """, "get 1\ndrop 1\nget 3\ndrop 3\ndone\n")
+
+@test("a field of a reference is tested, and then a buffer that is not there")
+ich_field_then_buffer()
+    ich_prints(raw"""
+        enum Kind
+            A(x: &Loud)
+            B
+
+        struct Node
+            kind: Kind
+
+        named(l: &Loud) -> Option[string] = if l.n > 0 then Some(s"k${l.n}") else None
+
+        pick(node: &Node, n: int) -> int
+            if node.kind is A(c) && words(n) is Some(vs)
+                if named(c) is Some(key)
+                    println("in", key, vs[0])
+                    return 1
+
+            2
+        end pick
+
+        main()
+            val node = Node(A(Loud(5)))
+
+            println(pick(node, 0))
+            println(pick(node, 7))
+            println(pick(Node(B), 7))
+        """, "2\nin k5 word 7\n1\n2\ndrop 5\n")
+
+@test("a plain test between two that bind, and a plain value bound last")
+ich_plain_terms()
+    ich_prints(raw"""
+        count(n: int) -> Option[int] = if n > 1 then Some(n) else None
+
+        mixed(n: int) -> string =
+            if get(1, 0) is Some(a) && n > 0 && get(2, 0) is Some(b) && count(n) is Some(k)
+                s"in ${a.n + b.n + k}"
+            else "else"
+
+        main()
+            for n in 0..<3
+                println(mixed(n))
+        """, "get 1\ndrop 1\nelse\n" +
+             "get 1\nget 2\ndrop 2\ndrop 1\nelse\n" +
+             "get 1\nget 2\ndrop 2\ndrop 1\nin 5\n")
+
+@test("a while's chain that fails ends the loop, having given back that round's")
+ich_while()
+    ich_prints(raw"""
+        main()
+            var i = 1
+
+            while get(i, 0) is Some(a) && get(i + 10, 12) is Some(b)
+                println("in", a.n + b.n)
+                i += 1
+
+            println("done", i)
+        """, "get 1\nget 11\nin 12\ndrop 11\ndrop 1\nget 2\ndrop 2\ndone 2\n")

@@ -684,6 +684,9 @@ struct Emit
     interp_marks: Buf[usize] = buf()
     interp_builders: Buf[string] = buf()
     self_bounded: Set[string] = set()
+    // The filed blocks whose instructions were dropped because nothing had branched to them, by their
+    // place in `blocks`. `finish_func` checks that nothing did later.
+    suppressed: Buf[usize] = buf()
 end Emit
 
 const PeelNone: int = 0
@@ -965,6 +968,7 @@ start_function(e: *Emit)
     e.packed_ptrs.clear()
     e.reached.clear()
     e.reached_at.clear()
+    e.suppressed.clear()
     e.loops.clear()
     e.falls.clear()
     e.scratch.clear()
@@ -1608,6 +1612,8 @@ private close_block(e: *Emit)
         Some(t) -> Some(t)
         None -> if e.terminated then Some(InUnreachable) else None
 
+    if e.current_end.is_none() && e.terminated then e.suppressed.push(e.blocks.len())
+
     var instrs: Buf[Inst] = buf()
 
     for item in e.current
@@ -1620,8 +1626,19 @@ end close_block
 
 // The function just emitted: its header, and the blocks it is made of. The hoisted slots go at the
 // front of the entry block, which is where they were always printed.
+//
+// **A block whose instructions were dropped as unreachable must have stayed so.** One that a later
+// block branches to was laid down before its first predecessor, and the program would run into the
+// `unreachable` that stands where its instructions were.
 finish_func(e: *Emit, sig: IrFuncSig) -> IrFunc
     close_block(e)
+
+    for i in e.suppressed
+        val l = e.blocks[i].label
+
+        if is_reached(e, l) then
+            panic(s"internal error: the block '$l' of '${sig.name}' was laid down before the branch " +
+                  "that reaches it, so its instructions were lost")
 
     var out: Buf[IrBlock] = buf()
 
