@@ -1077,8 +1077,9 @@ main()
 42
 ```
 
-**A buffer answered holding an address lends what is read out of it as well**: an element, one popped,
-one a loop hands out, one read through a `view()` or a cut of the view, is what the call put there.
+**A buffer a function or a method answered holding an address lends what is read out of it as well**: an
+element, one popped, one a loop hands out, one read through a `view()` or a cut of the view, is what the
+call put there.
 
 ```sysl
 import sysl.buf.*
@@ -1256,12 +1257,12 @@ one C programs live by — **a pointer handed to a call is borrowed for the call
   written**: an `impl` method keeping what its trait's declaration does not name, a closure keeping its
   parameter, a function whose address is taken keeping one. The declaration of an `extern` is trusted:
   a C function holding a pointer past the call without saying so is a wrong declaration.
-- **What a call keeps has no whole-program answer**: no table of the bodies a call through an object or
-  a pointer may land in is consulted, since which one it lands in is decided when the program runs.
-- **Whether a function that keeps an object's answer keeps the object is read off the
-  implementations**: `drain(s: *Source)` storing an element of `s.give()` keeps what `s` holds where some
-  implementation's `give` answers with it, and not where every one answers with something else. A
-  `build-lib` asks the implementations it sees, and the program that brings another asks again.
+- **There is no whole-program answer**: no table of the bodies a call through an object or a pointer
+  may land in is consulted, since which one it lands in is decided when the program runs.
+- **What is read out of a buffer such a call answered is not followed.** `drain(s: *Source)` storing an
+  element of `s.give()` is taken to keep nothing of `s`, so an implementation whose `give` answers a
+  buffer built around an address its object holds has to answer for that address itself: it must outlive
+  whatever keeps the elements.
 
 ```sysl
 @answers(s)

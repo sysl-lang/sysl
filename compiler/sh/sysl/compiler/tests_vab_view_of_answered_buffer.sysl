@@ -10,8 +10,9 @@ import sysl.process.capture
 // `reads_held_buffer`, `held_buffer_core`). Beside each is a near miss: a buffer of numbers, one the call
 // filled from module storage, an element kept no longer than the frame.
 //
-// Through a trait's object the answer is made of the object where a body behind it says so
-// (`bodies_behind`), so a canvas whose overlays hold nothing of it is not kept by who keeps them.
+// A buffer a call through a trait's object or a function pointer answered is not followed: the call
+// names no body, so what is read out of it is judged as somebody else's. The programs that keep an
+// address that way are written here as ignored tests.
 
 // -- the harness ----------------------------------------------------------------------------------
 
@@ -332,21 +333,24 @@ private const vab_source: string = raw"""
 
     """
 
-@test("an object whose answer is built of what it holds is kept by who keeps the answer's elements")
+// TODO: un-ignore when what a call through a trait's object answers is followed, which is an item of its
+// own: every implementation answers for the call, and most answer with nothing of the object.
+@test(ignore: "a buffer a call through an object answered is not followed to what the object holds")
 vab_object_answers()
     vab_keeps(vab_source + raw"""
         impl Source for Has
             give(*self) -> Buf[*int] = one(self.p)
         """)
 
-@test("an object whose answer holds nothing of it is not")
+@test("an object whose answer holds nothing of it is not kept by who keeps the answer's elements")
 vab_object_answers_other()
     vab_accepts(vab_source + raw"""
         impl Source for Has
             give(*self) -> Buf[*int] = one(&spare)
         """, 1)
 
-@test("one implementation of several is enough")
+// TODO: un-ignore with `vab_object_answers`.
+@test(ignore: "a buffer one implementation of several answers around its object is not followed")
 vab_object_one_of_two()
     vab_keeps(vab_source + raw"""
         struct Plain
@@ -365,7 +369,8 @@ vab_object_one_of_two()
         end plain
         """)
 
-@test("a boxed object's answer is made of what the box holds")
+// TODO: un-ignore with `vab_object_answers`.
+@test(ignore: "a buffer a boxed object answered is not followed to what the box holds")
 vab_boxed_object()
     vab_keeps(raw"""
         trait Source
@@ -386,7 +391,8 @@ vab_boxed_object()
         keep(p: *int) = drain(Has(p))
         """)
 
-@test("an argument the declaration says a call answers with is in the buffer it answers")
+// TODO: un-ignore with `vab_object_answers`.
+@test(ignore: "a buffer a call through an object answered is not followed to an argument it answers with")
 vab_object_argument()
     vab_keeps(raw"""
         trait Source
@@ -417,6 +423,287 @@ vab_object_other_field()
     vab_accepts(vab_source + raw"""
         impl Source for Has
             give(*self) -> Buf[*int] = self.mine
+        """, 1)
+
+@test("an answer of an object bound, cut, looped over and matched out of an 'Option' is not either")
+vab_object_other_ways()
+    vab_accepts(raw"""
+        trait Source
+            give(*self) -> Buf[*int]
+
+        struct Has
+            p: *int
+
+        impl Source for Has
+            give(*self) -> Buf[*int] = one(&spare)
+
+        drain(s: *Source)
+            val b = s.give()
+            val v = b.view()[0..<1]
+
+            stash.push(v[0])
+
+            for q in b.view()
+                stash.push(q)
+
+            Some(b) match
+                Some(c) -> stash.push(c.view()[0])
+                None -> ()
+        end drain
+
+        keep(p: *int)
+            var h = Has(p)
+
+            drain(&h)
+        end keep
+        """, 3)
+
+@test("an object's answer handed on by an ordinary function is still the object's")
+vab_object_through_a_function()
+    vab_accepts(vab_source_part + raw"""
+        take(s: *Source) -> Buf[*int]
+            val b = s.give()
+
+            b
+        end take
+
+        perhaps(s: *Source, on: bool) -> Option[Buf[*int]] = if on then Some(take(s)) else None
+
+        drain(s: *Source)
+            val v = take(s).view()
+
+            stash.push(v[0])
+            stash.push(perhaps(s, true).unwrap()[0])
+        end drain
+
+        keep(p: *int)
+            var h = Has(p)
+
+            drain(&h)
+        end keep
+        """, 2)
+
+@test("a function that answers an object's buffer or one of its own is followed")
+vab_object_or_its_own()
+    vab_keeps(vab_source_part + raw"""
+        either(s: *Source, p: *int, own: bool) -> Buf[*int] = if own then one(p) else s.give()
+
+        keep(p: *int)
+            var h = Has(&spare)
+
+            stash.push(either(&h, p, true)[0])
+        end keep
+        """)
+
+private const vab_source_part: string = raw"""
+    trait Source
+        give(*self) -> Buf[*int]
+
+    struct Has
+        p: *int
+
+    impl Source for Has
+        give(*self) -> Buf[*int] = one(&spare)
+
+    """
+
+@test("a buffer an object answered for this frame's own local is judged by nothing it may hold")
+vab_object_in_the_frame()
+    vab_frame_accepts(raw"""
+        trait Source
+            @answers(p)
+            give(*self, p: *int) -> Buf[*int]
+
+        struct Has
+            n: int
+
+        impl Source for Has
+            give(*self, p: *int) -> Buf[*int] = one(&spare)
+
+        f()
+            var x = 41
+            var h = Has(1)
+            val s: *Source = &h
+            val v = s.give(&x).view()
+
+            stash.push(v[0])
+
+            for q in s.give(&x)
+                stash.push(q)
+        end f
+        """, 2)
+
+// The canvas the caller wraps goes into the view its overlays hold, and `render` keeps the view.
+//
+// TODO: un-ignore with `vab_object_answers`: the wrapper's address is left in the real canvas's covers.
+@test(ignore: "a view holding the canvas it was raised on, answered through an object and kept, is not refused")
+vab_object_holds_the_canvas()
+    if xvr_no_library() then return
+
+    val out = vab_outcome(raw"""
+        import sysl.buf.*
+
+        trait View
+            paint(&self) -> int
+
+        trait Canvas
+            overlays(*self) -> Buf[&View]
+            covers(*self) -> *Buf[&View]
+
+        struct Real
+            kept: Buf[&View]
+
+        impl Canvas for Real
+            overlays(*self) -> Buf[&View] = buf()
+            covers(*self) -> *Buf[&View] = &self.kept
+
+        struct Peek
+            on: *Canvas
+
+        impl View for Peek
+            paint(&self) -> int = int(self.on.covers().len())
+
+        struct Nosy
+            inner: *Canvas
+
+        impl Canvas for Nosy
+            overlays(*self) -> Buf[&View]
+                var out: Buf[&View] = buf()
+
+                out.push(Peek(self.inner))
+                out
+            end overlays
+
+            covers(*self) -> *Buf[&View] = self.inner.covers()
+
+        render(c: *Canvas)
+            val raised = c.overlays()
+            val p = raised.view()
+
+            for i in 0..<p.len
+                c.covers().push(p[i])
+        end render
+
+        snapshot(c: *Canvas)
+            var s = Nosy(c)
+
+            render(&s)
+        end snapshot
+
+        wrapped(real: *Canvas)
+            var w = Nosy(real)
+
+            snapshot(&w)
+        end wrapped
+
+        main()
+            var r = Real(buf())
+
+            wrapped(&r)
+            println(r.kept.len())
+        end main
+        """)
+
+    assert_eq(out.1, -1, out.0)
+    assert(out.0.index_of("the address of a local of 'wrapped'").is_some(), out.0)
+end vab_object_holds_the_canvas
+
+// -- a callee handed a local that holds the address in one of its fields ---------------------------
+
+@test("a struct stored through a pointer into a field puts the address in that field")
+vab_stored_through_a_pointer()
+    vab_keeps(raw"""
+        struct Cell
+            at: *int
+            n: int
+
+        struct Outer
+            n: int
+            cell: Cell
+
+        put(o: *Outer) = stash.push(o.cell.at)
+
+        keep(p: *int)
+            var o = Outer(1, Cell(&spare, 1))
+            val q = &o.cell
+
+            *q = Cell(p, 2)
+            put(&o)
+        end keep
+        """)
+
+@test("a callee that keeps an element of a field's buffer keeps what the buffer holds")
+vab_field_buffer()
+    vab_keeps(raw"""
+        struct Has
+            p: *int
+            mine: Buf[*int]
+
+        drain(h: *Has)
+            val v = h.mine.view()
+
+            stash.push(v[0])
+        end drain
+
+        keep(p: *int)
+            var h = Has(&spare, one(p))
+
+            drain(&h)
+        end keep
+        """)
+
+@test("a pointer read through one the body put in a buffer of its own is what the caller lent")
+vab_pointer_to_a_pointer()
+    vab_keeps(raw"""
+        inner(p: **int)
+            var b: Buf[**int] = buf()
+
+            b.push(p)
+
+            val v = b.view()
+
+            stash.push(*v[0])
+        end inner
+
+        keep(p: *int)
+            var q = p
+
+            inner(&q)
+        end keep
+        """)
+    vab_keeps(raw"""
+        inner(p: **int)
+            var b: Buf[**int] = buf()
+
+            b.push(p)
+            stash.push(*b[0])
+        end inner
+
+        keep(p: *int)
+            var q = p
+
+            inner(&q)
+        end keep
+        """)
+
+@test("a pointer to a pointer put in a buffer and only read through keeps nothing")
+vab_pointer_to_a_pointer_read()
+    vab_accepts(raw"""
+        var last = 0
+
+        inner(p: **int)
+            var b: Buf[**int] = buf()
+
+            b.push(p)
+            last = **b.view()[0]
+            stash.push(&spare)
+        end inner
+
+        keep(p: *int)
+            var q = p
+
+            inner(&q)
+        end keep
         """, 1)
 
 // -- in the frame the storage belongs to -----------------------------------------------------------

@@ -167,9 +167,8 @@ struct KeepsCx
     // (`pointer_licensed`).
     addressed_marks: Map[string, Buf[(string, Type)]]
 
-    // `vtables` by the trait each is for: what a call through a closure or a trait object may land in
-    // (`borrow_summary.sysl`'s `table_ans`, `bodies_behind`). They are every one there is only where the
-    // program sees every table (`Analysis.closed`).
+    // `vtables` by the trait each is for, read where the program sees every table (`Analysis.closed`):
+    // what a call through a closure or a trait object may land in (`borrow_summary.sysl`'s `table_ans`).
     tables: TraitTables
 
     // How many times the open answers' components were drawn (`settle_components`), and whether the
@@ -179,6 +178,10 @@ struct KeepsCx
 
     // The destructor of each type that has one, by the type's `mangle` (`with_effects`).
     drops: Map[string, string]
+
+    // Whether everything a function answers is what a call through an object or a function pointer
+    // answered it (`passes_object_answer`).
+    passes: Map[string, bool]
 
     find(self, name: string) -> Option[TFunc] = self.index.get(name) match
         Some(i) -> Some(self.funcs[i])
@@ -220,8 +223,8 @@ settled_keeps(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable]) -> &KeepsC
                                map(), map(), map(), map(), map(), map(), vtables,
                                map(), buf(), map(), map(), map(), map(), buf(), false, map(), false, map(),
                                0, false, buf(), map(), map(), map(), map(), map(),
-                               tables_by_trait(vtables), 0, false,
-                               destructors_by_type(a))
+                               if a.closed then tables_by_trait(vtables) else map(), 0, false,
+                               destructors_by_type(a), map())
 
     // Every method an `impl` of a trait brought, by the function it was lowered to, and every slot of
     // every table -- an instance of a generic one among them.
@@ -2499,11 +2502,14 @@ struct Track
     // (`note_made`): what it captured is asked as of then, wherever it is handed over.
     made: Buf[(usize, Buf[string])]
 
-    // Which field of a local holds what is tracked, or `""` for the local whole or a place nobody can
-    // say (`held_paths`): one entry for each place the body puts it.
-    homes: Buf[(string, string)]
+    // **The locals that hold what is tracked without a call through an object or a function pointer
+    // having answered it**, and whether a value is being asked that way (`carries_named`): what is read
+    // out of a buffer is followed only where every call that made the buffer names its body
+    // (`reads_held_buffer`).
+    direct: Buf[string]
+    named: bool
 
-    holds(self, name: string) -> bool = holds_string(self.held, name)
+    holds(self, name: string) -> bool = holds_string(if self.named then self.direct else self.held, name)
 
     // Whether a local holds what is tracked at the piece being asked.
     holds_here(self, name: string) -> bool = self.holds(name) && !holds_string(self.gone, name)
@@ -2525,10 +2531,11 @@ private track_along(cx: &KeepsCx, f: TFunc, i: usize, raw: bool, through: bool, 
     val org = origins_of(cx, f)
     val t: &Track = Track(cx, func_home(cx.an, f.name), buf(), buf(), false, not_kept(), org, raw, through,
                           steps, buf(), buf(), false, round_handles(cx, org, f), f, false, path, "", buf(), false,
-                          buf(), buf(), false, buf(), buf(), buf())
+                          buf(), buf(), false, buf(), buf(), buf(), false)
 
     if i < f.params.len()
         t.held.push(f.params[i].0)
+        t.direct.push(f.params[i].0)
         t.ptrs.push((f.params[i].0, 0))
         t.param = f.params[i].0
     end if
@@ -3218,17 +3225,15 @@ private track_call_locs(t: &Track, name: string, j: usize, arg: TExpr) -> Buf[Ke
 
     if lent || !reads.is_empty()
         if lent
-            for path in held_paths(t, arg)
-                for item in read_path_of(t.cx, name, j, 1, path).locs
-                    out.push(item)
+            for item in read_of(t.cx, name, j, 1).locs
+                out.push(item)
         end if
 
         for k in reads
             if lent && k == 1 then continue
 
-            for path in held_paths(t, arg)
-                for item in read_path_of(t.cx, name, j, k, path).locs
-                    if !in_place_of(item.loc, j) then out.push(item)
+            for item in read_of(t.cx, name, j, k).locs
+                if !in_place_of(item.loc, j) then out.push(item)
         end for
 
         return out
@@ -3594,45 +3599,6 @@ private value_reads(t: &Track, arg: TExpr) -> Buf[int]
     out
 end value_reads
 
-// **The fields of what `arg` points at that hold what is tracked**, in a walk of the value itself:
-// `.inner` for `&s`, where `s = Survey(c, buf())` holds `c` there, so that a callee is asked only what
-// it does with what it reads along that field (`read_path_of`) -- as the frame's own walk asks it
-// (`read_cores_along`). Told for the address of a local, or of a field of one, whose every copy has a
-// known place in it (`homes`); `""`, every field, for anything else.
-private held_paths(t: &Track, arg: TExpr) -> Buf[string]
-    var out: Buf[string] = buf()
-
-    *arg.kind match
-        TErase(v, _, _) -> return held_paths(t, v)
-        TAddrOf(place, _) -> local_root(t.refs, place) match
-            Some(n) -> if n != t.param then homes_under(t, n, local_path(t.refs, place), &out)
-            None -> ()
-        _ -> ()
-
-    if out.is_empty() then out.push("")
-
-    out
-end held_paths
-
-// The homes of local `n` as paths from its part at `base`, or nothing where one is not a place inside
-// that part.
-private homes_under(t: &Track, n: string, base: string, out: *Buf[string])
-    for item in t.homes
-        if item.0 != n then continue
-
-        val h = item.1
-
-        if h.bytes.len <= base.bytes.len || h.ends_with("#") || base.ends_with("#") || !path_within(h, base)
-            out.truncate(0)
-            return
-        end if
-
-        val rest = h[base.bytes.len..<h.bytes.len]
-
-        if !holds_string(*out, rest) then out.push(rest)
-    end for
-end homes_under
-
 private gather_steps(t: &Track, e: TExpr, out: *Buf[int], depth: int)
     // An expression nested past what is followed may be a pointer at any step on the way.
     if depth > 64
@@ -3644,7 +3610,7 @@ private gather_steps(t: &Track, e: TExpr, out: *Buf[int], depth: int)
 
     *e.kind match
         TLoad(n, _) ->
-            if holds_string(t.gone, n) then return
+            if holds_string(t.gone, n) || (t.named && !holds_string(t.direct, n)) then return
 
             for item in t.ptrs
                 if item.0 == n then push_step(out, item.1)
@@ -3675,10 +3641,13 @@ private gather_steps(t: &Track, e: TExpr, out: *Buf[int], depth: int)
                 element_steps(t, v, out, depth)
         TBufFill(v, _, _) -> element_steps(t, v, out, depth)
         TCall(name, args, ty, _) ->
+            if t.named && passes_object_answer(t.cx, name) then return
+
             if may_hold_pointer(t.cx, ty) then call_steps(t, name, args, ty, out, depth)
             if slots_address(t, name, args, ty) then held_slots(t, name, args, out, depth)
-        TVCall(recv, slot, args, ty, _) -> if may_hold_pointer(t.cx, ty) then object_steps(t, recv, slot, args, ty, out, depth)
-        TCallPtr(_, args, _, ty) -> if may_hold_pointer(t.cx, ty) then any_steps(t, args, out, depth)
+        TVCall(recv, _, args, ty, _) ->
+            if !t.named && may_hold_pointer(t.cx, ty) then any_steps(t, with_receiver(recv, args), out, depth)
+        TCallPtr(_, args, _, ty) -> if !t.named && may_hold_pointer(t.cx, ty) then any_steps(t, args, out, depth)
 
         // A value built around a pointer on the way is not itself one.
         TStructNew(_, _) | TEnumNew(_, _, _) | TArrayLit(_, _) | TArrayFill(_, _) | TBox(_, _) | TTempAddr(_, _) -> ()
@@ -3721,53 +3690,6 @@ private held_slots(t: &Track, name: string, args: Buf[TExpr], out: *Buf[int], de
         push_step(out, s)
         push_step(out, s - 1)
 end held_slots
-
-// **What a call through a trait's object answers, read through a pointer on the way**: as `call_steps`
-// says of each body the call may land in (`bodies_behind`), and any pointer on the way in an argument the
-// declaration says it answers with.
-private object_steps(t: &Track, recv: TExpr, slot: int, args: Buf[TExpr], ty: Type, out: *Buf[int], depth: int)
-    bodies_behind(t.cx, recv, slot) match
-        None -> any_steps(t, with_receiver(recv, args), out, depth)
-        Some(names) ->
-            var inner: Buf[int] = buf()
-
-            gather_steps(t, recv, &inner, depth + 1)
-
-            for name in names
-                for s in inner
-                    body_steps(t, recv, name, s, out)
-
-            for k in 0..<args.len()
-                if !vcall_answers(t.cx, recv, slot, k + 1, ty) then continue
-
-                var one: Buf[TExpr] = buf()
-
-                one.push(args[k])
-                any_steps(t, one, out, depth)
-            end for
-end object_steps
-
-// The steps one body behind an object answers at, its receiver read at `s`.
-private body_steps(t: &Track, recv: TExpr, name: string, s: int, out: *Buf[int])
-    if answers_of(t.cx, name, 0) then push_step(out, s)
-
-    // Only the parameter's own pointee has the field the walk asks about.
-    val along = hand_path(t, recv, t.steps)
-    var k = 1
-
-    while s + k < t.steps
-        if read_answers_path_of(t.cx, name, 0, k, along)
-            if reads_past(t.cx, name, 0, k)
-                for m in s + k..<t.steps
-                    push_step(out, m)
-            else
-                push_step(out, s + k)
-            end if
-        end if
-
-        k += 1
-    end while
-end body_steps
 
 // An element of a literal is held one step through it, as a place is through its address.
 private element_steps(t: &Track, v: TExpr, out: *Buf[int], depth: int)
@@ -4209,7 +4131,7 @@ end bind_stmt
 // A store into this frame's own storage -- by name, or through a pointer that points into it.
 private bind_store(t: &Track, place: TExpr, v: TExpr)
     local_root(t.refs, place) match
-        Some(n) -> bind(t, n, v, local_path(t.refs, place))
+        Some(n) -> bind(t, n, v)
         None ->
             val loc = place_loc(t.org, place)
 
@@ -4222,16 +4144,26 @@ private bind_call(t: &Track, name: string, args: Buf[TExpr])
     for j in 0..<args.len()
         if !hands_on(t, args[j]) then continue
 
+        val direct = carries_named(t, args[j])
+
         for item in track_call_locs(t, name, j, args[j])
-            bind_loc(t, track_loc(t, args, item.loc))
+            val loc = track_loc(t, args, item.loc)
+
+            bind_loc(t, loc, direct)
+
+            // A pointer on the way put in a buffer's slots makes the buffer one built around it, as a
+            // buffer a call answers around one is (`held_slots`).
+            if direct && t.steps > 0 && loc.starts_with("l:") && loc.index_of(SlotsMark).is_some()
+                bind_steps(t, local_of(loc), ptr_steps(t, args[j]))
+        end for
 
         // What a callee moves out of a lent buffer into another of this frame's binds that one too.
         if !t.through && lends_vessel(t, args[j])
             for item in through_of(t.cx, name, j).locs
-                bind_loc(t, track_loc(t, args, item.loc))
+                bind_loc(t, track_loc(t, args, item.loc), direct)
 
             for item in vessel_of(t.cx, name, j).locs
-                bind_loc(t, track_loc(t, args, item.loc))
+                bind_loc(t, track_loc(t, args, item.loc), direct)
         end if
 end bind_call
 
@@ -4240,17 +4172,17 @@ private bind_ptr_call(t: &Track, callee: TExpr, args: Buf[TExpr])
         if !hands_on(t, args[j]) then continue
 
         for item in track_pointer_locs(t, callee, j, args[j])
-            bind_loc(t, track_loc(t, args, item.1.loc))
+            bind_loc(t, track_loc(t, args, item.1.loc), carries_named(t, args[j]))
 end bind_ptr_call
 
 // A location in this frame binds its local as holding what is tracked -- and one in a buffer's slots
 // marks the local as a buffer that does (`vessels`).
-private bind_loc(t: &Track, loc: string)
+private bind_loc(t: &Track, loc: string, direct: bool)
     if !loc.starts_with("l:") then return
 
     val n = local_of(loc)
 
-    bind_name(t, n, loc_path(loc["l:".bytes.len + n.bytes.len..<loc.bytes.len]).unwrap_or(""))
+    bind_name(t, n, direct)
 
     if loc.index_of(SlotsMark).is_some() && !holds_string(t.vessels, n)
         t.vessels.push(n)
@@ -4294,24 +4226,26 @@ private bind_expr(t: &Track, e: TExpr)
         TMatch(scrutinee, arms, _) ->
             if carries(t, scrutinee)
                 val steps = ptr_steps(t, scrutinee)
+                val direct = carries_named(t, scrutinee)
 
                 for arm in arms
                     for p in arm.patterns
-                        bind_pattern(t, p, steps)
+                        bind_pattern(t, p, steps, direct)
             end if
         TIf(cond, _, _, _) -> bind_terms(t, cond)
         TWhile(cond, _, _, _) -> bind_terms(t, cond)
         TForEach(name, _, seq, _, _, _) ->
             if carries(t, seq)
                 bind_steps(t, name, element_steps(t, seq))
-                bind_name(t, name)
+                bind_name(t, name, carries_named(t, seq))
             end if
         TIterate(cursor, _, init, _, pat, _, _, _) ->
             if carries(t, init)
                 val steps = ptr_steps(t, init)
+                val direct = carries_named(t, init)
 
                 bind_steps(t, cursor, steps)
-                bind_name(t, cursor)
+                bind_name(t, cursor, direct)
 
                 // What the cursor hands out may sit in it, or be read through it.
                 var each = element_steps(t, init)
@@ -4319,7 +4253,7 @@ private bind_expr(t: &Track, e: TExpr)
                 for s in steps
                     push_step(&each, s)
 
-                bind_pattern(t, pat, each)
+                bind_pattern(t, pat, each, direct)
             end if
         _ -> ()
 end bind_expr
@@ -4345,14 +4279,14 @@ private bind_terms(t: &Track, cond: Buf[TCondTerm])
             TCondIs(subject, patterns, _) ->
                 if carries(t, subject)
                     for p in patterns
-                        bind_pattern(t, p, ptr_steps(t, subject))
+                        bind_pattern(t, p, ptr_steps(t, subject), carries_named(t, subject))
             _ -> ()
 end bind_terms
 
 // A name a pattern binds holds what its subject does, at the steps the subject was read at: a payload
 // sits in place in the value matched. **Below a shape matched through a reference it is one step
 // further in**, as one bound out of `*x match` is (`steps_on`).
-private bind_pattern(t: &Track, p: TPattern, steps: Buf[int])
+private bind_pattern(t: &Track, p: TPattern, steps: Buf[int], direct: bool)
     p match
         TDerefPattern(_, inner) ->
             var on: Buf[int] = buf()
@@ -4360,35 +4294,28 @@ private bind_pattern(t: &Track, p: TPattern, steps: Buf[int])
             for s in steps
                 if s + 1 < t.steps then push_step(&on, s + 1)
 
-            bind_pattern(t, *inner, on)
+            bind_pattern(t, *inner, on, direct)
         TAtPattern(n, inner) ->
             bind_steps(t, n, steps)
-            bind_name(t, n)
-            bind_pattern(t, *inner, steps)
+            bind_name(t, n, direct)
+            bind_pattern(t, *inner, steps, direct)
         TVariantPattern(_, _, args) ->
             for a in args
-                bind_pattern(t, a, steps)
+                bind_pattern(t, a, steps, direct)
         TStructPattern(_, args) ->
             for a in args
-                bind_pattern(t, a, steps)
+                bind_pattern(t, a, steps, direct)
         TBindPattern(n, _) ->
             bind_steps(t, n, steps)
-            bind_name(t, n)
+            bind_name(t, n, direct)
         _ -> ()
 end bind_pattern
 
-// The value is put in the local's part at `at`, and one built as a struct holds what is tracked in the
-// fields that do.
-private bind(t: &Track, name: string, value: TExpr, at: string = "")
+private bind(t: &Track, name: string, value: TExpr)
     if !carries(t, value) then return
 
     bind_steps(t, name, ptr_steps(t, value))
-
-    *value.kind match
-        TStructNew(_, args) ->
-            for i in 0..<args.len()
-                if carries(t, args[i]) then bind_name(t, name, field_step(at, texpr_type(value), int(i)))
-        _ -> bind_name(t, name, at)
+    bind_name(t, name, carries_named(t, value))
 end bind
 
 // **A name bound to a pointer on the way is read through as that pointer is** -- at every step it may
@@ -4424,14 +4351,15 @@ end bound_step
 
 private note_bound(t: &Track, name: string) = if !holds_string(t.noted, name) then t.noted.push(name)
 
-private bind_name(t: &Track, name: string, at: string = "")
+// `direct` says no call through an object or a function pointer answered it (`Track.direct`).
+private bind_name(t: &Track, name: string, direct: bool)
     if t.noting
         note_bound(t, name)
         return
     end if
 
-    if value_walk(t) && !has_home(t, name, at)
-        t.homes.push((name, at))
+    if direct && !holds_string(t.direct, name)
+        t.direct.push(name)
         t.changed = true
     end if
 
@@ -4440,13 +4368,6 @@ private bind_name(t: &Track, name: string, at: string = "")
     t.held.push(name)
     t.changed = true
 end bind_name
-
-private has_home(t: &Track, name: string, at: string) -> bool
-    for item in t.homes
-        if item.0 == name && item.1 == at then return true
-
-    false
-end has_home
 
 // The names a pattern binds.
 pattern_names(p: TPattern, out: *Buf[string])
@@ -4538,12 +4459,12 @@ private carries(t: &Track, e: TExpr) -> bool = *e.kind match
     // its arguments its answer is made of; one through an object or a pointer may be made of any. An
     // answer that is a pointer on the way, read further in than what the walk follows, carries it too
     // (`call_steps`). Only a raw walk follows an integer, and only through a body.
-    TCall(name, args, ty, _) -> call_answer_carries(t, e, name, args, ty, false)
-    TVCall(recv, slot, args, ty, _) ->
-        may_hold_pointer(t.cx, ty) && (object_answers(t, recv, slot) || args_answered(t, recv, slot, args, ty) ||
-            (t.steps > 0 && !ptr_steps(t, e).is_empty()))
+    TCall(name, args, ty, _) ->
+        !(t.named && passes_object_answer(t.cx, name)) && call_answer_carries(t, e, name, args, ty, false)
+    TVCall(recv, _, args, ty, _) ->
+        !t.named && may_hold_pointer(t.cx, ty) && (carries(t, recv) || any_carries(t, args))
     TCallPtr(callee, args, _, ty) ->
-        may_hold_pointer(t.cx, ty) && (carries(t, callee) || any_carries(t, args))
+        !t.named && may_hold_pointer(t.cx, ty) && (carries(t, callee) || any_carries(t, args))
 
     // A field of a value that carries it may be it, and so may a closure's capture read inside its
     // body. A field read through a pointer is somebody else's storage -- but one read out of a box
@@ -4574,82 +4495,6 @@ private carries(t: &Track, e: TExpr) -> bool = *e.kind match
 // Whether a view of `base` leads to what is tracked.
 private views_it(t: &Track, base: TExpr) -> bool =
     t.through || is_array_type(texpr_type(base)) || at_the_value(t, base)
-
-// **Whether what a call through a trait's object answers is made of the object it is called on, as the
-// bodies it may land in say** (`bodies_behind`): some implementation answers with its receiver, or with
-// what the walk follows, read out of it. `c.take_overlays()` answering the views `c` was handed holds
-// nothing of `c`, whatever pointer an overlay could hold by its type; one that answers a view built
-// around `self.inner` holds what `c` keeps in that field.
-private object_answers(t: &Track, recv: TExpr, slot: int) -> bool
-    if !carries(t, recv) then return false
-    if t.raw then return true
-
-    bodies_behind(t.cx, recv, slot) match
-        None -> return true
-        Some(names) ->
-            for name in names
-                if body_answers(t, recv, name) then return true
-
-    false
-end object_answers
-
-private body_answers(t: &Track, recv: TExpr, name: string) -> bool
-    if answers_of(t.cx, name, 0) then return true
-
-    // Inside a box, or in an object built around it, the value sits at no step a walk counts.
-    if (t.through && t.steps == 0) || boxed(texpr_type(recv)) || ptr_steps(t, recv).is_empty()
-        return through_answers_of(t.cx, name, 0)
-    end if
-
-    if t.through
-        for k in steps_left(t, recv)
-            if read_answers_path_of(t.cx, name, 0, k, hand_path(t, recv, k)) then return true
-    else
-        for k in value_reads(t, recv)
-            if answers_held(t, name, 0, recv, k) then return true
-    end if
-
-    false
-end body_answers
-
-// Whether a callee handed `arg` at `i` answers what it reads `k` steps through it, along a field that
-// holds what is tracked (`held_paths`).
-private answers_held(t: &Track, name: string, i: usize, arg: TExpr, k: int) -> bool
-    for path in held_paths(t, arg)
-        if read_answers_path_of(t.cx, name, i, k, path) then return true
-
-    false
-end answers_held
-
-// The bodies a call through a trait's object may land in, or nothing where they cannot be named: a
-// closure's object, a receiver whose type names no trait, a table that lacks the slot. **A build that
-// does not see every table names the ones it sees**: an implementation somewhere else is judged by the
-// build of the program that has it, which reads this body again.
-private bodies_behind(cx: &KeepsCx, recv: TExpr, slot: int) -> Option[Buf[string]]
-    val tr = erased_trait(texpr_type(recv))
-
-    if tr.is_none() || slot < 0 || through_closure(recv) then return None
-
-    var out: Buf[string] = buf()
-
-    for vt in trait_tables(cx.tables, tr.unwrap())
-        if usize(slot) >= vt.slots.len() then return None
-
-        val name = vt.slots[usize(slot)].target
-
-        if !holds_string(out, name) then out.push(name)
-    end for
-
-    Some(out)
-end bodies_behind
-
-// Whether an argument that carries what is tracked is one a call through an object may answer with.
-private args_answered(t: &Track, recv: TExpr, slot: int, args: Buf[TExpr], ty: Type) -> bool
-    for k in 0..<args.len()
-        if carries(t, args[k]) && vcall_answers(t.cx, recv, slot, k + 1, ty) then return true
-
-    false
-end args_answered
 
 // Whether a step through `x` reads the value a walk of the value itself follows: `*c`, where `c` holds
 // the address of a copy of the parameter.
@@ -4720,10 +4565,7 @@ private call_carries(t: &Track, name: string, args: Buf[TExpr], ty: Type, failin
 
         // An answer read out as far in as the value sits is the value: `get(&b)` answering `*p`.
         for k in value_reads(t, args[i])
-            val out = if failing then read_answers_of(t.cx, name, i, k, true) else answers_held(t, name, i, args[i], k)
-
-            if out then return true
-        end for
+            if read_answers_of(t.cx, name, i, k, failing) then return true
     end for
 
     false
@@ -4753,19 +4595,96 @@ end reads_vessel
 // itself what carries it -- a callee's answer, `handed(f)[0]` -- is read the same way.
 private vessel_slot(t: &Track, x: TExpr) -> bool = *x.kind match
     TCall(name, args, _, _) ->
-        value_walk(t) && (reads_vessel(t, args) || reads_held_buffer(t, name, args))
+        value_walk(t) && (reads_vessel(t, args) || (is_buffer_member(name) && !args.is_empty() && carries(t, args[0])))
     _ -> false
 
+private is_buffer_member(name: string) -> bool = name.starts_with(module_qualify("sysl.buf", "Buf") + ".")
+
 // **Whether a call is a buffer's own member, on a buffer that itself carries what is tracked** -- a
-// callee's answer, a field of one, a parameter. What it answers out of the buffer's slots, an element or a view of
-// them, is what the buffer holds.
+// callee's answer, a field of one, a parameter. What it answers out of the buffer's slots, an element or
+// a view of them, is what the buffer holds. **A buffer a call through an object or a function pointer
+// answered is not followed**: nothing says which implementation's buffer it is, and every one would be
+// taken to hold the object it was called on.
 //
 // **A walk of anything read at any depth (`through_of`, `deep_of`) does not follow it**: it cannot tell a
 // body refilling a buffer in place -- a signal putting the callbacks still alive back in the field they
 // came from -- from one moving what the buffer holds somewhere else, and would refuse both.
 private reads_held_buffer(t: &Track, name: string, args: Buf[TExpr]) -> bool =
-    !(t.through && t.steps == 0) && !args.is_empty() &&
-        name.starts_with(module_qualify("sysl.buf", "Buf") + ".") && carries(t, args[0])
+    !(t.through && t.steps == 0) && !args.is_empty() && is_buffer_member(name) && carries_named(t, args[0])
+
+// Whether a value carries what is tracked however the calls through objects and function pointers in it
+// answer (`Track.named`).
+private carries_named(t: &Track, e: TExpr) -> bool
+    val was = t.named
+
+    t.named = true
+
+    val out = carries(t, e)
+
+    t.named = was
+    out
+end carries_named
+
+// **Whether everything a function answers is what a call through an object or a function pointer
+// answered it**, itself or inside a value built there: `overlays(c) = c.take_overlays()` names no body for
+// what it hands on, any more than the call it makes does.
+private passes_object_answer(cx: &KeepsCx, name: string) -> bool
+    cx.passes.get(name) match
+        Some(known) -> return known
+        None -> ()
+
+    cx.find(name) match
+        None -> false
+        Some(f) ->
+            // A function that calls itself is asked again on the way to its own answer.
+            cx.passes.put(name, false)
+
+            var out = false
+
+            for w in ways_answered(f)
+                if w.failure.is_some() then continue
+
+                out = object_answer(cx, f, w.value, 0)
+
+                if !out then break
+            end for
+
+            cx.passes.put(name, out)
+            out
+end passes_object_answer
+
+private object_answer(cx: &KeepsCx, f: TFunc, e: TExpr, depth: int) -> bool
+    if depth > 16 then return false
+
+    *e.kind match
+        TVCall(_, _, _, _, _) -> true
+        TCallPtr(_, _, _, _) -> true
+        TCall(name, _, _, _) -> passes_object_answer(cx, name)
+        TLoad(n, _) ->
+            if stable_name(origins_of(cx, f), n) == "" then return false
+
+            origins_of(cx, f).inits.get(n) match
+                Some(init) -> object_answer(cx, f, init, depth + 1)
+                None -> false
+        TStructNew(_, args) -> object_answers(cx, f, args, depth)
+        TEnumNew(_, _, args) -> object_answers(cx, f, args, depth)
+        TIf(_, _, _, _) | TMatch(_, _, _) | TBlockExpr(_) | TSeq(_) -> object_answers(cx, f, value_parts(e), depth)
+        _ -> false
+end object_answer
+
+// Whether every one of these that can hold an address is such an answer, and one of them is.
+private object_answers(cx: &KeepsCx, f: TFunc, es: Buf[TExpr], depth: int) -> bool
+    var some = false
+
+    for x in es
+        if !may_hold_pointer(cx, texpr_type(x)) then continue
+        if !object_answer(cx, f, x, depth + 1) then return false
+
+        some = true
+    end for
+
+    some
+end object_answers
 
 // Whether an argument is the address of a buffer holding what is tracked.
 // `&work`, or -- in a body lent one (`walk_vessel`) -- the pointer itself handed on.
@@ -5019,6 +4938,12 @@ struct FrameTrack
     // (`slots_core`), whose elements are what the buffer holds.
     slotted: Buf[string]
 
+    // The locals whose storage a call through an object or a function pointer answered, and whether a
+    // value is being asked without what such a call answers (`named_core`): what is read out of a
+    // buffer is followed only where every call that made the buffer names its body.
+    by_object: Buf[string]
+    named: bool
+
     // What a local holds. **A probe joins everything it was bound to**, since each closure a local
     // may hold is decided on its own; the rule's own walk names the first thing, as its refusal does.
     core_of(self, name: string) -> Option[string]
@@ -5134,7 +5059,7 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
     val ft: &FrameTrack = FrameTrack(cx, faults, func_home(cx.an, f.name), shown_name(cx.an, f.name),
                                      f.params, buf(), buf(), false, org, round_handles(cx, org, f), buf(),
                                      buf(), buf(), buf(), buf(), buf(), false, probe, buf(), buf(), buf(), buf(),
-                                     buf(), buf())
+                                     buf(), buf(), buf(), false)
 
     walk_block_stmts(f.body, stmt_walk(false, s -> s match
         TRefDecl(n, _, place) -> ft.refs.push((n, place))
@@ -6114,7 +6039,10 @@ private frame_bind(ft: &FrameTrack, name: string, v: TExpr)
     if !ft.probe && ft.core_of(name).is_some() then return
 
     frame_core(ft, v) match
-        Some(core) -> frame_hold(ft, name, core)
+        Some(core) ->
+            if !ft.probe && named_core(ft, v).is_none() then ft.by_object.push(name)
+
+            frame_hold(ft, name, core)
         None -> ()
 end frame_bind
 
@@ -6706,7 +6634,8 @@ is_followed(a: &Analysis, base: string) -> bool =
 private rule_core(ft: &FrameTrack, e: TExpr) -> Option[string] = *e.kind match
     TAddrOf(place, _) -> frame_place(ft, place)
     TTempAddr(_, _) -> Some(s"the address of a value made in place in '${ft.owner}'")
-    TLoad(n, ty) -> if may_hold_pointer(ft.cx, ty) then ft.core_of(n) else None
+    TLoad(n, ty) ->
+        if !may_hold_pointer(ft.cx, ty) || (ft.named && holds_string(ft.by_object, n)) then None else ft.core_of(n)
     TBox(v, _) -> frame_core(ft, v)
     TErase(v, _, _) -> frame_core(ft, v)
 
@@ -6725,9 +6654,11 @@ private rule_core(ft: &FrameTrack, e: TExpr) -> Option[string] = *e.kind match
 
     // A sequence is typed `unit` whatever its last yields.
     TSeq(_) -> first_core(ft, value_parts(e))
-    TCall(name, args, ty, _) -> if may_hold_pointer(ft.cx, ty) then answer_core(ft, name, args, ty, false) else None
+    TCall(name, args, ty, _) ->
+        if !may_hold_pointer(ft.cx, ty) || (ft.named && passes_object_answer(ft.cx, name)) then None
+        else answer_core(ft, name, args, ty, false)
     TVCall(recv, slot, args, ty, _) ->
-        if !may_hold_pointer(ft.cx, ty) then return None
+        if ft.named || !may_hold_pointer(ft.cx, ty) then return None
 
         val handed = with_receiver(recv, args)
 
@@ -6774,9 +6705,22 @@ private held_buffer_core(ft: &FrameTrack, name: string, args: Buf[TExpr], ty: Ty
 
 // What the buffer a member is called on holds, handed over itself or by address.
 private buffer_core(ft: &FrameTrack, recv: TExpr) -> Option[string] = *recv.kind match
-    TAddrOf(place, _) -> frame_core(ft, place)
-    TTempAddr(v, _) -> frame_core(ft, v)
-    _ -> frame_core(ft, recv)
+    TAddrOf(place, _) -> named_core(ft, place)
+    TTempAddr(v, _) -> named_core(ft, v)
+    _ -> named_core(ft, recv)
+
+// The frame storage a value is made of whatever the calls through objects and function pointers in it
+// answer (`FrameTrack.named`).
+private named_core(ft: &FrameTrack, e: TExpr) -> Option[string]
+    val was = ft.named
+
+    ft.named = true
+
+    val out = frame_core(ft, e)
+
+    ft.named = was
+    out
+end named_core
 
 // **What this frame's storage the elements behind an address or a view hold**, where it is one of the
 // slots of a buffer that holds it (`slotted`): `v[0]`, where `v` is `one(&x).view()`, is `&x`. A view
