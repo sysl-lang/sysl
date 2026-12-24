@@ -1012,7 +1012,7 @@ true
 
 ### Waiting
 
-`sleep` here is [`sysl.time.sleep`](#the-portable-spelling-sysl-time-now), which waits through a
+`sleep` here is [`sysl.time.sleep`](#the-portable-spelling--sysltimenow), which waits through a
 seam this module answers over `nanosleep` on a host — so the same line waits on a board whose package
 answers the seam over its timer. It takes a `Duration`, which is what makes the line read the same in
 both places.
@@ -1136,7 +1136,7 @@ against: `sysl.posix.time` above, on a host, and a package binding an RTC over I
 the same source between the two is a change to `sysl.hocon` rather than to any line of it.
 
 The mechanism is the general one — [a module may supply another module's
-`extern`](/reference/ffi/#a-module-may-supply-another-module-s-extern) — and a supplier is an ordinary
+`extern`](/reference/ffi/#a-module-may-supply-another-modules-extern) — and a supplier is an ordinary
 `@export` of `sysl_wall_us` or `sysl_monotonic_us` answering a `long` of microseconds.
 
 **Waiting is the third seam.** `sysl.time.sleep(d)` asks `sysl_sleep_us(us: long) -> long` to wait,
@@ -1305,9 +1305,9 @@ count measured from the same origin as an `Instant`, which is what the count wou
 happened to be zero.
 
 **A clock of this module's own.** `sysl.time.now()` and `monotonic()` read symbols this module
-declares and something else defines ([above](#the-portable-spelling-sysl-time-now)), because reading
+declares and something else defines ([above](#the-portable-spelling--sysltimenow)), because reading
 a clock is a capability rather than arithmetic and this module has no `requires` line. On a host
-the answer is [`sysl.posix.time`](#reading-a-clock-sysl-posix-time).
+the answer is [`sysl.posix.time`](#reading-a-clock--syslposixtime).
 
 ---
 

@@ -722,7 +722,7 @@ println(sum(xs), dot(xs, ys), sum(counts), sum(none))
 ```
 
 **Over floats the order is the back end's, and the result may differ from a left-to-right sum in
-the last bits.** Both are [`@reassociate`](/reference/attributes/#reassociate-float-sums-the-back-end-may-regroup)
+the last bits.** Both are [`@reassociate`](/reference/attributes/#reassociate--float-sums-the-back-end-may-regroup)
 functions, which is what lets the optimizer split the sum over the lanes of a vector register and
 add them together at the end instead of making each addition wait for the one before — and in
 `dot`, fuse each product into its sum where the machine has the instruction. Every partial sum above

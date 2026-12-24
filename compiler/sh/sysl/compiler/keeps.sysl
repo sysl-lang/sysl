@@ -3091,7 +3091,11 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
                     // parameter points at does not keep it.
                     if at < kept_n && item.how == SCOPE_HOW && item.loc == "p0:" && hands_on(t, args[0]) then continue
 
-                    val loc = if item.loc == "j" then task_loc(t.hs, true) else track_loc(t, args, item.loc)
+                    val named = if item.loc == "j" then task_loc(t.hs, true) else track_loc(t, args, item.loc)
+                    val loc = if named == "" && at >= kept_n && moved_in_place(t, item.loc, j, args[j])
+                        own_pointee(t)
+                    else
+                        named
 
                     if loc.starts_with("j:") && said_already(evs, loc, args[j]) then continue
                     if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j]))
@@ -3156,6 +3160,31 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
                     if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j]))
         _ -> ()
 end kept_at
+
+// **Whether a callee moves what a walk of the parameter's own pointee follows (`steps` is one) from one
+// field to another of the storage it was handed**: `k.finish()` doing `self.last = self.next`, where
+// `k` came out of a call and so has no name the caller can say. The value followed sits in the pointee
+// itself, so a pointer through which it is read one step in points into that pointee, and what the
+// callee puts back in place through the same pointer has not left it. A buffer's slots are not in place:
+// the buffer may be shared with one that lasts longer. Nor is a read any further in: what is moved out
+// of storage the pointee points at may be moved somewhere that outlasts it.
+private moved_in_place(t: &Track, loc: string, j: usize, arg: TExpr) -> bool
+    if !t.through || t.steps != 1 || t.path != "" || t.param == "" then return false
+    if !in_place_of(loc, j) || loc.index_of(SlotsMark).is_some() then return false
+
+    val steps = ptr_steps(t, arg)
+
+    steps.len() == 1 && steps[0] == 0
+end moved_in_place
+
+// Somewhere in what the walk's parameter points at, at a place nobody can name -- so no later store is
+// taken to overwrite it, and a caller that takes its own pointer back is still told what holds it.
+private own_pointee(t: &Track) -> string
+    for i in 0..<t.func.params.len()
+        if t.func.params[i].0 == t.param then return s"p$i:[?]"
+
+    ""
+end own_pointee
 
 // Whether an argument is the pointer a walk of what is read `steps` in follows, rather than a pointer on
 // the way to it.

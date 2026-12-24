@@ -54,7 +54,7 @@ will be and grows once.
 
 ## Index
 
-[`generate`](#generate) [`Sequence`](#sequence) [Sequence for []const E](#sequence-for-const-e) [Sequence for [N]E](#sequence-for-ne) [Sequence for Buf[E]](#sequence-for-bufe) [Sequence for PVec[E, K]](#sequence-for-pvece-k)
+[`generate`](#generate) [`Sequence`](#sequence) [Sequence for \[\]const E](#sequence-for-const-e) [Sequence for \[N\]E](#sequence-for-ne) [Sequence for Buf\[E\]](#sequence-for-bufe) [Sequence for PVec\[E, K\]](#sequence-for-pvece-k)
 
 ## Functions
 
@@ -113,7 +113,7 @@ that build a new sequence.
 
 ## Implementations
 
-### Sequence for []const E
+### Sequence for \[\]const E
 
 ```sysl
 impl[E] Sequence[E] for []const E
@@ -127,7 +127,7 @@ matters: `Buf`'s below is this one reached through `view`.
 `[]const T` is wanted, so a mutable slice finds these members and a read-only one is not given a
 member that could write through it. Nothing here writes.
 
-### Sequence for [N]E
+### Sequence for \[N\]E
 
 ```sysl
 impl[const N: usize, E] Sequence[E] for [N]E
@@ -147,7 +147,7 @@ given a view of `self` may, for all the caller can see, be that view -- and `sel
 caller lent, which no promotion can move. So `map`, `filter` and `flat_map` fill a buffer of their
 own straight from the elements, and what they return was never a view of the array.
 
-### Sequence for Buf[E]
+### Sequence for Buf\[E\]
 
 ```sysl
 impl[E] Sequence[E] for Buf[E]
@@ -160,7 +160,7 @@ is for and costs nothing -- the slice is the storage rather than a copy of it.
 same as one holding a slice. Without it every call site would carry a `.view()` that says nothing
 about what it is doing.
 
-### Sequence for PVec[E, K]
+### Sequence for PVec\[E, K\]
 
 ```sysl
 impl[E, count K] Sequence[E] for PVec[E, K]

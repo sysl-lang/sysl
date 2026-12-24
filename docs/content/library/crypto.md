@@ -273,7 +273,7 @@ nothing new should follow. Where a second preimage would buy an attacker nothing
 everywhere else it is not, and there is no third case.
 
 The surface is the same as the others': a one-shot digest, a hasher that streams, and `hmacmd5`,
-which carries [the same weaker warning `hmac1` does](#hmac1-is-a-weaker-claim-than-sha-1-s-collisions-make-it-sound)
+which carries [the same weaker warning `hmac1` does](#hmac1-is-a-weaker-claim-than-sha-1s-collisions-make-it-sound)
 for the same reason — HMAC's security does not rest on collisions being hard, which is what RFC 6151
 says while advising against MD5 for anything new.
 
