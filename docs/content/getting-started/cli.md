@@ -596,6 +596,16 @@ the same way.
 in one invocation, each test once (naming a file twice, or by two spellings, does not run it twice).
 A name that reaches no file holding a test is refused, naming it, even when the others match.
 
+That refusal comes as soon as the files are parsed, before anything is analyzed or built, and says
+why of the name:
+
+```text
+no test matches in file 'helpers'
+'helpers' declares no test
+```
+
+A test that a `#if` removes for the target being built is not one the file declares.
+
 **`--filter` may be repeated too, and the filters are OR'd**: `sysl test . --filter clamp --filter
 lerp` runs every test whose name or module contains either text, each test once however many filters
 match it. A filter that matches nothing beside one that does is not a mistake — the header's count

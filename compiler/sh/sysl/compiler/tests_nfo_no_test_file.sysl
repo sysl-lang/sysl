@@ -1,0 +1,181 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{create_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.text.Search
+
+// **A `--file` name with no test is refused before anything is analyzed.** Every package here holds a
+// file that does not type-check, so an answer that reached the analysis would be its type error.
+
+private const NfoBroken: string = "broken() -> int = \"not a number\"\n"
+private const NfoTested: string = "@test\nfirst() =\n    assert(true, \"up\")\n"
+private const NfoPlain: string = "plain() -> int = 1\n"
+
+private nfo_write(root: string, rel: string, text: string)
+    rel.last_index_of("/") match
+        Some(at) -> create_dir_all(s"$root/${rel[0..<at]}").unwrap()
+        None -> ()
+
+    write_text(s"$root/$rel", text).unwrap()
+end nfo_write
+
+private nfo_manifest(name: string) -> string = s"package { name = \"$name\", version = \"0.1.0\" }\n"
+
+// A package of one file with a test, one without, and one that does not type-check.
+private nfo_package() -> string
+    val root = absolute_path(make_temp_dir("sysl-nfo").unwrap())
+
+    nfo_write(root, "sysl.hocon", nfo_manifest("nfo"))
+    nfo_write(root, "one.sysl", NfoTested)
+    nfo_write(root, "plain.sysl", NfoPlain)
+    nfo_write(root, "broken.sysl", NfoBroken)
+    root
+end nfo_package
+
+private nfo_test(root: string, rest: []string) -> (int, string, string)
+    var args: Buf[string] = buf()
+
+    args.push("sysl")
+    args.push("test")
+    args.push(root)
+
+    for a in rest
+        args.push(a)
+
+    clx_ran(args.view())
+end nfo_test
+
+private nfo_refused(got: (int, string, string), code: int, said: string)
+    assert_eq(got.2, said)
+    assert_eq(got.0, code, got.2)
+    assert_eq(got.1, "")
+end nfo_refused
+
+@test("nfo: a --file with no test is refused without compiling the suite")
+nfo_a_file_with_no_test()
+    if !clx_ready() then return
+
+    val root = nfo_package()
+
+    nfo_refused(nfo_test(root, ["--file", "plain"]), Fine,
+                "no test matches in file 'plain'\n'plain' declares no test")
+
+    // The suite itself does not compile, which a file that has a test finds out.
+    val built = nfo_test(root, ["--file", "one"])
+
+    assert_eq(built.0, Failed, built.1 + built.2)
+    assert(built.2.contains("broken.sysl"), built.2)
+    remove_dir_all(root).unwrap_or(())
+end nfo_a_file_with_no_test
+
+@test("nfo: one --file of several with no test refuses the whole run")
+nfo_one_of_several()
+    if !clx_ready() then return
+
+    val root = nfo_package()
+
+    nfo_refused(nfo_test(root, ["--file", "one", "--file", "plain"]), Misused,
+                "no test matches in file 'plain'\n'plain' declares no test")
+    nfo_refused(nfo_test(root, ["--file", "nope", "--file", "one"]), Misused,
+                "no test matches in file 'nope'\nno file is named 'nope'")
+    nfo_refused(nfo_test(root, ["--file", "plain", "--file", "nope", "--file", "plain"]), Fine,
+                "no test matches in file 'plain', 'nope', 'plain'\n'plain' declares no test\nno file is named 'nope'")
+    remove_dir_all(root).unwrap_or(())
+end nfo_one_of_several
+
+@test("nfo: a --file naming no file is refused as early, with the filters said")
+nfo_no_such_file()
+    if !clx_ready() then return
+
+    val root = nfo_package()
+
+    nfo_refused(nfo_test(root, ["--file", "nope"]), Fine, "no test matches in file 'nope'\nno file is named 'nope'")
+    nfo_refused(nfo_test(root, ["--filter", "fir", "--file", "plain"]), Fine,
+                "no test matches 'fir' in file 'plain'\n'plain' declares no test")
+    remove_dir_all(root).unwrap_or(())
+end nfo_no_such_file
+
+@test("nfo: a @tests helper file with functions and no test is refused")
+nfo_a_helper_file()
+    if !clx_ready() then return
+
+    val root = nfo_package()
+
+    nfo_write(root, "helpers.sysl", "@tests\n\nhelper() -> int = 2\n")
+    nfo_refused(nfo_test(root, ["--file", "helpers"]), Fine,
+                "no test matches in file 'helpers'\n'helpers' declares no test")
+    remove_dir_all(root).unwrap_or(())
+end nfo_a_helper_file
+
+@test("nfo: a file whose only test a false #if removes is refused, as it has no test for this target")
+nfo_a_test_under_a_false_if()
+    if !clx_ready() then return
+
+    val root = nfo_package()
+
+    nfo_write(root, "gated.sysl", "#if windows\n@test\nonly_there() =\n    assert(true, \"up\")\n#endif\n")
+    nfo_refused(nfo_test(root, ["--file", "gated"]), if host_target().os == "windows" then Failed else Fine,
+                "no test matches in file 'gated'\n'gated' declares no test")
+    remove_dir_all(root).unwrap_or(())
+end nfo_a_test_under_a_false_if
+
+@test("nfo: a refused program counts as a test of its file")
+nfo_a_refused_program()
+    if !clx_ready() then return
+
+    val root = nfo_package()
+
+    nfo_write(root, "tests/refused/bad.sysl", "bad() -> int = \"no\"\n")
+
+    val got = nfo_test(root, ["--file", "bad"])
+
+    assert_eq(got.0, Failed, got.1 + got.2)
+    assert(got.2.contains("broken.sysl"), got.2)
+    remove_dir_all(root).unwrap_or(())
+end nfo_a_refused_program
+
+@test("nfo: a binary's file with no test is a file, and declares none")
+nfo_a_binary_with_no_test()
+    if !clx_ready() then return
+
+    val root = nfo_package()
+
+    nfo_write(root, "bin/tool.sysl", "println(1)\n")
+    nfo_refused(nfo_test(root, ["--file", "tool"]), Fine,
+                "no test matches in file 'tool'\n'tool' declares no test")
+    remove_dir_all(root).unwrap_or(())
+end nfo_a_binary_with_no_test
+
+@test("nfo: a tree with no test at all still says so, before it is compiled")
+nfo_a_tree_with_no_tests()
+    if !clx_ready() then return
+
+    val root = nfo_package()
+
+    nfo_write(root, "one.sysl", "one() -> int = 1\n")
+    nfo_refused(nfo_test(root, ["--file", "plain"]), Fine, s"no '@test' functions in $root")
+    remove_dir_all(root).unwrap_or(())
+end nfo_a_tree_with_no_tests
+
+@test("nfo: a workspace member without the named file is refused early and the others run")
+nfo_a_workspace_member()
+    if !clx_ready() then return
+
+    val root = absolute_path(make_temp_dir("sysl-nfo-ws").unwrap())
+
+    nfo_write(root, "sysl.hocon", "workspace { members = [\"a\", \"b\"] }\n")
+    nfo_write(root, "a/sysl.hocon", nfo_manifest("a"))
+    nfo_write(root, "a/tests_a.sysl", NfoTested)
+    nfo_write(root, "a/broken.sysl", NfoBroken)
+    nfo_write(root, "b/sysl.hocon", nfo_manifest("b"))
+    nfo_write(root, "b/tests_b.sysl", NfoTested)
+
+    val got = nfo_test(root, ["--file", "tests_b"])
+
+    assert_eq(got.0, Fine, got.1 + got.2)
+    assert(got.1.contains("running 1 test"), got.1)
+    assert(got.2.contains("no test matches in file 'tests_b'\nno file is named 'tests_b'"), got.2)
+    assert(!got.2.contains("broken.sysl"), got.2)
+    remove_dir_all(root).unwrap_or(())
+end nfo_a_workspace_member

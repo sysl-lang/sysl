@@ -319,3 +319,88 @@ dropped_tests_of(u: Program) -> Buf[TTest]
 
     out
 end dropped_tests_of
+
+// **The names `--file` gave that no test answers to, read off the parsed declarations**, so that a run
+// naming one is refused before anything is analyzed or built.
+struct Untested
+    // The names, once each, in the order they were given.
+    names: Buf[string]
+
+    // Those of them that are a file of the suite (or of one of the package's binaries), which declares
+    // no test; the rest name no file at all.
+    files: Set[string]
+
+    // Whether every name given is one of these.
+    all: bool
+
+    // Whether nothing at all declares a test, and there is no refused program.
+    bare: bool
+end Untested
+
+// What of `asked` no test of `units` and no refused program of `programs` answers to; none where every
+// name is answered. `others` are files of the project the suite does not compile, asked only so that a
+// name is not said to be no file. `#if` has been applied to `units`, so a test it removes for this
+// target is not declared here.
+untested_files(units: Buf[Program], programs: Buf[string], others: Buf[string],
+               asked: Buf[string]) -> Option[Untested]
+    if asked.is_empty() then return None
+
+    var names: Buf[string] = buf()
+    var files: Set[string] = set()
+    var seen: Set[string] = set()
+    var all = true
+
+    for named in asked
+        if seen.has(named) then continue
+
+        seen.add(named)
+
+        var tested = false
+        var present = false
+
+        for u in units
+            if file_named(u.src.name, named)
+                present = true
+
+                if declares_test(u) then tested = true
+            end if
+
+        for item in programs
+            if file_named(item, named) then tested = true
+
+        if tested
+            all = false
+        else
+            names.push(named)
+
+            for item in others
+                if file_named(item, named) then present = true
+
+            if present then files.add(named)
+        end if
+    end for
+
+    if names.is_empty() then return None
+
+    var bare = programs.is_empty()
+
+    for u in units
+        if declares_test(u) then bare = false
+
+    Some(Untested(names, files, all, bare))
+end untested_files
+
+// Whether a file declares a `@test` function. **Read generously** -- a generic one counts, which the
+// analysis answers for -- since a file wrongly said to have none would be refused unread.
+declares_test(u: Program) -> bool
+    for s in u.body
+        if test_stmt(s) then return true
+
+    false
+end declares_test
+
+private test_stmt(s: Stmt) -> bool = *s.kind match
+    FuncDecl(d) -> d.test.is_some()
+    StaticDecl(inner) -> test_stmt(inner)
+    CopiedDecl(_, inner) -> test_stmt(inner)
+    _ -> false
