@@ -879,6 +879,38 @@ run(c: bool)
 'store' keeps its parameter 'p' (it is stored in 'held'), and '&n' is the address of a local of 'run'
 ```
 
+**What is moved out of the place in between is held where it was moved.** Between the store and the
+overwrite the body, or a callee handed a pointer the place is reached through, may read the pointer back
+and store it somewhere else; that place is held too, and only overwriting it as well takes the pointer
+back. A move that runs before the store moves nothing of it:
+
+```sysl
+static var spare = 0
+
+struct Cell
+    last: *int
+    next: *int
+
+finish(c: *Cell)
+    c.last = c.next
+
+run(c: *Cell)
+    var n = 1
+
+    c.next = &n
+    finish(c)
+    c.next = &spare
+end run
+
+var cell = Cell(&spare, &spare)
+
+run(&cell)
+```
+
+```error
+'&n' is the address of a local of 'run', and it is stored in 'c.next', which outlives 'run'
+```
+
 **A local holding a copy of the parameter is followed along the same ways.** Written over with
 something else on every way to where it is stored, answered or its address handed over, it no longer holds the
 parameter there; written over on only some — an `if` without an `else`, a loop body that may not run,
