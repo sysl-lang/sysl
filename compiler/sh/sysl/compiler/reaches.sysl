@@ -78,9 +78,7 @@ node_refs(out: &Refs, e: TExpr)
         TTry(_, _, _, _, _, _, convert) -> if convert.is_some() then out.call(convert.unwrap())
         TStructInvCheck(_, _, inv_fn) -> out.call(inv_fn)
         TRecheck(_, _, _, inv_fn) -> out.call(inv_fn)
-        TUpdate(_, _, _, _, dispatch, check, _) ->
-            dispatch_ref(out, dispatch)
-            predicate_ref(out, check)
+        TUpdate(_, _, _, _, dispatch, _, _) -> dispatch_ref(out, dispatch)
         TCompare(_, cmps) ->
             for cmp in cmps
                 dispatch_ref(out, cmp.dispatch)
@@ -89,30 +87,36 @@ node_refs(out: &Refs, e: TExpr)
         // putting behind the trait, and the name is the table's.
         TErase(_, vtable, _) -> out.erase(vtable)
         TVCall(receiver, slot, _, _, _) -> dynamic_ref(out, texpr_type(receiver), slot)
-
-        // A `where` predicate runs on the value a node makes or changes, and nothing in the tree calls
-        // it: the type converted to names it, or the type of the place written. `T::Valid`, `T::Succ`
-        // and `T::Pred` compare against the range and run none.
-        TConstrainedCheck(_, target) -> predicate_ref(out, Some(target))
-        TIncDec(_, _, _, _, check) -> predicate_ref(out, check)
         _ -> ()
+
+    predicate_refs(out, e)
 end node_refs
 
-private predicate_ref(out: &Refs, checked: Option[Type])
-    val pred = checked_with(checked)
+// The `where` predicates ONE node runs on a value it makes, reads or changes, which nothing in the tree
+// calls: the type it converts to names them, or the type of the place it reads or writes.
+private predicate_refs(out: &Refs, e: TExpr) = *e.kind match
+    TConstrainedCheck(value, target) -> call_refs(out, value_predicates(value, target))
+    TField(_, _, _) | TIndex(_, _, _) -> if read_under_union(e) then call_refs(out, read_predicates(texpr_type(e)))
+    TConstrainedValid(_, target) -> call_refs(out, checked_with(Some(target)))
+    TConstrainedStep(_, target, _, _) -> call_refs(out, checked_with(Some(target)))
+    TAtomic(op, addr, _, _, _, _) -> call_refs(out, checked_with(atomic_result_check(op, addr)))
+    TUpdate(_, _, _, _, _, check, _) -> call_refs(out, checked_with(check))
+    TIncDec(_, _, _, _, check) -> call_refs(out, checked_with(check))
+    _ -> ()
 
-    if pred.is_some() then out.call(pred.unwrap())
-end predicate_ref
+private call_refs(out: &Refs, names: Buf[string])
+    for name in names
+        out.call(name)
+end call_refs
 
-// The same for a write, which carries its dispatched operator, its re-checks and the type of its place
-// as data.
+// What a write names: its dispatched operator, its re-checks and the type of its place are data.
 write_refs(out: &Refs, w: TWrite)
     dispatch_ref(out, w.dispatch)
 
     for item in w.check
         out.call(item.inv_fn)
 
-    predicate_ref(out, w.constraint)
+    call_refs(out, checked_with(w.constraint))
 end write_refs
 
 private dispatch_ref(out: &Refs, d: Option[TDispatch])

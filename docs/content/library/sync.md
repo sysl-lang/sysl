@@ -352,6 +352,12 @@ println(wide.load())
 'Atomic[u12]' cannot be made: a machine has one atomic instruction for 8, 16, 32 and 64 bits, and u12 is 12
 ```
 
+**A [constrained type](/reference/errors/#constrained-types) over one of those keeps its promise.**
+`add`, `sub`, `and`, `or` and `xor` on an `Atomic[Age]` check the value they arrive at before the word
+is written, so no thread ever reads one the type refuses. That is a compare-and-swap, tried again
+where another thread wrote the word in between, rather than the one instruction; a type that checks
+nothing keeps the instruction.
+
 An aggregate is refused for a different reason and with a different message, because it is a
 different mistake — there is no width to round to, and what the author wanted was a lock:
 

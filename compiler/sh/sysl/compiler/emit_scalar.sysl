@@ -389,12 +389,18 @@ end compare_value
 
 // A ranged constrained integer -- a `within` type -- is the opt-in that makes arithmetic checked; a
 // predicate-only subtype or a bare `new` derivation bounds no magnitude and does not qualify.
+//
+// **A range anywhere along the chain counts**: a `where` or a `new` over a `within` type holds the
+// range as much as the type it names does.
 is_ranged(t: Type) -> bool = t match
-    Constrained(d) ->
-        if d.lo.is_none() && d.hi.is_none() then false
-        else underlying(t) match
-            Integer(_, _, _, _) -> true
-            _ -> false
+    Constrained(_) -> underlying(t) match
+        Integer(_, _, _, _) -> states_range(t)
+        _ -> false
+    _ -> false
+
+private states_range(t: Type) -> bool = t match
+    Constrained(d) -> d.lo.is_some() || d.hi.is_some() || states_range(d.base)
+    Volatile(inner) -> states_range(*inner)
     _ -> false
 
 // Whether an integer `+`/`-`/`*` needs the overflow-detecting form.
@@ -423,25 +429,16 @@ private least(a: BigInt, b: BigInt) -> BigInt = if cmp(a, b) <= 0 then a else b
 private most(a: BigInt, b: BigInt) -> BigInt = if cmp(a, b) >= 0 then a else b
 
 // The exact value interval an operand can hold: a literal is its own value; a ranged type is its
-// declared bounds (`..<` excludes the top); anything else spans the whole base width.
+// declared bounds, the tightest along its chain (`subtype_ends`); anything else spans the whole base width.
 private interval(x: TExpr, bits: int, signed: bool) -> (BigInt, BigInt) = *x.kind match
     TIntLit(v, _) -> (v, v)
     _ -> texpr_type(x) match
-        Constrained(d) ->
+        Constrained(_) ->
             if !is_ranged(texpr_type(x)) then (base_min(bits, signed), base_max(bits, signed))
             else
-                val lo = d.lo match
-                    Some(v) -> decimal_int(finite_end(v))
-                    None -> base_min(bits, signed)
+                val (lo, hi) = subtype_ends(texpr_type(x))
 
-                val hi = d.hi match
-                    Some(v) ->
-                        val n = decimal_int(finite_end(v))
-
-                        if d.exclusive_hi then sub(n, from_int(1)) else n
-                    None -> base_max(bits, signed)
-
-                (lo, hi)
+                (lo.unwrap_or(base_min(bits, signed)), hi.unwrap_or(base_max(bits, signed)))
         _ -> (base_min(bits, signed), base_max(bits, signed))
 
 base_min(bits: int, signed: bool) -> BigInt =

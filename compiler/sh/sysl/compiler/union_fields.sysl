@@ -174,7 +174,7 @@ union_pattern_refusal(d: &StructType) -> string =
 // with a range or a predicate, or a struct or array holding one. A union read whole checks nothing:
 // its own fields' reads do.
 needs_union_check(t: Type) -> bool = t match
-    Constrained(d) -> checks_values(d) || needs_union_check(d.base)
+    Constrained(d) -> checks_values(t) || needs_union_check(d.base)
     Volatile(inner) -> needs_union_check(*inner)
     Bool -> true
     Enum(_) -> true
@@ -185,9 +185,6 @@ needs_union_check(t: Type) -> bool = t match
         if d.union_layout || bitfield_ranges(d).is_some() || !d.c_bits.is_empty() then false
         else any_part_checked(d)
     _ -> false
-
-private checks_values(d: &ConstrainedType) -> bool =
-    d.lo.is_some() || d.hi.is_some() || d.pred_fn.is_some()
 
 private any_part_checked(d: &StructType) -> bool
     for item in d.fields
@@ -210,6 +207,33 @@ read_under_union(x: TExpr) -> bool = *x.kind match
 // read through the name would skip the check and a sibling field can change the bytes under it.
 checked_union_place(x: TExpr) -> bool = read_under_union(x) && needs_union_check(texpr_type(x))
 
+// The `where` predicates reading a `t` out of a union calls: every one a subtype in it states, which
+// nothing else in the tree need name -- the value read may have been written through another field.
+read_predicates(t: Type) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    push_predicates(&out, t)
+    out
+end read_predicates
+
+private push_predicates(out: *Buf[string], t: Type)
+    if !needs_union_check(t) then return
+
+    if checks_values(t)
+        for name in checked_with(Some(t))
+            out.push(name)
+
+        return
+    end if
+
+    underlying(t) match
+        Array(_, elem, _) -> push_predicates(out, *elem)
+        Struct(d) ->
+            for item in d.fields
+                push_predicates(out, item.1)
+        _ -> ()
+end push_predicates
+
 // Traps unless the value of type `t` lying at `p` is one its type can hold. An enum holding no
 // variant's number reports the number and `site` first, as a bitfield's enum field does
 // (`check_variant`); a `bool`, a `char` and a subtype trap as their conversions do.
@@ -221,7 +245,7 @@ emit_union_check(e: *Emit, p: Val, t: Type, reversed: int, site: Span)
 
     t match
         Constrained(d) ->
-            if !checks_values(d)
+            if !checks_values(t)
                 emit_union_check(e, p, d.base, reversed, site)
                 return
             end if
