@@ -2697,12 +2697,10 @@ end trial_arg_types
 private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
                        owners: Buf[(string, Buf[Type])], args: Buf[Expr], via: Buf[string],
                        receiver: Option[TExpr]) -> Option[(string, Buf[Type])]
-    for arg in args
-        *arg.kind match
-            NamedArg(_, _) -> return Some(owners[0])
-            _ -> ()
-
-    val arg_tys = trial_arg_types(cx, args)
+    // **An argument given by name is weighed as its value is, at the parameter it names**, so a name
+    // is no reason to prefer the nearer owner: `b.tk(x = 3)` is as ambiguous as `b.tk(3)`.
+    val values = argument_values(args)
+    val arg_tys = trial_arg_types(cx, values)
     var at: Buf[usize] = buf()
     var names: Buf[string] = buf()
     var fitted: Buf[Buf[Type]] = buf()
@@ -2728,9 +2726,23 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
             // block at other arguments is not what the body meant.
             if !promise_kept(cx, rty, owners[o], mname, cand, via) then continue
 
-            val params = member_accepts(cx, rty, owners[o], cand, args, arg_tys, receiver)
+            val d = member_at(cx.an, base, cand).unwrap()
+            val at_params = places_named(d, args)
+
+            // An argument no parameter is named for fits this one nowhere, and a call leaving out a
+            // default ahead of one it gives is the nearer owner's.
+            if at_params.is_none() then continue
+
+            val places = at_params.unwrap()
+
+            if leaves_a_gap(places) then return Some(owners[0])
+
+            val params = member_accepts(cx, rty, owners[o], cand, in_places(values, places),
+                                        in_places(arg_tys, places), receiver)
 
             if params.is_none() then continue
+
+            val beside = in_written_order(params.unwrap(), places)
 
             // **The tie rule**: a farther owner's candidate at the parameter types a nearer one's
             // already takes is hidden by it, and is no candidate at all. Not between two of the
@@ -2740,17 +2752,14 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
             var hidden = false
 
             for i in 0..<fitted.len()
-                if at[i] != o && same_types(fitted[i], params.unwrap()) &&
+                if at[i] != o && same_types(fitted[i], beside) &&
                    !(holds_string(own, owners[at[i]].0) && holds_string(own, base)) then hidden = true
 
             if hidden then continue
 
             at.push(o)
             names.push(cand)
-            fitted.push(params.unwrap())
-
-            val d = member_at(cx.an, base, cand).unwrap()
-
+            fitted.push(beside)
             declared.push(d.params.len())
             // A member of one of the receiver's own keys is generic only in parameters of its own: the
             // parameters of the block it was written in are fixed by the receiver, so the block for every
@@ -2771,7 +2780,7 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
 
     if one then return Some(owners[at[0]])
 
-    val chosen = narrowed_by_elements(cx, declared, generic, fitted, args, arg_tys)
+    val chosen = narrowed_by_elements(cx, declared, generic, fitted, values, arg_tys)
 
     if chosen.len() == 1 then return Some(owners[at[chosen[0]]])
 
@@ -2803,10 +2812,66 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
 
     cx.fault(span, s"'$subject.$mname' is ambiguous here — ${tied.len()} members of that name, given " +
              s"by different owners, take these arguments:${b.finish()}" +
-             s"${element_note(cx, fitted, args, arg_tys)}\nAnnotate an argument, or name " +
+             s"${element_note(cx, fitted, values, arg_tys)}\nAnnotate an argument, or name " +
              "the type a literal is meant at")
     None
 end owner_for_call
+
+// Which parameter of a member each argument of a call stands at: its own position, or that of the
+// parameter it names. Nothing where it names none, or one that is already filled.
+private places_named(d: MethodDecl, args: Buf[Expr]) -> Option[Buf[usize]]
+    var out: Buf[usize] = buf()
+
+    for i in 0..<args.len()
+        var at = i
+
+        *args[i].kind match
+            NamedArg(name, _) ->
+                at = param_named(d.params, name)
+
+                if at == d.params.len() then return None
+            _ -> ()
+
+        for o in out
+            if o == at then return None
+
+        out.push(at)
+    end for
+
+    Some(out)
+end places_named
+
+// Whether arguments standing at these parameters leave out one ahead of another they give.
+private leaves_a_gap(places: Buf[usize]) -> bool
+    for p in places
+        if p >= places.len() then return true
+
+    false
+
+// The arguments of a call, or what is known of each, put in the order of the parameters they fill.
+private in_places[T](given: Buf[T], places: Buf[usize]) -> Buf[T]
+    var out: Buf[T] = buf()
+
+    for at in 0..<places.len()
+        for i in 0..<places.len()
+            if places[i] == at then out.push(given[i])
+
+    out
+end in_places
+
+// A member's parameter types put in the order a call's arguments fill them, and after them those the
+// call left to their defaults.
+private in_written_order(params: Buf[Type], places: Buf[usize]) -> Buf[Type]
+    var out: Buf[Type] = buf()
+
+    for at in places
+        if at < params.len() then out.push(params[at])
+
+    for j in 0..<params.len()
+        if j >= places.len() then out.push(params[j])
+
+    out
+end in_written_order
 
 // How a refusal names an owner a member came from: a shape as every type of it, a partly fixed subject
 // as the block for every instance of it, the generic type an instance receiver is of as the block for
@@ -5167,7 +5232,12 @@ private builtin_method(cx: &Analyzer, span: Span, written: TExpr, rty: Type,
         if decl.ret_type.is_some() then resolve_result(cx.an, scope, decl.ret_type.unwrap(), subst)
         else Unit
 
-    Some(TExpr(span, TIntOp(name, receiver, amount, op_subject(rty), ret)))
+    // An operation answering its receiver's own type is an operation of the type, as an operator is: a
+    // transparent subtype's is made at its base and yields the base, and a `new` type's yields itself,
+    // checked where it is made -- `Slot(7).rotate_left(1)` is no `Slot`.
+    val made = if type_eq(ret, rty) then unary_type(rty) else ret
+
+    Some(produced(TExpr(span, TIntOp(name, receiver, amount, op_subject(rty), made))))
 end builtin_method
 
 // `5.mul(2)`, `x.eq(y)`, `n.neg()` -- the ONE METHOD an operator's trait requires, written out on a

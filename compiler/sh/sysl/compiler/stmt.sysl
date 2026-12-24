@@ -279,8 +279,16 @@ private block_body_once(cx: &Analyzer, stmts: Buf[Stmt], expected: Option[Type],
     if last == TrailingValue
         var init: Buf[TStmt] = buf()
 
+        // The sibling types a branch is read at are its value's (`Analyzer.sibling_offers`): what is
+        // written above it, `val wide: int = b`, has positions of its own.
+        val offers = cx.sibling_offers
+
+        cx.sibling_offers = buf()
+
         for i in 0..<stmts.len() - 1
             push_all(&init, recover_stmt(cx, stmts[i]))
+
+        cx.sibling_offers = offers
 
         val e = trailing_expr(stmts[stmts.len() - 1])
 
@@ -304,11 +312,15 @@ private block_body_once(cx: &Analyzer, stmts: Buf[Stmt], expected: Option[Type],
         return TBlock(init, Some(tr), ty, None)
     end if
 
+    val offers = cx.sibling_offers
     var out: Buf[TStmt] = buf()
+
+    cx.sibling_offers = buf()
 
     for item in stmts
         push_all(&out, recover_stmt(cx, item))
 
+    cx.sibling_offers = offers
     cx.unit_tail = tail_ok
     empty_slot_reads(cx, out, None)
     TBlock(out, None, if last == TrailingJump then Never else Unit, None)
@@ -455,7 +467,7 @@ open_loop(cx: &Analyzer, span: Span, expected: Option[Type],
                 cx.fault(span, s"label '${label.unwrap()} is already in scope")
     end if
 
-    val ctx = loop_ctx(expected, label)
+    val ctx = loop_ctx(expected, label, span, cx.loop_offers)
     var kept: Buf[&LoopCtx] = buf()
 
     kept.push(ctx)
@@ -490,6 +502,8 @@ loop_result_type(cx: &Analyzer, span: Span, ctx: &LoopCtx, else_block: Option[TB
 
     tys.push(if else_block.is_none() then Unit else else_block.unwrap().ty)
 
+    if left_open(tys) then note_miss(cx, ctx, else_block.map(b -> b.ty))
+
     val joined = meet_all(tys)
 
     if joined.is_some() then return joined.unwrap()
@@ -521,6 +535,8 @@ end loop_result_type
 endless_result_type(cx: &Analyzer, span: Span, ctx: &LoopCtx) -> Type
     if ctx.break_tys.is_empty() then return if ctx.refused_break then Unknown else Never
 
+    if left_open(ctx.break_tys) then note_miss(cx, ctx, None)
+
     val joined = meet_all(ctx.break_tys)
 
     if joined.is_some() then return joined.unwrap()
@@ -542,11 +558,15 @@ private reported(tys: Buf[Type]) -> bool
 
     false
 
+// Whether a result came to a type with a part nothing settled, which its siblings may.
+private left_open(tys: Buf[Type]) -> bool = tys.any(t -> mentions_unknown(t))
+
 // Files what a loop could not meet, for the reading around it to try again where a literal's value
-// among it could have taken its siblings' type -- which a loop read at a type already cannot.
+// among it, or one a type argument was left open of, could have taken its siblings' type -- which a
+// loop read at a type already cannot.
 private note_miss(cx: &Analyzer, ctx: &LoopCtx, else_ty: Option[Type])
     if ctx.expected.is_none() then
-        cx.loop_miss = Some(LoopMiss(ctx.break_tys, ctx.break_soft, else_ty))
+        cx.loop_miss = Some(LoopMiss(ctx.break_tys, ctx.break_soft, ctx.break_leans, else_ty))
 
 meet_all(tys: Buf[Type]) -> Option[Type]
     if tys.is_empty() then return None
@@ -1305,7 +1325,9 @@ private return_stmt(cx: &Analyzer, span: Span, value: Option[Expr]) -> Buf[TStmt
 
     val tv = returned_value(cx, value.unwrap(), want)
 
-    if want == Unknown && cx.open_result != "" then cx.early_tys.push(texpr_type(tv))
+    if want == Unknown && cx.open_result != "" then
+        cx.early_values.push(EarlyValue(value.unwrap(), texpr_type(tv), guesses_alone(cx, value.unwrap()),
+                                        leans_alone(cx, value.unwrap())))
 
     cx.variant_seed = seeded
     cx.declared = saved
@@ -1445,10 +1467,19 @@ private break_stmt(cx: &Analyzer, span: Span, label: Option[string],
     end if
 
     val ctx = found.unwrap().0
+    val around = cx.sibling_offers
+
+    cx.sibling_offers = ctx.offers
+
     val tv = value.map(e -> type_expr(cx, e, ctx.expected))
+
+    cx.sibling_offers = around
+
+    if cx.merging > 0 && value.is_some() then cx.loop_leaves.push((ctx.at, value.unwrap()))
 
     ctx.break_tys.push(if tv.is_none() then Unit else texpr_type(tv.unwrap()))
     ctx.break_soft.push(value.is_some() && literal_valued(cx, value.unwrap()))
+    ctx.break_leans.push(value.is_some() && leaning_value(cx, value.unwrap()))
     one(TBreak(tv, found.unwrap().1))
 end break_stmt
 

@@ -1,0 +1,113 @@
+module sh.sysl.compiler
+
+import sysl.container.{Map, map}
+import sysl.fs.{copy_file, exists, hard_link, is_file, make_dir_all, make_temp_dir, metadata, remove_dir_all, remove_file, set_permissions}
+
+// **What a build takes from the cache it holds until it is done with it.**
+//
+// Anything may clear the cache at any moment: another compiler's sweep, a script, a reader short of
+// disk. So a file found there is not a file that will be there when the linker opens it, or when the
+// tenth test of a suite is started from it. A build that is to use one gives it a second name in a
+// directory of its own (`hard_link`), which costs no copy, and uses that name: removing the cache's
+// name then takes nothing from the build. Where the two directories are on different filesystems it is
+// copied.
+//
+// **The C object cache needs none of this**: an object is read whole and written where the build wants
+// it (`reuse`), so nothing of a build names the cache's file afterwards.
+
+private var held: Map[string, string] = map()
+private var held_dir: string = ""
+
+// `file` under the name `to`: that name, `file` itself where no second name could be made, or nothing
+// where `file` is not there.
+private second_name(file: string, to: string) -> Option[string]
+    if hard_link(file, to).is_ok() then return Some(to)
+
+    // **Never copied over a file already at `to`**: that may be `file` itself under its second name, and
+    // opening it to write would empty the cache's.
+    if exists(to) then return if is_file(file) then Some(file) else None
+
+    metadata(file) match
+        Err(_) -> return None
+        Ok(m) ->
+            if copy_file(file, to).is_ok() && set_permissions(to, m.permissions()).is_ok() then return Some(to)
+
+    remove_file(to).unwrap_or(())
+
+    if is_file(file) then Some(file) else None
+end second_name
+
+// Hold an archive of the cache for this build's link. False is that it is not there to be held.
+hold_archive(file: string) -> bool
+    if held.has(file) then return true
+
+    if held_dir == ""
+        make_temp_dir("sysl-held-") match
+            Ok(dir) -> held_dir = dir
+            Err(_) -> return is_file(file)
+
+    // Under the name of the directory it was in, since that is what tells one std.syslib from another --
+    // the machine, the level, the mode -- on the link line `--verbose` shows.
+    val dir = s"$held_dir/${held.len()}/${basename(parent_of(file).unwrap_or("."))}"
+
+    make_dir_all(dir).unwrap_or(())
+
+    second_name(file, join_path(dir, basename(file))) match
+        Some(at) ->
+            held.put(file, at)
+            true
+        None -> false
+end hold_archive
+
+// Where an archive is read from: the name it is held under, or its own where it is not held.
+held_archive(file: string) -> string = held.get(file).unwrap_or(file)
+
+// The held archives given up, once a link is over or a command answered.
+release_archives()
+    if held_dir != "" then remove_dir_all(held_dir).unwrap_or(())
+
+    held = map()
+    held_dir = ""
+end release_archives
+
+// An archive given a name that starts with `stem`, for a process that outlives this one
+// (`stash_written`).
+archive_beside(file: string, stem: string, nth: usize) -> string =
+    second_name(held_archive(file), s"$stem.$nth-${basename(file)}").unwrap_or(file)
+
+// A kept program held for as long as it is started from: the name to start and whether its directory is
+// the caller's to remove (`discard_test_binary`), or nothing where the program is no longer there.
+//
+// A suite starts its binary once for every test, over minutes; a program `sysl run` starts is started
+// once, and is not held (`started_kept`).
+hold_program(exe: string) -> Option[(string, bool)]
+    call_program_hook(exe)
+
+    val dir = make_temp_dir("sysl-test-") match
+        Ok(d) -> d
+        Err(_) -> return if is_file(exe) then Some((exe, false)) else None
+
+    val name = second_name(exe, join_path(dir, "tests"))
+
+    name match
+        Some(at) if at != exe -> Some((at, true))
+        _ ->
+            remove_dir_all(dir).unwrap_or(())
+            name.map((at) -> (at, false))
+end hold_program
+
+// Called with a kept program's path between finding or keeping it and using it, which is the moment a
+// test removes it at.
+private var program_hook: Option[&Fn(string) -> unit] = None
+
+set_program_hook(hook: Option[&Fn(string) -> unit])
+    program_hook = hook
+
+call_program_hook(exe: string)
+    program_hook match
+        Some(f) -> f(exe)
+        None -> ()
+end call_program_hook
+
+// How often a build whose kept files are removed under it is made again before it gives up.
+const CacheAttempts: int = 4

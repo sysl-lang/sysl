@@ -650,7 +650,7 @@ their own modules' types apart.
 
 **A type a dependency declares is named the same way** — by its simple name, `Vertex`, unless the
 simple name could mean something else. Its modules are filed under the package's coordinate
-([what a dependency's modules are called](/reference/packages/#what-a-dependency-s-modules-are-called)),
+([what a dependency's modules are called](/reference/packages/#what-a-dependencys-modules-are-called)),
 which no file writes, so where its path is kept it is the path a consumer imports it by,
 `sh.sysl.sdl3.c.Vertex`, never `github.com.sysl-lang.sdl3.sh.sysl.sdl3.c.Vertex`. A source root
 handed over with `--lib` is a dependency here too, so a package's types read alike whether it was
@@ -749,7 +749,11 @@ the same act.
 **What `@no_alloc` promises, exactly: no execution that begins in this module's own code makes heap
 storage.** It is a *portability claim* — this module can be compiled into a project that has no heap —
 and its worth is that the compiler holds you to it while you are developing on a machine that does
-have one, rather than at the far end when you first build for the board.
+have one, rather than at the far end when you first build for the board. What runs without being
+written as a call is part of that execution: a `where` predicate, a struct's `invariant`, the clauses
+of a contract and the destructor of a value let go of there are held to it too
+([attributes](/reference/attributes/)), and `@no_block` and a declaration's `@needs` are asked the same
+way.
 
 **They are annotations rather than grammar**, which is what keeps `alloc`, `no` and `requires`
 available as ordinary names; see [attributes](/reference/attributes/).
@@ -979,7 +983,7 @@ hold and release storage made elsewhere, and may make none of its own
 
 **A `@test` written beside what it tests answers to the module's own clause**, as the code it tests
 does — less the allocator, which no test is held to by inheritance. So does a hook, and so does a
-[`@test_only`](/reference/attributes/#test-only-one-declaration-of-scaffolding) declaration: it is
+[`@test_only`](/reference/attributes/#test_only--one-declaration-of-scaffolding) declaration: it is
 scaffolding written beside the code, not a file with a header of its own, so the module's clause is
 the one it has. A `@tests` file's `@requires` takes nothing back for any of them:
 
@@ -1455,7 +1459,7 @@ is what it should compile to — a library is not an error.
 
 `val` and `var` at the top of the entry file are **locals**: initialized where they are written, in
 the order the statements around them run. A function declared there is a **nested function**
-([functions](../functions/)), so it reads and writes the file's bindings with nothing passed in:
+([functions](/reference/declarations/#functions)), so it reads and writes the file's bindings with nothing passed in:
 
 ```sysl
 var counter = 0
@@ -1484,7 +1488,7 @@ from another file. Only one that reads a binding is nested, and only that one ta
 function's limits.
 
 Being generic is not one of those limits. A nested function takes type parameters as a top-level one
-does ([generics](../generics/#a-nested-function-may-be-generic)), so a helper with type parameters
+does ([generics](/reference/generics/#a-nested-function-may-be-generic)), so a helper with type parameters
 that reads a binding of the body is instantiated at each type it is called at, and every instantiation
 reads the same binding:
 

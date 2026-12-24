@@ -2,6 +2,7 @@ module sysl.args
 
 import sysl.{panic_begin, panic_says, panic_stop}
 import sysl.buf.{Buf, buf}
+import sysl.path.{PathLike, path_shown}
 import sysl.text.*
 
 // A described command line: what the options are, what they mean, and the `--help` that says so.
@@ -48,6 +49,10 @@ import sysl.text.*
 // table already spells that letter for something else -- a program whose `-V` means verbose keeps
 // it. What they do is *reported* rather than done, so that `parse` neither prints nor exits and a
 // test can drive it; `parse_or_exit` is the one that acts, and its name says so.
+//
+// **A command line of bytes is read by the same calls.** A program whose `main` takes `[][]u8` hands
+// that to `parse` and gets its values and operands as bytes, exactly as they were written; the table is
+// text in either case, and so is every message.
 
 /** A column the description text starts at, and the widest label that may push it out.
  *
@@ -222,8 +227,8 @@ options(name: string, opts: []Opt, about: string = "", version: string = "", ope
  * of its arguments: nothing here prints, and nothing here stops the program. A caller wanting the
  * conventional behaviour calls `parse_or_exit`, which is the one that decides.
  */
-enum Outcome
-    Ready(opts: Parsed)
+enum Outcome[A: PathLike = string]
+    Ready(opts: Parsed[A])
     HelpRequested
     VersionRequested
 
@@ -232,30 +237,34 @@ enum Outcome
  * A C compiler's driver is the shape that needs it: in `cc a.o -lm b.o` the library's place between
  * the objects is the link order, and neither the options alone nor the operands alone can say it.
  */
-enum Item
+enum Item[A: PathLike = string]
     // An option the description declares, with the value it took -- `None` for one that takes none.
-    Given(opt: Opt, value: Option[string])
+    Given(opt: Opt, value: Option[A])
 
     // Anything that was not an option, including what stood after `--`.
-    Operand(text: string)
+    Operand(text: A)
 
-/** What a command line held, asked about by the `Opt` values that described it. */
-struct Parsed
+/** What a command line held, asked about by the `Opt` values that described it.
+ *
+ * Its values and operands are of the type the command line was given as: a `string` each from a
+ * `[]string`, and the bytes from a `[][]u8`. `Parsed` written alone is the text one.
+ */
+struct Parsed[A: PathLike = string]
     // The table this was parsed against, so an option can be looked up by its description.
     opts: []Opt
 
     // How many times each option was given, and the last value each took -- both indexed as `opts`
     // is. Counting rather than recording a `bool` is what lets `-vvv` mean what it means everywhere.
     counts: []int
-    last: []string
+    last: []A
 
     // Everything that was not an option, in the order it was written.
-    positionals: []string
+    positionals: []A
 
     // Everything the command line held, options and operands together, in the order it was written.
     // An option given twice is here twice; `--help` and `--version` never are, since a command line
     // holding them comes back as an `Outcome` instead.
-    items: []Item
+    items: []Item[A]
 
     /** Where an option sits in the table.
      *
@@ -284,7 +293,7 @@ struct Parsed
     /** The value it was given, or `None` where it was not given at all. An option that takes no value
      * is always `None` here, however often it was written.
      */
-    value(self, o: Opt) -> Option[string]
+    value(self, o: Opt) -> Option[A]
         var i = self.slot(o)
 
         if self.counts[i] == 0 || self.opts[i].arg.is_none() then return None
@@ -296,9 +305,9 @@ struct Parsed
      * This is the one an option that gathers wants -- `-I` naming one header directory each time --
      * where `value` keeps only the last. An option that takes no value has none to give.
      */
-    values(self, o: Opt) -> []string
+    values(self, o: Opt) -> []A
         var i = self.slot(o)
-        var out: Buf[string] = buf()
+        var out: Buf[A] = buf()
 
         for it in self.items
             it match
@@ -309,7 +318,7 @@ struct Parsed
     end values
 
     /** The same with the program's own default standing in, which is what most callers want. */
-    value_or(self, o: Opt, default: string) -> string = self.value(o).unwrap_or(default)
+    value_or(self, o: Opt, default: A) -> A = self.value(o).unwrap_or(default)
 end Parsed
 
 /** The options a help text lists: the program's, and then whichever of `--help` and `--version` it
@@ -492,12 +501,15 @@ end help
  * It neither prints nor stops the program, whatever it finds -- a failure comes back as an `Err` and
  * a `--help` comes back as an `Outcome`, so this is the entry point a test drives and the one a
  * program with something of its own to say about a bad option calls.
+ *
+ * `argv` is text or bytes, a `main`'s arguments either way, and the answer's values and operands are
+ * of the same type.
  */
-parse(spec: Options, argv: []string) -> Result[Outcome, ArgError]
-    var counts: []int  = [0; spec.opts.len]
-    var last: []string = [""; spec.opts.len]
-    var rest: Buf[string] = buf()
-    var items: Buf[Item] = buf()
+parse[A: PathLike = string](spec: Options, argv: []const A) -> Result[Outcome[A], ArgError]
+    var counts: []int = [0; spec.opts.len]
+    var last: []A = [A.from_path_text(""); spec.opts.len]
+    var rest: Buf[A] = buf()
+    var items: Buf[Item[A]] = buf()
     var a = scan(argv)
 
     loop
@@ -567,10 +579,10 @@ end parse
 /** The value of a joined option: what its word carried, else what a bare use stands for, else the
  * refusal -- naming the option as `written` and the form its value takes in that spelling.
  */
-private joined_or_bare(o: Opt, carried: Option[string], written: string) -> Result[string, ArgError]
+private joined_or_bare[A: PathLike](o: Opt, carried: Option[A], written: string) -> Result[A, ArgError]
     if carried.is_some() then return Ok(carried.unwrap())
 
-    if o.bare.is_some() then return Ok(o.bare.unwrap())
+    if o.bare.is_some() then return Ok(A.from_path_text(o.bare.unwrap()))
 
     val sep = if written.starts_with("--") || o.dash.is_some() then "=" else ""
 
@@ -591,23 +603,24 @@ end joined_or_bare
  *
  * A word matching none is left to the scanner, which reads it as letters as it always has. A word
  * after `--`, part of a cluster, or taken as an option's value never reaches here.
+ *
+ * Names are compared byte for byte, so a word holding bytes that are not UTF-8 is an option
+ * only where they stand in its value.
  */
-private single_dash(spec: Options, word: Option[string]) -> Option[(usize, string, Option[string])]
+private single_dash[A: PathLike](spec: Options, word: Option[A]) -> Option[(usize, string, Option[A])]
     if word.is_none() then return None
 
     val w = word.unwrap()
+    val end = length(w)
 
-    if w.len < 2 || !w.starts_with("-") || w.starts_with("--") then return None
+    if end < 2 || !begins(w, 0, "-") || begins(w, 0, "--") then return None
 
-    val body = w[1..]
-    val eq = body.index_of("=")
-    val name = if eq.is_some() then body[0..<eq.unwrap()] else body
-    val after = if eq.is_some() then Some(body[eq.unwrap() + 1..]) else None
+    val eq = equals_in(w)
 
     for i in 0..<spec.opts.len
         val d = spec.opts[i].dash
 
-        if d.is_some() && d.unwrap() == body then return Some((i, w, None))
+        if d.is_some() && spells(w, 1, end, d.unwrap()) then return Some((i, path_shown(w), None))
 
     var flag_named: Option[usize] = None
 
@@ -615,8 +628,8 @@ private single_dash(spec: Options, word: Option[string]) -> Option[(usize, strin
         for i in 0..<spec.opts.len
             val d = spec.opts[i].dash
 
-            if d.is_some() && d.unwrap() == name
-                if spec.opts[i].arg.is_some() then return Some((i, "-" + name, after))
+            if d.is_some() && spells(w, 1, eq.unwrap(), d.unwrap())
+                if spec.opts[i].arg.is_some() then return Some(split_at(w, i, eq.unwrap()))
 
                 if flag_named.is_none() then flag_named = Some(i)
 
@@ -626,24 +639,29 @@ private single_dash(spec: Options, word: Option[string]) -> Option[(usize, strin
     for i in 0..<spec.opts.len
         val p = spec.opts[i].prefix
 
-        if p.is_some() && body.starts_with(p.unwrap()) && (family.is_none() || p.unwrap().len > reach)
+        if p.is_some() && begins(w, 1, p.unwrap()) && (family.is_none() || p.unwrap().len > reach)
             family = Some(i)
             reach = p.unwrap().len
 
     if family.is_some()
-        val rest = body[reach..]
+        val cut = 1 + reach
+        val rest = if end > cut then Some(w.path_slice(cut, end)) else None
 
-        return Some((family.unwrap(), "-" + body[0..<reach], if rest.len > 0 then Some(rest) else None))
+        return Some((family.unwrap(), path_shown(w.path_slice(0, cut)), rest))
 
-    if flag_named.is_some() then return Some((flag_named.unwrap(), "-" + name, after))
+    if flag_named.is_some() then return Some(split_at(w, flag_named.unwrap(), eq.unwrap()))
 
     None
 end single_dash
 
+/** What `single_dash` answers for the option at `i` whose word has its `=` at `eq`. */
+private split_at[A: PathLike](w: A, i: usize, eq: usize) -> (usize, string, Option[A]) =
+    (i, path_shown(w.path_slice(0, eq)), Some(w.path_slice(eq + 1, length(w))))
+
 /** The `i`th declared option met, with the value it took: counted, its value kept as the last, and
  * its item made.
  */
-private met(spec: Options, i: usize, v: Option[string], counts: []int, last: []string) -> Item
+private met[A: PathLike](spec: Options, i: usize, v: Option[A], counts: []int, last: []A) -> Item[A]
     counts[i] += 1
 
     if v.is_some() then last[i] = v.unwrap()
@@ -660,8 +678,9 @@ end met
  * "I ran and it did not work out".
  *
  * It exits, and the name is what says so: a caller who would rather decide for itself calls `parse`.
+ * `argv` is text or bytes, as it is there.
  */
-parse_or_exit(spec: Options, argv: []string) -> Parsed
+parse_or_exit[A: PathLike = string](spec: Options, argv: []const A) -> Parsed[A]
     parse(spec, argv) match
         Ok(Ready(p)) -> p
 

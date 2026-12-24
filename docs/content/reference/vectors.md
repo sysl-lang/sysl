@@ -837,7 +837,7 @@ itself**, in every build, because its magnitude does not fit the width. An unsig
 fixed-point vector has no `abs` and is refused.
 
 **`a.mul_add(b, c)`** is `a * b + c` in every lane with the product never rounded on its own, as the
-scalar [`mul_add`](/library/math/#mul-add-a-multiply-and-an-add-rounded-once) is. Either `b` or `c`
+scalar [`mul_add`](/library/math/#mul_add--a-multiply-and-an-add-rounded-once) is. Either `b` or `c`
 may be a scalar, which broadcasts. It is defined for `f32` and `f64` lanes only: a half-width lane
 cannot keep the single rounding, so `f16` and `bf16` are refused, as the scalar methods are absent.
 Inside a `@strict_fp` body it is the constrained multiply-add, as the scalar one is, rounded in the
@@ -928,7 +928,7 @@ f() -> unit
 
 **`v.bits()`** is every lane's IEEE 754 encoding as the unsigned integer of its width: a `<4>f32`
 gives a `<4>u32`, a `<2>f64` a `<2>u64`, and an `f16` or `bf16` lane a `u16`, exactly as the scalar
-[`x.bits()`](/library/core/#a-float-s-encoding-bits-and-from-bits) does. **`<4>f32.from_bits(b)`** goes the other way, taking the
+[`x.bits()`](/library/core/#a-floats-encoding--bits-and-from_bits) does. **`<4>f32.from_bits(b)`** goes the other way, taking the
 `<4>u32` and answering the floats whose encodings it holds. Both are a **reinterpretation, not a
 conversion** — one register read as the other type, so nothing is rounded and a negative zero, an
 infinity and a NaN's payload all come through as their bits. A conversion that keeps the *value* is
@@ -974,7 +974,7 @@ f() -> unit
 **`v.exp()` and `v.tanh()`** are the scalar [`Float` methods](/library/math/#float) of the same
 names in every lane of an `<N>f32` or an `<N>f64`, at any width. No machine has an instruction for
 either and no C library has an entry point that takes a register, so they are not the compiler's:
-they are [`sysl.math.VectorFloat`](/library/math/#vectorfloat-exp-and-tanh-across-a-register), an
+they are [`sysl.math.VectorFloat`](/library/math/#vectorfloat--exp-and-tanh-across-a-register), an
 `impl` [for every width](#a-trait-for-every-width) written in sysl. Each body is straight-line
 arithmetic on the whole register — a range reduction, a polynomial, and a power of two set on the
 encoding — with no branch and no call per lane, so a loop over them stays a loop of vector

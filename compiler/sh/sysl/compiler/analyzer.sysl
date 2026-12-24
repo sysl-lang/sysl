@@ -83,6 +83,13 @@ struct LoopCtx
     // (`literal_valued`), and so has no type of its own to insist on.
     break_soft: Buf[bool]
 
+    // Whether each knows its type only in part (`leaning_value`): `Some(0)`, `(n, 0)`.
+    break_leans: Buf[bool]
+
+    // Where the loop is written, and the sibling types its results are read at (`loop_offered`).
+    at: Span
+    offers: Buf[Type]
+
     // The measure the body declared at its head, taken once the body is read.
     variant: Option[(string, Type)]
 
@@ -92,16 +99,26 @@ struct LoopCtx
 end LoopCtx
 
 // A loop with nothing broken out of it yet.
-loop_ctx(expected: Option[Type], label: Option[string]) -> &LoopCtx =
-    LoopCtx(expected, label, buf(), buf(), None, false)
+loop_ctx(expected: Option[Type], label: Option[string], at: Span, offers: Buf[Type]) -> &LoopCtx =
+    LoopCtx(expected, label, buf(), buf(), buf(), at, offers, None, false)
 
-// The results a loop could not meet: each `break` value's type, whether each is a literal's value,
-// and the `else`'s type where it has one.
+// The results a loop could not meet, or that left a type argument open: each `break` value's type,
+// whether each is a literal's value and whether each knows its type only in part, and the `else`'s
+// type where it has one.
 struct LoopMiss
     break_tys: Buf[Type]
     break_soft: Buf[bool]
+    break_leans: Buf[bool]
     else_ty: Option[Type]
 end LoopMiss
+
+// The type a loop's results settled at. `waited` says one of them had no type of its own to be read
+// at, and `leaning` that what settled it knew its own type only in part.
+struct LoopSettled
+    ty: Type
+    waited: bool
+    leaning: bool
+end LoopSettled
 
 // A local `const`: its unique name, the literal its value came to while compiling (what each use of
 // the name is), and the scalar the fold reads it as. `untyped` marks one whose type was left to a
@@ -564,8 +581,9 @@ struct Analyzer
     try_seen: Buf[(Span, Type)]
 
     // What each `return` in a body read for its result hands back, so that a last line and a `return`
-    // of two types can meet at a box (`box_meet.sysl`'s `result_box`).
-    early_tys: Buf[Type]
+    // of two types can meet at a box (`box_meet.sysl`'s `result_box`), and one with no type of its own
+    // can take the others' (`return_meet.sysl`).
+    early_values: Buf[EarlyValue]
 
     // The subscripts the target being read is written through, by span: a container whose
     // `IndexPlace` block wrote `index_place_mut` is indexed through that member at these and through
@@ -673,6 +691,26 @@ struct Analyzer
     // a second time.
     box_open: int
     box_again: int
+
+    // The sibling types the loop being read has its results read at, which its header and the rest of
+    // its body are not (`loop_offered`).
+    loop_offers: Buf[Type]
+
+    // The value of each `break` a merging reading met, by its loop's span, kept as `partials` is.
+    loop_leaves: Buf[(Span, Expr)]
+
+    // What each loop read again came to while the outermost loop is being read, and how many loops
+    // are being read around this one (`loop_settled`).
+    loops_settled: Buf[(Expr, LoopSettled)]
+    loops_open: int
+
+    // What the body being read `ensure`s: read again on every way out of it, so a parameter the body
+    // moved out or emptied is read after that (`leave_ensured.sysl`).
+    ensured: Buf[TClause] = buf()
+
+    // What the bodies written inside this one were found to hand back, one record for a body and all
+    // that is written in it (`body_results.sysl`).
+    body_results: &BodyResults = no_body_results()
 
     // The binding a name read at `span` names: the innermost one, unless the name there is a pinned
     // interpolation prefix.
@@ -1146,7 +1184,8 @@ analyzer_for(an: &Analysis, scope: Scope) -> &Analyzer =
              false, buf(), buf(), map(), map(), buf(), false, buf(), buf(), buf(), buf(), buf(), false,
              false, false, false, None, buf(), buf(), buf(), None, buf(), None, None, None, 0, None, None,
              None, None, buf(), false, false, "", None, false, buf(), buf(), buf(), 0, false, None, buf(), 0, map(), map(), map(), map(),
-             map(), buf(), false, false, buf(), buf(), buf(), 0, map(), None, None, buf(), 0, 0)
+             map(), buf(), false, false, buf(), buf(), buf(), 0, map(), None, None, buf(), 0, 0,
+             buf(), buf(), buf(), 0)
 
 // An analyzer reading a `const`'s initializer in the declaration's own terms: a module `val` whose
 // initializer folds is a constant to it, so `const COUNT = TABLE.len` folds.

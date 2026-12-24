@@ -129,7 +129,9 @@ lower_nested_group(cx: &Analyzer, span: Span, group: Buf[FuncDecl]) -> Buf[TStmt
 
     // Marked before any body is read, so a group a body declares finds its own captures marked.
     for item in captured
-        if holds_entry_binding(cx, item) then cx.an.tables.entry_env_slots.add(s"$base.$item")
+        entry_binding_of(cx, item) match
+            Some(slot) -> cx.an.tables.entry_env_slots.put(s"$base.$item", slot)
+            None -> cx.an.tables.entry_env_slots.remove(s"$base.$item")
 
     val slot = cx.bind(base, env)
     val here = TExpr(span, TAddrOf(TExpr(span, TLoad(slot, env)), Ptr(env, false, false)))
@@ -259,37 +261,60 @@ lower_nested_group(cx: &Analyzer, span: Span, group: Buf[FuncDecl]) -> Buf[TStmt
     out
 end lower_nested_group
 
-// **Whether a capture is one of the entry file's top-level bindings**, which live until the program
-// exits (`reference/memory.md § The entry file's statements are the outermost block`): a binding of
-// the entry file's outermost block captured where it is in scope, or a capture a nested function
-// reached through such a field of its own environment and hands on to a group it declares.
-private holds_entry_binding(cx: &Analyzer, name: string) -> bool
+// One of the entry file's top-level bindings, as a body that captured it reaches it: the binding's
+// unique name, and each closure on the way there with the capture it is there (`OwedWrite.via`). A
+// closure holding it by value holds a copy, so the place is the binding only where every one of them
+// holds it by reference (`closure_mode.sysl`'s `holds_by_reference`).
+struct EntrySlot
+    unique: string
+    via: Buf[(string, usize)]
+
+// **Which of the entry file's top-level bindings a capture is**, where it is one. Those live until the
+// program exits (`reference/memory.md § The entry file's statements are the outermost block`): a
+// binding of the entry file's outermost block captured where it is in scope, or a capture a nested
+// function or a closure reached so itself and hands on to what is written inside it.
+entry_binding_of(cx: &Analyzer, name: string) -> Option[EntrySlot]
     val at = cx.innermost_named(name)
 
-    if at.is_none() then return false
+    if at.is_none() then return None
 
     val i = at.unwrap()
+    val unique = cx.locals[i].unique
 
-    if in_entry_body(cx) then return cx.marks.len() < 2 || i < cx.marks[1].0
+    if in_entry_body(cx)
+        return if cx.marks.len() < 2 || i < cx.marks[1].0 then Some(EntrySlot(unique, buf())) else None
 
     // A body reads its own captures by the name it bound them under, and the environment's field is
     // what that name reaches.
-    cx.capture_read(cx.locals[i].unique) match
+    cx.capture_read(unique) match
         Some(reached) -> entry_slot_of(cx.an.tables, reached)
-        None -> false
-end holds_entry_binding
+        None -> None
+end entry_binding_of
 
-// Whether a place is the variable a field of a nested function's environment holds the address of,
-// and that field holds one of the entry file's top-level bindings.
-entry_slot_of(t: &Tables, place: TExpr) -> bool
+// Which of the entry file's top-level bindings a place is, where it is the variable a field of a nested
+// function's environment holds the address of, or a closure's own capture, read as the by-value form
+// reads it (a field of the closure).
+entry_slot_of(t: &Tables, place: TExpr) -> Option[EntrySlot]
     *place.kind match
-        TDeref(field, _) -> *field.kind match
-            TField(env, slot, _) -> texpr_type(env) match
-                Struct(st) -> t.entry_env_slots.has(s"${st.base}.${field_label(Struct(st), slot)}")
-                _ -> false
-            _ -> false
-        _ -> false
+        TDeref(field, _) -> if environment_address(field) then entry_field(t, field) else None
+        TField(env, _, _) -> if is_closure_literal(texpr_type(env)) then entry_field(t, place) else None
+        _ -> None
 end entry_slot_of
+
+private entry_field(t: &Tables, field: TExpr) -> Option[EntrySlot] = *field.kind match
+    TField(env, slot, _) -> texpr_type(env) match
+        Struct(st) -> t.entry_env_slots.get(s"${st.base}.${field_label(Struct(st), slot)}")
+        _ -> None
+    _ -> None
+
+// **Whether a value is the address a nested function's environment holds of a variable it captured**
+// (`self.head`, before it is read through). The environment is filled where it is built and nothing a
+// program writes names its fields, so the address is the same one for as long as the environment is.
+environment_address(x: TExpr) -> bool = *x.kind match
+    TField(env, _, _) -> texpr_type(env) match
+        Struct(st) -> st.base.starts_with(s"${ModuleSep}env")
+        _ -> false
+    _ -> false
 
 // What a nested function may not be, each a consequence of holding a frame rather than of where the
 // declaration was written.
@@ -495,6 +520,7 @@ private nested_body_in(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl
     inner.body = fname
     inner.owner = f.owner
     inner.var_fix_log = f.fix_log
+    inner.body_results = f.results
 
     // A generic one's bounds say which trait's member a name on its parameters meant, as a top-level
     // generic's do -- beside whatever the frame's own signature promised.
@@ -693,6 +719,9 @@ struct NestedFrame
     // capture.
     depth: int
     homes: Buf[int]
+
+    // What the bodies written in the outermost body around the group were found to hand back.
+    results: &BodyResults
 end NestedFrame
 
 private nested_frame(cx: &Analyzer, span: Span, st: &StructType, captured: Buf[string],
@@ -720,7 +749,8 @@ private nested_frame(cx: &Analyzer, span: Span, st: &StructType, captured: Buf[s
 
     NestedFrame(span, cx.scope, tbounds, cx.func_name, cx.decl_name, nested_owner(cx), st,
                 captured, locals, by_name, siblings, outer_nested_of(cx, siblings), declares,
-                cx.open_vars.copy(), cx.var_fix_log, cx.unchecked, cx.no_fuse, cx.frame_depth, homes)
+                cx.open_vars.copy(), cx.var_fix_log, cx.unchecked, cx.no_fuse, cx.frame_depth, homes,
+                cx.body_results)
 end nested_frame
 
 // A generic nested function, kept until a call settles its type parameters: the declaration, what
@@ -796,6 +826,16 @@ nested_result_type(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl,
     val made = a.closure_funcs.len()
     val subst = if generic then abstract_subst(a, f.scope, d.tparams, d.bounds, d.tvalues, d.tpacks, outer)
     else outer
+    val terms = nested_terms(a, f, d, subst, generic)
+    val known = known_nested(a, f, terms)
+
+    if known.is_some()
+        a.release(trial)
+        return known.unwrap()
+    end if
+
+    val logged = f.fix_log.len()
+    val met = a.results.loops_met
     val settled_before = a.settled
     val reading_before = a.results.for_body
 
@@ -816,7 +856,10 @@ nested_result_type(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl,
     a.closure_count = closure_rewind(a, lowered)
     a.closure_funcs.truncate(made)
 
-    if clean then read.body.ty else Unknown
+    val result = if clean then read.body.ty else Unknown
+
+    keep_nested(a, f, terms, result, logged, met)
+    result
 end nested_result_type
 
 // What a frame's type parameters stand for, less the ones a nested declaration names again: its own

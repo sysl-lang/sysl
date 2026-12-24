@@ -2,7 +2,6 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.Source
 import sysl.buf.{Buf, buf}
-import sysl.fs.{is_file, read_text}
 import sysl.text.{from_utf8_unchecked, Search}
 
 // The dependency graph, resolved.
@@ -934,10 +933,10 @@ private table_of(owner: string, owner_root: string, deps: &Buf[Dependency],
 
     for item in indirect
         val dep = plain_dependency(item.label, item.origin, None)
-        val dir = their_root(dep, state)?
-        val added = bindings_of(dep, dir) match
-            Err(why) -> return Err(s"$owner: $why")
-            Ok(got) -> got
+        val standing = stand_in_for(state, dep)
+
+        val added = if standing.is_some() then stand_in_bindings(dep, standing.unwrap().0)?
+        else declared_bindings(owner, dep, state)?
 
         for j in 0..<added.len()
             table = inherit(owner, owner_root, table, added[j], dep, deps)?
@@ -1062,23 +1061,15 @@ private inherited(deps: &Buf[Dependency], state: &ResolveState) -> Result[Buf[De
 
         seen.push(canonical)
 
-        // A coordinate a source root stands in for offers nothing of its own to inherit -- the root's
-        // modules are already the project's -- but what the root depends on is still reached through
-        // it, exactly as the coordinate's own dependencies would have been.
+        // A coordinate a source root stands in for is inherited as any other is, and so is what the
+        // root depends on. A dependency's files reach the root's modules only through their own table
+        // (`packages.sysl`'s `projects_only`), so leaving it out here would leave them unnamed.
         val standing = stand_in_for(state, dep)
 
-        if standing.is_some()
-            val root_deps = standing_edges(state, standing.unwrap().1.dependencies)
+        val theirs = if standing.is_some() then standing_edges(state, standing.unwrap().1.dependencies)
+        else their_manifest(dep, state)?.dependencies
 
-            for root_dep in root_deps
-                queue.push(root_dep)
-
-            continue
-        end if
-
-        val theirs = their_manifest(dep, state)?
-
-        for dependencie in theirs.dependencies
+        for dependencie in theirs
             queue.push(dependencie)
 
         var declared = false
@@ -1113,6 +1104,10 @@ private inherit(owner: string, owner_root: string, table: Buf[MountedName], bind
         if !module_overlap(had.written, local) then continue
 
         if had.owner == mine then return Ok(table)
+
+        // One source root stands in for `json` and `json/v2` alike, so two coordinates may offer the
+        // very same module, which is no collision.
+        if had.canonical == binding.canonical then return Ok(table)
 
         for item in declared
             if dependency_canonical(item) == had.owner then return Ok(table)
@@ -1373,11 +1368,11 @@ manifest_of_package(root: string) -> Result[Manifest, string]
 
     val file = manifest_path(root)
 
-    if !is_file(file) then return Ok(empty_manifest())
+    if !is_build_file(file) then return Ok(empty_manifest())
 
     if has_legacy_manifest(root) then warn_once(legacy_manifest_warning(root))
 
-    val text = read_text(file) match
+    val text = build_text(file) match
         Err(_) -> return Err(s"cannot read $file")
         Ok(got) -> got
 

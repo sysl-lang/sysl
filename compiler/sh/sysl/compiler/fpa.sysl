@@ -1996,8 +1996,54 @@ private eval_stmt(fb: &FBody, s: TStmt)
                 _ -> ()
 
             eval_stmts(fb, stmts)
-        _ -> ()
+        TAsm(_, operands, effects, _) -> eval_asm(fb, operands, effects.memory)
+        TContinue(_) -> ()
 end eval_stmt
+
+// **An `asm` block's outputs may be anything it was handed** (`node_effects.sysl`'s `asm_moves`, whose
+// reading of a block this is): each pointer that went in, whatever one of those reaches where the
+// block may read memory, or an address of the instructions' own, which is taken for module storage's.
+// A block that may write memory may store any of them wherever a pointer it was handed points.
+private eval_asm(fb: &FBody, operands: Buf[TAsmOperand], memory: AsmMemory)
+    var handed: Buf[FAtom] = buf()
+
+    for op in operands
+        if op.dir != Out && pointee_of_raw(op.ty).is_some() then
+            join_into(&handed, eval(fb, TExpr(span_zero(), TLoad(op.slot, op.ty))))
+
+    val outside = single(atom(fb, buf(), "g", buf()))
+    var left = copy_of(handed)
+
+    // Anywhere below, not one step below (`reached_through`): an `inout` pointer's output is its own
+    // input the next time round, and a path that grew by a step each time would never settle.
+    if memory != MemoryAvoided then join_into(&left, reachable(fb, handed))
+
+    join_into(&left, outside)
+
+    // Not through `store`, which remembers what a place holds by its node, and these are made here.
+    for op in operands
+        if op.dir != In && pointee_of_raw(op.ty).is_some() then
+            store_at(fb, addr(fb, TExpr(span_zero(), TLoad(op.into_slot, op.ty))), left)
+
+    if !asm_may_write(memory) then return
+
+    for op in operands
+        if op.dir == Out then continue
+
+        val held = pointee_of_raw(op.ty)
+
+        if held.is_none() || !fpa_holds(fb.fx(), held.unwrap()) then continue
+
+        val at = eval(fb, TExpr(span_zero(), TLoad(op.slot, op.ty)))
+
+        store_at(fb, at, outside)
+
+        // Not what this pointer is itself, which it was handed as and points where it did.
+        for other in operands
+            if other.dir != Out && other.slot != op.slot && pointee_of_raw(other.ty).is_some() then
+                store_at(fb, at, anywhere_in(fb, eval(fb, TExpr(span_zero(), TLoad(other.slot, other.ty)))))
+    end for
+end eval_asm
 
 // What a value may be made of, with every store and call on the way noted.
 private eval(fb: &FBody, e: TExpr) -> Buf[FAtom]
@@ -2102,7 +2148,12 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
     TSlots(op, args, elem, _) ->
         val vals = eval_each(fb, args)
 
+        // The two forms that move a value out answer what a read of the slot would.
         if storage_form(op) || op == "try_heap" then fresh_of(fb, e, buf())
+        else if op == "slot_take" && vals.len() == 1 && fpa_holds(fb.fx(), elem) then
+            project(fb, vals[0], deref_step(fb, texpr_type(args[0])))
+        else if op == "slot_pop" && vals.len() == 2 && fpa_holds(fb.fx(), elem) then
+            project(fb, vals[0], typed_step(fb, "*", nominal(elem), elem))
         else
             if op == "slot_place" && vals.len() > 2 then store_at(fb, vals[0], vals[2])
 

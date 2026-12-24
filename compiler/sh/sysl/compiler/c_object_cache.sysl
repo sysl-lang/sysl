@@ -1,7 +1,7 @@
 module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
-import sysl.container.{Set, set}
+import sysl.container.{Map, map, Set, set}
 import sysl.env.get as env_var
 import sysl.slices.sort
 import sysl.fs.{current_dir, make_dir_all, read_bytes, read_text, remove_file, write_bytes,
@@ -115,25 +115,30 @@ cached_c_compile(cc: string, src: string, obj: string, args: Buf[string]) -> Res
     val first = first_key(cc, src, args)
     val listed = s"$dir/$first.deps"
 
-    // **A hit.** The list is what the last compilation read; every file on it is read again now.
-    val known = read_text(listed) match
-        Ok(text) -> second_key(first, split_lines(text))
-        Err(_) -> None
+    // **A hit.** The list is what the last compilation read; every file on it is read again now. The
+    // list is read once: another build may put a different one in its place at any moment.
+    val known = split_lines(read_text(listed).unwrap_or(""))
 
-    known match
-        Some(second) ->
-            if reuse(s"$dir/$second.o", obj)
-                c_object_hits += 1
-                in_use(s"$dir/$second.o", listed)
+    if known.len() > 1 || known[0] != ""
+        files_digests(known) match
+            Some(digests) ->
+                val second = digested_key(first, known, digests)
 
-                // The files the kept object was compiled from are this build's inputs as surely as
-                // if clang had just read them.
-                note_files_read(split_lines(read_text(listed).unwrap_or("")))
-                return Ok(())
-        None -> ()
+                if reuse(s"$dir/$second.o", obj)
+                    c_object_hits += 1
+                    in_use(s"$dir/$second.o", listed)
+
+                    // The files the kept object was compiled from are this build's inputs as surely as
+                    // if clang had just read them.
+                    note_digests(known, digests)
+                    return Ok(())
+                end if
+            None -> ()
+    end if
 
     val made = s"$obj.d"
-    val before = file_digest(src)
+    val start = tool_start(made)
+    val moves = build_moves()
 
     c_object_compiled += 1
 
@@ -158,18 +163,19 @@ cached_c_compile(cc: string, src: string, obj: string, args: Buf[string]) -> Res
     for f in found
         read.push(f)
 
-    for r in shadow_records(found, src, search_list(said))
+    for r in shadow_records(found, src, search_list(said), start)
         read.push(r)
 
-    note_files_read(read)
-
     // **A file edited while clang was reading it is not kept**: the object may be of either text,
-    // and the key would claim the second.
-    if read.len() == 0 || file_digest(src) != before then return Ok(())
-
-    val second = second_key(first, read) match
-        Some(k) -> k
+    // and the key would claim the second. That is the C file and every header it reached alike, and
+    // the build's own program is no more to be kept than the object is.
+    val digests = note_files_read(read, start) match
+        Some(d) -> d
         None -> return Ok(())
+
+    if read.len() == 0 || build_moves() != moves then return Ok(())
+
+    val second = digested_key(first, read, digests)
 
     keep(dir, s"$dir/$second.o", obj)
 
@@ -190,15 +196,65 @@ end cached_c_compile
 // a header outside every tree the keys walk is an input like any other.
 
 private var files_read: Buf[string] = buf()
-private var files_read_seen: Set[string] = set()
 
-// Files a compilation read, added to this build's list once each.
-note_files_read(files: Buf[string])
+// What each file on the list held as the tool read it. **A key over the list is made from these**
+// (`noted_key`), never from the files as they are by the time it is made.
+private var files_read_marks: Map[string, string] = map()
+
+// Files a tool that began at `start` (`tool_start`) has just read, added to this build's list with
+// what they hold; their digests are the answer, in the list's order. A file that changed after the tool
+// began, or has gone, may not be what the tool read, so the build has moved and there is no answer.
+note_files_read(files: Buf[string], start: long) -> Option[Buf[string]]
+    val digests = files_digests(files) match
+        Some(d) -> d
+        None ->
+            build_moved("a file its C read has gone, or one has appeared where it would be read first")
+            return None
+
+    note_digests(files, digests)
+
+    // Asked after the digests are taken, so an edit during the reading is seen too. A `.syslib` is a
+    // kept half named by its key, and each use of one marks it as used.
     for f in files
-        if f != "" && !files_read_seen.has(f)
-            files_read_seen.add(f)
-            files_read.push(f)
+        if f == "" || f.starts_with("?") || f.ends_with(SyslibExtension) then continue
+
+        if changed_since(f, start)
+            build_moved(s"'$f' changed while it was being compiled")
+            return None
+
+    Some(digests)
 end note_files_read
+
+// Files and what they held, added to this build's list once each. One read twice with two texts is a
+// build that moved.
+note_digests(files: Buf[string], digests: Buf[string])
+    for i in 0..<files.len()
+        val f = files[i]
+
+        if f == "" then continue
+
+        files_read_marks.get(f) match
+            Some(had) -> if had != digests[i] then build_moved(s"'$f' changed while the build was under way")
+            None ->
+                files_read_marks.put(f, digests[i])
+                files_read.push(f)
+
+                if !f.starts_with("?") then tool_read(f, digests[i])
+    end for
+end note_digests
+
+// What the files on a list held as they were noted, in its order.
+noted_digests(files: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for f in files
+        out.push(files_read_marks.get(f).unwrap_or(""))
+
+    out
+end noted_digests
+
+// The key a list of noted files comes to over `first`, from what the tools read of them.
+noted_key(first: string, files: Buf[string]) -> string = digested_key(first, files, noted_digests(files))
 
 // Where the list stands now, so a compilation inside the build can ask what it alone added.
 files_read_mark() -> usize = files_read.len()
@@ -225,14 +281,14 @@ listed_files(text: string) -> Buf[string] = split_lines(text)
 // happened to make it.
 drop_files_read_since(mark: usize)
     var kept: Buf[string] = buf()
-    var seen: Set[string] = set()
+    var marks: Map[string, string] = map()
 
     for i in 0..<mark
         kept.push(files_read[i])
-        seen.add(files_read[i])
+        marks.put(files_read[i], files_read_marks.get(files_read[i]).unwrap_or(""))
 
     files_read = kept
-    files_read_seen = seen
+    files_read_marks = marks
 end drop_files_read_since
 
 // The list so far, sorted -- one order for one set of files, whatever order the compilations ran in.
@@ -246,7 +302,7 @@ end files_read_sorted
 // A new build starts a new list.
 clear_files_read()
     files_read = buf()
-    files_read_seen = set()
+    files_read_marks = map()
 end clear_files_read
 
 // --- codegen units -----------------------------------------------------------------------
@@ -305,6 +361,9 @@ unit_compiled()
 
 // The object just compiled for `cached`'s key, kept.
 unit_object_kept(cached: string, obj: string)
+    // A profile or an `.incbin` edited under clang is another object than the key says.
+    if build_moves() > 0 then return
+
     val dir = parent_of(cached).unwrap_or(".")
 
     keep(dir, cached, obj)
@@ -464,37 +523,46 @@ end first_key
 
 // The object's key: the first key and every file read, by path and by bytes -- or nothing where one of
 // them is gone, which is a miss.
-private second_key(first: string, files: Buf[string]) -> Option[string]
+private second_key(first: string, files: Buf[string]) -> Option[string] = files_digests(files) match
+    Some(digests) -> Some(digested_key(first, files, digests))
+    None -> None
+
+// What each file on a list holds now, in the list's order; nothing where one has gone, or where a
+// header would now be found ahead of one that was read (a shadow record, `header_shadows.sysl`). A
+// record and an empty line have an empty digest.
+files_digests(files: Buf[string]) -> Option[Buf[string]]
+    var out: Buf[string] = buf()
+
+    for f in files
+        if f == "" then out.push("")
+        else if f.starts_with("?")
+            if record_shadowed(f) then return None
+
+            out.push("")
+        else
+            read_bytes(f) match
+                Ok(bytes) -> out.push(bytes_mark(bytes))
+                Err(_) -> return None
+
+    Some(out)
+end files_digests
+
+// The key over `first` and a list of files that held `digests`. A shadow record is part of it as it
+// is written.
+private digested_key(first: string, files: Buf[string], digests: Buf[string]) -> string
     var parts: Buf[string] = buf()
 
     parts.push(first)
 
-    for f in files
-        if f == "" then continue
+    for i in 0..<files.len()
+        if files[i] == "" then continue
 
-        // A shadow record (`header_shadows.sysl`): a miss where a header would now be found ahead of
-        // the one read, and otherwise part of the key as it is written.
-        if f.starts_with("?")
-            if record_shadowed(f) then return None
+        parts.push(files[i])
 
-            parts.push(f)
-            continue
-        end if
+        if !files[i].starts_with("?") then parts.push(digests[i])
 
-        val digest = file_digest(f)
-
-        if digest == "" then return None
-
-        parts.push(f)
-        parts.push(digest)
-
-    Some(run_cache_key(parts))
-end second_key
-
-// A file's bytes as a digest and a length, or empty where it cannot be read.
-private file_digest(f: string) -> string = read_bytes(f) match
-    Ok(bytes) -> s"${bytes.len}:${bytes_fingerprint(bytes)}"
-    Err(_) -> ""
+    run_cache_key(parts)
+end digested_key
 
 // The C compiler: the file it runs (`resolved_tool`, so a bare `clang` is the one the PATH finds) and
 // all its `--version` says, asked once per process (`clang_version_text`). A compiler that will not

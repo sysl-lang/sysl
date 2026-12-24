@@ -3,7 +3,7 @@ module sh.sysl.compiler
 import sh.sysl.parsing.Span
 import sysl.buf.{Buf, buf}
 import sysl.container.Set
-import sysl.math.bigint.{BigInt, from_int, sub as big_sub}
+import sysl.math.bigint.{BigInt, from_int}
 import sysl.math.decimal.{Decimal, rescale, Rounding}
 
 // **One expression, lowered.** The register or immediate holding its value comes back; whatever it
@@ -328,7 +328,7 @@ private gen_expr_kind(e: *Emit, x: TExpr) -> Val = *x.kind match
     TConstrainedCheck(value, target) ->
         val v = gen_expr(e, value)
 
-        emit_constraint_checks(e, v, target)
+        emit_checks_of(e, v, value_checks(value, target))
         v
 
     TConstrainedValid(value, c) -> gen_constrained_valid(e, value, c)
@@ -1460,11 +1460,19 @@ end combine
 
 // -- what a constrained subtype asks of its values -------------------------------------------------
 
-// Everything a constrained subtype asks of a value: the `within` range, then the `where` predicate
-// -- a synthesised `i1`-returning function over the base value, which traps exactly as the range
-// does when it answers false.
-emit_constraint_checks(e: *Emit, v: Val, c: Type)
-    c match
+// Everything a constrained subtype asks of a value nothing is known of: the checks of every link of its
+// chain, base first (`subtype_checks.sysl`).
+emit_constraint_checks(e: *Emit, v: Val, c: Type) = emit_checks_of(e, v, all_checks(c))
+
+private emit_checks_of(e: *Emit, v: Val, links: Buf[Type])
+    for link in links
+        emit_link_checks(e, v, link)
+end emit_checks_of
+
+// What one link asks: the `within` range, then the `where` predicate -- a synthesised `i1`-returning
+// function over the base value, which traps exactly as the range does when it answers false.
+private emit_link_checks(e: *Emit, v: Val, link: Type)
+    link match
         Constrained(d) ->
             val base = underlying(d.base)
 
@@ -1533,64 +1541,105 @@ emit_constraint_checks(e: *Emit, v: Val, c: Type)
                         None -> ()
 
             d.pred_fn match
-                Some(pf) ->
-                    val r = fresh_reg(e)
-
-                    var args: Buf[IrArg] = buf()
-
-                    args.push(ir_arg(lty(e, base), v))
-                    emit(e, ir_call(Some(r), l_i1(), VGlobal(pf), args))
-                    trap_unless(e, r, "where", d.name)
+                Some(pf) -> trap_unless(e, predicate_answer(e, pf, base, v), "where", d.name)
                 None -> ()
         _ -> ()
-end emit_constraint_checks
+end emit_link_checks
 
+private predicate_answer(e: *Emit, pred_fn: string, base: Type, v: Val) -> Val
+    val r = fresh_reg(e)
+
+    var args: Buf[IrArg] = buf()
+
+    args.push(ir_arg(lty(e, base), v))
+    emit(e, ir_call(Some(r), l_i1(), VGlobal(pred_fn), args))
+    r
+end predicate_answer
+
+// `T::Valid(x)`: whether making `x` a `T` would pass every check of the chain, asked link by link in
+// the order a construction asks them. A predicate is called only for a value everything before it
+// admits, as it is when a value is made.
 private gen_constrained_valid(e: *Emit, value: TExpr, c: Type) -> Val
     val v = gen_expr(e, value)
+    val links = all_checks(c)
 
-    c match
-        Constrained(d) ->
-            val base = underlying(d.base)
-            val lo = d.lo match
-                Some(x) -> decimal_int(finite_end(x))
-                None -> from_int(0)
-            val hi = d.hi match
-                Some(x) -> decimal_int(finite_end(x))
-                None -> from_int(0)
+    if links.len() == 1 && predicates_of(links).is_empty() then return within_answer(e, v, links[0]).unwrap()
 
-            val ge_lo = compare_value(e, ">=", base, v, VInt(lo))
-            val le_hi = compare_value(e, if d.exclusive_hi then "<" else "<=", base, v, VInt(hi))
-            val r = fresh_reg(e)
+    val answer = alloca(e, fresh_reg(e), l_i1())
+    val done_l = fresh_label(e, "valid.done")
 
-            emit(e, InBin(r, OpAnd, l_i1(), ge_lo, le_hi))
-            r
-        _ -> VBool(true)
+    emit(e, InStore(l_i1(), VBool(false), answer, AccPlain, None))
+
+    for link in links
+        link match
+            Constrained(d) ->
+                valid_or_done(e, within_answer(e, v, link), done_l)
+
+                if d.pred_fn.is_some() then
+                    valid_or_done(e, Some(predicate_answer(e, d.pred_fn.unwrap(), underlying(d.base), v)), done_l)
+            _ -> ()
+
+    emit(e, InStore(l_i1(), VBool(true), answer, AccPlain, None))
+    emit_term(e, InBr(done_l))
+    emit_label(e, done_l)
+
+    val r = fresh_reg(e)
+
+    emit(e, InLoad(r, l_i1(), answer, AccPlain, None))
+    r
 end gen_constrained_valid
 
+// Goes on where `ok` holds or there was nothing to ask, and to `done_l` where it does not.
+private valid_or_done(e: *Emit, ok: Option[Val], done_l: string)
+    if ok.is_none() then return
+
+    val next_l = fresh_label(e, "valid.next")
+
+    emit_term(e, InCondBr(ok.unwrap(), next_l, done_l))
+    emit_label(e, next_l)
+end valid_or_done
+
+// Whether an integer is inside one link's range, or nothing where the link states none.
+private within_answer(e: *Emit, v: Val, link: Type) -> Option[Val] = link match
+    Constrained(d) ->
+        val base = underlying(d.base)
+        val ge_lo = d.lo.map(x -> compare_value(e, ">=", base, v, VInt(decimal_int(finite_end(x)))))
+        val le_hi = d.hi.map(x -> compare_value(e, if d.exclusive_hi then "<" else "<=", base, v,
+                                                VInt(decimal_int(finite_end(x)))))
+
+        if ge_lo.is_none() then return le_hi
+        if le_hi.is_none() then return ge_lo
+
+        val r = fresh_reg(e)
+
+        emit(e, InBin(r, OpAnd, l_i1(), ge_lo.unwrap(), le_hi.unwrap()))
+        Some(r)
+    _ -> None
+
+// `T::Succ(x)` and `T::Pred(x)`: one step, which traps at the end of what the chain's ranges leave and
+// then owes every predicate along it, the next integer being no promise of the next value.
 private gen_constrained_step(e: *Emit, value: TExpr, c: Type, up: bool) -> Val
     val v = gen_expr(e, value)
 
     c match
         Constrained(d) ->
             val base = underlying(d.base)
+            val (first, last) = subtype_ends(c)
 
-            if up
-                val h = d.hi match
-                    Some(x) -> decimal_int(finite_end(x))
-                    None -> from_int(0)
-                val last = if d.exclusive_hi then big_sub(h, from_int(1)) else h
-
-                trap_unless(e, compare_value(e, "<", base, v, VInt(last)), "succ", d.name)
-            else
-                val first = d.lo match
-                    Some(x) -> decimal_int(finite_end(x))
-                    None -> from_int(0)
-
-                trap_unless(e, compare_value(e, ">", base, v, VInt(first)), "pred", d.name)
+            if up then trap_unless(e, compare_value(e, "<", base, v, VInt(last.unwrap_or(from_int(0)))), "succ", d.name)
+            else trap_unless(e, compare_value(e, ">", base, v, VInt(first.unwrap_or(from_int(0)))), "pred", d.name)
 
             val r = fresh_reg(e)
 
             emit(e, InBin(r, if up then OpAdd else OpSub, lty(e, base), v, VInt(from_int(1))))
+
+            for link in all_checks(c)
+                link match
+                    Constrained(l) ->
+                        if l.pred_fn.is_some() then
+                            trap_unless(e, predicate_answer(e, l.pred_fn.unwrap(), base, r), "where", l.name)
+                    _ -> ()
+
             r
         _ -> v
 end gen_constrained_step
@@ -2569,16 +2618,17 @@ private gen_try(e: *Emit, operand: TExpr, ok: EnumVariant, fail: EnumVariant, re
     // the value back directly would emit a `ret` of an aggregate out of a `void` function.
     //
     // Every `errdefer` waiting runs on this edge, which is a failure by construction: no tag is asked.
+    // What the function ensures is checked over the failure, as over any answer (`leave_ensured.sysl`).
+    val exit = Failing(failed, ret_enum)
+
     if e.coro.is_some()
-        e.exit = Failing(failed, ret_enum)
-        coro_deliver(e, failed)
-        e.exit = Leaving
+        coro_deliver(e, failed, exit, Some(failed))
     else if sysl_indirect(e, ret_enum)
         emit(e, InStore(lty(e, ret_enum), failed, sret_param(), AccPlain, None))
-        release_all_as(e, Failing(failed, ret_enum))
+        leave_ensured(e, exit, Some(failed))
         emit_term(e, InRet(None, None))
     else
-        release_all_as(e, Failing(failed, ret_enum))
+        leave_ensured(e, exit, Some(failed))
         emit_term(e, InRet(Some(lty(e, ret_enum)), Some(failed)))
 
     emit_label(e, ok_l)
@@ -2759,11 +2809,64 @@ private gen_atomic(e: *Emit, op: string, addr: TExpr, ops: Buf[TExpr], ordering:
         return own_temp(e, narrow_flag(e, is_bool, r), ty)
     end if
 
+    val checked = atomic_result_check(op, addr)
+
+    if checked.is_some() then return checked_rmw(e, op, checked.unwrap(), p, lt, align, v, ord, addr.span)
+
     val r = fresh_reg(e)
 
     emit(e, InAtomicRmw(r, rmw_of(op), p, lt, v, ord))
     own_temp(e, narrow_flag(e, is_bool, r), ty)
 end gen_atomic
+
+// A read-modify-write of a word whose subtype asks something of its values: the answer is worked out
+// and checked between the read and the store, as a compound assignment's is, so it is stored by a
+// compare-and-swap that is tried again where another thread wrote the word in between. The single
+// instruction would publish a value the subtype refuses before anything could look at it.
+//
+// It answers what was there before, as the instruction does.
+private checked_rmw(e: *Emit, op: string, subtype: Type, p: Val, lt: LType, align: int, v: Val,
+                    ord: IrOrdering, site: Span) -> Val
+    val base = underlying(subtype)
+    val symbol = op match
+        "atomic_add" -> "+"
+        "atomic_sub" -> "-"
+        "atomic_and" -> "&"
+        "atomic_or" -> "|"
+        _ -> "^"
+    val again_l = fresh_label(e, "rmw.again")
+    val done_l = fresh_label(e, "rmw.done")
+
+    emit_term(e, InBr(again_l))
+    emit_label(e, again_l)
+
+    val seen = fresh_reg(e)
+
+    emit(e, InLoad(seen, lt, p, AccAtomic(OrdRelaxed), Some(align)))
+
+    val next = base match
+        Integer(bits, signed, _, _) if is_ranged(subtype) && (symbol == "+" || symbol == "-") ->
+            checked_arith(e, symbol, bits, signed, seen, v, arith_text(symbol, subtype, subtype), site)
+        _ -> arith(e, symbol, base, seen, v, false)
+
+    emit_constraint_checks(e, next, subtype)
+
+    val pair = fresh_reg(e)
+
+    emit(e, InCmpXchg(pair, p, lt, seen, next, ord))
+
+    var fields: Buf[LType] = buf()
+
+    fields.push(lt)
+    fields.push(l_i1())
+
+    val stored = fresh_reg(e)
+
+    emit(e, InExtract(stored, LStruct(fields), pair, index_list(1)))
+    emit_term(e, InCondBr(stored, done_l, again_l))
+    emit_label(e, done_l)
+    seen
+end checked_rmw
 
 // A one-bit value as the byte an atomic access works on, or the value itself for any other type.
 private widen_flag(e: *Emit, is_bool: bool, v: Val) -> Val

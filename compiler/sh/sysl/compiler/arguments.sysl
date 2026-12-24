@@ -2,6 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.Span
 import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8
 
 // Which written argument fills which parameter -- by position, then by the name a call wrote --
 // and a parameter's default standing where no argument was written
@@ -20,15 +21,142 @@ named_nowhere(name: string) -> string =
 // written there has nothing to be matched against. Says so about the first one and answers whether
 // there was one.
 refuse_named_args(cx: &Analyzer, args: Buf[Expr]) -> bool
-    for item in args
-        *item.kind match
+    for i in 0..<args.len()
+        *args[i].kind match
             NamedArg(name, _) ->
-                cx.fault(item.span, named_nowhere(name))
+                cx.fault(args[i].span, named_nowhere(name) + assignment_phrase(cx, args, i))
                 return true
             _ -> ()
 
     false
 end refuse_named_args
+
+// -- a named argument on the last line of a block ----------------------------------------------------
+
+// `f(() ->` and then `a, b = v)` as the block's last line passes `b = v` to `f`, where the same line
+// anywhere else assigns to `a` and `b` (`reference/lexical.md § Except where a block opens inside
+// them`). The tree holds the reading the parser took, so what follows looks for the line it was
+// written on: a reader who meant the assignment is told how it is written, and a value that would
+// have been taken apart is never passed on in silence.
+
+// Where that line's places begin, for the named argument at `i`, and how many of them there are; or
+// `None` where the argument was not written on such a line. Only a call's last argument can be, since
+// one written after it already says that both are arguments.
+private places_before(cx: &Analyzer, args: Buf[Expr], i: usize) -> Option[(usize, usize)]
+    for j in i + 1..<args.len()
+        if !is_block(args[j]) then return None
+
+    var k = i
+    var places: usize = 1
+
+    // Back over the positional arguments between the block and the name.
+    while k > 0
+        k -= 1
+        places += 1
+
+        block_value(args[k]) match
+            Some(v) ->
+                if !is_place_shaped(v) || !begins_its_line(cx, v.span.start) then return None
+
+                val before = if k + 1 == i then v.span.end else args[i - 1].span.end
+
+                if line_break_between(cx, before, args[i].span.start) then return None
+
+                return Some((v.span.start, places))
+            None -> if !is_place_shaped(args[k]) then return None
+    end while
+
+    None
+end places_before
+
+// The last expression of the block an argument ends with, down through the blocks that one ends
+// with; `None` for an argument that is no block.
+private block_value(e: Expr) -> Option[Expr]
+    val body = *e.kind match
+        Lambda(_, body, _) -> body
+        MatchExpr(_, arms) -> if arms.is_empty() then return None else arms[arms.len() - 1].body
+        IfExpr(_, then_body, else_body, _) -> else_body.unwrap_or(then_body)
+        _ -> return None
+
+    if body.is_empty() then return None
+
+    *body[body.len() - 1].kind match
+        ExprStmt(v) -> Some(block_value(v).unwrap_or(v))
+        _ -> None
+end block_value
+
+private is_place_shaped(e: Expr) -> bool = *e.kind match
+    Ident(_) -> true
+    Field(_, _, _) -> true
+    Index(_, _, _) -> true
+    Unary(op, _) -> op == "*"
+    _ -> false
+
+private begins_its_line(cx: &Analyzer, at: usize) -> bool
+    val text = cx.scope.src.bytes
+    var i = at
+
+    while i > 0 && i <= text.len && (text[i - 1] == u8(' ') || text[i - 1] == u8('\t'))
+        i -= 1
+
+    i == 0 || i <= text.len && text[i - 1] == u8('\n')
+end begins_its_line
+
+private line_break_between(cx: &Analyzer, from: usize, to: usize) -> bool
+    val text = cx.scope.src.bytes
+
+    for i in from..<to
+        if i < text.len && text[i] == u8('\n') then return true
+
+    false
+end line_break_between
+
+// The places of that line as they were written, `a, b`.
+private places_text(cx: &Analyzer, from: usize, named: Expr, name: string) -> string
+    val text = cx.scope.src.bytes
+    val end = named.span.start + name.bytes.len
+
+    if from >= end || end > text.len then return name
+
+    from_utf8(text[from..<end]).unwrap_or(name)
+end places_text
+
+// What a refusal of the named argument at `i` adds where its line could have been meant as an
+// assignment to several places, and nothing where it could not.
+private assignment_phrase(cx: &Analyzer, args: Buf[Expr], i: usize) -> string
+    val found = places_before(cx, args, i)
+
+    if found.is_none() then return ""
+
+    *args[i].kind match
+        NamedArg(name, _) ->
+            s". To assign to several places on a block's last line, write the places in " +
+            s"parentheses, '(${places_text(cx, found.unwrap().0, args[i], name)}) = …'"
+        _ -> ""
+end assignment_phrase
+
+// Whether the named argument at `i` has a value the assignment its line could have been meant as
+// would take apart, a tuple with a part for each place, and what is said of it if so. The value is
+// read to find out and the reading thrown away.
+private either_reading(cx: &Analyzer, args: Buf[Expr], i: usize, name: string, value: Expr) -> Option[string]
+    val (from, places) = places_before(cx, args, i)?
+    val tried = begin_trial(cx)
+    val t = underlying(texpr_type(type_expr_multi(cx, value, None)))
+
+    discard_trial(cx, tried)
+
+    val taken_apart = t match
+        Struct(d) -> is_tuple(d) && d.targs.len() == places
+        _ -> false
+
+    if !taken_apart then return None
+
+    val written = places_text(cx, from, args[i], name)
+
+    Some(s"'$written = …' can be read as an assignment to $places places or as the argument '$name', and " +
+         s"this value fits both — write '($written) = …' for the assignment, or start a new line at " +
+         s"'$name = …' for the argument")
+end either_reading
 
 // Slots for a parameter list, one per parameter, holding what the call wrote there, or `None` where
 // a refusal has been made. A parameter nothing filled must have a default.
@@ -243,7 +371,8 @@ place_by_name(cx: &Analyzer, subject: string, names: Buf[string], args: Buf[Expr
 
                 if idx < 0
                     placing_fault(cx, a.span, subject, member, if !report then "no such parameter" else
-                                  s"$subject declares no parameter named '$name'${names_phrase(names)}")
+                                  s"$subject declares no parameter named '$name'${names_phrase(names)}" +
+                                  assignment_phrase(cx, args, i))
 
                     if report then read_all_beside_unknown(cx, args)
 
@@ -262,6 +391,12 @@ place_by_name(cx: &Analyzer, subject: string, names: Buf[string], args: Buf[Expr
                                   if !report then "given twice" else s"'$name' is given twice")
                     return None
                 end if
+
+                either_reading(cx, args, i, name, value) match
+                    Some(why) ->
+                        placing_fault(cx, a.span, subject, member, if !report then "either reading" else why)
+                        return None
+                    None -> ()
 
                 slots[usize(idx)] = Some(value)
             _ -> ()

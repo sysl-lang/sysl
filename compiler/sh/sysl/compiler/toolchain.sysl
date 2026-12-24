@@ -980,6 +980,12 @@ link_command(cc: string, ll: string, objects: Buf[string], exe: string, target: 
     for item in extra
         out.push(item)
 
+    // This clang compiles the program's text, or its linker does (`selector_flags`).
+    val selector = selector_flags(target, true)
+
+    for item in selector
+        out.push(item)
+
     out.push(dead_strip(target))
 
     // **And the program's own text is compiled a section per definition**, the half of the pair
@@ -1089,6 +1095,40 @@ machine_flags(t: Target) -> Buf[string]
 
     out
 end machine_flags
+
+// Which of LLVM's instruction selectors a clang given LLVM text or bitcode uses, for EVERY such clang
+// the build drives. It is said on AArch64 alone, the one back end sysl targets that picks GlobalISel
+// by itself.
+//
+// **At `-O0` that back end selects a function with GlobalISel, and hands one GlobalISel cannot do to
+// SelectionDAG, without a word about it. The two disagree about where a struct passed by value goes.**
+// On Darwin an `i1`, `i8` or `i16` that is a piece of a struct and lands on the stack takes one or two
+// bytes from GlobalISel and four from SelectionDAG, so where a caller went to one and its callee to the
+// other, every later field is read from the wrong place. The text is right and the program is not.
+// So GlobalISel is never used, and every object of a program agrees whatever level it was compiled at:
+// SelectionDAG is all the other levels use, and FastISel, which `-O0` is left with, hands it every
+// call and every parameter that is a struct. AArch64 everywhere else gives each piece eight bytes from
+// either selector; it is asked for the same, so that no machine rests on the two agreeing.
+//
+// **C is not told this** (`compile_c`). clang passes a C struct as whole registers, a pointer, or an
+// array of one floating-point type, never as pieces of mixed width, and the two selectors agree on those.
+//
+// It goes after `SYSL_EXTRA_CFLAGS`, the last of the two spellings being the one clang takes. Every
+// clang sysl builds with has the flag, and a compiler that is not clang is never handed LLVM text.
+//
+// `linking` adds what a Darwin link needs under `--lto`, whose code the linker generates: clang's
+// driver hands the choice on to an ELF linker and not to Apple's.
+selector_flags(t: Target, linking: bool = false) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if t.cpu != Aarch64 then return out
+
+    out.push("-fno-global-isel")
+
+    if linking && t.os == MacOS && settled_lto().is_some() then out.push("-Wl,-mllvm,-global-isel=0")
+
+    out
+end selector_flags
 
 // The floating-point unit and its convention, said outright on a Thumb row.
 private unit_flags(t: Target) -> Buf[string]
@@ -1289,6 +1329,11 @@ compile_object(cc: string, ir: string, obj: string, target: Target,
     val extra = extra_cflags()
 
     for item in extra
+        args.push(item)
+
+    val selector = selector_flags(target)
+
+    for item in selector
         args.push(item)
 
     val machine = machine_flags(target)
@@ -1642,6 +1687,8 @@ private link_objects(cc: string, first: string, objects: Buf[string], exe: strin
 
     args.push("-Wl,-t")
 
+    val start = tool_start_beside(first)
+
     val said = told_saying(command[0], args) match
         Ok(text) -> text
         Err(f) -> return Err(link_failure(cc, command, f))
@@ -1655,10 +1702,10 @@ private link_objects(cc: string, first: string, objects: Buf[string], exe: strin
 
     val loaded = linked_inputs(said, made)
 
-    note_files_read(loaded)
+    _ = note_files_read(loaded, start)
 
     // And where each library would have been found ahead of where it was (`library_records`).
-    note_files_read(library_records(loaded, command))
+    _ = note_files_read(library_records(loaded, command, start), start)
     Ok(())
 end link_objects
 
@@ -1691,6 +1738,11 @@ ir_object_args(target: Target, level: string, sections: bool) -> Buf[string]
     val extra = extra_cflags()
 
     for item in extra
+        args.push(item)
+
+    val selector = selector_flags(target)
+
+    for item in selector
         args.push(item)
 
     val machine = machine_flags(target)

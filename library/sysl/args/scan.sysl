@@ -1,6 +1,7 @@
 module sysl.args
 
 import sysl.buf.{Buf, buf}
+import sysl.path.{PathLike, path_shown}
 import sysl.text.*
 
 // Reading a command line one piece at a time, with the program deciding what each option means.
@@ -39,6 +40,13 @@ import sysl.text.*
 // of its cursor (`sysl.iter`), so the `value` call inside the loop would advance a cursor the loop
 // is not reading and every option's value would arrive at the wrong place -- or not at all. The loop
 // is written by hand with `next`, which is three lines longer and cannot go wrong that way.
+//
+// **The words may be text or bytes** (`sysl.path.PathLike`, the choice `sysl.fs` and `sysl.process`
+// give), and what the user wrote comes back as it was given: a value and an operand of a `[][]u8` are
+// the bytes that stood there, whether or not a `string` could hold them. An option's *name* is a
+// `string` or a `char` either way, because a program matches it against names it spells in its source;
+// bytes in a name that are not UTF-8 read as U+FFFD, one per ill-formed run, so such an option is
+// unknown rather than a stop, and the message naming it can be printed.
 
 /** What one step of a command line turned out to be.
  *
@@ -46,10 +54,10 @@ import sysl.text.*
  * legal thing to want and costs nothing to allow. `Positional` covers a bare `-`, which by long
  * convention names standard input and is an operand rather than an option with an empty name.
  */
-enum Arg
+enum Arg[A: PathLike = string]
     Short(name: char)
     Long(name: string)
-    Positional(value: string)
+    Positional(value: A)
 
 /** Why a command line could not be read.
  *
@@ -93,21 +101,21 @@ impl Display for ArgError
  * which is occasionally what a program wants (looking ahead without committing) and is the reason
  * the fields below are what they are rather than a pointer into something shared.
  */
-struct Scan
+struct Scan[A: PathLike = string]
     // The words, and the index of the next one not yet read.
-    argv: []string
+    argv: []const A
     at: usize
 
     // The unread tail of a short bundle. `-abc` reports `a` and leaves `bc` here; a `value` call at
     // that point takes `bc` entire, which is what `-ofile` means.
-    bundle: string
+    bundle: A
 
-    // The text after the `=` of a long option, held until the program either asks for it or reports
+    // What follows the `=` of a long option, held until the program either asks for it or reports
     // the next argument -- at which point it was a value nobody wanted and becomes an error.
-    attached: Option[string]
+    attached: Option[A]
 
     // The option most recently reported, spelled as the user wrote it, so that an error message can
-    // name it that way.
+    // name it that way. It is text whatever the words are, being for a message.
     last: string
 
     // Whether a `--` has gone past, after which every word is an operand however it starts.
@@ -128,14 +136,14 @@ struct Scan
      * successful. It is caught here rather than at `value` because it is *not* asking for a value
      * that reveals it -- what reveals it is the program going on to the next argument instead.
      */
-    next(*self) -> Result[Option[Arg], ArgError]
+    next(*self) -> Result[Option[Arg[A]], ArgError]
         if self.attached.is_some()
             var unwanted = self.last
 
             self.attached = None
             return Err(UnexpectedValue(unwanted))
 
-        if self.bundle.len > 0 then return Ok(Some(self.take_short()))
+        if length(self.bundle) > 0 then return Ok(Some(self.take_short()))
 
         loop
             if self.at >= self.argv.len then return Ok(None)
@@ -146,27 +154,26 @@ struct Scan
 
             if self.rest_are_positional then return Ok(Some(Positional(w)))
 
-            if w == "--"
+            val end = length(w)
+
+            if spells(w, 0, end, "--")
                 self.rest_are_positional = true
                 continue
 
-            if w.starts_with("--")
-                var body = w[2..]
-
-                body.index_of("=") match
+            if begins(w, 0, "--")
+                // The first `=` splits the word, and neither dash is one.
+                equals_in(w) match
                     Some(i) ->
-                        var name = body[0..<i]
-
-                        self.attached = Some(body[i + 1..])
-                        self.last = "--" + name
-                        return Ok(Some(Long(name)))
+                        self.attached = Some(w.path_slice(i + 1, end))
+                        self.last = path_shown(w.path_slice(0, i))
+                        return Ok(Some(Long(path_shown(w.path_slice(2, i)))))
                     None ->
-                        self.last = w
-                        return Ok(Some(Long(body)))
+                        self.last = path_shown(w)
+                        return Ok(Some(Long(path_shown(w.path_slice(2, end)))))
 
             // A lone `-` falls past this, which is the convention that makes it standard input.
-            if w.len > 1 && w.starts_with("-")
-                self.bundle = w[1..]
+            if end > 1 && begins(w, 0, "-")
+                self.bundle = w.path_slice(1, end)
                 return Ok(Some(self.take_short()))
 
             return Ok(Some(Positional(w)))
@@ -178,17 +185,17 @@ struct Scan
      * `=`, attached to a short one as the rest of its bundle, or standing as the next word. The
      * fourth possibility is that there is nothing left, which is the error.
      */
-    value(*self) -> Result[string, ArgError]
+    value(*self) -> Result[A, ArgError]
         if self.attached.is_some()
             var v = self.attached.unwrap()
 
             self.attached = None
             return Ok(v)
 
-        if self.bundle.len > 0
+        if length(self.bundle) > 0
             var v = self.bundle
 
-            self.bundle = ""
+            self.bundle = A.from_path_text("")
             return Ok(v)
 
         if self.at < self.argv.len
@@ -208,17 +215,17 @@ struct Scan
      * `-O t.c` does not make `t.c` the level. A value attached and empty (`--std=`) is `Some("")`,
      * as it is for `value`.
      */
-    joined_value(*self) -> Option[string]
+    joined_value(*self) -> Option[A]
         if self.attached.is_some()
             var v = self.attached
 
             self.attached = None
             return v
 
-        if self.bundle.len > 0
+        if length(self.bundle) > 0
             var v = self.bundle
 
-            self.bundle = ""
+            self.bundle = A.from_path_text("")
             return Some(v)
 
         None
@@ -228,8 +235,8 @@ struct Scan
      * bundle, with no attached value still waiting, before any `--`, and not past the end. The layer
      * above reads its single-dash words through this before `next` can split one into letters.
      */
-    private[args] fresh_word(self) -> Option[string]
-        if self.attached.is_some() || self.bundle.len > 0 || self.rest_are_positional then return None
+    private[args] fresh_word(self) -> Option[A]
+        if self.attached.is_some() || length(self.bundle) > 0 || self.rest_are_positional then return None
 
         if self.at >= self.argv.len then return None
 
@@ -240,7 +247,7 @@ struct Scan
      * so `value`, `joined_value` and the unwanted-value check of `next` treat it as they treat what
      * follows a long option's `=`.
      */
-    private[args] took_word(*self, written: string, carried: Option[string])
+    private[args] took_word(*self, written: string, carried: Option[A])
         self.at += 1
         self.last = written
         self.attached = carried
@@ -248,40 +255,74 @@ struct Scan
     /** Every word that is left, read as operands whatever they look like.
      *
      * This is what a program calls once its options are done and it wants the files: it is `--`
-     * applied from here on, so a name that begins with a dash still arrives as itself. A program
+     * applied from here on, so a name that begins with a dash still arrives as itself, `-abc` and
+     * `--name=value` whole. A `--` not yet gone past is the separator still, and is left out. A program
      * that would rather keep reading options to the end of the line simply does not call it.
+     *
+     * Short options part-way through their word come first, as one word with its dash: `-vab` with the
+     * `v` read leaves `-ab`. A value attached to the option just reported and never asked for is not an
+     * operand; it stays where it is, and `next` reports it.
      */
-    rest(*self) -> []string
-        var out: Buf[string] = buf()
+    rest(*self) -> []A
+        var out: Buf[A] = buf()
 
-        loop
-            self.next() match
-                Ok(Some(Positional(v))) -> out.push(v)
-                Ok(Some(Short(c)))      -> out.push("-" + string(c))
-                Ok(Some(Long(n)))       -> out.push("--" + n)
-                Ok(None)                -> break
-                Err(_)                  -> break
+        if length(self.bundle) > 0
+            out.push(A.path_concat([A.from_path_text("-"), self.bundle]))
+            self.bundle = A.from_path_text("")
+
+        while self.at < self.argv.len
+            val w = self.argv[self.at]
+
+            self.at += 1
+
+            if !self.rest_are_positional && spells(w, 0, length(w), "--")
+                self.rest_are_positional = true
+            else
+                out.push(w)
 
         out.into_view()
     end rest
 
     /** One character off the front of a short bundle. Only called with a non-empty one, which is why
-     * the `unwrap` cannot fire: `Chars` yields a character for every byte run a `string` can hold.
+     * the `unwrap` in `first_char` cannot fire: `Chars` yields a character for every run of bytes,
+     * U+FFFD where they are not text.
      */
-    private take_short(*self) -> Arg
-        var cur = self.bundle.chars
-        var c = cur.next().unwrap()
+    private take_short(*self) -> Arg[A]
+        val held = self.bundle
+        val (c, width) = first_char(held.path_bytes())
 
-        self.bundle = self.bundle[cur.offset..]
+        self.bundle = held.path_slice(width, length(held))
         self.last = "-" + string(c)
         Short(c)
     end take_short
 end Scan
 
+/** How many bytes a word holds. */
+private[args] length[A: PathLike](w: A) -> usize = w.path_bytes().len
+
+/** Whether the bytes of a word from `lo` up to `hi` are `text` exactly. */
+private[args] spells[A: PathLike](w: A, lo: usize, hi: usize, text: string) -> bool =
+    w.path_bytes()[lo..<hi] == text.bytes
+
+/** Whether the bytes of a word from `lo` on begin with `text`. */
+private[args] begins[A: PathLike](w: A, lo: usize, text: string) -> bool =
+    w.path_bytes()[lo..].starts_with(text.bytes)
+
+/** Where a word's first `=` is. */
+private[args] equals_in[A: PathLike](w: A) -> Option[usize] = w.path_bytes().index_of_byte(u8('='))
+
+/** The character a run of bytes begins with, and how many of them it takes. */
+private first_char(text: []const u8) -> (char, usize)
+    var cur = chars_of(text)
+    val c = cur.next().unwrap()
+
+    (c, cur.offset)
+end first_char
+
 /** A scan shows as the word it has reached, `Scan(at: 2)`, rather than as every word and the state of
  * a bundle of short options part-way through.
  */
-impl Display for Scan
+impl[A: PathLike] Display for Scan[A]
     display(self, out: *Writer, fmt: FormatSpec) = display_fact("Scan", "at: ", u64(self.at), out, fmt)
 
 /** A cursor over the words a program was started with, with the zeroth left out.
@@ -290,8 +331,10 @@ impl Display for Scan
  * argument -- and forgetting to skip it is the mistake this would otherwise invite, reported as a
  * mysterious operand that is always there. A program wanting to read a vector that is not its own,
  * or wanting the zeroth as well, uses `scan_all`.
+ *
+ * The words are text or bytes, and the values and operands handed out are of the type given.
  */
-scan(args: []string) -> Scan =
+scan[A: PathLike = string](args: []const A) -> Scan[A] =
     scan_all(if args.len > 0 then args[1..] else args)
 
 /** The same over every word given, reading nothing as a program name.
@@ -299,4 +342,5 @@ scan(args: []string) -> Scan =
  * This is what a program driving a sub-command's arguments wants, or a test, or anything handed a
  * vector that did not come from the platform.
  */
-scan_all(args: []string) -> Scan = Scan(args, 0, "", None, "", false)
+scan_all[A: PathLike = string](args: []const A) -> Scan[A] =
+    Scan(args, 0, A.from_path_text(""), None, "", false)

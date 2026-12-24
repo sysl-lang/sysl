@@ -1909,7 +1909,7 @@ end release_slots
 
 // Leaves the innermost scope.
 pop_owned(e: *Emit)
-    leave_scope(e, e.owned_marks.len() - 1)
+    leave_scope(e, e.owned_marks.len() - 1, false)
 
     val slot_mark = e.owned_marks.pop().unwrap_or(0)
     val defer_mark = e.defer_marks.pop().unwrap_or(0)
@@ -1933,7 +1933,10 @@ end pop_owned
 //
 // What the scope holds is read before anything is laid down: a deferred statement containing an `if`
 // or a `match` pushes and pops scopes of its own above this one.
-private leave_scope(e: *Emit, k: usize)
+//
+// With `spare`, the slots the function's postconditions read are left as they are (`e.kept`): they are
+// given back once those have been checked (`leave_ensured.sysl`).
+private leave_scope(e: *Emit, k: usize, spare: bool)
     val slots = scope_slots(e, k)
     val ds = scope_defers(e, k)
     var upper = slots.len()
@@ -1944,7 +1947,7 @@ private leave_scope(e: *Emit, k: usize)
 
         val at = ds[i].1
 
-        release_range(e, slots, at, upper)
+        release_range(e, slots, at, upper, spare)
 
         if at < upper then upper = at
 
@@ -1959,17 +1962,38 @@ private leave_scope(e: *Emit, k: usize)
 
         lay_deferred(e, run)
 
-    release_range(e, slots, 0, upper)
+    release_range(e, slots, 0, upper, spare)
 end leave_scope
 
-// The slots `[from, upto)` of a scope's list, let go of last written first.
-private release_range(e: *Emit, slots: Buf[(Val, Type)], from: usize, upto: usize)
+// The slots `[from, upto)` of a scope's list, let go of last written first -- but for the kept ones,
+// with `spare`.
+private release_range(e: *Emit, slots: Buf[(Val, Type)], from: usize, upto: usize, spare: bool)
     var j = upto
 
     while j > from
         j -= 1
-        release_at(e, slots[j].1, slots[j].0)
+
+        if !spare || !is_kept(e, slots[j].0) then release_at(e, slots[j].1, slots[j].0)
 end release_range
+
+private is_kept(e: *Emit, slot: Val) -> bool = slot match
+    VReg(n) -> e.kept.has(n)
+    _ -> false
+
+// Lets go of everything the function holds but what its postconditions read.
+release_but_kept(e: *Emit) = release_down_to(e, 0, 0, true)
+
+// Lets go of what its postconditions read, last written first.
+release_kept(e: *Emit)
+    var j = e.owned_slots.len()
+
+    while j > 0
+        j -= 1
+
+        val s = e.owned_slots[j]
+
+        if is_kept(e, s.0) then release_at(e, s.1, s.0)
+end release_kept
 
 // Lays down one deferred statement, or one run of `errdefer`s, on the way out being taken.
 //
@@ -2150,13 +2174,28 @@ release_all(e: *Emit) = release_down_to(e, 0, 0)
 release_to_depth(e: *Emit, owned_depth: usize, temp_depth: usize) =
     release_down_to(e, owned_depth, temp_depth)
 
-private release_down_to(e: *Emit, owned_depth: usize, temp_depth: usize)
+//
+// **A way out of the whole function taken while its postconditions are being checked** leaves what the
+// check opened and the slots it reads: the rest was let go of before the first clause
+// (`leave_ensured.sysl`).
+private release_down_to(e: *Emit, owned_depth: usize, temp_depth: usize, spare: bool = false)
+    var scopes_from = owned_depth
+    var regions_from = temp_depth
+    var from_a_clause = false
+
+    e.checking match
+        Some(c) if owned_depth < c.scopes ->
+            scopes_from = c.scopes
+            regions_from = c.regions
+            from_a_clause = true
+        _ -> ()
+
     // The regions are contiguous and outermost-first, so the tail from the bounding region's start
     // walked backwards is every frame innermost-first with each one's own values reversed.
-    if temp_depth < e.temp_marks.len()
+    if regions_from < e.temp_marks.len()
         var vs: Buf[(Val, Type)] = buf()
 
-        for i in e.temp_marks[temp_depth]..<e.temps.len()
+        for i in e.temp_marks[regions_from]..<e.temps.len()
             vs.push(e.temps[i])
 
         release_values(e, vs)
@@ -2170,13 +2209,15 @@ private release_down_to(e: *Emit, owned_depth: usize, temp_depth: usize)
     for j in 0..<e.owned_marks.len()
         val k = e.owned_marks.len() - 1 - j
 
-        if k >= owned_depth then scopes.push(k)
+        if k >= scopes_from then scopes.push(k)
 
     // Outward, one scope at a time, each undone whole before the next -- so a statement deferred in
     // an inner block still sees the outer block's locals, which are let go only once the scope that
     // owns them is itself being left.
     for item in scopes
-        leave_scope(e, item)
+        leave_scope(e, item, spare)
+
+    if from_a_clause then release_kept(e)
 end release_down_to
 
 // -- what a name's storage is -----------------------------------------------------------------------

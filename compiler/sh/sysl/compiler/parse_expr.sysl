@@ -466,11 +466,15 @@ private nud_word(p: *Parser, at: Span, w: string) -> Expr
             return expr(at.to(p.just_taken()), PreIncDec(u, operand))
 
     if w == "(" || w == "["
+        val outer = p.in_args
+
         p.nest += 1
+        p.in_args = false
 
         val inner = if w == "(" then parse_paren_tail(p, at) else parse_array_literal(p, at)
 
         p.nest -= 1
+        p.in_args = outer
         return inner
     end if
 
@@ -853,11 +857,15 @@ private led_word(lhs: Expr, at: Span, w: string, p: *Parser) -> Expr
     if is_compare_op(w) then return led_compare(lhs, w, p)
     if w == ".." || w == "..<" then return led_range(lhs, at, w == "..", p)
     if w == "(" || w == "["
+        val outer = p.in_args
+
         p.nest += 1
+        p.in_args = w == "("
 
         val inner = if w == "(" then led_call(lhs, p) else led_index(lhs, at, p)
 
         p.nest -= 1
+        p.in_args = outer
         return inner
     end if
 
@@ -975,7 +983,21 @@ private led_call(lhs: Expr, p: *Parser) -> Expr
 
     if !p.at_kw(")") && !p.at_kw(",")
         loop
-            args.push(parse_argument(p))
+            p.after_block = None
+
+            val arg = parse_argument(p)
+
+            // A block's last line may have held the arguments after the block too. The block ends
+            // before them, and so does the argument it is the end of.
+            p.after_block match
+                None -> args.push(arg)
+                Some(more) ->
+                    args.push(Expr(Span(arg.span.start, more.block_end), arg.kind))
+
+                    for a in more.args
+                        args.push(a)
+
+                    p.after_block = None
 
             if !p.accept_kw(",") then break
             if p.at_kw(")") || p.at_kw(",") then break
@@ -1005,7 +1027,7 @@ private parse_argument(p: *Parser) -> Expr
 
         val v = parse_expr(p)
 
-        return expr(start.to(p.just_taken()), NamedArg(n, v))
+        return lift_argument(expr(start.to(p.just_taken()), NamedArg(n, v)))
     end if
 
     val e = parse_expr(p)
@@ -1232,11 +1254,15 @@ end led_is
 // field selection and `a + b with { ... }` changes `b` rather than the sum.
 // The braces of a `with` are a bracket like any other, so a comma in them is theirs.
 private with_nested(lhs: Expr, at: Span, p: *Parser) -> Expr
+    val outer = p.in_args
+
     p.nest += 1
+    p.in_args = false
 
     val inner = led_with(lhs, at, p)
 
     p.nest -= 1
+    p.in_args = outer
     inner
 
 private led_with(lhs: Expr, at: Span, p: *Parser) -> Expr

@@ -80,8 +80,11 @@ node_effects(drops: Map[string, string], e: TExpr) -> Buf[NodeEffect]
 
         // An atomic may store its operand in what it is handed the address of: `atomic_cas` its second, for
         // the first is what it expects to find there.
-        TAtomic(_, addr, ops, _, at, _) ->
-            if !ops.is_empty() then out.push(EWrites(plain_write(pointed_at(addr, at), ops[ops.len() - 1])))
+        TAtomic(op, addr, ops, _, at, _) ->
+            if !ops.is_empty()
+                out.push(EWrites(plain_write(pointed_at(addr, at), ops[ops.len() - 1])))
+                note_predicates(&out, ops[ops.len() - 1], checked_with(atomic_result_check(op, addr)))
+            end if
 
         // A call, a store and a waker handed on are read as themselves by every walk.
         TCall(_, _, _, _) | TCallPtr(_, _, _, _) | TVCall(_, _, _, _, _) | TStore(_, _, _, _) | TStep(_, _) -> ()
@@ -90,13 +93,14 @@ node_effects(drops: Map[string, string], e: TExpr) -> Buf[NodeEffect]
         TVecStore(_, _, _) | TVaStart(_) | TVaEnd(_) | TVaCopy(_, _) | TVaPass(_) | TVaArg(_, _) -> ()
 
         // A pointer moved along its storage is still made of the pointer.
-        TIncDec(_, _, _, _, _) | TConstrainedStep(_, _, _, _) -> ()
+        TIncDec(_, _, _, _, _) -> ()
 
         // An invariant and a predicate are handed what they check.
         TStructInvCheck(v, _, inv_fn) -> out.push(ERuns(checking_call(inv_fn, v)))
         TRecheck(_, recv, _, inv_fn) -> out.push(ERuns(checking_call(inv_fn, recv)))
-        TConstrainedCheck(v, ty) -> note_predicate(&out, v, ty)
-        TConstrainedValid(v, ty) -> note_predicate(&out, v, ty)
+        TConstrainedCheck(v, ty) -> note_predicates(&out, v, value_predicates(v, ty))
+        TConstrainedValid(v, ty) -> note_predicates(&out, v, predicates_of(all_checks(ty)))
+        TConstrainedStep(v, ty, _, _) -> note_predicates(&out, v, predicates_of(all_checks(ty)))
 
         // Made of what it is given, or read out of it: `value_parts`.
         TBox(_, _) | TArrayLit(_, _) | TArrayFill(_, _) | TBufLit(_, _) | TBufFill(_, _, _) | TErase(_, _, _) |
@@ -142,7 +146,7 @@ hidden_calls(e: TExpr) -> Buf[(TExpr, string)]
             return hidden_write_calls(TWrite(place, op, v, dispatch, buf(), check))
         TIncDec(place, op, _, _, check) -> return hidden_write_calls(TWrite(place, op, place, None, buf(), check))
         TTry(_, _, _, _, _, _, _) | TStructInvCheck(_, _, _) | TRecheck(_, _, _, _) | TConstrainedCheck(_, _) |
-        TConstrainedValid(_, _) ->
+        TConstrainedValid(_, _) | TConstrainedStep(_, _, _, _) | TAtomic(_, _, _, _, _, _) ->
             val said = *e.kind match
                 TTry(_, _, _, _, _, _, _) -> "?"
                 _ -> ""
@@ -156,23 +160,15 @@ hidden_calls(e: TExpr) -> Buf[(TExpr, string)]
     out
 end hidden_calls
 
-// The same for a write: its operator's member, the predicate of the type it writes, and each invariant
-// it re-establishes.
+// The same for a write: its operator's member, each predicate along the chain of the type it writes, and
+// each invariant it re-establishes.
 hidden_write_calls(w: TWrite) -> Buf[(TExpr, string)]
     var out: Buf[(TExpr, string)] = buf()
 
     if w.dispatch.is_some() then out.push((updated_value(w), if w.op.ends_with("=") then w.op else s"${w.op}="))
 
-    if w.constraint.is_some()
-        var checks: Buf[NodeEffect] = buf()
-
-        note_predicate(&checks, w.place, w.constraint.unwrap())
-
-        for x in checks
-            x match
-                ERuns(call) -> out.push((call, ""))
-                EWrites(_) -> ()
-    end if
+    for name in checked_with(w.constraint)
+        out.push((checking_call(name, w.place), ""))
 
     for c in w.check
         out.push((checking_call(c.inv_fn, c.value), ""))
@@ -182,11 +178,10 @@ end hidden_write_calls
 
 private checking_call(name: string, v: TExpr) -> TExpr = TExpr(v.span, TCall(name, one_texpr(v), Bool, false))
 
-private note_predicate(out: *Buf[NodeEffect], v: TExpr, ty: Type)
-    ty match
-        Constrained(d) -> if d.pred_fn.is_some() then out.push(ERuns(checking_call(d.pred_fn.unwrap(), v)))
-        _ -> ()
-end note_predicate
+private note_predicates(out: *Buf[NodeEffect], v: TExpr, names: Buf[string])
+    for name in names
+        out.push(ERuns(checking_call(name, v)))
+end note_predicates
 
 private note_dropped(drops: Map[string, string], out: *Buf[NodeEffect], e: TExpr, ty: Type)
     if drops.is_empty() then return
@@ -246,7 +241,97 @@ whole_write(w: TWrite) -> TWrite =
 // `slots` says whether the walk is told of what a slot form or an atomic writes: one that reads those
 // nodes itself, by the storage they name, is not told twice.
 with_effects(drops: Map[string, string], slots: bool, v: &TWalk) -> &TWalk =
-    TWalk(v.clauses, e -> run_effects(drops, slots, v, e), w -> run_write(v, w), v.on_stmt)
+    TWalk(v.clauses, e -> run_effects(drops, slots, v, e), w -> run_write(v, w), s -> run_stmt(v, s))
+
+private run_stmt(v: &TWalk, s: TStmt)
+    v.on_stmt(s)
+
+    for w in asm_moves(s)
+        v.on_write(w)
+end run_stmt
+
+// **What an `asm` block may do with the addresses it is handed, as the writes it amounts to.** The
+// compiler does not read the instructions, so each is the most they could be:
+//
+// - an output that is a pointer may be any pointer that went in, moved along or not, and, unless the
+//   block says it `avoids memory`, one read from where such a pointer points;
+// - a block that may write memory may store any pointer it is handed where any other points, if what
+//   is there can hold one, and may leave any address of its own there.
+//
+// **An integer output is a number** (`reference/memory.md § An address as an integer leaves the
+// analysis`), and so is an integer that goes in. An input is otherwise lent for the block, as a
+// pointer is lent to an `extern`: the block is not taken to have put it in module storage.
+asm_moves(s: TStmt) -> Buf[TWrite] = s match
+    TAsm(_, operands, effects, _) -> operand_moves(operands, effects.memory)
+    _ -> buf()
+
+private operand_moves(operands: Buf[TAsmOperand], memory: AsmMemory) -> Buf[TWrite]
+    var out: Buf[TWrite] = buf()
+
+    for a in operands
+        if a.dir == In then continue
+
+        if pointee_of_raw(a.ty).is_none() then continue
+
+        val into = TExpr(a.into_at, TLoad(a.into_slot, a.ty))
+
+        for b in operands
+            if b.dir == Out then continue
+
+            val held = pointee_of_raw(b.ty)
+
+            if held.is_none() then continue
+
+            val at = b.name_at
+            val from = TExpr(at, TLoad(b.slot, b.ty))
+
+            if b.slot != a.into_slot then out.push(plain_write(into, TExpr(at, TCast(from, a.ty))))
+
+            if memory != MemoryAvoided && holds_raw_pointer(held.unwrap()) then
+                out.push(plain_write(into, TExpr(at, TCast(TExpr(at, TDeref(from, held.unwrap())), a.ty))))
+        end for
+    end for
+
+    if !asm_may_write(memory) then return out
+
+    for a in operands
+        if a.dir == Out then continue
+
+        val held = pointee_of_raw(a.ty)
+
+        if held.is_none() || !holds_raw_pointer(held.unwrap()) then continue
+
+        val at = a.name_at
+        val place = TExpr(at, TDeref(TExpr(at, TLoad(a.slot, a.ty)), held.unwrap()))
+
+        out.push(plain_write(place, TExpr(at, TNullLit(held.unwrap()))))
+
+        for b in operands
+            if b.dir != Out && b.slot != a.slot && pointee_of_raw(b.ty).is_some() then
+                out.push(plain_write(place, TExpr(b.name_at, TLoad(b.slot, b.ty))))
+    end for
+
+    out
+end operand_moves
+
+// The type a raw pointer points at, a constrained one's included.
+pointee_of_raw(t: Type) -> Option[Type] = repr(t) match
+    Ptr(inner, _, _) -> Some(*inner)
+    _ -> None
+
+// The pointers a block of assembly leaves in its outputs, by local and type. Each points where nobody
+// can say: at what an input does, or at anything the instructions made an address of.
+asm_pointers_out(s: TStmt) -> Buf[(string, Type)]
+    var out: Buf[(string, Type)] = buf()
+
+    s match
+        TAsm(_, operands, _, _) ->
+            for op in operands
+                if op.dir != In && pointee_of_raw(op.ty).is_some() then out.push((op.into_slot, op.ty))
+        _ -> ()
+
+    out
+end asm_pointers_out
 
 private run_effects(drops: Map[string, string], slots: bool, v: &TWalk, e: TExpr)
     v.on_expr(e)

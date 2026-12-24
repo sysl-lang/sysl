@@ -2713,8 +2713,35 @@ private slots(r: &EvRun, at: Span, op: string, args: Buf[TExpr]) -> Flow
         "slot_place_run" -> (vals[0], vals[1]) match
             (ConstView(xs, lo, n, _), ConstInt(k)) -> place_run(r, args, xs, lo, n, k, vals[2])
             _ -> refuse_form(r, at, "'slot_place_run' over something that is not a slice")
-        "slot_take" -> raw_move(r, at, op)
-        "slot_put" -> raw_move(r, at, op)
+        "slot_pop" -> (vals[0], vals[1]) match
+            (ConstView(xs, lo, n, _), ConstInt(k)) ->
+                val i = k.to_long().unwrap_or(-1)
+
+                if i < 0 || i >= long(n) then
+                    return trap(r, args[1].span, s"index $i is out of bounds for a slice of $n elements")
+
+                // A view taken earlier reads the slot still, so what it holds stays in it.
+                placed(r, at, xs[lo + usize(i)]) match
+                    EvGave(v) -> EvGave(copied(v))
+                    other -> other
+            _ -> refuse_form(r, at, "'slot_pop' over something that is not a slice")
+        "slot_take" -> vals[0] match
+            ConstPtr(xs, i, _, _) ->
+                placed(r, at, xs[i]) match
+                    EvGave(v) ->
+                        var held = xs
+
+                        held[i] = ConstUnset
+                        EvGave(v)
+                    other -> other
+            _ -> raw_move(r, at, op)
+        "slot_put" -> vals[0] match
+            ConstPtr(xs, i, _, _) ->
+                var held = xs
+
+                held[i] = copied(vals[1])
+                EvNone
+            _ -> raw_move(r, at, op)
         _ -> EvNone
 end slots
 
@@ -2748,7 +2775,8 @@ private place_run(r: &EvRun, args: Buf[TExpr], xs: Buf[Const], lo: usize, n: usi
 end place_run
 
 private raw_move(r: &EvRun, at: Span, op: string) -> Flow =
-    refuse_form(r, at, s"'$op' moves a value through a raw pointer, which is not evaluated while compiling")
+    refuse_form(r, at, s"'$op' moves a value through a raw pointer to storage the evaluation does not hold, " +
+                "which is not evaluated while compiling")
 
 // A slot read: a value, or the refusal of one fresh storage has nothing placed in yet.
 private placed(r: &EvRun, at: Span, v: Const) -> Flow = v match
@@ -4619,18 +4647,25 @@ private constrained_check(r: &EvRun, at: Span, value: TExpr, target: Type) -> Fl
         Ok(x) -> x
         Err(f) -> return f
 
-    target match
-        Constrained(d) ->
-            if d.pred_fn.is_some() then
-                return refuse_form(r, at, s"the 'where' predicate of '${type_show(target)}' is not " +
-                                   "evaluated while compiling yet")
-
-            if !admitted(d, v) then
-                return trap(r, at, s"${value_text(v, target)} is not a value '${type_show(target)}' admits")
-
-            EvGave(v)
-        _ -> EvGave(v)
+    unheld(r, at, value_checks(value, target), v).unwrap_or(EvGave(v))
 end constrained_check
+
+// What stops a value from passing a run of checks (`subtype_checks.sysl`), or nothing where it passes
+// them all.
+private unheld(r: &EvRun, at: Span, links: Buf[Type], v: Const) -> Option[Flow]
+    for link in links
+        link match
+            Constrained(d) ->
+                if d.pred_fn.is_some() then
+                    return Some(refuse_form(r, at, s"the 'where' predicate of '${type_show(link)}' is not " +
+                                            "evaluated while compiling yet"))
+
+                if !admitted(d, v) then
+                    return Some(trap(r, at, s"${value_text(v, link)} is not a value '${type_show(link)}' admits"))
+            _ -> ()
+
+    None
+end unheld
 
 @noinline
 private constrained_valid(r: &EvRun, at: Span, value: TExpr, c: Type) -> Flow
@@ -4638,9 +4673,17 @@ private constrained_valid(r: &EvRun, at: Span, value: TExpr, c: Type) -> Flow
         Ok(x) -> x
         Err(f) -> return f
 
-    c match
-        Constrained(d) -> EvGave(ConstBool(admitted(d, v)))
-        _ -> EvGave(ConstBool(true))
+    for link in all_checks(c)
+        link match
+            Constrained(d) ->
+                if !admitted(d, v) then return EvGave(ConstBool(false))
+
+                if d.pred_fn.is_some() then
+                    return refuse_form(r, at, s"the 'where' predicate of '${type_show(link)}' is not " +
+                                       "evaluated while compiling yet")
+            _ -> ()
+
+    EvGave(ConstBool(true))
 end constrained_valid
 
 // `Succ` and `Pred`: one step along a range, which traps at its end.
@@ -4654,27 +4697,17 @@ private constrained_step(r: &EvRun, at: Span, value: TExpr, c: Type, up: bool) -
         ConstInt(x) -> x
         _ -> return refuse_form(r, at, "a step along a range that is not of integers")
 
-    c match
-        Constrained(d) ->
-            if up
-                val last = d.hi match
-                    Some(h) -> if d.exclusive_hi then sub(int_end(h), from_int(1)) else int_end(h)
-                    None -> from_int(0)
+    val (first, last) = subtype_ends(c)
 
-                if cmp(n, last) >= 0 then
-                    return trap(r, at, s"there is no value after ${to_string(n)} in '${type_show(c)}'")
+    if up && cmp(n, last.unwrap_or(from_int(0))) >= 0 then
+        return trap(r, at, s"there is no value after ${to_string(n)} in '${type_show(c)}'")
 
-                EvGave(ConstInt(add(n, from_int(1))))
-            else
-                val first = d.lo match
-                    Some(l) -> int_end(l)
-                    None -> from_int(0)
+    if !up && cmp(n, first.unwrap_or(from_int(0))) <= 0 then
+        return trap(r, at, s"there is no value before ${to_string(n)} in '${type_show(c)}'")
 
-                if cmp(n, first) <= 0 then
-                    return trap(r, at, s"there is no value before ${to_string(n)} in '${type_show(c)}'")
+    val next = ConstInt(if up then add(n, from_int(1)) else sub(n, from_int(1)))
 
-                EvGave(ConstInt(sub(n, from_int(1))))
-        _ -> EvGave(v)
+    unheld(r, at, all_checks(c), next).unwrap_or(EvGave(next))
 end constrained_step
 
 // -- calls ------------------------------------------------------------------------------------------
@@ -4859,7 +4892,10 @@ private atomic(r: &EvRun, at: Span, op: string, addr: TExpr, ops: Buf[TExpr], at
         "atomic_or" -> "|"
         _ -> "^"
 
-    operate(r, at, symbol, at_ty, found, vals[0], false) match
+    val check = atomic_result_check(op, addr)
+    val ranged = check.is_some() && is_ranged(check.unwrap()) && (symbol == "+" || symbol == "-")
+
+    held_to(r, at, operate(r, at, symbol, at_ty, found, vals[0], ranged), check) match
         EvGave(v) -> written_over(xs, i, v)
         f -> return f
 
@@ -5784,18 +5820,7 @@ private held_to(r: &EvRun, at: Span, out: Flow, check: Option[Type]) -> Flow
 
     if nv.is_none() then return out
 
-    check.unwrap() match
-        Constrained(d) ->
-            if d.pred_fn.is_some() then
-                return refuse_form(r, at, s"the 'where' predicate of '${type_show(check.unwrap())}' is " +
-                                   "not evaluated while compiling yet")
-
-            if !admitted(d, nv.unwrap()) then
-                return trap(r, at, s"${value_text(nv.unwrap(), check.unwrap())} is not a value " +
-                            s"'${type_show(check.unwrap())}' admits")
-
-            out
-        _ -> out
+    unheld(r, at, all_checks(check.unwrap()), nv.unwrap()).unwrap_or(out)
 end held_to
 
 @noinline
@@ -5857,15 +5882,11 @@ private ev_inc_dec(r: &EvRun, at: Span, place: TExpr, op: string, pre: bool, ty:
             wrap(stepped, bits, signed)
         _ -> stepped
 
-    check match
-        Some(Constrained(d)) ->
-            if d.pred_fn.is_some() then
-                return refuse_form(r, at, s"the 'where' predicate of '${type_show(check.unwrap())}' is " +
-                                   "not evaluated while compiling yet")
+    if check.is_some()
+        val stopped = unheld(r, at, all_checks(check.unwrap()), ConstInt(nv))
 
-            if !admitted(d, ConstInt(nv)) then
-                return trap(r, at, s"${to_string(nv)} is not a value '${type_show(check.unwrap())}' admits")
-        _ -> ()
+        if stopped.is_some() then return stopped.unwrap()
+    end if
 
     slot_write(r, slot, ConstInt(nv)).unwrap_or(EvGave(ConstInt(if pre then nv else cur)))
 end ev_inc_dec

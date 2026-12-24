@@ -1,0 +1,232 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// The type a body whose result is read off it hands back where one of its values has no type of its
+// own: a `return None` beside a `return Some(r)`, a `return Err(e)` beside an `Ok(n)` at the end.
+//
+// **A body's last line and its early `return`s are alternatives of one type, as the arms of a `match`
+// are**, so one that cannot say what it is takes the type the others settled
+// (`expr_flow.sysl`'s `analyze_arms`). The body is read once with nothing expected; where that
+// reading was refused over such a value, what the others came to is the result, and the body is read
+// again held to it. A body whose reading was not refused is never asked, so one that says its type
+// is read as it always was.
+//
+// **A last line that does not finish says nothing of the type**, as an arm that does not finish says
+// nothing: a body ending in a `loop` that only a `return` leaves hands back what its `return`s do.
+
+// What a `return` in such a body handed back: the value as written, the type it was read as
+// (`Unknown` where it was refused), and whether it is a literal or another form worth what its
+// position says (`guesses`), or holds one inside it (`leans`).
+struct EarlyValue
+    value: Expr
+    ty: Type
+    guesses: bool
+    leans: bool
+
+// The result of a body whose reading since `opened` was refused over a value with no type of its own,
+// or whose last line does not finish, where its other values say it: `last` is what its last line came
+// to and `early` what each `return` did. Nothing for any other body, or where none of them settles it
+// -- the refusal then stands.
+//
+// The type found is the box the values meet at, or else the last line's, which the `return`s are held
+// to wherever it has one, or else the `return`s' own.
+settled_by_returns(cx: &Analyzer, opened: Trial, rest: Buf[Stmt], last: Type,
+                   early: Buf[EarlyValue]) -> Option[Type]
+    if early.is_empty() || last == Unit then return None
+
+    // A value left open is one refused itself, or a name for one (`val e = None`), whose refusal
+    // stands at its declaration.
+    val open = refused_since(cx, opened) &&
+               (mentions_unknown(last) || early.any(e -> mentions_unknown(e.ty)) ||
+                cx.an.unsettled_since(opened.said))
+
+    if !open && last != Never then return None
+
+    var known: Buf[Type] = buf()
+
+    if says_type(last) then known.push(last)
+
+    for e in early
+        if says_type(e.ty) then known.push(e.ty)
+
+    if known.is_empty() then return pooled_returns(cx, rest, early)
+
+    val boxed = box_meet(cx, known)
+
+    if boxed.is_some() then return boxed
+    if says_type(last) then return Some(last)
+
+    returns_meet(early)
+end settled_by_returns
+
+// **A body one of whose values was lost to a mistake says nothing of the others' types.** The lost
+// value might have settled them, so `return None` beside a `Some(gone)` is not told that it has no
+// type: every complaint since the `said`th at a value of the body that only wants for a type is taken
+// back. `last` is what the last line came to and `early` what each `return` did.
+//
+// It is done only where some other mistake was told, so a body refused is never left with nothing said.
+forget_spoiled_values(cx: &Analyzer, said: usize, rest: Buf[Stmt], last: Type, early: Buf[EarlyValue])
+    if early.is_empty() || !cx.an.unsettled_since(said) then return
+
+    var tail: Buf[Expr] = buf()
+
+    leaf_values(&tail, rest)
+
+    var lost = mentions_unknown(last) && !wants_type(cx, said, tail)
+    val all = tail.copy()
+
+    for e in early
+        var leaves: Buf[Expr] = buf()
+
+        value_leaves(&leaves, e.value)
+
+        if mentions_unknown(e.ty) && !wants_type(cx, said, leaves) then lost = true
+
+        for leaf in leaves
+            all.push(leaf)
+    end for
+
+    if !lost || !other_mistake(cx, said) then return
+
+    val file = cx.scope.src.name
+
+    cx.an.drop_complaints(said, d -> d.src.name == file && wanting_at(d, all))
+end forget_spoiled_values
+
+// Whether one of the values is itself refused for having no type.
+private wants_type(cx: &Analyzer, said: usize, leaves: Buf[Expr]) -> bool
+    for i in said..<cx.an.found.len()
+        val d = cx.an.found[i]
+
+        if d.src.name == cx.scope.src.name && wanting_at(d, leaves) then return true
+
+    false
+end wants_type
+
+// Whether a complaint says that one of the values has no type of its own.
+private wanting_at(d: Placed, leaves: Buf[Expr]) -> bool =
+    d.diag.message.starts_with(UNSETTLED_TARG) &&
+        leaves.any(leaf -> d.diag.span == leaf.span || d.diag.span == anchor_of(leaf))
+
+// Whether something other than a type argument nothing settled was complained of.
+private other_mistake(cx: &Analyzer, said: usize) -> bool
+    for i in said..<cx.an.found.len()
+        if !cx.an.found[i].diag.message.starts_with(UNSETTLED_TARG) then return true
+
+    false
+end other_mistake
+
+private says_type(ty: Type) -> bool = ty != Never && ty != Unit && !mentions_unknown(ty)
+
+// The type the `return`s that have one come to between them. A literal gives way to a value that
+// knows its type, and a construction holding one to a construction that knows all of its own.
+private returns_meet(early: Buf[EarlyValue]) -> Option[Type]
+    var all: Buf[Type] = buf()
+    var own: Buf[Type] = buf()
+    var firm: Buf[Type] = buf()
+
+    for e in early
+        if !says_type(e.ty) then continue
+
+        all.push(e.ty)
+
+        if !e.guesses then own.push(e.ty)
+        if !e.leans then firm.push(e.ty)
+    end for
+
+    if own.is_empty() then return Some(taking_all(all).unwrap_or(all[0]))
+
+    val met = taking_all(own)
+
+    if met.is_some() then return met
+
+    Some(if firm.is_empty() then own[0] else taking_all(firm).unwrap_or(firm[0]))
+end returns_meet
+
+// The one of the types that every other may be handed back as: the wider number, the read-only view.
+private taking_all(tys: Buf[Type]) -> Option[Type]
+    for candidate in tys
+        if tys.all(ty -> !disagree(ty, candidate) || implicitly_widens(ty, candidate) ||
+                         type_eq(const_view(ty), candidate)) then
+            return Some(candidate)
+
+    None
+end taking_all
+
+// The type the values come to by pooling what each settles of one generic enum's arguments, where
+// none of them settles all of it: `Err(e)` knows a `Result`'s error and `Ok(n)` its success. What each
+// construction knew was recorded as the body was read (`Analyzer.partials`).
+//
+// Each argument is what the values that know it meet at in a box, or else the first of them, one
+// whose own value is a literal giving way to one that knows its type. A later value that says
+// otherwise is refused where it stands.
+private pooled_returns(cx: &Analyzer, rest: Buf[Stmt], early: Buf[EarlyValue]) -> Option[Type]
+    var leaves: Buf[Expr] = buf()
+
+    for e in early
+        value_leaves(&leaves, e.value)
+
+    leaf_values(&leaves, rest)
+
+    var key = ""
+    var at: Option[Span] = None
+    var firm: Buf[Buf[Type]] = buf()
+    var soft: Buf[Buf[Type]] = buf()
+
+    for leaf in leaves
+        val p = last_partial(cx, leaf)
+
+        if p.is_none() then continue
+
+        val (k, targs) = p.unwrap()
+
+        if key == ""
+            key = k
+            at = Some(leaf.span)
+
+            for _ in targs
+                firm.push(buf())
+                soft.push(buf())
+        elif k != key then return None
+
+        val literal = leans_alone(cx, leaf)
+
+        for j in 0..<targs.len()
+            if mentions_unknown(targs[j]) then continue
+
+            if literal then soft[j].push(targs[j]) else firm[j].push(targs[j])
+    end for
+
+    if key == "" then return None
+
+    var targs: Buf[Type] = buf()
+
+    for j in 0..<firm.len()
+        val column = if firm[j].is_empty() then soft[j] else firm[j]
+
+        if column.is_empty() then return None
+
+        targs.push(boxes_met(cx, column).unwrap_or(column[0]))
+    end for
+
+    val mark = cx.an.complaints()
+    val ty = reinstantiate_at(cx.an, cx.scope, at.unwrap(), key, targs)
+
+    cx.an.restore_complaints(mark)
+
+    if ty == Unknown then None else Some(ty)
+end pooled_returns
+
+// What the construction at `leaf` settled when it was last read: a block read again once a use fixed
+// one of its bindings (`var_first_use.sysl`) records it again, at the type the binding took.
+private last_partial(cx: &Analyzer, leaf: Expr) -> Option[(string, Buf[Type])]
+    val anchor = anchor_of(leaf)
+    var found: Option[(string, Buf[Type])] = None
+
+    for p in cx.partials
+        if p.0 == anchor || p.0 == leaf.span then found = Some((p.1, p.2))
+
+    found
+end last_partial

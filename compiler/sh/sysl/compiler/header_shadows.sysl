@@ -65,8 +65,9 @@ end after_search_list
 
 // A shadow record for each header a compilation read: `?` and every path, tab-separated, at which a
 // file would be found ahead of it. `src` is the file compiled (empty where it is a temporary, whose
-// directory nothing lives in); `own` the directories a quoted include may also look in.
-shadow_records(read: Buf[string], src: string, dirs: Buf[SearchDir]) -> Buf[string]
+// directory nothing lives in); `own` the directories a quoted include may also look in; `start` when
+// clang began (`tool_start`).
+shadow_records(read: Buf[string], src: string, dirs: Buf[SearchDir], start: long) -> Buf[string]
     var out: Buf[string] = buf()
     var beside: Buf[string] = buf()
 
@@ -88,7 +89,7 @@ shadow_records(read: Buf[string], src: string, dirs: Buf[SearchDir]) -> Buf[stri
     for f in read
         if f == src then continue
 
-        shadow_record(f, beside, dirs) match
+        shadow_record(f, beside, dirs, start) match
             Some(r) -> out.push(r)
             None -> ()
 
@@ -97,7 +98,7 @@ end shadow_records
 
 // The record for one header: nothing where no search directory holds it (it was found beside its
 // includer, which is searched first) or nothing is searched ahead of where it was found.
-private shadow_record(file: string, beside: Buf[string], dirs: Buf[SearchDir]) -> Option[string]
+private shadow_record(file: string, beside: Buf[string], dirs: Buf[SearchDir], start: long) -> Option[string]
     for i in 0..<dirs.len()
         name_in(dirs[i], file) match
             None -> ()
@@ -105,11 +106,12 @@ private shadow_record(file: string, beside: Buf[string], dirs: Buf[SearchDir]) -
                 var ahead: Buf[string] = buf()
 
                 for p in beside
-                    if p != dirs[i].dir && !dirs[i].frameworks then ahead.push(join_path(p, name))
+                    if p != dirs[i].dir && !dirs[i].frameworks
+                        push_shadow(&ahead, join_path(p, name), start)
 
                 for j in 0..<i
                     path_in(dirs[j], name) match
-                        Some(c) -> ahead.push(c)
+                        Some(c) -> push_shadow(&ahead, c, start)
                         None -> ()
 
                 if ahead.is_empty() then return None
@@ -118,6 +120,15 @@ private shadow_record(file: string, beside: Buf[string], dirs: Buf[SearchDir]) -
 
     None
 end shadow_record
+
+// A path at which a file added later would be found first.
+//
+// **A file already there when the tool began is no shadow**: the tool saw it and passed it over, as
+// `#include_next` passes clang's own `stdint.h` over to reach the SDK's. Listing it would make the
+// record a miss from the moment it is written, and nothing that includes `stdint.h` would be kept. One
+// that arrived while the tool ran is listed, since the tool may have looked before it came.
+private push_shadow(ahead: *Buf[string], path_ahead: string, start: long)
+    if !is_file(path_ahead) || changed_since(path_ahead, start) then ahead.push(path_ahead)
 
 // The name a file was found by in one search directory, or nothing where the directory does not hold
 // it. A framework directory holds `Name.framework/Headers/file.h` under the name `Name/file.h`.
@@ -218,7 +229,7 @@ end linked_inputs
 // header does: the same library under every name a search would have taken first -- in each `-L`
 // directory ahead of the one it was found in, and in its own directory under a name taken ahead of
 // its own. One found in the linker's own directories is behind every `-L` one.
-library_records(loaded: Buf[string], command: Buf[string]) -> Buf[string]
+library_records(loaded: Buf[string], command: Buf[string], start: long) -> Buf[string]
     var dirs: Buf[string] = buf()
 
     for arg in command
@@ -246,13 +257,13 @@ library_records(loaded: Buf[string], command: Buf[string]) -> Buf[string]
 
         for j in 0..<at
             for k in 0..<kinds.len
-                ahead.push(s"${dirs[j]}/$stem${kinds[k]}")
+                push_shadow(&ahead, s"${dirs[j]}/$stem${kinds[k]}", start)
 
         // In its own directory, a name searched ahead of its own.
         for k in 0..<kinds.len
             if base == s"$stem${kinds[k]}" then break
 
-            ahead.push(s"$own/$stem${kinds[k]}")
+            push_shadow(&ahead, s"$own/$stem${kinds[k]}", start)
 
         if !ahead.is_empty() then out.push("?" + join(ahead.view(), "\t"))
 

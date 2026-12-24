@@ -1,0 +1,207 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.text.replace_all
+
+// **What an `asm` block leaves in a pointer may be any pointer it was handed** (`node_effects.sysl`'s
+// `asm_moves`, `fpa.sysl`'s `eval_asm`; `reference/inline-assembly.md § What the compiler owns`). An
+// output was taken for a fresh value, so a local's address moved through `mov {q}, {p}` and stored in
+// module storage was accepted, and the global pointed into a frame that had gone.
+//
+// The axes: where the output goes (a global, the answer, an outer block's local, a callee that keeps
+// it, a caller through a parameter), what went in (a local's address, a parameter, module storage's),
+// how it got out (moved, loaded through, stored through another operand), the operand (`in`/`out`,
+// `inout`, `inout a -> b`), the memory claim, and the type of the output -- an integer is a number,
+// and stays out of the analysis. No instruction is run: the question is the analyzer's.
+
+private akp_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    true
+end akp_ready
+
+private akp_said(text: string) -> string
+    val root = make_temp_dir("sysl-akp").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end akp_said
+
+// A block of one instruction, its operand lines given. The instruction is one machine's and the arm
+// names them all: it is never assembled, and the analysis reads the operands alone.
+private akp_block(op: string, operands: []const string, pad: string = "    ") -> string
+    var out = s"${pad}asm\n$pad    [aarch64, x86_64, thumb, riscv64, riscv32]\n$pad        \"$op\"\n"
+
+    for line in operands
+        out += s"$pad        $line\n"
+
+    out + s"$pad    [craft, wasm32] unavailable \"not this test's business\"\n"
+end akp_block
+
+private akp_move(pad: string = "    ") -> string =
+    akp_block("mov {q}, {p}", ["in p : reg", "out q : reg", "avoids memory"], pad)
+
+private akp_refused(text: string, why: string)
+    val said = akp_said(text)
+
+    assert(said.contains(why), s"$text\n$said")
+
+private akp_accepted(text: string)
+    val said = akp_said(text)
+
+    assert(said == "", s"$text\n$said")
+
+private akp_head() -> string = "var far: int = 7\nvar G: *int = &far\n\n"
+
+private akp_to_global(from: string, ty: string = "*int") -> string =
+    akp_head() + s"put()\n    var x = 5\n    val p: *int = $from\n    var q: *int = null\n\n" + akp_move() +
+    "\n    G = q\n\nput()\nprintln(*G)\n"
+
+@test("a local's address moved through a block and stored in a global is refused, and a global's is not")
+akp_global()
+    if !akp_ready() then return
+
+    akp_refused(akp_to_global("&x"), "outlives 'put'")
+    akp_accepted(akp_to_global("&far"))
+
+@test("a block's output is refused as the answer of the function whose local went in")
+akp_answered()
+    if !akp_ready() then return
+
+    val body = "    var q: *int = null\n\n" + akp_move() + "\n    q\n\n"
+
+    akp_refused(s"at() -> *int\n    var x = 5\n    val p = &x\n$body" + "println(*at())\n",
+                "'q' is returned, but it holds the address of a local of 'at'")
+
+    // A parameter's pointer handed back is lent as the argument is.
+    akp_accepted(s"same(p: *int) -> *int\n$body" + "run()\n    var x = 5\n\n    println(*same(&x))\n\nrun()\n")
+    akp_refused(s"same(p: *int) -> *int\n$body" + "at() -> *int\n    var x = 5\n\n    same(&x)\n\nprintln(*at())\n",
+                "'same(&x)' is returned, but it holds the address of a local of 'at'")
+
+@test("a parameter a block moves into a global is one the function keeps")
+akp_parameter()
+    if !akp_ready() then return
+
+    val put = akp_head() + "put(p: *int)\n    var q: *int = null\n\n" + akp_move() + "\n    G = q\n\n"
+
+    akp_refused(put + "run()\n    var x = 5\n\n    put(&x)\n\nrun()\n", "'put' keeps its parameter 'p' (it is stored in 'G')")
+    akp_accepted(put + "put(&far)\nprintln(*G)\n")
+
+@test("an inner block's local moved to a pointer of the outer one is refused")
+akp_block_scope()
+    if !akp_ready() then return
+
+    val run = "run(c: bool)\n    var y = 1\n    var q: *int = &y\n\n    if c\n        FROM\n        val p = &x\n\n" +
+        akp_move("        ") + "\n    println(*q)\n\nrun(true)\n"
+
+    akp_refused(replace_all(run, "FROM", "var x = 5"),
+                "'p' holds the address of 'x', a local of the 'if' block, and it is kept in 'q'")
+    akp_accepted(replace_all(replace_all(run, "FROM", "println(1)"), "&x", "&y"))
+
+@test("an inout carried to a second name is an output, and one left in its own name is the pointer moved along")
+akp_inout()
+    if !akp_ready() then return
+
+    val spelled = akp_head() + "put()\n    var x = 5\n    val p: *int = &x\n    var q: *int = null\n\n" +
+        akp_block("add {p}, {p}, #4", ["inout p -> q : reg"]) + "\n    G = q\n\nput()\n"
+
+    akp_refused(spelled, "outlives 'put'")
+
+    val one = akp_head() + "put()\n    var x = 5\n    var p: *int = FROM\n\n" +
+        akp_block("add {p}, {p}, #4", ["inout p : reg"]) + "\n    G = p\n\nput()\n"
+
+    akp_refused(replace_all(one, "FROM", "&x"), "outlives 'put'")
+    akp_accepted(replace_all(one, "FROM", "&far"))
+
+// Each turn's output is the next turn's input, so what it may point at has to stop growing: a block
+// that may read memory follows the pointer, and following it once more each turn never settled.
+@test("a pointer a block moves along in a loop, or two that swap, is analyzed in bounded time")
+akp_settles()
+    if !akp_ready() then return
+
+    val claims = ["preserves memory", "avoids memory", ""]
+
+    for claim in claims
+        val walk = "walk(p: *int, n: int)\n    var at = p\n    var i = 0\n\n    while i < n\n" +
+            akp_block("ldr w9, [{at}], #4", ["inout at : reg", claim], "        ") + "        i += 1\n\n"
+
+        akp_accepted(walk + "run()\n    var x = 5\n\n    walk(&x, 1)\n\nrun()\n")
+
+        val swap = "swap(p: **int, r: **int, n: int)\n    var a = p\n    var b = r\n    var i = 0\n\n    while i < n\n" +
+            akp_block("eor {a}, {a}, {b}", ["inout a : reg", "inout b : reg", claim], "        ") + "        i += 1\n\n"
+
+        // Only that it answers: whether what one points at may be left in the other is `akp_through_memory`'s.
+        akp_said(swap + "var one: *int = null\nvar two: *int = null\n\nswap(&one, &two, 1)\n")
+    end for
+end akp_settles
+
+@test("every pointer that went in is carried, whichever the block moved")
+akp_several_inputs()
+    if !akp_ready() then return
+
+    val put = akp_head() + "put(c: u64)\n    var x = 5\n    val p: *int = FIRST\n    val r: *int = SECOND\n" +
+        "    var q: *int = null\n\n" +
+        akp_block("csel {q}, {p}, {r}, eq", ["in p : reg", "in r : reg", "out q : reg", "avoids memory"]) +
+        "\n    G = q\n\nput(1)\n"
+
+    akp_refused(replace_all(replace_all(put, "FIRST", "&x"), "SECOND", "&far"), "outlives 'put'")
+    akp_refused(replace_all(replace_all(put, "FIRST", "&far"), "SECOND", "&x"), "outlives 'put'")
+    akp_accepted(replace_all(replace_all(put, "FIRST", "&far"), "SECOND", "&far"))
+
+@test("a pointer stored through another operand is stored there, unless the block writes no memory")
+akp_through_memory()
+    if !akp_ready() then return
+
+    val put = akp_head() + "put(slot: **int)\n    var x = 5\n    val p: *int = &x\n\n" +
+        akp_block("OP", ["in p : reg", "in slot : reg"]) + "\nput(&G)\n"
+
+    akp_refused(replace_all(put, "OP", "str {p}, [{slot}]"),
+                "'p' holds the address of a local of 'put', and it is stored in '*slot', which outlives 'put'")
+
+    val claimed = akp_head() + "put(slot: **int)\n    var x = 5\n    val p: *int = &x\n\n" +
+        akp_block("cmp {p}, {slot}", ["in p : reg", "in slot : reg", "preserves memory"]) + "\nput(&G)\n"
+
+    akp_accepted(claimed)
+
+    // What is there holds no address.
+    akp_accepted("put(into: *int)\n    var x = 5\n    val p: *int = &x\n\n" +
+        akp_block("ldr w9, [{p}]", ["in p : reg", "in into : reg"]) + "\nvar n = 1\n\nput(&n)\n")
+
+@test("a block handed one address of the frame, which may write through it, is lent it")
+akp_lent()
+    if !akp_ready() then return
+
+    akp_accepted("run() -> int\n    var x = 5\n    val p = &x\n\n" +
+        akp_block("str wzr, [{p}]", ["in p : reg"]) + "\n    x\n\nprintln(run())\n")
+
+@test("a store through a pointer a block made is a store nobody can place")
+akp_store_through()
+    if !akp_ready() then return
+
+    val run = "run()\n    var x = 5\n    var y: *int = null\n    var q: **int = &y\n\n" +
+        akp_block("mrs {q}, tpidr_el0", ["out q : reg", "avoids memory"]) + "\n    *q = WHAT\n\nrun()\n"
+
+    akp_refused(replace_all(run, "WHAT", "&x"), "it is stored in '*q', which 'run' cannot show is its own storage")
+    akp_accepted(replace_all(run, "WHAT", "null"))
+
+@test("an address that leaves a block as an integer is a number")
+akp_integer()
+    if !akp_ready() then return
+
+    akp_accepted("var kept: usize = 0\n\nput()\n    var x = 5\n    val p = &x\n    var q: usize = 0\n\n" +
+        akp_move() + "\n    kept = q\n\nput()\nprintln(kept != 0)\n")
+
+    // And so is one that went in as one.
+    akp_accepted(akp_head() + "put()\n    var x = 5\n    val p = usize(&x)\n    var q: *int = null\n\n" +
+        akp_move() + "\n    G = q\n\nput()\n")

@@ -3,19 +3,20 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
-import sysl.text.{Search, str_builder}
+import sysl.text.{Search, cstring, str_builder}
 import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
 import sysl.process.capture
 
-// What a caller is told of a callee's `ensure`, where the clause does not hold when the caller goes on
-// (`contract_assume.sysl`, `contract_late.sysl`). A clause is checked before the function's `defer`s and
-// destructors run, a `?` leaves with no check at all, and an argument read again after the call is not
-// what the callee was handed where a later argument assigned it. Told anyway, `-O2` folds the caller
-// against a fact that is false, and answers wrongly from ordinary code.
+// What a caller is told of a callee's `ensure`, and that it holds when the caller goes on
+// (`contract_assume.sysl`, `contract_late.sysl`). A clause is checked after the function's `defer`s and
+// the destructors of its locals, on a failing `?` too; what is let go of after it is what the clauses
+// read, and a destructor there could make one false. An argument read again after the call is not what
+// the callee was handed where a later argument assigned it. Told a clause that is false, `-O2` folds the
+// caller against it, and answers wrongly from ordinary code.
 //
-// So the cells run at `-O0`, where an assumption has no reader, and at `-O2`; each prints its name and
-// `ok`. The other half reads the IR: a clause that does hold is still told, since losing the fact would
-// make every one of these pass.
+// So the cells run at `-O0`, where an assumption has no reader, at `-O2`, and under ASan; each prints its
+// name and `ok`. The other half reads the IR: a clause that does hold is told, since losing the fact
+// would make every one of these pass.
 
 private var ens_units_cache: Buf[Program] = buf()
 private var ens_units_read: bool = false
@@ -128,11 +129,34 @@ private ens_cells(text: string, names: []const string)
         val got = ens_run(text, level)
 
         assert(got == expected, s"at -O$level:\n$got")
+
+    if !azd_ready() then return
+
+    val got = ens_asan(text)
+
+    assert(got == expected, s"under ASan:\n$got")
 end ens_cells
 
-// -- what runs after the check --------------------------------------------------------------------------
+private extern "setenv" ens_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" ens_c_unsetenv(name: *u8) -> int
+
+private ens_asan(text: string) -> string
+    val n = cstring("SYSL_EXTRA_CFLAGS")
+    val v = cstring("-fsanitize=address -g")
+
+    ens_c_setenv(n.ptr, v.ptr, 1)
+
+    val got = ens_run(text, "2")
+
+    ens_c_unsetenv(n.ptr)
+    got
+end ens_asan
+
+// -- what runs before the check, and what after it -------------------------------------------------------
 
 private ens_after() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+
     struct Gate
         open: int
         n: int
@@ -156,7 +180,7 @@ private ens_after() -> string = raw"""
 
         @noinline
         with_lock(*self) -> int
-            ensure self.held == 1
+            ensure self.held == 0
 
             self.held = 1
 
@@ -171,7 +195,7 @@ private ens_after() -> string = raw"""
 
     @noinline
     deferred(g: *Gate) -> int
-        ensure g.open == 1
+        ensure g.open == 0
 
         defer g.open = 0
 
@@ -180,7 +204,7 @@ private ens_after() -> string = raw"""
 
     @noinline
     quiet(g: *Gate)
-        ensure g.open == 1
+        ensure g.open == 0
 
         defer g.open = 0
 
@@ -188,7 +212,7 @@ private ens_after() -> string = raw"""
 
     @noinline
     early(g: *Gate, n: int) -> int
-        ensure g.open == 1
+        ensure g.open == 0
 
         defer g.open = 0
 
@@ -200,7 +224,7 @@ private ens_after() -> string = raw"""
 
     @noinline
     failing(g: *Gate) -> Result[int, int]
-        ensure g.open == 1
+        ensure g.open == 0
 
         errdefer g.open = 0
 
@@ -209,7 +233,7 @@ private ens_after() -> string = raw"""
 
     @noinline
     leveled(n: int) -> int
-        ensure level == 1
+        ensure level == 0
 
         defer level = 0
 
@@ -218,7 +242,7 @@ private ens_after() -> string = raw"""
 
     @noinline
     answers(g: &Gate) -> &Gate
-        ensure result.open == 1
+        ensure result.open == 0
 
         defer g.open = 0
 
@@ -227,7 +251,7 @@ private ens_after() -> string = raw"""
 
     @noinline
     guarded(g: *Gate) -> int
-        ensure g.open == 1
+        ensure g.open == 0
 
         val hold: &Guard = Guard(g)
 
@@ -242,7 +266,7 @@ private ens_after() -> string = raw"""
 
     @noinline
     viewing(g: *Gate) -> int
-        ensure g.open == 1
+        ensure g.open == 0
 
         val xs = cells_of(g)
 
@@ -256,7 +280,7 @@ private ens_after() -> string = raw"""
 
     @noinline
     passing(g: *Gate) -> int
-        ensure g.open == 1
+        ensure g.open == 0
 
         g.open = 1
         count_of(make_guard(g))
@@ -267,10 +291,50 @@ private ens_after() -> string = raw"""
     tried(g: *Gate, n: int) -> Result[int, int]
         ensure g.open == 1
 
+        errdefer g.open = 1
+
+        g.open = 7
+
         val x = fails(n)?
 
         g.open = 1
         Ok(x)
+
+    // The guard the clause reads is let go of once it has been, and closes the gate.
+    @noinline
+    rebinding(g: *Gate, h: &Guard) -> int
+        ensure g.open == 1
+        ensure h.gate == g
+
+        h = Guard(g)
+        g.open = 1
+        g.n
+
+    struct Shelf
+        top: Option[&Guard]
+
+    // And so is what `old` kept, which here holds the last share.
+    @noinline
+    snapshot(g: *Gate, s: *Shelf) -> int
+        ensure g.open == 1
+        ensure old(s.top).is_some()
+
+        s.top = None
+        g.open = 1
+        g.n
+
+    // A buffer of guards, grown past its first storage and let go of before the check.
+    @noinline
+    stocked(g: *Gate, n: int) -> int
+        ensure g.open == 0
+
+        val xs: Buf[&Guard] = buf()
+
+        for _ in 0..<n
+            xs.push(Guard(g))
+
+        g.open = 3
+        int(xs.len())
 
     @noinline
     close(g: *Gate) -> bool
@@ -294,7 +358,7 @@ private ens_after() -> string = raw"""
 
     @noinline
     settle(d: *Dev) -> int
-        ensure d.state == 1
+        ensure d.state == 0
 
         defer d.state = 0
 
@@ -374,7 +438,31 @@ private ens_after() -> string = raw"""
         var g = Gate(5, 2)
         val r = tried(&g, 9)
 
-        g.open != 1 && r.is_err()
+        g.open == 1 && r.is_err()
+
+    @noinline
+    c_rebound() -> bool
+        var g = Gate(5, 2)
+        var other = Gate(5, 2)
+        val h: &Guard = Guard(&other)
+        val r = rebinding(&g, h)
+
+        g.open != 1 && r == 2 && h.gate.n == 2
+
+    @noinline
+    c_snapshot() -> bool
+        var g = Gate(5, 2)
+        var s = Shelf(Some(Guard(&g)))
+        val r = snapshot(&g, &s)
+
+        g.open != 1 && r == 2 && s.top.is_none()
+
+    @noinline
+    c_stocked() -> bool
+        var g = Gate(5, 2)
+        val r = stocked(&g, 20)
+
+        g.open == 0 && r == 20
 
     @noinline
     c_clause() -> bool
@@ -412,15 +500,19 @@ private ens_after() -> string = raw"""
         say("view", c_view())
         say("temporary", c_temporary())
         say("question", c_question())
+        say("rebound", c_rebound())
+        say("snapshot", c_snapshot())
+        say("buffer", c_stocked())
         say("clause", c_clause())
         say("task", c_task())
         say("volatile", c_volatile())
     """
 
-@test("a postcondition something running after its check made false is not told to the caller")
+@test("a caller finds what the clause says, or is not told it where something after the check made it false")
 ens_nothing_run_after_the_check_is_missed() =
     ens_cells(ens_after(), ["defer", "unit", "return", "errdefer", "module", "answer", "member", "destructor",
-                            "view", "temporary", "question", "clause", "task", "volatile"])
+                            "view", "temporary", "question", "rebound", "snapshot", "buffer", "clause", "task",
+                            "volatile"])
 
 // -- an argument read again ------------------------------------------------------------------------------
 
@@ -659,10 +751,74 @@ ens_a_clause_over_values_is_told()
     assert(ens_told(ens_gate("    ensure result == n\n", "    defer g.open = 0\n\n" + ens_set()), "calls"))
     assert(ens_told(ens_gate("    ensure result == n\n", "    val h: &Guard = Guard(n)\n\n    h.id\n"), "calls"))
 
-    // And the same function's clause over the storage is the one that is not.
-    assert(!ens_told(ens_gate(ens_open(), "    defer g.open = 0\n\n" + ens_set()), "calls"))
-    assert(!ens_told(ens_gate(ens_open(), "    val h: &Guard = Guard(n)\n\n    g.open = 1\n    h.id\n"), "calls"))
+    // So it is beside a parameter whose destructor runs after the check.
+    assert(ens_told(ens_held("    ensure result == n\n    ensure h.id > 0\n"), "calls"))
 end ens_a_clause_over_values_is_told
+
+// Each of these runs before the check, so what the check found is what the caller finds.
+@test("a clause over storage is told beside a 'defer', a local with a destructor, a '?' and an 'errdefer'")
+ens_a_clause_checked_last_is_told()
+    if ens_no_library() then return
+
+    assert(ens_told(ens_gate(ens_open(), "    defer g.open = 1\n\n" + ens_set()), "calls"))
+    assert(ens_told(ens_gate(ens_open(), "    val h: &Guard = Guard(n)\n\n    g.open = 1\n    h.id\n"), "calls"))
+    assert(ens_told(ens_gate(ens_open(), "    g.open = 1\n    Guard(n).id\n"), "calls"))
+    assert(ens_told(ens_gate(ens_open(), "    var h: &Guard = Guard(n)\n\n    h = Guard(4)\n    g.open = 1\n\n" +
+                             "    if n > 9 then return h.id\n\n    n\n"), "calls"))
+
+    val tried = "struct Gate\n    open: int\n\nfails(n: int) -> Result[int, int] = if n > 3 then Err(n) else Ok(n)\n\n" +
+        "@noinline\ngo(g: *Gate, n: int) -> Result[int, int]\n    ensure g.open == 1\n\n    errdefer g.open = 1\n\n" +
+        "    val x = fails(n)?\n\n    g.open = 1\n    Ok(x)\n\n@noinline\ncalls(g: *Gate, n: int) -> bool\n" +
+        "    val r = go(g, n)\n\n    r.is_ok()\n\nvar g = Gate(5)\n\nprintln(calls(&g, 2))\n"
+
+    assert(ens_told(tried, "calls"))
+end ens_a_clause_checked_last_is_told
+
+// A function whose clauses name `h`, a guard it assigns and so lets go of after them.
+private ens_held(clauses: string) -> string =
+    "struct Gate\n    open: int\n\nstruct Guard\n    id: int\n\nimpl Drop for Guard\n    drop(self) = println(self.id)\n\n" +
+    s"@noinline\ngo(g: *Gate, h: &Guard, n: int) -> int\n$clauses\n    h = Guard(n)\n    g.open = 1\n    n\n\n" +
+    "@noinline\ncalls(g: *Gate, h: &Guard) -> int = go(g, h, 3)\n\nval keep: &Guard = Guard(1)\nvar g = Gate(5)\n\n" +
+    "println(calls(&g, keep), g.open)\n"
+
+@test("a clause over storage is not told where what the clauses read runs a destructor once they are done")
+ens_what_the_clauses_read_goes_after()
+    if ens_no_library() then return
+
+    assert(!ens_told(ens_held(ens_open() + "    ensure h.id > 0\n"), "calls"))
+    assert(!ens_told(ens_held("    ensure h.id > 0\n" + ens_open()), "calls"))
+
+    // The same parameter named by no clause goes before the check.
+    assert(ens_told(ens_held(ens_open()), "calls"))
+
+    // What `old` kept goes after it, and matters where a destructor is behind it.
+    assert(!ens_told(ens_held(ens_open() + "    ensure old(h).id > 0\n"), "calls"))
+    assert(ens_told(ens_held(ens_open() + "    ensure old(h.id) > 0\n"), "calls"))
+end ens_what_the_clauses_read_goes_after
+
+// A clause over a module's storage, in a function that assigns `h` and lets go of what it assigned.
+private ens_module_storage(also: string) -> string =
+    "module m\n\nstruct Plain\n    v: int\n\nprivate var open = 0\n\n@noinline\ngo(h: &Plain, n: int) -> int\n" +
+    s"    ensure open == 1\n$also\n    h = Plain(n)\n    open = 1\n    n\n\n" +
+    "@export(\"calls\")\ncalls(n: int) -> int = go(Plain(1), n)\n"
+
+// A heap the program supplies keeps its books in some module's storage, and is called once more for
+// what the clauses held a count of.
+@test("a clause over module storage is not told where the program's own heap is called after the check")
+ens_a_supplied_heap_is_called_after()
+    if ens_no_library() then return
+
+    val held = ens_module_storage("    ensure h.v >= 0\n")
+
+    assert(ens_told(held, "m$calls("))
+
+    use_allocator(("rec_alloc", "rec_free"))
+
+    assert(!ens_told(held, "m$calls("))
+    assert(ens_told(ens_module_storage(""), "m$calls("))
+
+    use_allocator(("malloc", "free"))
+end ens_a_supplied_heap_is_called_after
 
 @test("an argument no other argument assigns is still told of")
 ens_an_argument_left_alone_is_told()
@@ -674,8 +830,8 @@ ens_an_argument_left_alone_is_told()
     assert(!ens_told(ens_gate(clause, ens_set(), "go(g, k++)"), "calls"))
 end ens_an_argument_left_alone_is_told
 
-// The promise `Buf`'s growth makes `push`, in a program that has destructors: they are never on the way
-// out of a growth that holds no object with one.
+// The promise `Buf`'s growth makes `push`, in a program that has destructors: what growth lets go of,
+// it lets go of before it checks what it promised.
 private ens_pushes(elem: string, value: string) -> string =
     "import sysl.buf.{Buf, buf}\n\nstruct Guard\n    id: int\n\nimpl Drop for Guard\n" +
     s"    drop(self) = println(self.id)\n\nstruct Gate\n    open: int\n\nstruct Named\n    name: string\n\n" +
@@ -696,7 +852,8 @@ ens_growth_still_tells_push()
     if ens_no_library() then return
 
     for (elem, name, value) in [("Gate", "Gate", "Gate(1)"), ("Named", "Named", "Named(\"a\")"),
-                                ("&Gate", "ref.Gate", "Gate(1)"), ("Buf[Gate]", "sysl.buf$Buf.Gate", "buf()")]
+                                ("&Gate", "ref.Gate", "Gate(1)"), ("Buf[Gate]", "sysl.buf$Buf.Gate", "buf()"),
+                                ("&Guard", "ref.Guard", "keep")]
         val out = ens_ir(ens_pushes(elem, value))
 
         for member in ["push", "grow_store"]
@@ -705,12 +862,46 @@ ens_growth_still_tells_push()
             assert(facts == 3, s"Buf[$elem].$member is told $facts facts")
 end ens_growth_still_tells_push
 
-// An element with a destructor is let go of on growth's way out, and that is code.
-@test("and says nothing where an element's destructor may run on the way out")
-ens_growth_of_dropping_elements_is_quiet()
-    if ens_no_library() then return
+// Every push and every growth of a buffer whose elements have destructors, watched by the destructors.
+@test("pushes told of their room place, move and let go of elements with destructors as they should")
+ens_dropping_elements_grow()
+    ens_cells(raw"""
+        import sysl.buf.{Buf, buf}
 
-    val facts = ens_facts(ens_ir(ens_pushes("&Guard", "keep")), "sysl.buf$BufCore.push.ref.Guard")
+        struct Cell
+            id: int
+            gone: *int
 
-    assert(facts == 1, s"$facts")
-end ens_growth_of_dropping_elements_is_quiet
+        impl Drop for Cell
+            drop(self) = *self.gone += self.id
+
+        @noinline
+        fill(xs: Buf[&Cell], gone: *int, n: int)
+            for i in 1..n
+                xs.push(Cell(i, gone))
+
+        @noinline
+        sum(xs: Buf[&Cell]) -> int
+            var s = 0
+
+            for x in xs
+                s += x.id
+
+            s
+
+        say(name: string, ok: bool) = println(s"$name ${if ok then "ok" else "bad"}")
+
+        var gone = 0
+        val xs: Buf[&Cell] = buf()
+
+        fill(xs, &gone, 100)
+        say("kept", sum(xs) == 5050 && gone == 0 && xs.len() == 100)
+
+        val view = xs[0..<10]
+
+        fill(xs, &gone, 60)
+        say("viewed", view[9].id == 10 && sum(xs) == 5050 + 1830 && gone == 0)
+        xs.clear()
+        say("cleared", gone <= 6880 && xs.len() == 0)
+        """, ["kept", "viewed", "cleared"])
+end ens_dropping_elements_grow

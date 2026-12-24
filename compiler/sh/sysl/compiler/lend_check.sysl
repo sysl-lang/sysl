@@ -1269,8 +1269,7 @@ private read_stmt(cx: &LendCx, r: &FnRead, s: TStmt) = s match
     TReturn(value) -> if value.is_some() then r.sum.answer = fact_join(r.sum.answer, eval(cx, r, value.unwrap()))
     TVarDecl(_, ty, _, _) -> read_release(cx, r, ty)
     TAsm(_, _, effects, _) ->
-        for item in effects.clobbers
-            if item == "memory" && r.sum.opaque == "" then r.sum.opaque = "inline assembly may write any memory"
+        if says_it_writes(effects) && r.sum.opaque == "" then r.sum.opaque = "inline assembly may write any memory"
     _ -> ()
 
 private read_node(cx: &LendCx, r: &FnRead, e: TExpr) = *e.kind match
@@ -1355,7 +1354,8 @@ end with_receiver
 
 // The slot forms that write the storage they are handed.
 private slot_writes(op: string) -> bool =
-    op == "slot_place" || op == "slot_place_run" || op == "slot_put" || op == "slot_take" || op == "slot_vacate"
+    op == "slot_place" || op == "slot_place_run" || op == "slot_put" || op == "slot_take" || op == "slot_vacate" ||
+        op == "slot_pop"
 
 // A callee's writes in the caller's terms. A closure a scoped call runs (`made`) was made on the spot,
 // so what it writes through its own environment is what its captures reach, which the closure's
@@ -1574,6 +1574,31 @@ private judge_write_in(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope
                        window: Option[Span], w: TWrite) =
     if in_window(window, w.place.span) then judge_write(cx, r, lent, is_body, scope, said, w.place, w.op)
 
+// Whether a block says `clobbers "memory"`, which is what this check reads as able to write what is lent.
+// **A block that makes no claim is not refused here**, though the count checks take it to write
+// (`asm_may_write`): a barrier's and a channel's spin, a spinlock's, `black_box` and the multi-word
+// arithmetic of a `BigInt` are such blocks, and a scope that lends anything may call them all.
+private says_it_writes(effects: AsmEffects) -> bool
+    for item in effects.clobbers
+        if item == "memory" then return true
+
+    false
+end says_it_writes
+
+// A block of assembly written in the scope itself, judged as a call to a function holding it is.
+private judge_asm_in(cx: &LendCx, lent: Lent, scope: Scope, said: &Said, window: Option[Span], s: TStmt) = s match
+    TAsm(_, _, effects, at) ->
+        if !said.done && says_it_writes(effects) && in_window(window, at)
+            val o = hit_origin(lent, "")
+
+            cx.a.fault(scope, at, "this 'asm' block says 'clobbers \"memory\"', so it may write what " +
+                       s"'${o.0}' reaches, and '${o.0}' is lent to the threads of this scope. Say 'preserves " +
+                       "memory' or 'avoids memory' if that is true of the instructions, or run the block after " +
+                       "the scope returns")
+            said.done = true
+        end if
+    _ -> ()
+
 // One body of the scope checked, only inside `window` where there is one; whether it was refused.
 private check_root(cx: &LendCx, f: TFunc, lent: Lent, is_body: bool, window: Option[Span]) -> bool
     val r = read_function(cx, f)
@@ -1582,7 +1607,7 @@ private check_root(cx: &LendCx, f: TFunc, lent: Lent, is_body: bool, window: Opt
 
     walk_block_stmts(f.body, TWalk(true, e -> judge_node_in(cx, r, lent, is_body, scope, said, window, e),
                                    w -> judge_write_in(cx, r, lent, is_body, scope, said, window, w),
-                                   s -> ()))
+                                   s -> judge_asm_in(cx, lent, scope, said, window, s)))
 
     // The calls the tree does not show, where nothing it does show was refused: the operator an `impl`
     // answers is named as the program wrote it.

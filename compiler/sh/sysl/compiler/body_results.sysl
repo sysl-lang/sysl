@@ -1,0 +1,307 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// What the bodies written inside one body were found to hand back, kept while that body is read.
+//
+// **A closure or nested function whose result is read off its body is read twice**: on trial for the
+// result, then held to it. The body around it is read twice in the same way, and so is the one around
+// that, so asking each inner body afresh at every reading doubles the work with every level of
+// nesting. The answer is a fact of the body and of what it is read under -- its parameters' types, its
+// captures', what the type parameters stand for -- so it is found once for each of those, and a later
+// reading goes straight to the reading the program gets.
+//
+// One record serves a body and everything written inside it, and goes when the outermost body does.
+struct BodyResults
+    closures: Map[usize, Buf[ClosureAnswer]]
+    nested: Map[usize, Buf[NestedAnswer]]
+
+no_body_results() -> &BodyResults = BodyResults(map(), map())
+
+// What a body's own reading depends on besides its text. `stmts` keeps the body alive, so no other
+// body is ever found at its address.
+struct BodyTerms
+    stmts: Buf[Stmt]
+    subst: Buf[Binding]
+    at_definition: bool
+    // The types of the parameters and captures and those the bindings give, with the shape of every
+    // closure named among them.
+    types: Buf[Type]
+    // Whether each capture is a binding still waiting for the use that fixes its type.
+    open: Buf[bool]
+    // What the call the closure is an argument of says of its result.
+    seed: Option[VariantSeed]
+end BodyTerms
+
+// What a closure's trial readings settled: everything the reading that follows takes from them.
+struct ClosureAnswer
+    terms: BodyTerms
+    numbered: Option[usize]
+    settled: ClosureSettled
+
+struct ClosureSettled
+    // The result the body is held to; nothing where the trial was refused.
+    result: Option[Type]
+    // The trial was refused, so a `?` stays on trial in the reading that says why.
+    still_open: bool
+    // What the trial itself has to say, told by each reading that takes the answer.
+    faults: Buf[(Span, string)]
+    try_shape: Option[VariantSeed]
+    variant_seed: Option[VariantSeed]
+end ClosureSettled
+
+struct NestedAnswer
+    terms: BodyTerms
+    numbered: Option[usize]
+    result: Type
+
+    // What the reading fixed of the bindings around it, in the order it did. The first use to fix a
+    // binding is the one that counts, so a reading that takes the answer files them where it stands.
+    fixes: Buf[VarFix]
+end NestedAnswer
+
+// The terms a closure's body is read under.
+closure_terms(cx: &Analyzer, body: Buf[Stmt], ptypes: Buf[Type], st: &StructType,
+              captured: Buf[string]) -> BodyTerms
+    var direct: Buf[Type] = buf()
+
+    for t in ptypes
+        direct.push(t)
+
+    for f in st.fields
+        direct.push(f.1)
+
+    var open: Buf[bool] = buf()
+
+    for name in captured
+        open.push(cx.lookup(name).map(l -> cx.open_first.has(l.unique)).unwrap_or(false))
+
+    push_bound(cx.subst, direct)
+
+    if cx.yield_seed.is_some() then push_bound(cx.yield_seed.unwrap().known, direct)
+
+    BodyTerms(body, cx.subst, cx.at_definition, with_closure_shapes(cx.an, direct), open, cx.yield_seed)
+end closure_terms
+
+// The terms a nested function's body is read under. Its parameters' types are written, so what the
+// type parameters stand for says them.
+nested_terms(a: &Analysis, f: &NestedFrame, d: FuncDecl, subst: Buf[Binding], at_definition: bool) -> BodyTerms
+    var direct: Buf[Type] = buf()
+
+    for item in f.env.fields
+        direct.push(item.1)
+
+    var open: Buf[bool] = buf()
+
+    for l in f.locals
+        open.push(l.is_some() && f.open.any(o -> o.unique == l.unwrap().unique))
+
+    push_bound(subst, direct)
+    BodyTerms(d.body, subst, at_definition, with_closure_shapes(a, direct), open, None)
+end nested_terms
+
+// The types a substitution gives, whose closures' shapes tell two of one number apart.
+private push_bound(bound: Buf[Binding], out: Buf[Type])
+    for b in bound
+        out.push(b.ty)
+
+// Whether an answer may be taken or kept here: only where the reading's refusals are its own. In a
+// region already given up over a mistake a refusal is not told, and on a loop of results a type is
+// missing that another reading has.
+answers_hold(a: &Analysis) -> bool
+    if a.poison.is_some() then return false
+
+    for key in a.results.reading
+        val site = a.results.sites.get(key)
+
+        if site.is_some() && (site.unwrap().looped || site.unwrap().tainted) then return false
+
+    true
+end answers_hold
+
+known_closure(cx: &Analyzer, terms: BodyTerms) -> Option[ClosureSettled]
+    if terms.stmts.is_empty() || !answers_hold(cx.an) then return None
+
+    val found = cx.body_results.closures.get(body_id(terms.stmts))
+
+    if found.is_none() then return None
+
+    for answer in found.unwrap()
+        if numbered_here(cx.an, answer.numbered) && same_terms(answer.terms, terms) then
+            return Some(answer.settled)
+
+    None
+end known_closure
+
+// `met` is how many loops of results had been met when the reading began: one that met another is
+// read again, since it is the reading that finds the loop and says where it stands.
+keep_closure(cx: &Analyzer, terms: BodyTerms, settled: ClosureSettled, met: usize)
+    if terms.stmts.is_empty() || !answers_hold(cx.an) || cx.an.results.loops_met != met then return
+
+    // A result with a `?` in it is one a later reading may do better than.
+    if settled.result.is_some() && mentions_unknown(settled.result.unwrap()) then return
+
+    val at = body_id(terms.stmts)
+    val answer = ClosureAnswer(terms, numbering(cx.an, settled.result.unwrap_or(Unknown)), settled)
+
+    var all = cx.body_results.closures.get(at).unwrap_or(buf())
+
+    all.push(answer)
+    cx.body_results.closures.put(at, all)
+end keep_closure
+
+known_nested(a: &Analysis, f: &NestedFrame, terms: BodyTerms) -> Option[Type]
+    if !answers_hold(a) then return None
+
+    val found = f.results.nested.get(body_id(terms.stmts))
+
+    if found.is_none() then return None
+
+    for answer in found.unwrap()
+        if numbered_here(a, answer.numbered) && same_terms(answer.terms, terms)
+            file_fixes(f, answer.fixes)
+            return Some(answer.result)
+
+    None
+end known_nested
+
+// `logged` is how long the frame's log of fixes was when the reading began, and `met` as for a closure.
+keep_nested(a: &Analysis, f: &NestedFrame, terms: BodyTerms, result: Type, logged: usize, met: usize)
+    if !answers_hold(a) || a.results.loops_met != met then return
+
+    val at = body_id(terms.stmts)
+    var fixes: Buf[VarFix] = buf()
+
+    for k in logged..<f.fix_log.len()
+        fixes.push(f.fix_log[k])
+
+    val answer = NestedAnswer(terms, numbering(a, result), result, fixes)
+
+    var all = f.results.nested.get(at).unwrap_or(buf())
+
+    all.push(answer)
+    f.results.nested.put(at, all)
+end keep_nested
+
+// Files an earlier reading's fixes of the frame's open bindings as reading the body again would: a
+// binding a use has already fixed keeps that fix.
+private file_fixes(f: &NestedFrame, fixes: Buf[VarFix])
+    for fix in fixes
+        for o in f.open
+            if o.at == fix.at && !fix_filed(f.fix_log, o.since, fix) then f.fix_log.push(fix)
+
+private fix_filed(log: Buf[VarFix], since: usize, fix: VarFix) -> bool
+    for k in since..<log.len()
+        if log[k].at == fix.at && (log[k].fits || log[k].use.start == fix.use.start) then return true
+
+    false
+end fix_filed
+
+private body_id(body: Buf[Stmt]) -> usize = usize(&*body[0].kind)
+
+// **A closure literal's type is named by its number**, and a reading thrown away gives its numbers
+// back: a result that names one is the type the next reading makes only where that reading starts at
+// the same number. Nothing for a result that names none.
+private numbering(a: &Analysis, t: Type) -> Option[usize] =
+    if names_a_closure(t) then Some(a.closure_count) else None
+
+private numbered_here(a: &Analysis, numbered: Option[usize]) -> bool =
+    numbered.is_none() || numbered.unwrap() == a.closure_count
+
+private names_a_closure(t: Type) -> bool
+    var found: Buf[&StructType] = buf()
+
+    closures_named(t, found)
+    !found.is_empty()
+
+// The types, and after them what each closure named among them holds, takes and hands back, and so on
+// for the closures those name. A closure's number may since have gone to another closure, so its name
+// does not say which one it is.
+private with_closure_shapes(a: &Analysis, direct: Buf[Type]) -> Buf[Type]
+    var out = direct.copy()
+    var seen: Buf[string] = buf()
+    var i: usize = 0
+
+    while i < out.len()
+        var found: Buf[&StructType] = buf()
+
+        closures_named(out[i], found)
+
+        for st in found
+            if holds_string(seen, st.base) then continue
+
+            seen.push(st.base)
+
+            for f in st.fields
+                out.push(f.1)
+
+            val sig = a.tables.members.func_insts.get(s"${st.base}.call")
+
+            if sig.is_some()
+                // The first parameter is the closure's own environment.
+                for k in 1..<sig.unwrap().params.len()
+                    out.push(sig.unwrap().params[k].1)
+
+                out.push(sig.unwrap().ret)
+            end if
+        end for
+
+        i += 1
+    end while
+
+    out
+end with_closure_shapes
+
+private closures_named(t: Type, out: Buf[&StructType])
+    t match
+        Struct(d) ->
+            if is_closure_literal(t) then out.push(d)
+
+            all_closures_named(d.targs, out)
+        Enum(d) -> all_closures_named(d.targs, out)
+        Results(parts) -> all_closures_named(parts.targs, out)
+        Constrained(d) -> closures_named(d.base, out)
+        Ptr(inner, _, _) -> closures_named(*inner, out)
+        Ref(inner, _, _) -> closures_named(*inner, out)
+        Weak(inner) -> closures_named(*inner, out)
+        Array(_, elem, _) -> closures_named(*elem, out)
+        Slice(elem, _) -> closures_named(*elem, out)
+        _ -> ()
+end closures_named
+
+private all_closures_named(ts: Buf[Type], out: Buf[&StructType])
+    for t in ts
+        closures_named(t, out)
+
+private same_terms(a: BodyTerms, b: BodyTerms) -> bool
+    if a.at_definition != b.at_definition || a.types.len() != b.types.len() || a.open.len() != b.open.len() ||
+       !same_bindings(a.subst, b.subst) || !same_seed(a.seed, b.seed) then return false
+
+    for i in 0..<a.open.len()
+        if a.open[i] != b.open[i] then return false
+
+    for i in 0..<a.types.len()
+        if !type_eq(a.types[i], b.types[i]) then return false
+
+    true
+end same_terms
+
+private same_bindings(a: Buf[Binding], b: Buf[Binding]) -> bool
+    if a.len() != b.len() then return false
+
+    for i in 0..<a.len()
+        if a[i].name != b[i].name || !type_eq(a[i].ty, b[i].ty) then return false
+
+    true
+end same_bindings
+
+private same_seed(a: Option[VariantSeed], b: Option[VariantSeed]) -> bool
+    if a.is_none() || b.is_none() then return a.is_none() && b.is_none()
+
+    val x = a.unwrap()
+    val y = b.unwrap()
+
+    x.at.start == y.at.start && x.at.end == y.at.end && x.key == y.key && same_bindings(x.known, y.known)
+end same_seed

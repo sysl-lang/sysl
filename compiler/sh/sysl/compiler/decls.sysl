@@ -617,11 +617,12 @@ struct Tables
     // the program's own (`short_names.sysl`).
     handed_root_modules: Buf[string]
 
-    // **The fields of a nested function's environment that hold the address of one of the entry
-    // file's top-level bindings**, as `<environment>.<name>` (`nested.sysl`'s `note_entry_slots`).
+    // **The fields of a nested function's environment, and of a closure, that reach one of the entry
+    // file's top-level bindings**, as `<environment>.<name>` (`nested.sysl`'s `entry_binding_of`).
     // Those live until the program exits, as module storage does, so a body storing into one through
-    // its environment stores where module storage would (`keeps.sysl`'s `refuse_unbounded`).
-    entry_env_slots: Set[string]
+    // its environment stores where module storage would, and the walks name it as one place whichever
+    // body reaches it (`keeps_flow.sysl`'s `place_loc`).
+    entry_env_slots: Map[string, EntrySlot]
 
     // **The arm each instance of a generic took at an `if const`**, by the name the instance's body is
     // typed under: the span of the `if const` whose arm stands in that body (`expr_flow.sysl`'s
@@ -691,7 +692,7 @@ tables_for(t: Target) -> &Tables =
            table(),
            table(),
            buf(),
-           set(),
+           map(),
            map(),
            buf(),
            set(),
@@ -1656,6 +1657,29 @@ struct Analysis
             if at.0 > n || (at.0 == n && at.1 > at.0) then self.poison = None
         end if
     end restore_complaints
+
+    // Takes back every complaint since the `from`th that `about` holds for, leaving the others in
+    // order. The region's giving up is kept where it stood among them, quiet if its own is taken back.
+    drop_complaints(*self, from: usize, about: Placed -> bool)
+        var kept: Buf[Placed] = buf()
+        var at = self.poison.unwrap_or((0, 0))
+
+        for i in from..<self.found.len()
+            if about(self.found[i])
+                val was = self.poison.unwrap_or((0, 0))
+
+                if i < was.0 then at = (at.0 - 1, at.1)
+                if i < was.1 then at = (at.0, at.1 - 1)
+            else
+                kept.push(self.found[i])
+
+        self.found.truncate(from)
+
+        for d in kept
+            self.found.push(d)
+
+        if self.poison.is_some() then self.poison = Some(at)
+    end drop_complaints
 
     // Runs a trial with everything it writes recorded, and puts all of it back afterwards.
     //

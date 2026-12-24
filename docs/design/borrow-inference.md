@@ -176,7 +176,7 @@ own body holds it (`opaque_in`) — the words `--explain-borrows` will quote. A 
   slot holds in the tables of that trait at its arguments, `table_writes`; a closure called directly
   by its own type is an ordinary call), a table call not resolved by `slot_callees` in a closed
   program, a store through a laundered cast, a suspension (`await`, `block_on`, a step) and a fiber
-  switch, inline `asm` that clobbers memory, a store to a place the analysis cannot name, and **any
+  switch, inline `asm` that does not say it writes no memory, a store to a place the analysis cannot name, and **any
   release that may run a destructor** (`may_run_drop` on what the body holds; BI5 refines this to the
   destructor bodies' summaries). A counted trait object or closure says nothing of what it holds, so
   until BI5 a body that holds one is opaque by this rule (`a destructor of '&m.Step'`) whatever it

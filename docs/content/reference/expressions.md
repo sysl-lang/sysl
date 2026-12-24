@@ -309,7 +309,7 @@ the program with `integer overflow: int + int (main.sysl:4:9)`; see
 [types](/reference/types/#arithmetic-wraps) and [debug and
 release](/getting-started/cli/#debug-and-release). A compound assignment (`+=`, `*=`) and `++`/`--`
 are the same operation and are checked the same way. Inside a
-[`@checked`](/reference/attributes/#checked-integer-overflow-that-traps-in-every-build) function or
+[`@checked`](/reference/attributes/#checked--integer-overflow-that-traps-in-every-build) function or
 block, and anywhere in a package whose manifest says `checked_overflow = true`, every build checks them
 as a debug build does. Integer division by zero traps in every build. Arithmetic written out of literals alone is the exception to both: it is computed
 exactly, a value that does not fit its type is refused, and so is a division by a literal zero —
@@ -438,7 +438,7 @@ the add are two operations, each rounded.
 **A product is kept apart by anything written between it and the sum**: a `val` it is bound to, a
 call it is passed through (other than an [arithmetic operator](#an-arithmetic-operator-is-read-as-its-body)),
 an explicit conversion. That is how a program asks for two roundings, and
-[`x.mul_add(a, b)`](/library/math/#mul-add-a-multiply-and-an-add-rounded-once) — or `llvm.fma`
+[`x.mul_add(a, b)`](/library/math/#mul_add--a-multiply-and-an-add-rounded-once) — or `llvm.fma`
 ([ffi](/reference/ffi/)) declared by hand — is how it asks for one on every machine:
 
 ```sysl
@@ -486,7 +486,7 @@ true
 The fused instruction is asked for exactly, never left to the optimizer to choose site by site, so a
 program prints the same bits at `-O0` and at `-O3`, vectorized loops included.
 
-**[`@no_fuse`](/reference/attributes/#no-fuse-multiplies-and-adds-rounded-apart) turns fusing off**
+**[`@no_fuse`](/reference/attributes/#no_fuse--multiplies-and-adds-rounded-apart) turns fusing off**
 — C's `-ffp-contract=off` — for a function or a method, or, in a file's header, for a whole module.
 There every product is rounded before the sum, at every optimization level and in every constant,
 which is what a program checked against results computed that way needs:
@@ -509,7 +509,7 @@ println(apart(x, c) * 1152921504606846976.0)
 
 **Every float `+`, `-` and `*` is computed in the order it is written**, so a sum of many terms is a
 chain the optimizer keeps in that order. A function or block marked
-[`@reassociate`](/reference/attributes/#reassociate-float-sums-the-back-end-may-regroup) gives the
+[`@reassociate`](/reference/attributes/#reassociate--float-sums-the-back-end-may-regroup) gives the
 order up — its sums may be regrouped, and vectorized, at the cost of the last bits — and there a
 product meeting a sum is one the back end may fuse or not, site by site. Everywhere else the rules
 above hold exactly.
@@ -593,7 +593,7 @@ This follows from a shift being a bit operation in every build mode, rather than
 can overflow: `within` is where checking a shift is opted into, so a plain over-width shift has to be *defined* — a trap
 would break the contract of a type that promises none. **A `within`-typed
 left shift is the exception and does trap**, on its own terms and not the shift operator's; see
-[errors](/reference/errors/#the-operations-are-the-base-s-their-overflow-is-not).
+[errors](/reference/errors/#the-operations-are-the-bases-their-overflow-is-not).
 
 The amount is **not masked**, as it is in C, in Java, and by the bare instruction. Masking makes
 `x >> 64` equal `x`, which is almost never what a program intends.
@@ -734,7 +734,7 @@ something a program observes: the compiler may work an operation out while compi
 identical ones into one, or move one past a call. A function whose floating point has to follow the
 rounding mode, flush-to-zero and default-NaN controls in force when it runs, and raise its exceptions
 where it is written, is marked
-[`@strict_fp`](/reference/attributes/#strict-fp-floating-point-that-follows-the-environment-it-runs-in);
+[`@strict_fp`](/reference/attributes/#strict_fp--floating-point-that-follows-the-environment-it-runs-in);
 [`sysl.fenv`](/library/fenv/) sets that environment and reads the flags.
 
 ## Logical operators
@@ -1056,7 +1056,7 @@ names, and this is the only place either reads as a keyword.
 
 An assignment written with `=` is a **statement**: it stores, and it yields nothing. Its type is
 `unit`, so it stands where a value is nobody's: on a line of its own, or as the last line of a block
-that owes none — a block in [statement position](#statement-position-discards-a-block-s-value), one
+that owes none — a block in [statement position](#statement-position-discards-a-blocks-value), one
 where `unit` is wanted, or a function or closure body whose result is read off it, which is then
 `unit`. Anywhere a value is wanted it is refused, a branch whose value is bound included, and the
 message names the spelling that does yield:
@@ -1389,7 +1389,9 @@ a, _ += 1, 2
 `:=` yields the value it stored; a multiple one would have to yield several, which could only be a
 tuple — a product value built for a form whose purpose is to change several places at once. So it
 does not nest, does not appear in a condition, and has no `:=` spelling. A binding takes the same
-list: `val a, b = 1, 2`.
+list: `val a, b = 1, 2`. As the last line of a block inside a call's parentheses, `a, b = f()` is the
+block's value and a named argument, and the assignment is written `(a, b) = f()`
+([Except where a block opens inside them](/reference/lexical/#except-where-a-block-opens-inside-them)).
 
 A multiple assignment accepts fewer places than a single `=` does: it refuses a place that is really
 a **call**, of which there are two kinds — an element reached through a user type's `Index`, where `b[i] = v` calls
@@ -1438,7 +1440,7 @@ Eight things attach to an expression on the right, and they compose left to righ
 | `e(…)` | call |
 | `e:` and an indented block | call, with the block as an argument — [below](#a-trailing-block) |
 | `T::Attr` | a type's attribute rather than a value's — a constrained type's bounds live here |
-| `e with { f = v }` | this struct again, with those fields changed — [below](#with-this-value-with-one-field-different) |
+| `e with { f = v }` | this struct again, with those fields changed — [below](#with--this-value-with-one-field-different) |
 | `e?` | try — unwrap or propagate |
 | `e++`, `e--` | post-increment, post-decrement |
 
@@ -1447,7 +1449,7 @@ work, because the lexer reads `0.1` as a float before it can be two indexes; wri
 diagnostic suggests.
 
 A dot with **nothing to its left** is a different form — the member of whatever type the context
-expects, [below](#a-leading-dot-the-qualifier-the-context-already-knows) — and it is distinguished
+expects, [below](#a-leading-dot--the-qualifier-the-context-already-knows) — and it is distinguished
 from a tail by having no expression in front of it to select from.
 
 ### `?`
@@ -1487,7 +1489,7 @@ Two rules make it well defined. **The enclosing function's return type must carr
 one returning `Option`. The early return has to have somewhere to go, and the two channels do not
 cross. And **the error types must match, or be joined by a `From`**: a function with an error type
 of its own writes `impl From[Theirs] for Mine` once, and every `?` across that boundary converts
-through it ([errors](/reference/errors/#a-converts-through-from)).
+through it ([errors](/reference/errors/#a--converts-through-from)).
 
 `?` is an expression and composes as one, so its unwrapped value flows into whatever surrounds it.
 
@@ -2483,9 +2485,9 @@ println(offsetof(Header, tag), offsetof(Header, length), offsetof(Header, flags)
 
 The padding after `tag` is what puts `length` at 4 — `@packed` lays the same fields end to end and
 makes them 0, 1 and 5. Its use is
-[checking a mirrored C struct](/reference/attributes/#checking-a-c-struct-s-layout), where a size
+[checking a mirrored C struct](/reference/attributes/#checking-a-c-structs-layout), where a size
 alone cannot see two same-width fields transposed. A field the struct does not have is refused by
-name, and so is a [bitfield](/reference/attributes/#bitfields-an-in-field-in-exactly-n-bits) — the
+name, and so is a [bitfield](/reference/attributes/#bitfields--an-in-field-in-exactly-n-bits) — the
 answer is in bytes, and a field starting at bit twelve is not at byte one.
 
 ## Closures
@@ -2661,7 +2663,7 @@ copies; a scalar or a reference is copied either way, as is a by-name parameter.
 one large `val` array hold four addresses, not four copies of the array.
 
 **A scoped thread holds a `val` by address too, where the `val` outlives the scope.** A closure handed
-to a [`@scoped`](/reference/attributes/#scoped-f-a-member-that-finishes-what-it-starts-before-its-scope-closes)
+to a [`@scoped`](/reference/attributes/#scopedf--a-member-that-finishes-what-it-starts-before-its-scope-closes)
 member such as `spawn` copies every `var` it captures — the body or another thread could write it
 while the thread runs — but holds by address each `val` aggregate it shares with the frame that
 opened the scope: one the body captured from outside, where that body is handed straight to the call
@@ -2945,7 +2947,7 @@ an allocation nobody wrote. A `*Fn` is not C's function pointer either, and an `
 
 **A `*Fn` stays in its domain.** A call through it runs a closure that may have captured a string or
 a `&T`, whose counts are not atomic, so a `*Fn` is neither
-[`Send` nor `Share`](/reference/memory/#send-and-share-the-rule-given-a-name): a `&sync Fn` may not
+[`Send` nor `Share`](/reference/memory/#send-and-share--the-rule-given-a-name): a `&sync Fn` may not
 capture one, a thread's state may not hold one, and a channel does not take one.
 **`*sync Fn(A…) -> R` is the one that crosses.** `&f` taken where a `*sync Fn` is wanted asks the
 closure what a `&sync Fn` asks of its captures — every count it captured has to be atomic — and,
@@ -3230,11 +3232,15 @@ nearest of three boundaries: a parenthesized group, an argument, or a statement.
 apply(f: int -> int, x: int) -> int = f(x)
 
 println(apply(_ + 1, 41), apply(_ * 2, 21))
+println(apply(x = 20, f = _ + 1))
 ```
 
 ```output
 42 42
+21
 ```
+
+An argument written with its name is an argument like any other, so `f = _ + 1` is `f = x -> x + 1`.
 
 A group is the way to place the boundary when the other two fall in the wrong place. It also limits
 the closure: **the closure closes at the group, so anything outside the group applies to the closure
@@ -3655,6 +3661,47 @@ println(Big(1) + 36893488147419103232)
 ```error
 '+' on Big has no right-hand type this literal fits — it implements 'Add[long, string]'
 ```
+
+**An operand no implementation takes at its own type or by widening converts as the argument of the
+call would.** An array is the view an implementation asks for, a written-out array, tuple or
+constructor is read at its right-hand type, and `[]`, `None` and a closure, which have no type of
+their own, are read there where there is one implementation to read them at. `s += a` converts `a`
+the same way:
+
+```sysl
+struct Sum
+    n: int
+
+impl Add[[]const u8] for Sum
+    add(self, v: []const u8) -> Sum
+        var n = self.n
+
+        for x in v do n += x
+
+        Sum(n)
+    end add
+
+impl Sub[Option[u8], int] for Sum
+    sub(self, v: Option[u8]) -> int = self.n - int(v.unwrap_or(0))
+
+val a: [2]u8 = [10, 20]
+var s = Sum(1) + [1, 2] + a + a[0..<1]
+
+s += a
+
+println(s.n, (s + []).n, s - Some(4), s - None)
+```
+
+```output
+74 74 70 74
+```
+
+An implementation at the array's own type is still the one meant where there is one, and among
+several views a typed element chooses as it does [between
+overloads](/reference/declarations/#overloading): over `Add[[]const u8]` and `Add[[]const u16]`,
+`s + [1u8, 2]` is the first and `s + [1, 2]` is refused. A type parameter's operator converts its
+operand to the type its bound names, and a scalar on the left reaches an implementation written for
+it the same way, so `2 * a` over `impl Mul[[]const Point, real] for real` takes an array `a`.
 
 Two implementations neither of which is the narrower leave the operand saying nothing about which is
 meant. On a 64-bit target `isize` and `i64` each widen to the other, so an `int` reaches both

@@ -348,8 +348,11 @@ end moves
 private flow_exit(w: &FlowWalk, st: &PathState)
     if st.dead then return
 
+    // What a local of the body's own holds ends with it (`keeps_moved.sysl`).
     for p in st.pending
+        if p.loc.starts_with("l:") then continue
         if covered_by(w.deferred_clears, p.loc) then note_taken_back(w, p) else add_kept(&w.out_pending, p)
+    end for
 
     for p in w.deferred_keeps
         add_kept(&w.out_pending, p)
@@ -463,8 +466,10 @@ private flow_piece(w: &FlowWalk, evs: Buf[FlowEv], st: &PathState, jumps: &Jumps
     for ev in evs
         if !ev.clear && ev.loc.starts_with("j:") then apply_event(w, st, ev)
 
+    // What the piece stores after it overwrites is held again: a callee storing a pointer at a place it
+    // overwrites leaves it there.
     for ev in evs
-        if ev.clear then apply_event(w, st, ev)
+        if ev.clear || !ev.loc.starts_with("j:") then apply_event(w, st, ev)
 end flow_piece
 
 // What the ways through a pattern overwrite, on the way that matched it or the one that did not.
@@ -883,7 +888,13 @@ private repoint_exposed(o: &Origins, f: TFunc)
     val benign: &Spans = Spans(buf())
 
     walk_block_stmts(f.body, expr_walk(false, e -> handed_address(o, benign, e)))
-    walk_block_stmts(f.body, TWalk(false, e -> loose_address(o, benign, e), w -> (), s -> ref_address(o, s)))
+    walk_block_stmts(f.body, TWalk(false, e -> loose_address(o, benign, e), w -> (), s ->
+        ref_address(o, s)
+
+        // **A pointer a block of assembly left points anywhere at all**: at what one it was handed
+        // does, or at whatever the instructions made the address of.
+        for held in asm_pointers_out(s)
+            repoint(o, held)))
 end repoint_exposed
 
 private struct Spans
@@ -978,6 +989,9 @@ private binding_stmt(o: &Origins, s: TStmt)
             *place.kind match
                 TLoad(m, _) -> o.unstable.put(m, true)
                 _ -> ()
+        TAsm(_, operands, _, _) ->
+            for op in operands
+                if op.dir != In then o.unstable.put(op.into_slot, true)
         _ -> ()
 end binding_stmt
 
@@ -1193,7 +1207,7 @@ place_loc(o: &Origins, place: TExpr) -> string
             s"l:$n"
         TGlobal(symbol, _, _) -> s"g:$symbol"
         TField(r, index, _) ->
-            if by_reference_capture(o, r, index) then return ""
+            if by_reference_capture(o, r, index) then return entry_loc(o, place)
 
             val base = place_loc(o, r)
 
@@ -1205,6 +1219,10 @@ place_loc(o: &Origins, place: TExpr) -> string
 
             if base == "" || base == "-" then "" else s"$base[${index_key(o, i)}]"
         TDeref(x, _) ->
+            val entry = entry_loc(o, place)
+
+            if entry != "" then return entry
+
             val b = origin_of(o, x)
 
             if b == "-" then return ""
@@ -1213,6 +1231,27 @@ place_loc(o: &Origins, place: TExpr) -> string
         _ -> ""
 end place_loc
 
+// How a location rooted at one of the entry file's top-level bindings begins: as module storage does
+// (`g:`), with a mark no symbol starts with.
+val EntryMark = "g:~"
+
+// **One of the entry file's top-level bindings is one place, whichever body reaches it**: a function
+// declared there reads it through its own environment's field, two functions with a binding between
+// them have an environment each, and a closure reads its own capture. It lasts until the program
+// exits, so it is named as module storage is, by its unique name. The empty string for any other
+// place, and for a capture some closure on the way holds by value, which is a copy -- as every closure
+// is taken to until its mode is decided (`decide_closure_modes`), so an answer settled before then
+// names no capture at all.
+private entry_loc(o: &Origins, place: TExpr) -> string
+    entry_slot_of(o.cx().an.tables, place) match
+        Some(slot) ->
+            for v in slot.via
+                if !holds_by_reference(o.cx().an, v.0, v.1) then return ""
+
+            s"$EntryMark${slot.unique}"
+        None -> ""
+end entry_loc
+
 // **A capture a closure may hold by reference is the variable it captured, wherever that lives** --
 // the frame that built the closure, which its caller cannot name. The walks read the by-value form,
 // where a closure's body reaches the capture as a field of the environment `self` points at, so the
@@ -1220,7 +1259,8 @@ end place_loc
 // address handed on (`keep(&last, a)`), would be translated at the call into the caller's argument --
 // a local of the caller -- and what is stored would seem to stay in a frame it outlives. A capture the
 // literal ends up holding by value is a copy no write may reach (`say_lost_writes`), so naming it as
-// nowhere costs only the address of a copy.
+// nowhere costs only the address of a copy. One that is a top-level binding of the entry file is named
+// as that (`entry_loc`).
 private by_reference_capture(o: &Origins, r: TExpr, index: int) -> bool
     val ty = texpr_type(r)
 
@@ -1240,7 +1280,9 @@ end by_reference_capture
 //   from its binding on, which nothing else can change -- until the binding runs again, in a loop
 //   (`>@vm`, `moved_pointer`);
 // - a pointer read out of a place this can name (`d:p0:.vm>{*M}`), marked with its type: a call, or a
-//   store of a value that could be such a pointer, may change it (`>*`, `>{*M}`).
+//   store of a value that could be such a pointer, may change it (`>*`, `>{*M}`). **The address a
+//   nested function's environment holds of a variable it captured is never changed**
+//   (`environment_address`), so it is marked apart (`d:p0:.head>&{**M}`), where no move reaches it.
 //
 // Neither is storage the caller can say anything about, so neither is the parameter's own pointee or
 // one held through another parameter: it is kept unless overwritten on every way out.
@@ -1274,7 +1316,7 @@ private read_name(o: &Origins, x: TExpr) -> string
 
     val root = if at.starts_with("d:") then at else s"d:$at"
 
-    s"$root>{$key}"
+    if environment_address(x) then s"$root>&{$key}" else s"$root>{$key}"
 end read_name
 
 // Which element an index names, where a clear can be matched against it: a constant (`=3`), a
@@ -1412,25 +1454,13 @@ end translate_loc
 // `static var jobs: Buf[T]` hands a copy of the buffer, and the copy names the box the variable holds,
 // so what the callee puts in the slots is held by module storage for as long as the variable is. The
 // same holds of one of the entry file's top-level bindings, which a function declared there reaches
-// through a field of its environment (`nested.sysl`'s `entry_slot_of`): the slots are named after
-// that field, as a store into the binding itself is.
+// through its environment, and which `place_loc` names as module storage.
 private module_slots(o: &Origins, arg: TExpr, loc: string) -> string
     if loc.index_of(SlotsMark).is_none() then return ""
 
     val at = place_loc(o, arg)
 
-    if at.starts_with("g:") then return at
-
-    if !entry_slot_of(o.cx().an.tables, arg) then return ""
-
-    *arg.kind match
-        TDeref(field, _) -> *field.kind match
-            TField(env, slot, _) ->
-                val holder = place_loc(o, env)
-
-                if holder == "" || holder == "-" then "" else s"$holder.${field_label(texpr_type(env), slot)}"
-            _ -> ""
-        _ -> ""
+    if at.starts_with("g:") then at else ""
 end module_slots
 
 // **A location is said to a bounded depth of elements**: a function handing on `&ip[1]` to itself,

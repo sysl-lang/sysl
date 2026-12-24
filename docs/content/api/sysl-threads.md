@@ -43,7 +43,7 @@ compiler says so at the call (`reference/memory.md § @crossing`).
 
 ## Index
 
-[`DEFAULT_STACK`](#default_stack) [`barrier`](#barrier) [`channel`](#channel) [`current`](#current) [`scope`](#scope) [`scope_in`](#scope_in) [`spawn`](#spawn) [`spawn_on`](#spawn_on) [`tls_place`](#tls_place) [`tls_room`](#tls_room) [`yield_now`](#yield_now) [`Barrier`](#barrier-1) [`Channel`](#channel-1) [`Condvar`](#condvar) [`Mutex`](#mutex) [`Scope`](#scope-1) [`ScopedThread`](#scopedthread) [`ScopeSlot`](#scopeslot) [`SleepLock`](#sleeplock) [`SlotScope`](#slotscope) [`Thread`](#thread) [Display for Barrier](#display-for-barrier) [Display for Channel[T]](#display-for-channelt) [Display for Condvar](#display-for-condvar) [Display for Mutex[T]](#display-for-mutext) [Display for Scope](#display-for-scope) [Display for ScopedThread[R]](#display-for-scopedthreadr) [Display for ScopeSlot](#display-for-scopeslot) [Display for SleepLock](#display-for-sleeplock) [Display for SlotScope](#display-for-slotscope) [Display for Thread](#display-for-thread) [Lock for SleepLock](#lock-for-sleeplock)
+[`DEFAULT_STACK`](#default_stack) [`barrier`](#barrier) [`channel`](#channel) [`current`](#current) [`scope`](#scope) [`scope_in`](#scope_in) [`spawn`](#spawn) [`spawn_on`](#spawn_on) [`tls_place`](#tls_place) [`tls_room`](#tls_room) [`yield_now`](#yield_now) [`Barrier`](#barrier-1) [`Channel`](#channel-1) [`Condvar`](#condvar) [`Mutex`](#mutex) [`Scope`](#scope-1) [`ScopedThread`](#scopedthread) [`ScopeSlot`](#scopeslot) [`SleepLock`](#sleeplock) [`SlotScope`](#slotscope) [`Thread`](#thread) [Display for Barrier](#display-for-barrier) [Display for Channel\[T\]](#display-for-channelt) [Display for Condvar](#display-for-condvar) [Display for Mutex\[T\]](#display-for-mutext) [Display for Scope](#display-for-scope) [Display for ScopedThread\[R\]](#display-for-scopedthreadr) [Display for ScopeSlot](#display-for-scopeslot) [Display for SleepLock](#display-for-sleeplock) [Display for SlotScope](#display-for-slotscope) [Display for Thread](#display-for-thread) [Lock for SleepLock](#lock-for-sleeplock)
 
 ## Constants
 
@@ -575,7 +575,7 @@ impl Display for Barrier
 A barrier shows as how many threads it waits for, `Barrier(n: 4)`: the counters beside that change
 under the reader.
 
-### Display for Channel[T]
+### Display for Channel\[T\]
 
 ```sysl
 impl[T] Display for Channel[T]
@@ -593,7 +593,7 @@ impl Display for Condvar
 A condition variable shows as its name: its counters change under the reader and mean nothing out
 of their protocol.
 
-### Display for Mutex[T]
+### Display for Mutex\[T\]
 
 ```sysl
 impl[T] Display for Mutex[T]
@@ -610,7 +610,7 @@ impl Display for Scope
 
 A scope shows as its name: the threads it waits for are behind its lock.
 
-### Display for ScopedThread[R]
+### Display for ScopedThread\[R\]
 
 ```sysl
 impl[R] Display for ScopedThread[R]

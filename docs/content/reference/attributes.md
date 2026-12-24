@@ -12,15 +12,15 @@ has a name and a spelling of its own:
 | `T::Attr` | an **attribute** — a question a type's own name answers | the analyzer, at the use |
 | `@test`, `@tailrec`, `@pure`, `@ghost`, `@export`, `@reads`, `@writes`, `@crossing`, `@domain`, `@noinline`, `@inline`, `@cold`, `@disjoint`, `@no_alloc`, `@no_block`, `@no_recursion`, `@blocks`, `@stack`, `@abandons`, `@track_caller` | an **annotation** — a fact about the free function under it | the grammar |
 | `@setup`, `@teardown`, `@setup_all`, `@teardown_all` | an **annotation** — a hook `sysl test` runs around a module's tests | the grammar |
-| `@keeps(...)` | an **annotation** on an `extern` — the parameters the C function holds on to past the call; see [`@keeps`](/reference/ffi/#keeps-a-c-function-that-holds-on-to-a-pointer). On a trait's own method declaration, with `@answers(...)`, what a call through an object is told; see [below](#keeps-and-answers-on-a-trait-method) | the grammar |
-| `@abandons *extern(A) -> R` | a **mark on a type** — a C function pointer a call through which may abandon every frame below it; see [`@abandons *extern`](/reference/ffi/#abandons-extern-a-callback-that-may-jump-past-c) | the grammar |
-| `@returns_twice` | an **annotation** on an `extern` — the C function can return a second time, as `setjmp` does; see [`@returns_twice`](/reference/ffi/#returns-twice-a-c-function-that-returns-a-second-time) | the grammar |
+| `@keeps(...)` | an **annotation** on an `extern` — the parameters the C function holds on to past the call; see [`@keeps`](/reference/ffi/#keeps--a-c-function-that-holds-on-to-a-pointer). On a trait's own method declaration, with `@answers(...)`, what a call through an object is told; see [below](#keeps-and-answers-on-a-trait-method) | the grammar |
+| `@abandons *extern(A) -> R` | a **mark on a type** — a C function pointer a call through which may abandon every frame below it; see [`@abandons *extern`](/reference/ffi/#abandons-extern--a-callback-that-may-jump-past-c) | the grammar |
+| `@returns_twice` | an **annotation** on an `extern` — the C function can return a second time, as `setjmp` does; see [`@returns_twice`](/reference/ffi/#returns_twice--a-c-function-that-returns-a-second-time) | the grammar |
 | `@needs(...)` | an **annotation** — the capabilities reaching the declaration under it requires; with `@abandons` and `@keeps`, one of the three an `extern` takes | the grammar |
 | `@packed`, `@align(n)`, `@section("...")` | an **annotation** — where the declaration under it is laid out, or where it lands | the grammar |
 | `@export("...", weak)`, `@export(weak)` on a function | an **annotation** — the export is a default a strong definition of the symbol replaces at the link; see [a weak export](/reference/ffi/#a-weak-export) | the grammar |
 | `@out_of_memory(value)` beside an `@export` | an **annotation** — what the export answers its C caller where an allocation inside the call is refused, in place of a trap; see [an export that answers out of memory](/reference/ffi/#an-export-that-answers-out-of-memory) | the grammar, then the analyzer |
 | `@export("...")` on a `struct` | an **annotation** — the name the type carries in a generated C header | the grammar |
-| `@renamed("...", "...")`, `@removed("...", "...")` | an **annotation** — the declaration under it is a tombstone, a name that is gone; see [`@renamed` and `@removed`](#renamed-and-removed-a-name-that-is-gone-and-what-became-of-it) | the grammar |
+| `@renamed("...", "...")`, `@removed("...", "...")` | an **annotation** — the declaration under it is a tombstone, a name that is gone; see [`@renamed` and `@removed`](#renamed-and-removed--a-name-that-is-gone-and-what-became-of-it) | the grammar |
 | `@export("...")` on a module `var` or `val` | an **annotation** — the C symbol the storage is published under | the grammar |
 | `@export("...")` on a `const` or a simple `enum` | an **annotation** — the macro a generated C header defines for the value, or the prefix of one per variant; see [constants in the header](/reference/ffi/#constants-in-the-header) | the grammar |
 | `@no_alloc`, `@no_block`, `@no_recursion`, `@requires`, `@link`, `@include`, `@tests`, `@no_fuse` | an **annotation** — a fact about the whole file, in its header | the grammar |
@@ -870,7 +870,7 @@ Blue 9
 | `T::Value(s)` | the value a name stands for | on a name no variant has |
 
 A value no variant has cannot be built — `E(n)` checks, and so does reading a
-[bitfield's enum field](#bitfields-an-in-field-in-exactly-n-bits) — so it arrives only through storage a
+[bitfield's enum field](#bitfields--an-in-field-in-exactly-n-bits) — so it arrives only through storage a
 `ptr_cast` or C filled. `Pos`, `Succ`, `Pred` and `Image` stop on one rather than answer for a
 variant it is not.
 
@@ -1475,7 +1475,7 @@ adds_two()
 **Every build but `sysl test` drops the tests after the parse and before analysis** — `sysl run`,
 `sysl build`, `sysl build-c`, `sysl emit-llvm` and `sysl build-lib` alike, for a program's own files
 exactly as for a library's and a dependency's. What goes is every `@tests` file whole, and every
-`@test` function, hook and [`@test_only`](#test-only-one-declaration-of-scaffolding) declaration
+`@test` function, hook and [`@test_only`](#test_only--one-declaration-of-scaffolding) declaration
 wherever it was written. A **syntax** error in a test still stops the
 build, since every file is parsed first; everything after the parse — names, imports, types,
 capabilities — is asked of a test by `sysl test` alone, which is the one command that runs it.
@@ -2560,7 +2560,7 @@ printing this value shows only '<fn>': a callable carries nothing to show; print
 
 **In a `@track_caller` function the form is the caller's.** A function read at no type arguments has
 no instance to walk back from, so its form is told where it is written — unless the function is
-[`@track_caller`](#track-caller-a-function-that-reports-its-caller-s-line), which hands its callers
+[`@track_caller`](#track_caller--a-function-that-reports-its-callers-line), which hands its callers
 what goes wrong in it. There the form is told at each call of the function, once for each call, and
 not at all where nothing calls it. Through a chain of `@track_caller` functions it reaches the first
 caller that is not one, as a panic's line does, and `at = p` still names the argument.
@@ -2665,6 +2665,58 @@ println(shown(42))
 ```error
 the string a value renders as needs an allocator, and 'shown' declared '@no_alloc'
 ```
+
+**What the compiler runs on the body's behalf counts as well.** Making or changing a value of a type
+with a `where` predicate runs the predicate, writing into a struct with an `invariant` runs that, and
+a `require`, an `ensure`, an `old(…)`, a loop's `invariant` and its `variant` are evaluated as the
+function runs. Each is held to the promise as a call written in the body is:
+
+```sysl
+type Code = int where value.to_string().len == 3
+
+@no_alloc
+next(n: int) -> Code = Code(n + 1)
+
+println(next(404))
+```
+
+```error
+this runs the 'where' predicate of 'Code', which makes
+```
+
+A value handed in already made has been checked, so taking a `Code` instead of an `int` runs
+nothing. A clause that names a `@ghost` function is never evaluated ([errors](/reference/errors/)),
+and is not asked about.
+
+**So does a destructor a body runs.** `drop` is called where the last share of a value is let go of: at
+the end of a scope, where a field is written over, after a call whose answer nobody kept. Where the
+destructor would break the promise, each of those is refused:
+
+```sysl
+struct Session
+    id: int
+
+impl Drop for Session
+    drop(self) = println(s"closed ${self.id.to_string()}")
+
+struct Slot
+    now: &Session
+
+@no_alloc
+replace(s: *Slot, next: &Session)
+    s.now = next
+
+var s = Slot(Session(1))
+replace(&s, Session(2))
+```
+
+```error
+is let go of in this body
+```
+
+Letting go of a share runs nothing while something else holds the value, so reading `s.now` into a local
+and returning is not refused, and neither is a value the function hands back. Where a body has to replace
+one, it can answer the old value and leave the caller to let go of it.
 
 **A closure handed on as a `&Fn` makes nothing when nothing keeps it past the frame.** Its box is
 built in the frame of the function that writes the closure — the header a heap box has, in a slot of
@@ -3103,7 +3155,7 @@ lands on, so a handler that needs more than the room left writes into the guard 
 above a function or a method fails the build when a call of it can need more than `n` bytes of
 stack**, counted the whole way down: the call graph is the program's, the library's bodies
 included, and each frame is the one the back end lays out at the level and for the machine being
-built — the frame [`@frame_limit(n)`](#frame-limit-n-the-most-stack-one-call-of-a-function-may-take)
+built — the frame [`@frame_limit(n)`](#frame_limitn--the-most-stack-one-call-of-a-function-may-take)
 limits one function to, and `--stack-usage` lists
 ([the frame of every function](/reference/packages/#the-frame-of-every-function)). A bound too small
 is refused at the annotation, with the depth and the way down that needs it:
@@ -3196,7 +3248,7 @@ println(handler(1))
 ```
 
 **A call through a `&Fn` closure is bounded by the deepest closure body the program holds**, as
-[`@no_alloc`](#no-alloc-on-a-function-one-entry-point-that-makes-no-heap-storage) reads it: a closure
+[`@no_alloc`](#no_alloc-on-a-function--one-entry-point-that-makes-no-heap-storage) reads it: a closure
 is reached through the closure tables, which name every body one can run, so nothing needs saying:
 
 ```sysl
@@ -3226,7 +3278,7 @@ println(handler(1))
 table the program lays down for the trait — one per implementing type, and one per instance of a
 generic implementation, in whichever module it is written — names the function at the slot being
 called, so the call counts as a call of each, and the deepest sets the bound. The tables are the ones
-[`@no_alloc`](#no-alloc-on-a-function-one-entry-point-that-makes-no-heap-storage) answers such a call
+[`@no_alloc`](#no_alloc-on-a-function--one-entry-point-that-makes-no-heap-storage) answers such a call
 against; where `@no_alloc` asks only of the tables the function's own way erased into, a stack bound
 takes every one. Nothing needs saying, and the refusal names the implementation that set the depth:
 
@@ -3388,7 +3440,7 @@ held
 A failed `positive(-1)` prints `panic: not positive (main.sysl:<the line of the call>)`.
 
 **What it refuses while compiling is the caller's as well.** A
-[`compile_error` or `compile_warning`](#compile-warning-and-compile-error-telling-the-caller-while-compiling)
+[`compile_error` or `compile_warning`](#compile_warning-and-compile_error--telling-the-caller-while-compiling)
 reached in a `@track_caller` function with no type arguments, or an `asm` block's `unavailable` arm
 there, is told at each call of the function rather than where it is written, and a function nothing
 calls says nothing. A method is no different: its refusal is told at each `x.m()`, at the member's
@@ -3484,7 +3536,7 @@ by '@frame_limit(2048)' above 'deep'` on an AArch64 Mac at the default level, th
 the machine and the optimization level lay the frame out at. The frame is what the function's
 prologue reserves — its locals, the registers it saves, what it passes on the stack — and not what
 the functions it calls take: a bound over a whole call chain is
-[`@stack(n)`](#stack-a-bound-on-the-stack-a-call-needs), which adds these frames up the whole way
+[`@stack(n)`](#stack--a-bound-on-the-stack-a-call-needs), which adds these frames up the whole way
 down.
 
 **The limit is the emitted function's, as clang's is.** A function the optimizer inlines takes its
@@ -3494,7 +3546,7 @@ held to the function's own limit, since its body is inlined into it.
 
 **It is the one function's answer to a limit set for many.** A package's `frame_limit` key and the
 `--frame-limit` flag hold every function a build compiles ([a function's stack
-frame](/reference/packages/#a-function-s-stack-frame)), and the attribute is nearer than either: a
+frame](/reference/packages/#a-functions-stack-frame)), and the attribute is nearer than either: a
 kernel holding every function to 2 KiB gives its entry point what that one needs, and
 `@frame_limit(none)` takes the function out of every limit at all:
 
@@ -4141,7 +4193,7 @@ Inside a strict body, **every floating-point operation at `f32` and `f64`** foll
 - `+`, `-`, `*`, `/`, and a compound assignment of one, on a float or lane by lane on a vector of
   them;
 - a multiply feeding an add, which is [one fused operation](/reference/expressions/#a-multiply-feeding-an-add-is-fused-where-the-machine-fuses)
-  rounded once, as it is everywhere, and [`x.mul_add(a, b)`](/library/math/#mul-add-a-multiply-and-an-add-rounded-once),
+  rounded once, as it is everywhere, and [`x.mul_add(a, b)`](/library/math/#mul_add--a-multiply-and-an-add-rounded-once),
   which asks for that operation by name;
 - the comparisons. `<`, `<=`, `>` and `>=` raise invalid when an operand is a NaN, as IEEE 754 says
   the relational predicates do; `==` and `!=` are quiet;
@@ -4451,7 +4503,7 @@ struct P
 A closure takes no annotations; it is regrouped when it is written inside a marked function or
 block.
 
-**It contradicts [`@strict_fp`](#strict-fp-floating-point-that-follows-the-environment-it-runs-in)**,
+**It contradicts [`@strict_fp`](#strict_fp--floating-point-that-follows-the-environment-it-runs-in)**,
 which keeps every operation where and how it is written, so the two above one function are refused,
 and so is a `@reassociate` block inside a strict body. A strict function written inside a
 `@reassociate` one keeps its own promise:
@@ -4469,7 +4521,7 @@ twice(x: f32) -> f32 = x + x
 ## `@extensions` — a body compiled for instructions the build does not promise
 
 A build uses what its machine guarantees: a row's architecture, plus whatever
-[`codegen.extensions`](/reference/packages/#a-processor-s-extensions) and `--cpu` add for the whole
+[`codegen.extensions`](/reference/packages/#a-processors-extensions) and `--cpu` add for the whole
 image. A CRC, an AES round or a dot product often has an instruction only some processors of that
 architecture have, and a library that wants it cannot make the whole program require it.
 `@extensions` compiles **one function** for them, as Rust's `#[target_feature(enable = "…")]` and
@@ -4545,7 +4597,7 @@ start() -> i32 = i32(step(1))
 
 That is Rust's rule — a `#[target_feature]` function is an `unsafe` call from a function without the
 features — said in the word sysl's unchecked tier already uses. **The block checks nothing while the
-program runs**: the program asks its processor with [`sysl.cpu.has`](#asking-the-processor-sysl-cpu),
+program runs**: the program asks its processor with [`sysl.cpu.has`](#asking-the-processor--syslcpu),
 and the answer goes in an ordinary `if` around the block. It relaxes nothing else either — a
 subscript inside it is bounds-checked as anywhere:
 
@@ -4623,7 +4675,7 @@ println(cpu.has("sha33"))
 ```
 
 A bare-metal target has no operating system to ask, so there a call of `has` is refused, and the
-build's own [`codegen.extensions`](/reference/packages/#a-processor-s-extensions) or `--cpu` says what
+build's own [`codegen.extensions`](/reference/packages/#a-processors-extensions) or `--cpu` says what
 the processor has.
 
 ### Inlining follows the features
@@ -4716,7 +4768,7 @@ module kernels
 advance(x: real, v: real, dt: real) -> real = x + v * dt
 ```
 
-**The header is read first**, as it is for [`@no_alloc`](#no-alloc-on-a-function-one-entry-point-that-makes-no-heap-storage):
+**The header is read first**, as it is for [`@no_alloc`](#no_alloc-on-a-function--one-entry-point-that-makes-no-heap-storage):
 `@no_fuse` on the first lines of a file is the module's clause even where a function follows it. A
 file whose first declaration is the one function it means writes something else above it — an
 `import`, another declaration — as the example at the top of this section does.
@@ -4761,11 +4813,11 @@ println(A == apart(x, c), A)
 true 0
 ```
 
-It composes with the other two float annotations. **Beside [`@reassociate`](#reassociate-float-sums-the-back-end-may-regroup)**
+It composes with the other two float annotations. **Beside [`@reassociate`](#reassociate--float-sums-the-back-end-may-regroup)**
 — on one function, or a `@reassociate` block inside a `@no_fuse` body, or a `@no_fuse` function
 written inside a `@reassociate` one — sums are regrouped and every product is still rounded on its
 own: `@reassociate` licenses no fusing of its own. **Beside
-[`@strict_fp`](#strict-fp-floating-point-that-follows-the-environment-it-runs-in)** the body is its
+[`@strict_fp`](#strict_fp--floating-point-that-follows-the-environment-it-runs-in)** the body is its
 strict multiplies and strict adds, each following the environment, never a strict fused one.
 
 It takes no argument, and it marks a function, a method or a module — nothing else:
@@ -4812,7 +4864,7 @@ println(squares)
 The block is lexical: a closure or a nested function written inside it is inside it, and one called
 from inside but written elsewhere is not. Bare, it takes no argument — with the names of processor
 extensions in parentheses, `@unchecked("crc")`, it is the other block, which lets a call of a
-function [compiled for them](#extensions-a-body-compiled-for-instructions-the-build-does-not-promise)
+function [compiled for them](#extensions--a-body-compiled-for-instructions-the-build-does-not-promise)
 be made and leaves every subscript checked. It does not mark a function, a member or a single
 statement on the same line:
 
@@ -4877,13 +4929,13 @@ wrap as the machine's lane instructions do. Division by zero traps everywhere al
 
 ### What it covers
 
-The region is **lexical**, as [`@reassociate`](#reassociate-float-sums-the-back-end-may-regroup)'s
+The region is **lexical**, as [`@reassociate`](#reassociate--float-sums-the-back-end-may-regroup)'s
 is: the operations written in the function or the block, and in any closure or nested function
 written inside it. A function *called* from inside but written elsewhere keeps the mode's meaning,
 inlined or not. A generic `@checked` function is checked at every instantiation, and a method marked
 `@checked` is checked while its siblings are not.
 
-**It is independent of [`@unchecked`](#unchecked-a-block-whose-subscripts-are-not-bounds-checked)**,
+**It is independent of [`@unchecked`](#unchecked--a-block-whose-subscripts-are-not-bounds-checked)**,
 which is about subscripts: an `@unchecked` block inside a `@checked` function reads its subscripts
 with no bounds check and still traps on overflow, and a `@checked` block inside an `@unchecked` one is
 checked the same way.
@@ -5443,7 +5495,7 @@ The rule is stated over the **integer's value** and never over memory bytes. Wri
 make. Written this way it costs nothing: the struct is an integer, so how it reaches memory is the
 target's ordinary byte order for an integer of that width. A wire format's byte order belongs to the
 protocol rather than to the CPU, and a struct of whole-byte fields states it with
-[`@byte_order`](#byte-order-big-and-byte-order-little-the-order-a-struct-s-integers-keep-their-bytes-in)
+[`@byte_order`](#byte_orderbig-and-byte_orderlittle--the-order-a-structs-integers-keep-their-bytes-in)
 below.
 
 **Being one integer, it goes to and from that integer with nothing in between.** `T::Bits(n)` makes
@@ -6162,7 +6214,7 @@ println(sizeof(Head), alignof(Head))
 ```
 
 **Sub-byte fields are a separate axis and `@align(n)` does not touch them.** Inside `@packed` an `iN`
-field occupies exactly N bits ([bitfields](#bitfields-an-in-field-in-exactly-n-bits) above); the
+field occupies exactly N bits ([bitfields](#bitfields--an-in-field-in-exactly-n-bits) above); the
 boundary the aggregate *begins* on is this attribute, and a bitfield struct takes one like any other.
 
 ### `@align(n)` on a binding
@@ -6565,7 +6617,7 @@ is `@relocates`, since that member moves its elements — which is why `Buf[Fs]`
 
 A `drop` is the one member taking `self` that a pinned struct may have: it is handed the value as the
 value is destroyed. And `@pinned` marks a struct beside `@packed`, `@align(n)` and `@export(...)`;
-above a function it is still the per-core promise of [`@per_cpu`](#per-cpu-one-copy-per-processor-core).
+above a function it is still the per-core promise of [`@per_cpu`](#per_cpu--one-copy-per-processor-core).
 
 ## `@section("...")` — where a symbol lands
 

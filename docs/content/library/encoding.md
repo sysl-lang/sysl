@@ -454,7 +454,7 @@ else
 `v4_of` writes the six bits that name the version and the variant over whatever it was given, and
 leaves the other 122 alone — so what the value is worth is exactly what the bytes were worth. Seeding
 a predictable generator unpredictably does not make it unpredictable, and
-[`sysl.posix.rand`](/library/rand/#taking-a-seed-from-the-host-sysl-posix-rand) draws the same line
+[`sysl.posix.rand`](/library/rand/#taking-a-seed-from-the-host--syslposixrand) draws the same line
 for the same reason.
 
 ### Nothing here reads a clock or asks for entropy

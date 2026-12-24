@@ -82,10 +82,13 @@ struct ResultSites
     // The type each parameter an `impl` member left untyped takes from the trait, by the key its slot
     // names (`left_out_type_ref`), in the block's own terms.
     left_out: &Table[Type]
+    // How many times a result asked for was on a loop, or lost to one: a reading that raised it was
+    // told of a loop, and one that takes its answer without reading would not be (`body_results.sysl`).
+    loops_met: usize
 end ResultSites
 
 result_sites() -> &ResultSites = ResultSites(false, table(), buf(), table(), table(), "", table(), buf(),
-                                             table())
+                                             table(), 0)
 
 // A parameter left untyped, given the trait's type at its position: its slot is pointed at the entry,
 // which every copy of the declaration shares.
@@ -223,10 +226,16 @@ end member_sig
 // the declaration it reached is refused, and every one the reading passed through on the way takes
 // `Unknown` with it, since none of them has a type either until one of the loop states its own.
 settle_result(a: &Analysis, s: &ResultSite)
-    if s.state == 2 then return
+    if s.state == 2
+        if s.looped || s.tainted then a.results.loops_met += 1
+
+        return
+    end if
 
     if s.state == 1
         var on_loop = false
+
+        a.results.loops_met += 1
 
         for item in a.results.reading
             if on_loop then
@@ -399,6 +408,9 @@ end abstract_terms
 // initializer is read. A body that gave up comes to `Unknown`. A body that is an assignment written
 // `=` declares `unit`, since that is the assignment's type: `set(*self) = self.v = true` stores and
 // hands nothing back. One written `:=` declares the type of what it stores.
+//
+// A value of it that has no type of its own -- an early `return None` -- takes the type the body's
+// others settle, and the body is then read again held to that (`return_meet.sysl`).
 own_result_block(cx: &Analyzer, rest: Buf[Stmt]) -> TBlock
     val outer = cx.an.open_region()
 
@@ -408,22 +420,33 @@ own_result_block(cx: &Analyzer, rest: Buf[Stmt]) -> TBlock
     cx.unit_tail = true
     cx.open_result = "function"
 
-    val was_early = cx.early_tys
+    val was_early = cx.early_values
 
-    cx.early_tys = buf()
+    cx.early_values = buf()
+    cx.merging += 1
 
-    val block = type_value_block(cx, rest, None, false)
+    val opened = begin_trial(cx)
+    val first = type_value_block(cx, rest, None, false)
 
+    cx.merging -= 1
     cx.unit_tail = was
     cx.open_result = was_open
 
-    val early = cx.early_tys
+    val early = cx.early_values
+    val settled = settled_by_returns(cx, opened, rest, first.ty, early)
+
+    if cx.merging == 0 then cx.partials.clear()
+    if settled.is_some() then discard_trial(cx, opened) else keep_trial(cx)
+
+    val block = if settled.is_some() then block_held_to(cx, rest, settled.unwrap()) else first
     val gave_up = cx.an.poison.is_some()
 
-    cx.early_tys = was_early
+    cx.early_values = was_early
     cx.an.close_region(outer)
 
+    if settled.is_none() then forget_spoiled_values(cx, opened.said, rest, first.ty, early)
     if gave_up then return TBlock(block.stmts, block.result, Unknown, block.interp)
+    if settled.is_some() then return TBlock(block.stmts, block.result, settled.unwrap(), block.interp)
 
     val met = result_box(cx, block.ty, early)
 
@@ -434,6 +457,16 @@ end own_result_block
 
 // Whether a body, its `return`s with it, reads at a result of type `ty`. The reading is thrown away.
 private body_reads_at(cx: &Analyzer, rest: Buf[Stmt], ty: Type) -> bool
+    val tried = begin_trial(cx)
+    val block = block_held_to(cx, rest, ty)
+    val reads = !refused_since(cx, tried) && !disagree(block.ty, ty)
+
+    discard_trial(cx, tried)
+    reads
+end body_reads_at
+
+// A body read as one whose result was written as `ty`, its `return`s with it.
+private block_held_to(cx: &Analyzer, rest: Buf[Stmt], ty: Type) -> TBlock
     val was = cx.unit_tail
     val was_open = cx.open_result
     val was_ret = cx.ret_ty
@@ -442,16 +475,13 @@ private body_reads_at(cx: &Analyzer, rest: Buf[Stmt], ty: Type) -> bool
     cx.open_result = ""
     cx.ret_ty = Some(ty)
 
-    val tried = begin_trial(cx)
     val block = type_value_block(cx, rest, Some(ty), false)
-    val reads = !refused_since(cx, tried) && !disagree(block.ty, ty)
 
-    discard_trial(cx, tried)
     cx.unit_tail = was
     cx.open_result = was_open
     cx.ret_ty = was_ret
-    reads
-end body_reads_at
+    block
+end block_held_to
 
 // Every function that leaves its result to its body filed -- a member was filed as it was hoisted --
 // and bodies from here on readable: every declaration is in.
