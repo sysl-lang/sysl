@@ -251,7 +251,7 @@ elements through a count that is not atomic — so a ring that kept the slice wo
 `spawn` that shares it. A raw pointer carries no count, so it crosses; what it costs is the same
 trust `*p` already asks for, and the caller writes a slice at `ring(…)` and never sees the pointer.
 
-**That is why [`Channel[T]`](/library/threads/#channel-t) can hold one.** A channel is a bounded
+**That is why [`Channel[T]`](/library/threads/#channelt) can hold one.** A channel is a bounded
 queue two threads hand values across, so it is a ring by construction and was four fields and its own
 wrapping arithmetic before this module existed; what is left in that file now is the lock and the
 closed flag. A `Ring[T]` written over a view would have made the channel unshareable one line before
@@ -264,7 +264,7 @@ sentence: what a `Ring[T]` stores is an address and a length, so the slice behin
 still be there. A module-level `static var`, a local of a scope that outlives every holder, or a
 region something else owns — all fine; a slice over a local of a function that has returned is not.
 
-It is the same contract [`channel(slots[..])`](/library/threads/#channel-t) already has, and the same
+It is the same contract [`channel(slots[..])`](/library/threads/#channelt) already has, and the same
 one every C binding in the organisation makes when it hands a library a buffer to work in.
 
 ## `InlineRing[T, N]` carries its own storage, so a struct can simply hold one

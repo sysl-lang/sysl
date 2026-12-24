@@ -91,7 +91,7 @@ println("hinted")
 hinted
 ```
 
-A program wanting the hint itself calls [`sysl.sync.spin_hint()`](/library/sync/#spin-hint), which is
+A program wanting the hint itself calls [`sysl.sync.spin_hint()`](/library/sync/#spin_hint), which is
 this function with RISC-V's real `pause` in place of the `nop`.
 
 **Arms use square brackets rather than a `match` arm's `->`.** sysl writes brackets around things
@@ -994,7 +994,7 @@ accepts.
 
 There are no operands at the top of a file, but there are constants: **`{NAME}` names a `const` in
 scope, and the compiler writes its value into the instructions**, exactly as
-[a function's block](#a-constant-in-a-function-s-block) writes one. This lets a layout shared between the assembly and a struct be stated once. The entry code of an exception
+[a function's block](#a-constant-in-a-functions-block) writes one. This lets a layout shared between the assembly and a struct be stated once. The entry code of an exception
 handler reserves a frame and saves registers at fixed offsets; written with `sizeof` and `offsetof`,
 the assembly follows any field added to `Frame`:
 
@@ -1391,7 +1391,7 @@ can promise, because it is everything the compiler controls.
 `x + y` may be computed while compiling, merged with an identical one, or moved past a
 `write_sysreg("fpcr", …)` that changes the rounding mode, and its flags read through
 `read_sysreg("fpsr")` may never be raised. A function whose floating point has to follow those
-writes is marked [`@strict_fp`](/reference/attributes/#strict-fp-floating-point-that-follows-the-environment-it-runs-in),
+writes is marked [`@strict_fp`](/reference/attributes/#strict_fp--floating-point-that-follows-the-environment-it-runs-in),
 and [`sysl.fenv`](/library/fenv/) reads and sets the environment on every machine that has one.
 
 **The processor is a separate matter.** An `msr` is not a memory access, so no
@@ -1466,10 +1466,10 @@ functions of the library, in scope with no import as `println` is. Each takes no
 | `nop()` | nothing, taking one slot | yes | yes | yes |
 
 The busy-wait hint, `yield` on Arm and `pause` elsewhere, is
-[`sysl.sync.spin_hint()`](/library/sync/#spin-hint), which every processor has an answer for.
+[`sysl.sync.spin_hint()`](/library/sync/#spin_hint), which every processor has an answer for.
 
 Each is an ordinary function whose body is an `asm` block holding the one instruction, marked
-[`@inline(always)`](/reference/attributes/#noinline-inline-and-cold-what-the-optimizer-is-told-about-a-definition), so at every optimization
+[`@inline(always)`](/reference/attributes/#noinline-inline-and-cold--what-the-optimizer-is-told-about-a-definition), so at every optimization
 level the caller holds the instruction itself and no call. `isb()`, among the barriers above, is
 written the same way. Nothing about them is the compiler's: the source is
 `library/sysl/instructions.sysl`, and a program's own function is written as they are.
@@ -1518,7 +1518,7 @@ idle()
 **A processor without an instruction refuses the call**, naming the target and the processors that
 have it, so a module that uses one and is also built for other processors puts those lines behind an
 `#if` for one of them. A library function's refusal is a `compile_error` in a
-[`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line)
+[`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line)
 function, which is why it is told at the program's call. The system registers and maintenance forms
 are AArch64's alone:
 

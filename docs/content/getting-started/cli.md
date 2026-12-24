@@ -651,7 +651,7 @@ sequential run's: each row waits for every row above it, so rows appear in sourc
 parallel shares nothing in memory. What tests can still share is anything that outlives a process,
 such as a file at a fixed path or a port. A test that needs exclusive use of one should create its
 own, with a temporary directory or a port the system picks, or be listed in its manifest's
-[`test.alone`](/reference/packages/#how-a-package-s-suite-is-run), which runs it with nothing else
+[`test.alone`](/reference/packages/#how-a-packages-suite-is-run), which runs it with nothing else
 alongside. The manifest's `test` block can also set the run's `jobs` and `timeout`, and the flags
 override it.
 
@@ -661,7 +661,7 @@ running too. `--build-jobs <n>` (or the `test` block's `build_jobs`) bounds the 
 `--build-jobs 1` compiles the pieces one after another — the slower build that holds the least memory
 at once, for a machine running other work. The pieces and the binary are the same at any count, so
 neither flag makes a different cached build. **A memory budget bounds both as well**:
-[`--max-mem <size>`](#max-mem), or the `MARSHAL_MEM_BYTES` a job manager exports, holds the compiles,
+[`--max-mem <size>`](#--max-mem), or the `MARSHAL_MEM_BYTES` a job manager exports, holds the compiles,
 the test processes and the shards' builds to what fits it, with at least one always running. The suite is compiled by a second
 `sysl` process, which exits before the first test starts. A long run therefore holds only what its
 tests need, not what the compile needed. **A suite that has to be linked is linked by a third**, which
@@ -742,7 +742,7 @@ unaligned access (riscv64) splits each one in two. Nothing is assembled, and no 
 What is printed is a current LLVM's text: **an older clang is handed that text in a form it can read**
 ([Installation](/getting-started/installation/) gives the oldest), and `build-c --emit-llvm` writes
 the form that clang was actually handed. A program with a function marked
-[`@stack(n)`](/reference/attributes/#stack-a-bound-on-the-stack-a-call-needs) is the one exception: that
+[`@stack(n)`](/reference/attributes/#stack--a-bound-on-the-stack-a-call-needs) is the one exception: that
 bound is checked against the frames clang lays out, so it needs clang here as every build does.
 
 ### `stack`
@@ -766,13 +766,13 @@ apply: unbounded — 'apply' calls through a function pointer whose target is no
 The numbers are the back end's: the program is lowered with the standard module's bodies in the
 text, so a call into the library is followed, and clang reports each function's frame — the frame
 [`--stack-usage`](/reference/packages/#the-frame-of-every-function) lists and
-[`@frame_limit(n)`](/reference/attributes/#frame-limit-n-the-most-stack-one-call-of-a-function-may-take)
+[`@frame_limit(n)`](/reference/attributes/#frame_limitn--the-most-stack-one-call-of-a-function-may-take)
 limits — and the optimized text those frames
 belong to, whose calls are the graph. A
 function the optimizer inlined is counted once, in the frame it was inlined into. **What has no
 bound says so, and why**: a cycle of calls, a frame sized at run time, or a call through a function
 pointer in a body that did not say what such a call needs with
-[`@stack(calls: m)`](/reference/attributes/#stack-a-bound-on-the-stack-a-call-needs). A call through
+[`@stack(calls: m)`](/reference/attributes/#stack--a-bound-on-the-stack-a-call-needs). A call through
 a trait object is counted as a call of every implementation the program holds, and a call through a
 `&Fn` as a call of every closure body it holds; the deepest is named, marked
 `(through a trait object)`. A C
@@ -1047,7 +1047,7 @@ with no `sysl.sum` at all.
 
 `--check` writes nothing and fails if the file is not tidy, naming what it would change; this is
 the form to use in CI. Outside a project, with no `sysl.hocon`, the command is refused.
-[Packages](/reference/packages/#sysl-sum) has the rule.
+[Packages](/reference/packages/#syslsum) has the rule.
 
 ### `fix`
 
@@ -1181,7 +1181,7 @@ null, and what a callback's trampoline looks like are decisions the header does 
 **Records are written as C declares them.** A C `union` is a sysl [`union`](/reference/types/#unions),
 an anonymous member is an anonymous `union`/`struct` block in place, and a named member of an
 unnamed record type (`union { … } v;`) gets a type of its own named for both (`HolderV`). A bitfield
-`T name : W` is a [C bitfield](/reference/attributes/#c-bitfields-name-uw-in-t-laid-out-as-c-lays-it-out),
+`T name : W` is a [C bitfield](/reference/attributes/#c-bitfields--name-uw-in-t-laid-out-as-c-lays-it-out),
 `name: uW in T`; `__attribute__((packed))` is `@packed` and `__attribute__((aligned(16)))` is
 `@align(16)`. A union member sysl cannot express (a `long double`, a record withheld here) is kept as
 its bytes, `_ld: [SIZEOF_ALT_LD]u8`, with the union's boundary said by `@align(ALIGNOF_ALT)`. A plain
@@ -1541,7 +1541,7 @@ grammars.
 | `-O <level>` | the optimization level handed to clang; `-Os` also marks every function `optsize` and `-Oz` marks it `optsize minsize`, as clang does for C, so the optimizer keeps fixed-count loops rolled |
 | `--debug`, `--release` | the [build mode](#debug-and-release): whether integer overflow of a plain operator stops the program or wraps |
 | `--lto <mode>` | optimize across every object at the link: `thin` or `full` |
-| `--max-mem <size>` | how much memory the clangs and test processes a command starts may hold at once, as `512M` or `8G` — [the memory budget](#max-mem); defaults to `MARSHAL_MEM_BYTES`, then no limit |
+| `--max-mem <size>` | how much memory the clangs and test processes a command starts may hold at once, as `512M` or `8G` — [the memory budget](#--max-mem); defaults to `MARSHAL_MEM_BYTES`, then no limit |
 | `--link <how>` | link `pkg_config` libraries from their static archives: `static`, `dynamic`, or a comma-separated list of their names |
 | `--profile-generate <dir>` | build an instrumented program that writes its counters into this directory |
 | `--profile-use <file>` | build against a merged profile |
@@ -1550,7 +1550,7 @@ grammars.
 | `--general-regs-only` | keep the code out of the floating-point and SIMD registers — the [`codegen` block](/reference/packages/#what-the-generated-code-may-use-of-the-machine) for one build |
 | `--strict-align` | make every access aligned — the [`codegen` block](/reference/packages/#what-the-generated-code-may-use-of-the-machine) for one build |
 | `--cpu native` or `--cpu <name>` | generate code for a processor: `native` is the machine running the build, and any other value is an LLVM processor name such as `apple-m4` or `skylake`. Every function carries the `"target-cpu"` attribute, and so does every clang the build drives; `clang --target=<triple> -print-supported-cpus` lists the names. `native` is refused beside a `--target` that is not this machine, and a name LLVM does not know is refused; the processor is part of every cache key |
-| `--frame-limit <bytes>` | fail the build where a function's stack frame is larger — the [`frame_limit` key](/reference/packages/#a-function-s-stack-frame) for one build; `@frame_limit(n)` above a function and a dependency's own key are nearer |
+| `--frame-limit <bytes>` | fail the build where a function's stack frame is larger — the [`frame_limit` key](/reference/packages/#a-functions-stack-frame) for one build; `@frame_limit(n)` above a function and a dependency's own key are nearer |
 | `--stack-usage <file>` | write [every compiled function's stack frame](/reference/packages/#the-frame-of-every-function) to this file, largest first: bytes, `static` or `dynamic`, the function, where it was written |
 | `--error-limit <n>` | how many [errors a failed compilation shows](#how-many-errors-are-shown); defaults to 20, and `0` shows every one |
 | `-p <member>`, `--package <member>` | in a [workspace](/reference/packages/#workspaces), the member to build, test or run |
@@ -1971,7 +1971,7 @@ function is called the ordinary way, its answer carrying a count of its own.
 
 Nothing in the build changes with the flag. The report is what the build decides from: a call to a
 function whose answer is a place or +0 is read where the answer lies, with no copy or count
-([a method's answer borrowed from its receiver](/reference/memory/#a-method-s-answer-borrowed-from-its-receiver)).
+([a method's answer borrowed from its receiver](/reference/memory/#a-methods-answer-borrowed-from-its-receiver)).
 When no function answers a borrow, the flag says so.
 
 After the functions, once the program is lowered, it reports **each local read out of storage** — a
@@ -2027,7 +2027,7 @@ Reports on stderr which of the program's run-time checks are still there once th
 run: every bounds check, overflow check, division by zero, contract, constrained type's range, enum
 conversion, and every call into a `@track_caller` body such as `unwrap`. The first line counts them;
 then each check that survives gets a line saying where it was written, what it checks, the function
-it survives in, and — for a subscript — why the [hoist](/reference/arrays/#a-loop-s-subscripts-are-checked-once)
+it survives in, and — for a subscript — why the [hoist](/reference/arrays/#a-loops-subscripts-are-checked-once)
 left it:
 
 ```

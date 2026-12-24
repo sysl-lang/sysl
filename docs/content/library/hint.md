@@ -74,7 +74,7 @@ The block contains no instruction. What it costs is a store of the value and a l
 is what keeping it in memory needs, and the call itself is inlined away. It is the same lowering
 Rust's `std::hint::black_box` uses. It needs no C library and no operating system, so it builds for
 every target here, Thumb, RISC-V and wasm32 among them, and a function marked
-[`@no_alloc`](/reference/attributes/#no-alloc-on-a-function-one-entry-point-that-makes-no-heap-storage) may call it.
+[`@no_alloc`](/reference/attributes/#no_alloc-on-a-function--one-entry-point-that-makes-no-heap-storage) may call it.
 
 ### What it is not
 
@@ -148,7 +148,7 @@ it. Each call is one instruction and no call: `prfm pldl1keep` on AArch64, `pref
 `pld` on an Armv7-M or Armv8-M core. A processor that has no prefetch instruction (a Cortex-M0, a
 RISC-V core without Zicbop, wasm32) compiles it to nothing, so a program that prefetches builds for
 every target, and a function marked
-[`@no_alloc`](/reference/attributes/#no-alloc-on-a-function-one-entry-point-that-makes-no-heap-storage)
+[`@no_alloc`](/reference/attributes/#no_alloc-on-a-function--one-entry-point-that-makes-no-heap-storage)
 or `@pure` may call it.
 
 **`access` says what the line is wanted for**: `Read`, or `Write`, which on a machine that has one

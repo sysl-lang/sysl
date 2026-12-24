@@ -19,7 +19,7 @@ for where a closure cannot go -- the element type of a container.
 
 ## Index
 
-[`Rev`](#rev) [`Total`](#total) [Display for Rev[T]](#display-for-revt) [Display for Total[F]](#display-for-totalf) [Eq for Rev[T]](#eq-for-revt) [Eq for Total[F]](#eq-for-totalf) [Hash for Rev[T]](#hash-for-revt) [Hash for Total[F]](#hash-for-totalf) [Ord for Rev[T]](#ord-for-revt) [Ord for Total[F]](#ord-for-totalf)
+[`Rev`](#rev) [`Total`](#total) [Display for Rev\[T\]](#display-for-revt) [Display for Total\[F\]](#display-for-totalf) [Eq for Rev\[T\]](#eq-for-revt) [Eq for Total\[F\]](#eq-for-totalf) [Hash for Rev\[T\]](#hash-for-revt) [Hash for Total\[F\]](#hash-for-totalf) [Ord for Rev\[T\]](#ord-for-revt) [Ord for Total\[F\]](#ord-for-totalf)
 
 ## Types
 
@@ -56,49 +56,49 @@ a map or a set where the float itself cannot.
 
 ## Implementations
 
-### Display for Rev[T]
+### Display for Rev\[T\]
 
 ```sysl
 impl[T: Display] Display for Rev[T]
 ```
 
-### Display for Total[F]
+### Display for Total\[F\]
 
 ```sysl
 impl[F: Float] Display for Total[F]
 ```
 
-### Eq for Rev[T]
+### Eq for Rev\[T\]
 
 ```sysl
 impl[T: Eq] Eq for Rev[T]
 ```
 
-### Eq for Total[F]
+### Eq for Total\[F\]
 
 ```sysl
 impl[F: Float + FloatBits[Word: Eq]] Eq for Total[F]
 ```
 
-### Hash for Rev[T]
+### Hash for Rev\[T\]
 
 ```sysl
 impl[T: Hash] Hash for Rev[T]
 ```
 
-### Hash for Total[F]
+### Hash for Total\[F\]
 
 ```sysl
 impl[F: Float + FloatBits[Word: Hash]] Hash for Total[F]
 ```
 
-### Ord for Rev[T]
+### Ord for Rev\[T\]
 
 ```sysl
 impl[T: Ord] Ord for Rev[T]
 ```
 
-### Ord for Total[F]
+### Ord for Total\[F\]
 
 ```sysl
 impl[F: Float] Ord for Total[F]

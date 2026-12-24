@@ -322,7 +322,7 @@ Six constructors build an option — `flag` and `option` for one written both wa
 three more build the single-dash words of a C compiler's command line, `dash_flag`, `dash_option`
 and `prefix_option` ([below](#single-dash-words-and-families)). Only
 `name` and the table are required of `options`; `about`, `version` and `operands` are
-[defaults](/reference/functions/), so a program writes the ones it has.
+[defaults](/reference/declarations/#default-parameters-and-named-arguments), so a program writes the ones it has.
 
 **An option is named by the value that declares it**, not by a string or an index:
 

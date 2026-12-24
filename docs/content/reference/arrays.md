@@ -954,7 +954,7 @@ instantiation.
 Where a program has proved an index is inside and the optimizer cannot see the proof, the check can
 be left out by name. `xs.get_unchecked(i)` reads the `i`th element and `xs.set_unchecked(i, v)`
 writes it, on an array or a slice, with no test of `i` at all; everything else about the call —
-the element type, a `val` that may not be written, a [read-only view](#const-t-a-view-that-may-not-be-written) — is checked as a subscript is.
+the element type, a `val` that may not be written, a [read-only view](#const-t--a-view-that-may-not-be-written) — is checked as a subscript is.
 
 ```sysl
 val xs = [10, 20, 30]
@@ -1956,7 +1956,7 @@ println(store[0], store[3], heap[1])
 ```
 
 **A read-only view still allows `&`.** `&xs[0]` is a `*const T` — the address, read through and
-not written ([memory](/reference/memory/#const-t-a-pointer-that-is-read-through-and-not-written)) —
+not written ([memory](/reference/memory/#const-t--a-pointer-that-is-read-through-and-not-written)) —
 and it is how a view reaches a C function taking a `const T *` and a length. The library's own
 `find_byte` is `memchr` over exactly this, and a read-only view that could not yield an address could
 not be passed to C at all. This is *not* the rule for a `val` itself, where
