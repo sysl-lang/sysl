@@ -621,7 +621,7 @@ The model is **unification**: each parameter is solved by matching the declared 
 types against the actual argument types and the expected type. A parameter left undetermined by
 **both** directions is a compile error asking for an annotation on the binding, unless the
 declaration wrote a default for it ([§ A function's parameter may carry a
-default](#a-function-s-parameter-may-carry-a-default)). There is no silent default.
+default](#a-functions-parameter-may-carry-a-default)). There is no silent default.
 
 **A literal is consulted last**, because it has no type of its own to offer. A literal takes its type
 from where it appears, and a parameter still being solved cannot yet provide one. So an argument that
@@ -2015,7 +2015,7 @@ println(int(e), where(1))
 
 A parameter of a **trait**, a **struct**, or an **enum** may name the type to use when a use leaves it
 out (a function's and a method's may too, as a last resort, in
-[§ A function's parameter may carry a default](#a-function-s-parameter-may-carry-a-default)):
+[§ A function's parameter may carry a default](#a-functions-parameter-may-carry-a-default)):
 
 ```sysl
 struct Pair[A, B = A]
@@ -3904,7 +3904,7 @@ The unrolled loop takes the place of expansion, in the one direction the catalog
 ## A parameter may stand for a kind of count
 
 **`[count K]` declares a parameter that stands for how a reference is counted**: ordinary, as a
-[`&T`](/reference/memory/#t-counted-references) is, or atomic, as a
+[`&T`](/reference/memory/#t--counted-references) is, or atomic, as a
 [`&sync T`](/reference/memory/#sync-t-t-and-t) is. The two are distinct types and a field names one of
 them, so without it a tree node that serves both a one-thread collection and a shared one is written
 twice. `count` is a marker, as `const` and `..` are: `K` is neither a type nor a value, and takes no
@@ -3950,7 +3950,7 @@ println(depth(a), depth(c), depth[int, sync](b))
   one-thread kind, and a default may hand on a count written before it (`[count K, count J = K]`). A
   function's or a method's default (`vec_of[T, count K = plain](…)`) is its last resort, used only where
   nothing in the call or its binding settles the kind ([§ A function's parameter may carry a
-  default](#a-function-s-parameter-may-carry-a-default)); an `impl` block's takes none.
+  default](#a-functions-parameter-may-carry-a-default)); an `impl` block's takes none.
 - **`count`, `plain` and `sync` remain ordinary names** everywhere else. A count parameter sits
   beside type and `const` parameters in any order.
 

@@ -7,7 +7,7 @@ weight: 76
 `sysl.fenv` reads and sets the **floating-point environment** of the thread it runs on: the
 rounding mode, the five IEEE 754 exception flags, the flush-to-zero and default-NaN controls, and on
 Arm the input-denormal flag and the alternative half-precision control.
-What follows the environment is a [`@strict_fp`](/reference/attributes/#strict-fp-floating-point-that-follows-the-environment-it-runs-in)
+What follows the environment is a [`@strict_fp`](/reference/attributes/#strict_fp--floating-point-that-follows-the-environment-it-runs-in)
 body; an ordinary one's operations may be worked out while compiling or moved past a call, so the
 mode is no promise about them.
 
@@ -225,7 +225,7 @@ println(widened(f16.from_bits(0x7c00)))
 **The compiler knows `f16` only as IEEE's binary16.** A literal, a `const` and whatever the optimizer
 works out while compiling are IEEE's bits, and LLVM's strict conversions model the rounding mode and
 the exceptions, not this control. So with it on, a conversion follows it where the unit's instruction
-runs — in a [`@strict_fp`](/reference/attributes/#strict-fp-floating-point-that-follows-the-environment-it-runs-in)
+runs — in a [`@strict_fp`](/reference/attributes/#strict_fp--floating-point-that-follows-the-environment-it-runs-in)
 body, of a value read at run time — and what one the compiler can see answers is not something a
 program can count on. Off Arm, `f16` is IEEE's always, and the control is refused:
 
