@@ -35,7 +35,7 @@ struct HeldMoves
     givers: Buf[(string, TExpr, bool)]
     gathered: bool
 
-    // Whether a place no location names is the body's own storage, so that a store there lets nothing go.
+    // Whether a place is in an object the body made itself, so that a store there lets nothing go.
     own_place: &Fn(TExpr) -> bool
 end HeldMoves
 
@@ -229,11 +229,15 @@ private moved_to(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[string]
             return out
         end if
 
-        // A store at a place nobody can name is somebody else's storage, for good, unless it is shown to
-        // be the body's own.
-        val at = place_loc(m.org, op.place.unwrap())
+        // A store at a place nobody can name is somebody else's storage, for good. One into an object the
+        // body made is held by the local naming the object, as a store into a local is.
+        val place = op.place.unwrap()
 
-        if at != "" || !(m.own_place)(op.place.unwrap()) then out.push(at)
+        if (m.own_place)(place)
+            if own_box(place) is Some(n) then out.push(s"l:$n")
+        else
+            out.push(place_loc(m.org, place))
+        end if
 
         return out
     end if
@@ -272,6 +276,25 @@ private moved_to(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[string]
 
     out
 end moved_to
+
+// The local whose box a place is reached through, by fields, elements and dereferences.
+private own_box(place: TExpr) -> Option[string] = *place.kind match
+    TLoad(n, ty) -> ty match
+        Ref(_, _, _) -> Some(n)
+        _ -> None
+    TField(r, _, _) -> own_box(r)
+    TIndex(r, _, _) -> own_box(r)
+    TDeref(x, _) -> own_box(x)
+    _ -> None
+
+// Whether a place is inside a box whose local holds what `p` holds.
+private in_held_box(e: TExpr, p: KeptAt) -> bool
+    if !p.loc.starts_with("l:") then return false
+
+    own_box(e) match
+        Some(n) -> p.loc == s"l:$n"
+        None -> false
+end in_held_box
 
 // Every place the body `name` puts what `p` holds, reached through its arguments from `first` on. **A
 // pointer on the way that the callee holds is not what it points at**: `watch(o)` keeping `o` itself
@@ -335,6 +358,7 @@ end landing
 private carried(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
     if depth > 24 then return true
     if is_integer_type(texpr_type(e)) || !may_hold_pointer(m.cx, texpr_type(e)) then return false
+    if in_held_box(e, p) then return true
 
     *e.kind match
         TLoad(n, _) -> held_in(m, place_loc(m.org, e), p) || given(m, n, p, depth)
