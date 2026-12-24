@@ -1856,8 +1856,8 @@ compile a large program as several clangs at once, and `test` also runs one proc
 for a very large suite, builds several shards at once. Each of those pools is sized by the processor
 count. `--max-mem <size>` also holds each to what fits the budget: a child starts only where the
 ones already running, plus it, fit in what is left of the budget once the command's own memory is taken
-out of it. The new child is counted at the pool's estimate of one, and each one running at that or at the
-most it has been seen to hold, whichever is more. So a pool runs as many at
+out of it. Each one running is counted at the most it has been seen to hold, or at what it is expected to
+hold where that is more, and the new one at the pool's estimate. So a pool runs as many at
 once as the fewer of the processors and the budget allow. At least one always runs, so a budget
 smaller than any child makes the run slower, never stuck. The size is a whole number with a binary
 unit — `K`, `M`, `G` or `T`, in either case:
@@ -1870,8 +1870,13 @@ sysl build . --max-mem=512M
 Anything else, `0G` included, is refused before the command starts. The estimate of one child begins at a
 deliberately high figure — 2 GiB for a clang, 1 GiB for a test, 6 GiB for a shard's build — and
 then follows the peaks of the children that have ended, their mean plus their usual distance from it, so
-it comes down to what the run really uses. For tests the 1 GiB fades over the first eight to end, since a
-suite's quickest tests say little about its largest.
+it comes down to what the run really uses.
+
+**A test is judged by how long it has run.** Most tests of a suite end in milliseconds and hold next to
+nothing, and the few that compile a program or start a server run for seconds. So a test still running
+is counted at what the tests that ran as long as it has came to, or at 1 GiB where none has yet, and one
+about to start at 1 GiB too, or just under half the budget where that is less. A run of small tests
+therefore never makes room for a dozen large ones to start together.
 
 **A test's peak counts the processes it started, and theirs in turn**, as a shard's does: a test that
 runs a compiler or a server is charged what the whole tree of them held at once. It is sampled while the

@@ -259,7 +259,7 @@ mmg_estimate_mean()
     assert_eq(g.seen, 2)
 end mmg_estimate_mean
 
-@test("mmg: a few small tests to end first do not bring the estimate down to their size")
+@test("mmg: a few small children to end first do not bring a settling estimate down to their size")
 mmg_small_tests_first()
     var g = MemGate(TestSeedBytes, TestSettle)
 
@@ -320,15 +320,15 @@ mmg_estimate_follows()
     assert(g.estimate() < 1200, s"after shrinking the estimate is ${g.estimate()}")
 end mmg_estimate_follows
 
-@test("mmg: a child out is charged the most it has held, or the estimate where that is more")
+@test("mmg: what the children out are charged comes out of the budget before the next is fitted")
 mmg_room_charges_children_out()
     val g = MemGate(100, 1)
 
     // Nothing out: the budget over the estimate.
     assert_eq(g.room(18, 1000, 100), 10)
-    // Out and still small: charged as any child is, so the room does not move.
-    assert_eq(g.room(18, 1000, 100, 0, [0, 5, 100]), 10)
-    // One holds 600: it and four more, not ten.
+    // Out at the estimate each: the room does not move.
+    assert_eq(g.room(18, 1000, 100, 0, [100, 100, 100]), 10)
+    // One is charged 600: it and four more, not ten.
     assert_eq(g.room(18, 1000, 100, 0, [600]), 5)
     // This process's own share comes out first.
     assert_eq(g.room(18, 1000, 100, 200, [600]), 3)
@@ -340,6 +340,85 @@ mmg_room_charges_children_out()
     assert_eq(g.room(3, 1000, 100, 0, [100]), 3)
     assert_eq(g.room(18, 0, 100, 0, [5000]), 18)
 end mmg_room_charges_children_out
+
+// How many of 18 tests a 6 GiB budget lets out, where `out` are those out already: each one's peak and
+// how many milliseconds it has run.
+private mmg_test_room(out: []const (u64, long)) -> usize
+    var charges: Buf[u64] = buf()
+
+    for item in out
+        charges.push(mem_test_charge(item.0, item.1))
+
+    mem_room(Tests, 18, charges.view())
+end mmg_test_room
+
+@test("mmg: after a thousand small tests, only as many start together as would fit if they were large")
+mmg_burst_after_small_tests()
+    val g: u64 = 1073741824
+
+    reset_mem_gate()
+    force_mem_budget(Some(6 * g))
+
+    for _ in 0..<1000
+        mem_test_observed(1048576, 5)
+
+    assert_eq(mem_estimate(Tests), 1048576)
+    assert_eq(mem_fresh(Tests), g)
+    assert_eq(mmg_test_room([]), 6)
+    // Six just started, then a quarter of a second old and still small: no seventh.
+    assert_eq(mmg_test_room([(0, 1), (0, 1), (0, 1), (0, 1), (0, 1), (0, 1)]), 6)
+    assert_eq(mmg_test_room([(5, 300), (5, 300), (5, 300), (5, 300), (5, 300), (5, 300)]), 6)
+    // Four of them grown to 1.5 GiB fill it.
+    assert_eq(mmg_test_room([(3 * g / 2, 9000), (3 * g / 2, 9000), (3 * g / 2, 9000), (3 * g / 2, 9000)]), 4)
+
+    force_mem_budget(None)
+    reset_mem_gate()
+end mmg_burst_after_small_tests
+
+@test("mmg: a test out for a while is charged what those that ran as long came to, and the seed where none has")
+mmg_charged_by_age()
+    val g: u64 = 1073741824
+    val each: u64 = 402653184
+
+    reset_mem_gate()
+    force_mem_budget(Some(6 * g))
+
+    for _ in 0..<100
+        mem_test_observed(1048576, 5)
+
+    for _ in 0..<8
+        mem_test_observed(each, 2000)
+
+    assert_eq(mem_test_charge(0, 249), g)
+    assert_eq(mem_test_charge(0, 250), each)
+    assert_eq(mem_test_charge(0, 1500), each)
+    assert_eq(mem_test_charge(0, 3999), each)
+    assert_eq(mem_test_charge(0, 4000), g)
+    assert_eq(mem_test_charge(0, 600000), g)
+    // One that holds more than was expected of it is charged that at any age.
+    assert_eq(mem_test_charge(3 * g, 10), 3 * g)
+    assert_eq(mem_test_charge(3 * g, 1500), 3 * g)
+    // Eight that have shown their age leave room for three more: 6 GiB less eight at 384 MiB, at 1 GiB.
+    assert_eq(mmg_test_room([(0, 1500), (0, 1500), (0, 1500), (0, 1500),
+                             (0, 1500), (0, 1500), (0, 1500), (0, 1500)]), 11)
+
+    reset_mem_gate()
+    assert_eq(mem_test_charge(0, 1500), g)
+    force_mem_budget(None)
+end mmg_charged_by_age
+
+@test("mmg: a budget under two seeds still runs two small tests at once")
+mmg_small_budget_runs_two()
+    reset_mem_gate()
+    force_mem_budget(Some(268435456))
+    // Until one has ended a test is taken at the seed.
+    assert_eq(mem_room(Tests, 18), 1)
+
+    mem_test_observed(1048576, 5)
+    assert_eq(mem_room(Tests, 18), 2)
+    force_mem_budget(None)
+    reset_mem_gate()
+end mmg_small_budget_runs_two
 
 // -- a child's process tree --------------------------------------------------------------------------
 
@@ -421,8 +500,8 @@ mmg_run_counts_grandchildren()
     assert_eq(ran.len(), 10)
     assert_eq(begun, 6)
     assert(estimate >= 40000000, s"each test ended estimated at $estimate")
-    // 200 MiB fits three such tests and a fourth at the least the estimate may be.
-    assert(most <= 4, s"$most of them were out at once")
+    // Two fit 200 MiB at the least a test may be taken at, and once two are out no third does.
+    assert(most <= 2, s"$most of them were out at once")
 end mmg_run_counts_grandchildren
 
 @test("mmg: adding up the children's trees waits its turn, and never happens without a budget")
@@ -465,7 +544,7 @@ mmg_pools_apart()
     assert_eq(mem_seen(Clangs), 0)
     assert_eq(mem_seen(Shards), 0)
     assert_eq(mem_estimate(Clangs), ClangSeedBytes)
-    assert_eq(mem_estimate(Tests), TestSeedBytes / 8 * 7)
+    assert_eq(mem_estimate(Tests), 1048576)
     assert_eq(mem_estimate(Shards), ShardSeedBytes)
     reset_mem_gate()
     assert_eq(mem_seen(Tests), 0)

@@ -303,7 +303,8 @@ private struct Schedule
             g += 1
     end start_up_to
 
-    // Wait until at least one process out has ended, and take in what each that has came to.
+    // Wait until at least one process out has ended, or under a memory budget has been measured, and take
+    // in what each that has ended came to.
     //
     // **The wait is a poll**, since a process is waited for one at a time and any of them may be the
     // next to end. A sweep that finds none ended sleeps a millisecond, which is nothing beside what one
@@ -348,23 +349,26 @@ private struct Schedule
             self.flights = still
 
             for item in landed
-                if gated && item.0.child.is_some() then mem_observed(Tests, item.0.peak)
+                if gated && item.0.child.is_some()
+                    mem_test_observed(item.0.peak, whole_millis(monotonic() - item.0.began))
+                end if
 
                 self.take(item.0, item.1)
 
-            if !landed.is_empty() then return
+            // A sweep that measured returns too: what it saw, and the time gone by, may have made room.
+            if !landed.is_empty() || sampling then return
 
             sleep(millis(1))
     end land_any
 
-    // The peak so far of each process out, for the gate to weigh the next one against; empty without a
-    // memory budget.
+    // What the gate charges each process out, by the most it has held and how long it has been out; empty
+    // without a memory budget.
     held(self) -> Buf[u64]
         var out: Buf[u64] = buf()
 
         if mem_gated()
             for f in self.flights
-                out.push(f.peak)
+                out.push(mem_test_charge(f.peak, whole_millis(monotonic() - f.began)))
 
         out
     end held

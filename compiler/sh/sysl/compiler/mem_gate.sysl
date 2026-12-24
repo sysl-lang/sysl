@@ -30,8 +30,9 @@ import sysl.time.{micros, monotonic, whole_micros, Duration}
 //
 // ==The estimate== of one child begins at a conservative constant per pool and becomes the running mean
 // of the peaks seen plus their spread (`MemGate.estimate`), so the first children start as if each
-// were that large and the estimate comes down to what the run really costs as they end. For tests the
-// constant fades over the first eight to end, the quickest of a suite saying little about the rest.
+// were that large and the estimate comes down to what the run really costs as they end. A test is taken
+// at its age instead: small tests end in milliseconds, so one still out after a second is expected to
+// hold what the others that ran a second did (`TestAges`), and one just started what the constant says.
 //
 // ==A child already out is charged what it has been seen to hold==, where that is more than the
 // estimate, so a few large children hold the next one back while they run, whatever the small ones
@@ -50,8 +51,9 @@ const MarshalMemVariable: string = "MARSHAL_MEM_BYTES"
 
 // The seeds. A clang of a unit at the split threshold holds a gigabyte or more (`codegen_units.sysl`),
 // so two is the safe side of it. Most test processes of this compiler's own suite compile a program and
-// stay under one, the clang they start included. A shard child analyzes a share of a suite whose whole analysis left
-// 11.5 GB behind (`heap_memory.sysl`), so six -- half of that -- is what one shard is assumed to hold.
+// stay under one, the clang they start included. A shard child analyzes a share of a suite whose whole
+// analysis left 11.5 GB behind (`heap_memory.sysl`), so six -- half of that -- is what one shard is
+// assumed to hold.
 const ClangSeedBytes: u64 = 2147483648
 const TestSeedBytes: u64 = 1073741824
 const ShardSeedBytes: u64 = 6442450944
@@ -67,9 +69,10 @@ enum MemPool
     Shards
 end MemPool
 
-// How many tests end before the seed has no say. A suite's first tests to end are its quickest, and
-// often its smallest: four of them are no evidence of what the fifth will hold. A pool of clangs or of
-// shards is a few children of one kind, so there the first to end speaks for the rest.
+// How many of the tests that ran for some length end before the seed has no say on what one that long
+// holds. The first of them to end are the quickest, and often the smallest: one is no evidence of what
+// the next will hold. A pool of clangs or of shards is a few children of one kind, so there the first to
+// end speaks for the rest.
 const TestSettle: u64 = 8
 
 // How many of the latest peaks the estimate chiefly rests on.
@@ -126,16 +129,15 @@ struct MemGate
     end observe
 
     // How many children may be out at once: `most` (the processor cap), held to what `budget` fits once
-    // the `held` this process holds itself is taken out, and never under one. **`out` is the peak so
-    // far of each child already out**, which is charged that or `each`, whichever is more; the rest of
-    // the budget is filled at `each` apiece. No budget is no hold.
+    // the `held` this process holds itself is taken out, and never under one. `out` is what each child
+    // already out is charged, and the rest of the budget is filled at `each` apiece. No budget is no hold.
     room(self, most: usize, budget: u64, each: u64, held: u64 = 0, out: []const u64 = []) -> usize
         if budget == 0 || each == 0 then return most
 
         var left = mem_left(budget, held)
 
-        for peak in out
-            left = mem_left(left, if peak > each then peak else each)
+        for charge in out
+            left = mem_left(left, charge)
 
         val fits = u64(out.len) + left / each
         val n = if fits < 1 then 1 else fits
@@ -145,8 +147,26 @@ struct MemGate
 end MemGate
 
 private var mg_clangs = MemGate(ClangSeedBytes, 1)
-private var mg_tests = MemGate(TestSeedBytes, TestSettle)
+private var mg_tests = MemGate(TestSeedBytes, 1)
 private var mg_shards = MemGate(ShardSeedBytes, 1)
+
+// **What a test is expected to hold, once it has run this long.** A suite's tests are of two kinds, the
+// many that compute something in milliseconds and the few that compile a program for a minute, and
+// one mean over both is wrong for each: it lets a dozen compiles start at once at the size of the
+// thousand small tests before them. How long a test has been out tells them apart. So the peaks of the
+// tests that ran at least `TestAges[k]` milliseconds teach the estimate `k`, and a test out that long is
+// charged at it -- at the seed, where no test has run so long yet.
+private val TestAges: [4]long = [250, 1000, 4000, 16000]
+private var mg_ages = age_gates()
+
+private age_gates() -> Buf[MemGate]
+    var out: Buf[MemGate] = buf()
+
+    for _ in TestAges
+        out.push(MemGate(TestSeedBytes, TestSettle))
+
+    out
+end age_gates
 
 // When the children's process trees were last begun to be added up, and when they may be again
 // (`mem_sampling`).
@@ -167,7 +187,8 @@ reset_mem_gate()
     mg_settled = None
     mg_next = None
     mg_clangs = MemGate(ClangSeedBytes, 1)
-    mg_tests = MemGate(TestSeedBytes, TestSettle)
+    mg_tests = MemGate(TestSeedBytes, 1)
+    mg_ages = age_gates()
     mg_shards = MemGate(ShardSeedBytes, 1)
 
 // --- the size ---------------------------------------------------------------------------------------
@@ -313,7 +334,7 @@ mem_share(pool: MemPool, most: usize) -> Option[u64]
 
     if b == 0 then return None
 
-    val room = mem_room(pool, most)
+    val room = gate_of(pool).room(most, b, mem_estimate(pool), mem_held_here())
     val share = mem_left(b, mem_held_here()) / u64(room)
 
     Some(if share < 1 then 1 else share)
@@ -359,15 +380,55 @@ private set_gate(pool: MemPool, g: MemGate)
 // One child of `pool`, at its expected peak: the pinned estimate where a test pinned one.
 mem_estimate(pool: MemPool) -> u64 = mg_pinned.unwrap_or(gate_of(pool).estimate())
 
+// What a child of `pool` about to start is taken at: the estimate, and for a test never under the seed or
+// a little less than half of what the budget leaves once the `held` here is taken out, whichever is less.
+// **A test just started has shown nothing yet**, so a run of small
+// ones lets only as many start together as would fit if they were large. A small test ends before that
+// costs it anything, and one that lasts is soon charged by its age. Under half, so that a small budget
+// still runs two.
+mem_fresh(pool: MemPool, held: u64 = mem_held_here()) -> u64
+    val each = mem_estimate(pool)
+
+    if pool != Tests || mg_pinned.is_some() then return each
+
+    val near_half = mem_left(mem_budget(), held) / 16 * 7
+    val least = if TestSeedBytes < near_half then TestSeedBytes else near_half
+
+    if each > least then each else least
+end mem_fresh
+
+// What a clang or a shard child that is out is charged: the most it has held, or the estimate where that
+// is more.
+mem_charge(pool: MemPool, peak: u64) -> u64
+    val each = mem_estimate(pool)
+
+    if peak > each then peak else each
+
+// What a test that has been out for `age` milliseconds is charged: the most it has held, or what the
+// tests that ran as long came to (`TestAges`) where that is more -- and before the first of those ages,
+// what one about to start is.
+mem_test_charge(peak: u64, age: long) -> u64
+    var each = mem_fresh(Tests)
+
+    if mg_pinned.is_none()
+        for k in 0..<TestAges.len
+            if age >= TestAges[k] then each = mg_ages[k].estimate()
+
+    if peak > each then peak else each
+end mem_test_charge
+
 // How many of `pool`'s children may be out at once, of the `most` the processors allow: the budget is
 // the whole run's, so what this process holds itself -- a compilation's analysis, beside its clangs --
-// comes out of it first. `out` is what each child already out has been seen to hold.
+// comes out of it first. `out` is what each child already out is charged (`mem_charge`, `mem_test_charge`),
+// and each one more is taken at `mem_fresh`.
 mem_room(pool: MemPool, most: usize, out: []const u64 = []) -> usize
     val b = mem_budget()
 
     if b == 0 then return most
 
-    gate_of(pool).room(most, b, mem_estimate(pool), mem_held_here(), out)
+    val held = mem_held_here()
+
+    gate_of(pool).room(most, b, mem_fresh(pool, held), held, out)
 end mem_room
 
 // What this process holds itself, which a pinned budget leaves out so a test's own size does not move
@@ -384,6 +445,20 @@ mem_observed(pool: MemPool, peak: u64)
 
     g.observe(peak)
     set_gate(pool, g)
+
+// A test that ended after `age` milliseconds, at `peak` bytes.
+mem_test_observed(peak: u64, age: long)
+    mem_observed(Tests, peak)
+
+    for k in 0..<TestAges.len
+        if age < TestAges[k] then return
+
+        var g = mg_ages[k]
+
+        g.observe(peak)
+        mg_ages[k] = g
+    end for
+end mem_test_observed
 
 // How many children of `pool` have been seen to end with a peak, for a test to read.
 mem_seen(pool: MemPool) -> u64 = gate_of(pool).seen
@@ -468,7 +543,7 @@ mem_held(pool: MemPool, room: usize, most: usize)
 
     trace(s"the ${mem_shown(mem_budget())} memory budget holds ${pool_name(pool)} to $room at once " +
           s"of $most, " +
-          s"each estimated at ${mem_shown(mem_estimate(pool))}")
+          s"each estimated at ${mem_shown(mem_fresh(pool))}")
 end mem_held
 
 // Said under `--verbose` once a gated pool is done: where its estimate ended, over how many children,
