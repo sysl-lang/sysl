@@ -80,8 +80,11 @@ node_effects(drops: Map[string, string], e: TExpr) -> Buf[NodeEffect]
 
         // An atomic may store its operand in what it is handed the address of: `atomic_cas` its second, for
         // the first is what it expects to find there.
-        TAtomic(_, addr, ops, _, at, _) ->
-            if !ops.is_empty() then out.push(EWrites(plain_write(pointed_at(addr, at), ops[ops.len() - 1])))
+        TAtomic(op, addr, ops, _, at, _) ->
+            if !ops.is_empty()
+                out.push(EWrites(plain_write(pointed_at(addr, at), ops[ops.len() - 1])))
+                note_predicates(&out, ops[ops.len() - 1], checked_with(atomic_result_check(op, addr)))
+            end if
 
         // A call, a store and a waker handed on are read as themselves by every walk.
         TCall(_, _, _, _) | TCallPtr(_, _, _, _) | TVCall(_, _, _, _, _) | TStore(_, _, _, _) | TStep(_, _) -> ()
@@ -90,13 +93,14 @@ node_effects(drops: Map[string, string], e: TExpr) -> Buf[NodeEffect]
         TVecStore(_, _, _) | TVaStart(_) | TVaEnd(_) | TVaCopy(_, _) | TVaPass(_) | TVaArg(_, _) -> ()
 
         // A pointer moved along its storage is still made of the pointer.
-        TIncDec(_, _, _, _, _) | TConstrainedStep(_, _, _, _) -> ()
+        TIncDec(_, _, _, _, _) -> ()
 
         // An invariant and a predicate are handed what they check.
         TStructInvCheck(v, _, inv_fn) -> out.push(ERuns(checking_call(inv_fn, v)))
         TRecheck(_, recv, _, inv_fn) -> out.push(ERuns(checking_call(inv_fn, recv)))
         TConstrainedCheck(v, ty) -> note_predicates(&out, v, value_predicates(v, ty))
         TConstrainedValid(v, ty) -> note_predicates(&out, v, predicates_of(all_checks(ty)))
+        TConstrainedStep(v, ty, _, _) -> note_predicates(&out, v, predicates_of(all_checks(ty)))
 
         // Made of what it is given, or read out of it: `value_parts`.
         TBox(_, _) | TArrayLit(_, _) | TArrayFill(_, _) | TBufLit(_, _) | TBufFill(_, _, _) | TErase(_, _, _) |
@@ -142,7 +146,7 @@ hidden_calls(e: TExpr) -> Buf[(TExpr, string)]
             return hidden_write_calls(TWrite(place, op, v, dispatch, buf(), check))
         TIncDec(place, op, _, _, check) -> return hidden_write_calls(TWrite(place, op, place, None, buf(), check))
         TTry(_, _, _, _, _, _, _) | TStructInvCheck(_, _, _) | TRecheck(_, _, _, _) | TConstrainedCheck(_, _) |
-        TConstrainedValid(_, _) ->
+        TConstrainedValid(_, _) | TConstrainedStep(_, _, _, _) | TAtomic(_, _, _, _, _, _) ->
             val said = *e.kind match
                 TTry(_, _, _, _, _, _, _) -> "?"
                 _ -> ""
@@ -156,23 +160,15 @@ hidden_calls(e: TExpr) -> Buf[(TExpr, string)]
     out
 end hidden_calls
 
-// The same for a write: its operator's member, the predicate of the type it writes, and each invariant
-// it re-establishes.
+// The same for a write: its operator's member, each predicate along the chain of the type it writes, and
+// each invariant it re-establishes.
 hidden_write_calls(w: TWrite) -> Buf[(TExpr, string)]
     var out: Buf[(TExpr, string)] = buf()
 
     if w.dispatch.is_some() then out.push((updated_value(w), if w.op.ends_with("=") then w.op else s"${w.op}="))
 
-    if w.constraint.is_some()
-        var checks: Buf[NodeEffect] = buf()
-
-        note_predicate(&checks, w.place, w.constraint.unwrap())
-
-        for x in checks
-            x match
-                ERuns(call) -> out.push((call, ""))
-                EWrites(_) -> ()
-    end if
+    for name in checked_with(w.constraint)
+        out.push((checking_call(name, w.place), ""))
 
     for c in w.check
         out.push((checking_call(c.inv_fn, c.value), ""))
