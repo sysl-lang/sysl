@@ -3232,11 +3232,15 @@ nearest of three boundaries: a parenthesized group, an argument, or a statement.
 apply(f: int -> int, x: int) -> int = f(x)
 
 println(apply(_ + 1, 41), apply(_ * 2, 21))
+println(apply(x = 20, f = _ + 1))
 ```
 
 ```output
 42 42
+21
 ```
+
+An argument written with its name is an argument like any other, so `f = _ + 1` is `f = x -> x + 1`.
 
 A group is the way to place the boundary when the other two fall in the wrong place. It also limits
 the closure: **the closure closes at the group, so anything outside the group applies to the closure
