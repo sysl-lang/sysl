@@ -189,8 +189,9 @@ rejected: a precondition checked after part of the work is not a precondition, a
 belongs at the top because that is where a reader looks for what the function guarantees, not because
 that is when it runs.
 
-`require` is checked on entry. `ensure` is checked before **every** return, including early ones.
-Both accept an optional message. A clause that does not hold stops the program, and first writes
+`require` is checked on entry. `ensure` is checked before **every** return, including early ones and a
+failing `?`, once the function's `defer`s have run and its locals are gone — it describes what the
+caller gets. Both accept an optional message. A clause that does not hold stops the program, and first writes
 what failed, the message, and where to standard error: `half(-1)` above says `require failed: x
 must be non-negative (main.sysl:2:13)`, and a clause with no message says `require failed` and the
 place.
@@ -291,7 +292,7 @@ it. The other two test traps: `@test(should_trap)` **passes if the program stops
 test a trap, since a trap cannot be caught; the test runner observes it from outside the program.
 
 `assert(cond)` traps when the condition is false and reports the file and line where it failed. It
-is [`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line),
+is [`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line),
 so the line is yours rather than the library's — and a checking helper of your own marked
 `@track_caller` too reports the line that called the helper.
 

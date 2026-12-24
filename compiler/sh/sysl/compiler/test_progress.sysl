@@ -1,8 +1,12 @@
 module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
-import sysl.signal.{watch, send, Watch, INT, TERM, KILL}
-import sysl.sync.{Atomic, SpinLock}
+import sysl.fs.IoError
+import sysl.io.poll.{Event, Poller}
+import sysl.io.wait.Readable
+import sysl.process.{start, Output}
+import sysl.signal.{listen, raise, watch, send, Listener, Watch, HUP, INT, TERM, KILL}
+import sysl.sync.{spin_hint, Atomic, SpinLock}
 import sysl.threads.spawn
 import sysl.time.{monotonic, sleep, millis, whole_millis}
 
@@ -18,8 +22,12 @@ import sysl.time.{monotonic, sleep, millis, whole_millis}
 // SIGINT even while the main thread is inside a compile, writes what is buffered at once, then names
 // every process in flight -- file, test, phase, how long -- and the compile if that is where the run
 // was, kills the test processes (each is in a group of its own, so the signal sent to the run's group
-// never reached them), and exits. That is all done in a few milliseconds: a job runner that sends
-// TERM waits a fixed five seconds before it sends KILL.
+// never reached them), takes the run's scratch directory away (`run_scratch.sysl`), and exits. That is
+// all done in a few milliseconds, or two seconds where the tests left thousands of files: a job runner
+// that sends TERM waits a fixed five seconds before it sends KILL.
+//
+// Every other command has a watcher too (`waiting`), which ends the tools the run has out, takes the
+// scratch directory away and lets the signal end the process.
 
 const FlushAfterMillis: long = 500
 
@@ -136,8 +144,18 @@ compiling_done()
     guard.unlock()
 
 // The process `id` is in flight: a test of `file` called `name`, running as `pid`.
+//
+// One started in the moment the run was being stopped is not on the list the stop kills, and the lock
+// is never given back after a stop, so it is ended here.
 process_started(id: usize, file: string, name: string, pid: int)
-    guard.lock()
+    while !guard.try_lock()
+        if run_stopping()
+            _ = send(-i64(pid), KILL)
+            parked()
+        end if
+
+        spin_hint()
+
     flying.push(InFlight(id, file, name, now_millis(), pid))
     guard.unlock()
 
@@ -185,28 +203,27 @@ stop_report(signal_name: string) -> string
     guard.unlock()
     text
 
-// The state of the watcher thread: set once its handlers are installed.
-private struct Watcher
-    ready: Atomic[i32]
-
-private watching(w: *Watcher)
-    val ended = watch(TERM).unwrap()
-    val interrupted = watch(INT).unwrap()
-
-    w.ready.store(1)
-
+// The watcher of a `sysl test`.
+private watching(_: *Atomic[i32])
     loop
-        if ended.take() then stopped("SIGTERM", 143)
-
-        if interrupted.take() then stopped("SIGINT", 130)
+        noted_stop() match
+            0 -> ()
+            TERM -> stopped("SIGTERM", 143)
+            INT -> stopped("SIGINT", 130)
+            other -> stopped("SIGHUP", 128 + other)
 
         guard.lock()
         write_out(buffer.due(now_millis()))
         guard.unlock()
         sleep(millis(10))
 
-// Write what is buffered, then what was in flight, then kill the test processes and leave.
+// Write what is buffered, then what was in flight, then kill the test processes, take the run's scratch
+// directory away and leave.
+//
+// A builder is asked first, so that it ends the clangs it has out -- which nothing here knows of --
+// and is killed a moment later whatever it did.
 private stopped(signal_name: string, code: int)
+    stopping.store(1)
     guard.lock()
 
     val now = now_millis()
@@ -218,42 +235,232 @@ private stopped(signal_name: string, code: int)
     for item in flying
         _ = send(-i64(item.pid), KILL)
 
-    for pid in building_pids
-        _ = send(i64(pid), KILL)
+    if !building_pids.is_empty()
+        for pid in building_pids
+            _ = send(i64(pid), TERM)
 
+        sleep(millis(BuilderGrace))
+
+        for pid in building_pids
+            _ = send(i64(pid), KILL)
+    end if
+
+    drop_scratch(StopMillis)
     exit(code)
+end stopped
 
-// The build child's hold on SIGTERM and SIGINT (`hold_stops`).
-private var held_stops: Buf[&Watch] = buf()
+// How long a build child is given to end its clangs, in milliseconds: it looks for a stop every ten.
+private const BuilderGrace: long = 40
 
-/** In a build child: SIGTERM and SIGINT are taken and left, so a stop sent to the whole group is the
- * runner's to report -- it says the compile was in flight, then kills this process. A child that died
- * of the signal first would end the runner's wait before its watcher could say anything. A handler
- * rather than an ignored disposition, so a clang started from here still stops on the signal.
+// --- every other way a run is stopped -----------------------------------------------------------------
+
+// Set once a stop is being acted on, by the thread that acts on it. Whatever the rest of the process
+// then finds -- a clang that died of the signal, a directory that is gone -- is the stop's doing and is
+// not to be reported: the threads that would report it wait for the end instead (`parked`).
+private var stopping: Atomic[i32] = Atomic(0)
+
+/** Whether this run is being stopped. */
+run_stopping() -> bool = stopping.load() != 0
+
+/** Waits for the watcher to end the process. */
+parked()
+    sleep(millis(10000))
+    exit(1)
+
+// Set while `sysl config` has the terminal, which it must put back before it ends.
+private var stops_elsewhere: Atomic[i32] = Atomic(0)
+
+/** Whether a stop is somebody else's to act on from here: the settings menu's, which watches for one
+ * itself and leaves by its own way out.
  */
-hold_stops()
-    watch(TERM) match
-        Ok(w) -> held_stops.push(w)
-        Err(_) -> ()
+leave_stops_alone(on: bool) = stops_elsewhere.store(if on then 1 else 0)
 
-    watch(INT) match
-        Ok(w) -> held_stops.push(w)
-        Err(_) -> ()
-end hold_stops
+// The tools this process has out -- a clang, a `git` -- which a stop ends before their directory goes.
+private var tools: Buf[int] = buf()
 
-/** Starts the thread that watches for SIGTERM and SIGINT. Called once, by the command-line program
- * when it is running `sysl test`; a compiler called from a test never starts one.
+/** The tool running as `pid` is out. */
+tool_started(pid: int)
+    guard.lock()
+    tools.push(pid)
+    guard.unlock()
+
+    // Started as the others were being ended.
+    if run_stopping() then _ = send(i64(pid), TERM)
+end tool_started
+
+/** The tool that ran as `pid` has ended, of a signal or not. **A tool a signal ended may be the first
+ * this process hears of a stop sent to its whole group**, so the watcher is given a moment to say so
+ * before the tool's end is taken for a failure.
  */
-watch_for_stop()
+tool_ended(pid: int, signalled: bool)
+    guard.lock()
+
+    var kept: Buf[int] = buf()
+
+    for item in tools
+        if item != pid then kept.push(item)
+
+    tools = kept
+    guard.unlock()
+
+    var waited = 0
+
+    while signalled && !run_stopping() && waited < 50
+        sleep(millis(1))
+        waited += 1
+
+    if run_stopping() then parked()
+end tool_ended
+
+/** `sysl.process.capture` with standard error collected, for a tool that may run for long: one a stop
+ * ends.
+ */
+tool_ran(program: string, args: []const string) -> Result[Output, IoError]
+    val child = start(program, args, stderr = true)?
+
+    tool_started(child.pid())
+
+    val ran = child.wait()
+
+    tool_ended(child.pid(), ended_by_signal(ran))
+    ran
+end tool_ran
+
+/** Whether what a wait answered is a process a signal ended. */
+ended_by_signal(ran: Result[Output, IoError]) -> bool = ran match
+    Ok(o) -> o.status match
+        Signalled(_) -> true
+        _ -> false
+    Err(_) -> false
+
+// Every tool out asked to end, and killed where it has not within a third of a second. A clang asked
+// removes the half-written file it was making.
+private end_tools()
+    for sig in [TERM, KILL]
+        var waited = 0
+
+        while waited < 300
+            guard.lock()
+
+            val out = tools.copy()
+
+            guard.unlock()
+
+            if out.is_empty() then return
+
+            if waited == 0
+                for pid in out
+                    _ = send(i64(pid), sig)
+
+            sleep(millis(5))
+            waited += 5
+end end_tools
+
+// C's `signal`, for the two things `sysl.signal` has no call for: finding out that a signal was ignored
+// when this program started, and giving one back its default while it is still watched.
+private extern "signal" c_signal(sig: int, handler: usize) -> usize
+
+// Whether `sig` does anything: `nohup` starts a program with `HUP` ignored, and a shell one it runs in
+// the background with `INT` ignored, and a program that then watched it would be stopped by it after
+// all. Asking means setting, so it is set to ignored and put back.
+private heeded(sig: int) -> bool
+    val was = c_signal(sig, 1)
+
+    if was == 1 then return false
+
+    _ = c_signal(sig, was)
+    true
+end heeded
+
+// The stops this program heeds, watched from its first moment, so that one arriving while the scratch
+// directory is being made is kept for the watcher rather than ending the process there and then. The
+// main thread fills it and the watcher alone reads it afterwards.
+private var noted: Buf[&Watch] = buf()
+
+/** Starts keeping the stops this program heeds. Called first of all, and once. A `sysl test`, which
+ * `testing` says this is, answers TERM and INT however it was started.
+ */
+note_stops(testing: bool)
+    for sig in [TERM, INT, HUP]
+        if !(testing && sig != HUP) && !heeded(sig) then continue
+
+        watch(sig) match
+            Ok(w) -> noted.push(w)
+            Err(_) -> ()
+end note_stops
+
+// A stop that has come since the last time of asking, or zero.
+private noted_stop() -> int
+    for w in noted
+        if w.take() then return w.signal()
+
+    0
+end noted_stop
+
+// The watcher of every command but `test`. It sleeps in the kernel until a signal comes, since a program
+// `sysl run` started may run for days; where it cannot be woken by one it looks fifty times a second.
+private waiting(_: *Atomic[i32])
+    var heard: Buf[&Listener] = buf()
+    val poller = Poller.open().ok()
+
+    if poller.is_some()
+        for w in noted
+            listen(w.signal()) match
+                Ok(l) -> if poller.unwrap().register(l.fd(), [Readable], 0).is_ok() then heard.push(l)
+                Err(_) -> ()
+
+    val woken = !noted.is_empty() && heard.len() == noted.len()
+    var events = [Event.none; 4]
+
+    loop
+        val sig = noted_stop()
+
+        if sig != 0 && stops_elsewhere.load() == 0 then ended_by(sig)
+
+        if !woken || poller.unwrap().wait(events[..], None).is_err() then sleep(millis(20))
+
+        for l in heard
+            _ = l.take()
+end waiting
+
+// Ends this process as `sig` would have, once what it has out and its scratch directory are gone.
+private ended_by(sig: int)
+    stopping.store(1)
+    end_tools()
+    drop_scratch(StopMillis)
+    _ = c_signal(sig, 0)
+    _ = raise(sig)
+    exit(128 + sig)
+
+// The watcher of a build child (`hold_stops`).
+private holding(_: *Atomic[i32])
+    loop
+        if noted_stop() != 0
+            stopping.store(1)
+            end_tools()
+
+            // The runner has long since ended this process, unless the runner is itself gone.
+            parked()
+        end if
+
+        sleep(millis(10))
+end holding
+
+/** In a build child: a stop ends the tools this process has out and nothing else, so one sent to the
+ * whole group is the runner's to report -- it says the compile was in flight, then kills this process.
+ * A child that died of the signal first would end the runner's wait before its watcher could say
+ * anything. The scratch directory is the runner's too.
+ */
+hold_stops() = watcher_started(&holding)
+
+/** Starts the thread that acts on the stops `note_stops` keeps. Called once, by the command-line
+ * program; a compiler called from a test never starts one. `testing` is a `sysl test`, which says what
+ * it was doing and leaves with a status; any other command ends as the signal ends it.
+ */
+watch_for_stop(testing: bool)
     run_began = now_millis()
+    watcher_started(if testing then &watching else &waiting)
 
-    val w: &sync Watcher = Watcher(Atomic(0))
-
-    spawn(&watching, &*w, 1024 * 1024) match
-        Some(_) ->
-            var waited = 0
-
-            while w.ready.load() == 0 && waited < 1000
-                sleep(millis(1))
-                waited += 1
-        None -> ()
+// Where there is no thread to act on them the signals do again what they did before.
+private watcher_started(body: *extern(@lets_out *Atomic[i32]) -> unit) =
+    if spawn(body, &stopping, 1024 * 1024).is_none() then noted = buf()

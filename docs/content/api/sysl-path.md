@@ -40,7 +40,7 @@ says so, and why a file name may not be text at all.
 
 ## Index
 
-[`components`](#components) [`extension`](#extension) [`file_name`](#file_name) [`is_absolute`](#is_absolute) [`is_relative`](#is_relative) [`is_valid_pattern`](#is_valid_pattern) [`join`](#join) [`join_all`](#join_all) [`matches`](#matches) [`normalize`](#normalize) [`parent`](#parent) [`relative_to`](#relative_to) [`separator`](#separator) [`stem`](#stem) [`PathLike`](#pathlike) [PathLike for []const u8](#pathlike-for-const-u8) [PathLike for []u8](#pathlike-for-u8) [PathLike for string](#pathlike-for-string)
+[`components`](#components) [`extension`](#extension) [`file_name`](#file_name) [`is_absolute`](#is_absolute) [`is_relative`](#is_relative) [`is_valid_pattern`](#is_valid_pattern) [`join`](#join) [`join_all`](#join_all) [`matches`](#matches) [`normalize`](#normalize) [`parent`](#parent) [`relative_to`](#relative_to) [`separator`](#separator) [`stem`](#stem) [`PathLike`](#pathlike) [PathLike for \[\]const u8](#pathlike-for-const-u8) [PathLike for \[\]u8](#pathlike-for-u8) [PathLike for string](#pathlike-for-string)
 
 ## Functions
 
@@ -278,13 +278,13 @@ needs none of them, nor the trait's name.
 
 ## Implementations
 
-### PathLike for []const u8
+### PathLike for \[\]const u8
 
 ```sysl
 impl PathLike for []const u8
 ```
 
-### PathLike for []u8
+### PathLike for \[\]u8
 
 ```sysl
 impl PathLike for []u8

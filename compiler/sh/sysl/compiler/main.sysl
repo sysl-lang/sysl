@@ -22,7 +22,7 @@ val Misused: int = 2
 
 // What `sysl --version` answers. Written here as well as in `package.hocon`, because a program is
 // handed nothing about its own manifest; the test beside this file keeps the two in step.
-const Version: string = "0.23.1"
+const Version: string = "0.23.3"
 
 // The answer to a command line: the lines to say, and the status to exit with. What
 // `--explain-escapes` reports is said on the same channel, in the order it was found.
@@ -62,6 +62,7 @@ run_cli_reported(args: []const string, say: string -> unit, note: string -> unit
     sweep_c_objects()
     sweep_roots()
     sweep_std_artifacts()
+    release_archives()
     close_explain_sink()
     code
 end run_cli_reported
@@ -150,6 +151,12 @@ private run_cli_command(args: []const string, say: string -> unit, note: string 
     // The clang `--cc` named, wherever it was written, so that the standard module's own rebuild --
     // reached by no command's arguments -- builds with the compiler the person chose.
     name_cc(named_cc_of(args))
+
+    // A command that keeps what it builds reads each file once (`build_reads.sysl`). One that writes
+    // the project, or answers an editor, reads the disk each time.
+    if keeps_builds(args[1]) then begin_build_reads()
+
+    defer end_build_reads()
 
     args[1] match
         "emit-ast" -> emit_ast_command(args, say, note)
@@ -1839,6 +1846,21 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
         return tested_in_child(file, note, report, within, shards, build_jobs)
     end if
 
+    // From here each file is read once, for the key and the compilation alike (`build_reads.sysl`).
+    begin_build_reads()
+
+    // The link child takes the suite the build child compiled (`test_child.sysl`) rather than compiling
+    // it, and holds what it reads of the project to what that process read.
+    val stashed = test_build_stashed() match
+        None -> None
+        Some(at) -> stash_read(at) match
+            None ->
+                note(refused(s"the compiled tests at $at could not be read"))
+                return Failed
+            Some(s) ->
+                take_reads(s.reads)
+                Some(s)
+
     // In a shard's child, the files this shard builds stand where `--file`'s names do for the build,
     // and `--file`'s own still choose what runs (`test_shards.sysl`).
     val shard = test_shard()
@@ -1887,8 +1909,12 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
     //
     // **A `--file` run builds only the files it needs** (`test_selection.sysl`), so it has an entry of
     // its own, under its names; the whole tree's binary holds every test and answers it too.
+    //
+    // **The link child is handed the key** the suite was compiled under, and asks for no binary: the one
+    // it is to make is the answer (`StashedBuild.key`).
     val narrowing = !std && narrows_tests(building)
-    val keys = if narrowing then run_cache_keys_for(narrowed_test_command("test", building), "test", file,
+    val keys = if stashed.is_some() then twice(stashed.unwrap().key)
+    else if narrowing then run_cache_keys_for(narrowed_test_command("test", building), "test", file,
                                                      named, level, cc)
     else twice(run_cache_key_for(if std then "test --std" else "test", file, named, level, cc))
 
@@ -1901,30 +1927,29 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
 
     // A cached suite was compiled without the report being asked for, so one that wants
     // `--explain-escapes` or `--explain-borrows` compiles again, as `run` does.
-    val replay = !explaining()
+    val replay = !explaining() && stashed.is_none()
 
+    //
+    // It is held for the run (`hold_program`), and one that has gone by then is a miss.
     if replay
-        cached_test_build(keys.0) match
-            Some(hit) -> return tests_run(file, hit.0, hit.1, opts, seconds, false, run, note, report, within, keep,
+        held_test_build(keys.0) match
+            Some(hit) -> return tests_run(file, hit.0, hit.1, opts, seconds, hit.2, run, note, report, within, keep,
                                           shard)
             None -> ()
     end if
 
     if replay && narrowing
-        cached_test_build(keys.1) match
-            Some(hit) -> return tests_run(file, hit.0, hit.1, opts, seconds, false, run, note, report, within, keep,
+        held_test_build(keys.1) match
+            Some(hit) -> return tests_run(file, hit.0, hit.1, opts, seconds, hit.2, run, note, report, within, keep,
                                           shard)
             None -> ()
 
     // What this build's C reads is gathered afresh: it is part of where the binary is kept.
     clear_files_read()
 
-    // The link child takes the suite the build child compiled (`test_child.sysl`) rather than compiling it.
-    val stashed = test_build_stashed()
-
-    val made_build = if std then std_test_build_of(file, named)
+    val made_build = if std then std_test_build_of(file, named, within)
     else if stashed.is_some() then test_build_restored(file, named, stashed.unwrap())
-    else test_build_of(file, named, level, if narrowing then building else buf())
+    else test_build_of(file, named, level, if narrowing then building else buf(), true, within)
 
     val build = made_build match
         Err(why) ->
@@ -1940,6 +1965,11 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
             say_failure(why, note)
             return Failed
         Ok(made) -> made
+
+    // A name `--file` gave has no test: said now, with nothing analyzed.
+    build.untested match
+        Some(found) -> return untested_said(file, found, opts.filters, within, note)
+        None -> ()
 
     if !build.emitted.report.is_empty()
         // **A build that failed only for want of this target** is skipped where a workspace's runner
@@ -1968,32 +1998,53 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
     if selected_in(build.tests, opts.filters, building).is_empty()
         return tests_run(file, "", build.tests, opts, seconds, false, run, note, report, within, keep, shard)
 
+    // A narrowing that left nothing out built the whole tree, which is kept as the whole tree's.
+    val key = if build.dropped_files > 0 then keys.0 else keys.1
+
     // **A build child links nothing itself**: it hands the compiled suite to a fresh child and exits
     // (`test_child.sysl`), so the link's clangs never run beside what the compilation left behind.
     if !std && stashed.is_none()
         test_build_child() match
             Some(child) ->
+                val read = files_read_since(0)
+
                 return stash_written(child.0, StashedBuild(build.emitted.text, build.emitted.links,
-                                                           build.emitted.archives, build.tests,
-                                                           files_read_since(0), build.dropped_files), note)
+                                                           build.emitted.archives, build.tests, read,
+                                                           noted_digests(read), key, reads_handed(),
+                                                           build.dropped_files), note)
             None -> ()
     end if
 
-    // A narrowing that left nothing out built the whole tree, which is kept as the whole tree's.
-    val key = if build.dropped_files > 0 then keys.0 else keys.1
+    for _ in 0..<CacheAttempts
+        val made = build_test_binary_cached(file, build, cc, level, key) match
+            Err(refusal) ->
+                note(refused(refusal.message))
+                return Failed
+            Ok(built) -> built
 
-    val made = build_test_binary_cached(file, build, cc, level, key) match
-        Err(refusal) ->
-            note(refused(refusal.message))
-            return Failed
-        Ok(built) -> built
+        if !made.1
+            return tests_run(file, made.0, build.tests, opts, seconds, true, run, note, report, within, keep, shard)
 
-    // The list is written **after** the binary and read back before either is used, so a run that
-    // died between the two leaves a slot the next one rebuilds rather than one it half believes.
-    if made.1 then write_test_list_at(made.0, build.tests)
+        // The list is written **after** the binary and read back before either is used, so a run that
+        // died between the two leaves a slot the next one rebuilds rather than one it half believes.
+        write_test_list_at(made.0, build.tests)
 
-    tests_run(file, made.0, build.tests, opts, seconds, !made.1, run, note, report, within, keep, shard)
+        // Held for the run, as a replayed one is; one removed before it could be is linked again.
+        hold_program(made.0) match
+            Some(exe) -> return tests_run(file, exe.0, build.tests, opts, seconds, exe.1, run, note, report, within,
+                                          keep, shard)
+            None -> ()
+
+    note(refused(s"the tests were linked $CacheAttempts times and each time removed from the run cache before " +
+        "they could be started — something is clearing the cache while this runs"))
+    Failed
 end test_suite
+
+// A cached suite held for a run: the binary to start, its tests, and whether the binary's directory is
+// the run's to remove (`hold_program`).
+private held_test_build(key: Option[string]) -> Option[(string, Buf[TTest], bool)] = cached_test_build(key) match
+    None -> None
+    Some(hit) -> hold_program(hit.0).map((exe) -> (exe.0, hit.1, exe.1))
 
 // One run-cache key standing for both of `test_project`'s, where there is no narrowed build.
 private twice(key: Option[string]) -> (Option[string], Option[string]) = (key, key)
@@ -2068,6 +2119,40 @@ nothing_to_run(file: string, all: Buf[TTest], programs: Buf[string], filters: Bu
     None
 end nothing_to_run
 
+// What is said of `--file` names that have no test, found before the suite was built: `nothing_to_run`'s
+// message and status, without its count of tests -- which the analysis makes -- and with a line saying
+// why of each name. Where every name is one it is no failure, and where another name has tests it is a
+// misuse of the command.
+private untested_said(file: string, found: Untested, filters: Buf[string], within: Buf[string],
+                      note: string -> unit) -> int
+    // A binary's suite that has nothing chosen says nothing, as above.
+    if chosen_binary_for(file).is_some() && found.all then return Fine
+
+    if found.bare
+        if !binaries_tested(file) then note(s"no '@test' functions in $file")
+        return Fine
+    end if
+
+    var said: Buf[string] = buf()
+
+    for named in found.names
+        said.push(named)
+
+        // With another name answered, the first without a test is the one refused.
+        if !found.all then break
+
+    val named = join((if found.all then within else said).view(), "', '")
+    val patterns = s"'${join(filters.view(), "' or '")}'"
+    val asked = if found.all && !filters.is_empty() then s"$patterns in file '$named'" else s"in file '$named'"
+    var out = s"no test matches $asked"
+
+    for name in said
+        out = out + (if found.files.has(name) then s"\n'$name' declares no test" else s"\nno file is named '$name'")
+
+    note(out)
+    if found.all then Fine else Misused
+end untested_said
+
 // The chosen tests, run and reported. `discard` is false for a binary in the cache, which is the
 // whole point of it being there. `exe` is empty where no `@test` function was chosen.
 private tests_run(file: string, exe: string, all: Buf[TTest], opts: TestOptions, seconds: int,
@@ -2077,7 +2162,9 @@ private tests_run(file: string, exe: string, all: Buf[TTest], opts: TestOptions,
 
     if shard.is_none()
         nothing_to_run(file, all, run.files, opts.filters, within, note) match
-            Some(code) -> return code
+            Some(code) ->
+                if discard && exe != "" then discard_test_binary(exe)
+                return code
             None -> ()
     end if
 
@@ -2564,19 +2651,46 @@ end targets_command
 // Where `main` writes one line: a refusal about the command, and a mistake in the command line with
 // the usage under it, go to standard error, as the reference writes them, and everything else to
 // standard output.
+//
+// A run that is being stopped says nothing more: what it would say is what the stop did to it.
 private said_to_terminal(line: string)
+    if run_stopping() then parked()
+
     if line.starts_with(RefusalLead) || line.starts_with(OptionLead) then eprints(line + "\n")
     else prints(line + "\n")
 
-main(args: []string)
+// Where the compiler starts: the platform's own `main`, at C's signature, because a declared
+// `main(args: []string)` is stopped by an argument that is not UTF-8 before its first line, and `run`
+// has to pass such an argument on (`command_line.sysl`).
+@export("main")
+compiler_main(argc: i32, argv: **u8) -> i32
+    var words: Buf[[]const u8] = buf()
+
+    for i in 0..<int(argc) do words.push(c_text(argv[i]))
+
+    val args = command_line(words.view()) match
+        Ok(read) -> read.into_view()
+        Err(why) ->
+            eprints(refused(why) + "\n")
+            return i32(Misused)
+
     // A `sysl test` builds in a child of its own (`test_child.sysl`), which leaves the stops to the
     // runner that started it.
-    if args.len > 1 && args[1] == "test"
-        if test_build_child().is_some()
-            hold_stops()
-        else
-            watch_for_stop()
-            build_tests_with(executable_path())
+    //
+    // Any other run has a scratch directory of its own, made here while there is one thread
+    // (`run_scratch.sysl`), and a watcher that takes it away if the run is stopped.
+    val testing = args.len > 1 && args[1] == "test"
+
+    if testing && test_build_child().is_some()
+        note_stops(testing)
+        share_scratch()
+        hold_stops()
+    elif makes_scratch(args)
+        note_stops(testing)
+        own_scratch(testing)
+        watch_for_stop(testing)
+
+        if testing then build_tests_with(executable_path())
     end if
 
     val run: &sync CliRun = CliRun(as_ptr(args), args.len, Atomic(i32(Fine)))
@@ -2584,10 +2698,17 @@ main(args: []string)
     on_compiler_stack(&run_cli_here, &*run)
     flush_report()
 
-    val code = int(run.code.load())
+    drop_scratch()
 
-    if code != Fine then exit(code)
-end main
+    if run_stopping() then parked()
+
+    run.code.load()
+end compiler_main
+
+// Whether a command line could need somewhere to put a file: every command but the ones that only answer
+// a question about sysl itself.
+private makes_scratch(args: []const string) -> bool =
+    args.len > 1 && args[1] != "targets" && asked_outright(args) == ""
 
 // What the thread the command line runs on is handed (`compiler_stack.sysl`): the arguments, as their
 // storage and their count -- a slice may not cross to another thread, a pointer may, and `main` waits

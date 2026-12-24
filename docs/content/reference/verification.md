@@ -21,7 +21,7 @@ executable condition does not supply on its own, and the backend that discharges
 no proof-only build, no specification subset the compiler declines to execute, and a check the prover
 proves redundant is still compiled — a program whose emitted code depended on whether a prover was
 available, and on how long it was given, is one nobody could reason about. The single exception is
-[ghost code](#ghost-what-costs-nothing-to-say), and it is legible in the source rather than in a
+[ghost code](#ghost--what-costs-nothing-to-say), and it is legible in the source rather than in a
 flag.
 
 ## `for all` and `for some`
@@ -569,13 +569,15 @@ something the program would do. Nor is an argument the call can change under the
 read out of a global, a local whose address the same call was handed, or one a later argument assigns
 (`f(n, n++)`), is not the value the promise was made about.
 
-**Nor is a clause that something running after its check may have made false.** An `ensure` is checked
-before the function's `defer`s run and before its locals are let go of, so a function that sets
-`g.open = 1`, promises `g.open == 1` and has `defer g.open = 0` passes its check and hands the caller a
-closed gate. A clause that reads through a pointer, a reference or a module `var` is therefore repeated
-only where the function has no `defer` and lets go of nothing with a destructor behind it. One over the
-answer and the parameters alone — `ensure result >= 0` — is out of reach of both. A function that a `?`
-can leave says nothing to its caller, because the clause is not checked on that way out.
+**A clause holds when the caller goes on, because it is checked last**: after the function's `defer`s and
+the destructors of its locals, and on every way out, a failing `?` among them
+([when an `ensure` is checked](/reference/errors/#when-an-ensure-is-checked)). What is let go of after
+the check is what the clauses themselves read — a parameter they name that the function holds a count
+of, and what `old` kept. Where a destructor may run there, a clause that reads through a pointer, a
+reference or a module `var` is not repeated, since that destructor could have changed it, and neither
+is one a later clause could have changed by calling something. A clause over the answer and the
+parameters alone — `ensure result >= 0` — is out of reach of both and always is. An `async` function's
+clauses are checked as its task finishes, so the call that made the task is told nothing.
 
 **A clause that puts an index below a view's length also says the view has storage.** `i < xs.len`
 cannot hold of an empty view, and a view of one element or more points into a buffer, an array or a
@@ -666,7 +668,7 @@ of some other type, or by C, which are the writer's promise to keep exactly as e
 about raw memory is ([the memory model](/reference/memory/)).
 
 **It is wired to the same switch as the check.** The one clause that does not run is one naming a
-[ghost function](#ghost-what-costs-nothing-to-say), and such a clause is not told to the optimizer
+[ghost function](#ghost--what-costs-nothing-to-say), and such a clause is not told to the optimizer
 either — by that same test, rather than by a second one that could drift from it. There is no build
 mode, flag or optimization level that strips a check sysl emitted, and were one ever added it would
 have to take the assumption with it: an optimizer told something the program no longer establishes is

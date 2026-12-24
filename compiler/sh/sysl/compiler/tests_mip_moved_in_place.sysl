@@ -9,6 +9,9 @@ import sysl.process.capture
 // out of a call through an object, bound by a pattern, as a wrapping canvas hands on the covers of the one
 // it wraps. The neighbours are the moves that do leave: into module storage, and into the slots of a
 // buffer that lasts longer.
+//
+// An address a body stores, that is moved before the body overwrites the place, is held where it was
+// moved (`keeps_moved.sysl`), and is taken back only by overwriting that place too.
 
 // -- the harness ----------------------------------------------------------------------------------
 
@@ -339,8 +342,444 @@ mip_address_shared()
                 None -> ()
         """, "'f' keeps its parameter 'p' (it is passed to 'move', which lets what it reads through it out)")
 
-// TODO: un-ignore when a callee's move between two fields is followed in the frame that lent the storage.
-@test(ignore: "a frame does not follow its address when a callee moves it to another field of storage it was handed")
+// -- an address stored, moved, and taken back where it was stored ------------------------------------
+
+// Every function of a program named here is refused for an address of its own `x`, or for a value
+// holding it.
+private mip_all_refused(text: string, names: []const string)
+    if xvr_no_library() then return
+
+    val out = mip_outcome(text)
+
+    assert_eq(out.1, -1, out.0)
+
+    for n in names
+        assert(out.0.index_of(s"the address of a local of '$n'").is_some(), s"$n is not refused: ${out.0}")
+end mip_all_refused
+
+private const mip_moves: string = raw"""
+    var spare = 7
+    var told: *int = &spare
+
+    struct Cell
+        last: *int
+        next: *int
+
+        finish(*self)
+            self.last = self.next
+    end Cell
+
+    struct Own
+        cell: Cell
+        mid: *int
+        hook: Option[*int]
+
+    move(o: *Own) = o.cell.finish()
+    first(o: *Own) = o.mid = o.cell.next
+    second(o: *Own) = o.cell.last = o.mid
+
+    """
+
+@test("an address a callee moves is still held once the field it was stored in is overwritten")
+mip_moved_by_a_callee()
+    mip_all_refused(mip_moves + raw"""
+        by_function(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            move(o)
+            o.cell.next = &spare
+        end by_function
+
+        by_method(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            o.cell.finish()
+            o.cell.next = &spare
+        end by_method
+
+        by_two(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            first(o)
+            second(o)
+            o.cell.next = &spare
+            o.mid = &spare
+        end by_two
+
+        in_a_loop(o: *Own)
+            var x = 1
+
+            for i in 0..<2
+                move(o)
+                o.cell.next = &x
+
+            o.cell.next = &spare
+        end in_a_loop
+
+        in_a_branch(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+
+            if spare == 7 then move(o)
+
+            o.cell.next = &spare
+        end in_a_branch
+
+        take(o: *Own)
+            o.cell.last = o.cell.next
+            o.cell.next = &spare
+        end take
+
+        by_a_taker(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            take(o)
+        end by_a_taker
+
+        under_a_defer(o: *Own)
+            var x = 1
+
+            defer o.cell.next = &spare
+
+            o.cell.next = &x
+            move(o)
+        end under_a_defer
+
+        unhook(o: *Own)
+            o.hook match
+                Some(p) -> o.mid = p
+                None -> ()
+        end unhook
+
+        by_a_pattern(o: *Own)
+            var x = 1
+
+            o.hook = Some(&x)
+            unhook(o)
+            o.hook = None
+        end by_a_pattern
+
+        main()
+            var o = Own(Cell(&spare, &spare), &spare, None)
+
+            by_function(&o)
+            by_method(&o)
+            by_two(&o)
+            in_a_loop(&o)
+            in_a_branch(&o)
+            by_a_taker(&o)
+            under_a_defer(&o)
+            by_a_pattern(&o)
+        end main
+        """, ["by_function", "by_method", "by_two", "in_a_loop", "in_a_branch", "by_a_taker", "under_a_defer",
+              "by_a_pattern"])
+
+@test("an address read back by the body, or put in module storage by a callee, is still held")
+mip_moved_out()
+    mip_all_refused(mip_moves + raw"""
+        by_itself(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            o.cell.last = o.cell.next
+            o.cell.next = &spare
+        end by_itself
+
+        by_a_local(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+
+            val q = o.cell.next
+
+            o.cell.last = q
+            o.cell.next = &spare
+        end by_a_local
+
+        tell(o: *Own) = told = o.cell.next
+
+        by_a_teller(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            tell(o)
+            o.cell.next = &spare
+        end by_a_teller
+
+        stash(p: *int) = told = p
+
+        by_value(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            stash(o.cell.next)
+            o.cell.next = &spare
+        end by_value
+
+        get(o: *Own) -> *int = o.cell.next
+
+        by_an_answer(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            o.cell.last = get(o)
+            o.cell.next = &spare
+        end by_an_answer
+
+        main()
+            var o = Own(Cell(&spare, &spare), &spare, None)
+
+            by_itself(&o)
+            by_a_local(&o)
+            by_a_teller(&o)
+            by_value(&o)
+            by_an_answer(&o)
+        end main
+        """, ["by_itself", "by_a_local", "by_a_teller", "by_value", "by_an_answer"])
+
+@test("a parameter stored, moved and taken back is kept where it was moved")
+mip_moved_parameter()
+    mip_all_refused(mip_moves + raw"""
+        put(o: *Own, p: *int)
+            o.cell.next = p
+            move(o)
+            o.cell.next = &spare
+        end put
+
+        into_storage(o: *Own)
+            var x = 1
+
+            put(o, &x)
+        end into_storage
+
+        tell(o: *Own) = told = o.cell.next
+
+        lend(o: *Own, p: *int)
+            o.cell.next = p
+            tell(o)
+            o.cell.next = &spare
+        end lend
+
+        into_a_module(o: *Own)
+            var x = 1
+
+            lend(o, &x)
+        end into_a_module
+
+        main()
+            var o = Own(Cell(&spare, &spare), &spare, None)
+
+            into_storage(&o)
+            into_a_module(&o)
+        end main
+        """, ["into_storage", "into_a_module"])
+
+@test("an address moved by a call through an object is still held")
+mip_moved_by_an_object()
+    mip_all_refused(mip_moves + raw"""
+        trait Mover
+            go(&self, o: *Own)
+
+        struct A
+            n: int
+
+        impl Mover for A
+            go(&self, o: *Own) = o.cell.last = o.cell.next
+
+        through_an_object(m: &Mover, o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            m.go(o)
+            o.cell.next = &spare
+        end through_an_object
+
+        main()
+            var o = Own(Cell(&spare, &spare), &spare, None)
+
+            through_an_object(A(1), &o)
+        end main
+        """, ["through_an_object"])
+
+@test("an address a fallible callee stores where it also overwrites is held")
+mip_moved_by_a_fallible_callee()
+    mip_all_refused(mip_moves + raw"""
+        try_put(o: *Own, p: *int) -> Option[int]
+            o.cell.last = p
+            Some(1)
+        end try_put
+
+        by_a_question(o: *Own) -> Option[int]
+            var x = 1
+            val n = try_put(o, &x)?
+
+            Some(n)
+        end by_a_question
+
+        main()
+            var o = Own(Cell(&spare, &spare), &spare, None)
+
+            println(s"${by_a_question(&o).unwrap_or(0)}")
+        end main
+        """, ["by_a_question"])
+
+@test("an address taken back everywhere it went, or never moved, is lent")
+mip_taken_back_everywhere()
+    mip_prints(mip_moves + raw"""
+        no_move(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            o.cell.next = &spare
+        end no_move
+
+        move_before(o: *Own)
+            var x = 1
+
+            move(o)
+            o.cell.next = &x
+            o.cell.next = &spare
+        end move_before
+
+        both_cleared(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            move(o)
+            o.cell.next = &spare
+            o.cell.last = &spare
+        end both_cleared
+
+        put_both(o: *Own, p: *int)
+            o.cell.next = p
+            move(o)
+            o.cell.next = &spare
+            o.cell.last = &spare
+        end put_both
+
+        lent(o: *Own)
+            var x = 1
+
+            put_both(o, &x)
+        end lent
+
+        other_field(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            second(o)
+            o.cell.next = &spare
+        end other_field
+
+        chain_backwards(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            second(o)
+            first(o)
+            o.cell.next = &spare
+            o.mid = &spare
+        end chain_backwards
+
+        swap(o: *Own)
+            val t = o.cell.last
+
+            o.cell.last = o.cell.next
+            o.cell.next = t
+        end swap
+
+        swapped(o: *Own)
+            var x = 1
+
+            o.cell.next = &x
+            swap(o)
+            o.cell.last = &spare
+        end swapped
+
+        peek(o: *Own) -> int = *o.cell.next
+
+        only_read(o: *Own) -> int
+            var x = 1
+            val old = o.cell.next
+
+            o.cell.next = &x
+
+            val seen = peek(o) + *o.cell.next
+
+            o.cell.next = old
+            seen
+        end only_read
+
+        deferred(o: *Own)
+            var x = 1
+
+            defer o.cell.next = &spare
+            defer o.cell.last = &spare
+
+            o.cell.next = &x
+            move(o)
+        end deferred
+
+        struct Box
+            p: *int
+
+        into_its_own_box(o: *Own)
+            var x = 1
+            val r: &Box = Box(&spare)
+
+            o.cell.next = &x
+            r.p = o.cell.next
+            o.cell.next = &spare
+        end into_its_own_box
+
+        main()
+            var o = Own(Cell(&spare, &spare), &spare, None)
+
+            into_its_own_box(&o)
+            no_move(&o)
+            move_before(&o)
+            both_cleared(&o)
+            lent(&o)
+            other_field(&o)
+            chain_backwards(&o)
+            swapped(&o)
+
+            val seen = only_read(&o)
+
+            deferred(&o)
+            println(s"$seen ${*o.cell.last} ${*o.cell.next} ${*o.mid}")
+        end main
+        """, "2 7 7 7\n")
+
+// TODO: un-ignore when a callee is asked what it moves out of module storage it was not handed.
+@test(ignore: "a callee handed nothing is not asked what it moves between two places in module storage")
+mip_moved_within_a_module()
+    mip_all_refused(mip_moves + raw"""
+        var next: *int = &spare
+
+        shift() = told = next
+
+        by_a_module(o: *Own)
+            var x = 1
+
+            next = &x
+            shift()
+            next = &spare
+        end by_a_module
+
+        main()
+            var o = Own(Cell(&spare, &spare), &spare, None)
+
+            by_a_module(&o)
+        end main
+        """, ["by_a_module"])
+
+@test("an address a callee moves within storage a call answered is held once the frame takes it back")
 mip_address_taken_back()
     mip_refused(mip_cell + raw"""
         move(h: *Holder)

@@ -148,12 +148,18 @@ private tbc_in_process(args: []const string) -> TbcAnswer
     for item in args
         line.push(item)
 
+    // Under no memory budget: what these cases read is `--jobs` and `--build-jobs`, and the share of a
+    // budget this test was itself handed (`mem_share`) would hold the clangs to one at a time.
+    force_mem_budget(Some(0))
+
     val code = run_cli_reported(line.view(),
         said ->
             if said.starts_with(RefusalLead) || said.starts_with(OptionLead) then *e = *e + said + "\n"
             else *o = *o + said + "\n",
         said -> *e = *e + said + "\n",
         piece -> *o = *o + piece)
+
+    force_mem_budget(None)
 
     TbcAnswer(code, tbc_steady(out), tbc_steady(err))
 end tbc_in_process
@@ -299,8 +305,17 @@ private tbc_stash() -> StashedBuild
 
     files.push("/usr/include/stdio.h")
 
+    var digests: Buf[string] = buf()
+
+    digests.push("12:ab")
+
+    var reads: Buf[string] = buf()
+
+    reads.push("b/x/y.sysl")
+    reads.push("3:cd")
+
     StashedBuild("define i32 @main() {\n  ret i32 0\n}\n\0 and past a NUL", links, archives, tbc_plan().tests,
-                 files, 3)
+                 files, digests, Some("a key"), reads, 3)
 end tbc_stash
 
 // The stash as the build child writes it, in a directory of its own, read back.
@@ -331,6 +346,9 @@ tbc_stash_round_trips()
     assert_eq(back.links[2], "with: a colon")
     assert_eq(back.archives[0], "/a b/root.a")
     assert_eq(back.files_read[0], "/usr/include/stdio.h")
+    assert_eq(back.digests[0], "12:ab")
+    assert_eq(back.key.unwrap(), "a key")
+    assert_eq(back.reads[1], "3:cd")
     assert_eq(back.dropped_files, 3)
     assert_eq(back.tests.len(), 2)
     assert_eq(back.tests[0].display, "a name: with a colon\nand a newline")
@@ -340,7 +358,7 @@ end tbc_stash_round_trips
 
 @test("tbc: an empty compiled suite reads back too -- no text, no lists")
 tbc_empty_stash_round_trips()
-    val back = tbc_stash_round(StashedBuild("", buf(), buf(), buf(), buf(), 0)).unwrap()
+    val back = tbc_stash_round(StashedBuild("", buf(), buf(), buf(), buf(), buf(), None, buf(), 0)).unwrap()
 
     assert_eq(back.text, "")
     assert_eq(back.dropped_files, 0)

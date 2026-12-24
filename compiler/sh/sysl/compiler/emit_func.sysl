@@ -29,6 +29,7 @@ gen_function(e: *Emit, f: TFunc) -> Option[IrFunc]
     for item in f.ensures
         if !ghostly(e, item.cond) then e.ensures.push(item)
 
+    e.kept = kept_for_clauses(e, f)
     e.self_name = f.name
     e.oom_here = oom_in_scope(e, f.name)
 
@@ -287,20 +288,17 @@ gen_function(e: *Emit, f: TFunc) -> Option[IrFunc]
                     trace_answer(e, Some(r), Some(v), None, f.ret_ty)
                     trace_close(e, mark)
                     answer_count(e, r, f.ret_ty, v)
-                    emit_ensures(e, Some(v))
-                    release_all_as(e, exit_returning(e, Some(r), v, f.ret_ty))
+                    leave_ensured(e, exit_returning(e, Some(r), v, f.ret_ty), Some(v))
                     emit_sysl_ret(e, f.ret_ty, v)
                 else
                     gen_expr(e, r)
                     trace_answer(e, Some(r), None, None, f.ret_ty)
                     trace_close(e, mark)
-                    emit_ensures(e, None)
-                    release_all(e)
+                    leave_ensured(e, Leaving, None)
                     emit_term(e, InRet(None, None))
             None ->
                 if no_value(f.ret_ty)
-                    emit_ensures(e, None)
-                    release_all(e)
+                    leave_ensured(e, Leaving, None)
                     emit_term(e, InRet(None, None))
                 else if e.layout.indirect(f.ret_ty)
                     emit(e, InStore(lty(e, f.ret_ty), VZero, sret_param(), AccPlain, None))
@@ -469,20 +467,13 @@ private coro_result(e: *Emit, f: TFunc)
                 trace_answer(e, Some(r), Some(v), None, result)
                 trace_close(e, mark)
                 retain_value(e, result, v)
-                emit_ensures(e, Some(v))
-
-                e.exit = exit_returning(e, Some(r), v, result)
-                coro_deliver(e, v)
-                e.exit = Leaving
+                coro_deliver(e, v, exit_returning(e, Some(r), v, result), Some(v))
             else
                 gen_expr(e, r)
                 trace_answer(e, Some(r), None, None, result)
                 trace_close(e, mark)
-                emit_ensures(e, None)
-                coro_deliver(e, VNothing)
-        None ->
-            emit_ensures(e, None)
-            coro_deliver(e, VNothing)
+                coro_deliver(e, VNothing, Leaving, None)
+        None -> coro_deliver(e, VNothing, Leaving, None)
 
     finish_coroutine(e)
 end coro_result
@@ -569,31 +560,25 @@ gen_indirect_return(e: *Emit, r: TExpr, mark: Option[Val] = None)
     trace_answer(e, Some(r), None, Some(dest), texpr_type(r))
     trace_close(e, mark)
 
-    if !e.ensures.is_empty()
-        val v = fresh_reg(e)
-
-        emit(e, InLoad(v, lty_of(e, r), dest, AccPlain, None))
-        emit_ensures(e, Some(v))
-    else emit_ensures(e, None)
-
-    // An `errdefer` waiting asks the value's tag, and its binder the failure's payload, both read
-    // back out of the storage -- a load only a function with one pays for.
+    // An `errdefer` waiting asks the value's tag, and its binder the failure's payload, both read back
+    // out of the storage too. Nothing let go of on the way out can reach that storage, so one load
+    // serves both.
+    var answer: Option[Val] = None
     var exit = Leaving
 
-    if errdefer_pending(e)
+    if !e.ensures.is_empty() || errdefer_pending(e)
         val v = fresh_reg(e)
 
         emit(e, InLoad(v, lty_of(e, r), dest, AccPlain, None))
+        answer = Some(v)
         exit = exit_returning(e, Some(r), v, texpr_type(r))
     end if
 
     if e.coro.is_some()
-        e.exit = exit
-        coro_deliver(e, VNothing)
-        e.exit = Leaving
+        coro_deliver(e, VNothing, exit, answer)
         return
     end if
 
-    release_all_as(e, exit)
+    leave_ensured(e, exit, answer)
     emit_term(e, InRet(None, None))
 end gen_indirect_return

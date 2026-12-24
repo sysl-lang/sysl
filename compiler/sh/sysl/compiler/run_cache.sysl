@@ -498,7 +498,7 @@ private program_fingerprint(path: string, t: Target) -> Result[string, Refusal]
 
         for item in carried
             // C is bytes, not text: a Latin-1 byte in a comment is still a file to hash.
-            val bytes = read_bytes(item) match
+            val bytes = build_bytes(item) match
                 Err(e) -> return Err(Refusal(s"cannot read ${io_refusal(item, e)}"))
                 Ok(got) -> got
 
@@ -516,7 +516,7 @@ private program_fingerprint(path: string, t: Target) -> Result[string, Refusal]
     chosen_binary_for(root) match
         None -> ()
         Some(b) ->
-            val bytes = read_bytes(b.file) match
+            val bytes = build_bytes(b.file) match
                 Err(e) -> return Err(Refusal(s"cannot read ${io_refusal(b.file, e)}"))
                 Ok(got) -> got
 
@@ -715,7 +715,7 @@ end seal_run_entry
 // Where to link, for a build that is about to happen: a path in the cache under the first key, with
 // the directory already made, or nothing where there is no cache to write into. It is where the link
 // is staged; `settle_run_entry` moves what was linked to the second key once the build has said which
-// files it read.
+// files it read, and leaves it where it was linked where the build moved (`build_reads.sysl`).
 //
 // **The build links beside the slot and renames onto it** (`link_into_cache`), rather than into the
 // slot itself -- another run may be starting the binary already there -- or into a temporary copied
@@ -738,18 +738,24 @@ end run_cache_reserve
 
 // A program linked at `pending` for the key `slot` was reserved under, kept: the list of files the
 // build's C read written beside the first key, the program published under the second key those files
-// come to, and sealed. The path it can be started from is the answer -- the first key's own slot where
-// a file the build read has already gone, which keeps nothing a lookup would find.
+// come to, and sealed. The path it can be started from is the answer.
+//
+// **The second key is made from what the build's C read, as it was read** (`noted_key`), not from the
+// files as they are now. And **a build that moved is not kept at all** (`build_reads.sysl`): its program
+// stays at `pending`, a name no key comes to and no other process has, and is started from there.
 settle_run_entry(pending: string, slot: string) -> Result[string, string]
+    moved_reason() match
+        Some(why) ->
+            trace(s"not kept: $why")
+            return Ok(pending)
+        None -> ()
+
     val dir = parent_of(slot).unwrap_or(".")
     val key = basename(slot)
     val read = files_read_sorted(0)
+    val settled = s"$dir/${noted_key(key, read)}"
 
-    val settled = files_key(key, read) match
-        Some(second) -> s"$dir/$second"
-        None -> slot
-
-    if settled != slot then keep_list(s"$dir/$key$ReadsSuffix", join(read.view(), "\n"))
+    keep_list(s"$dir/$key$ReadsSuffix", join(read.view(), "\n"))
 
     publish_file(pending, settled) match
         Err(_) -> return Err(settled)
@@ -758,8 +764,7 @@ settle_run_entry(pending: string, slot: string) -> Result[string, string]
     // Sealed after it is published, so a seal never describes a file that is not yet there; a
     // second build publishing onto the slot in between leaves a seal that does not match it, which
     // is a miss (`run_cache_hit`).
-    if settled != slot then seal_run_entry(settled)
-
+    seal_run_entry(settled)
     Ok(settled)
 end settle_run_entry
 

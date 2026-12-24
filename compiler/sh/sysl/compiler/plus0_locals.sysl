@@ -1280,8 +1280,7 @@ private event_stmt(e: *Emit, g: &Gather, sink: &EventSink, s: TStmt) = s match
 
         if g.index.has(name) then sink.def(init.kind, name)
     TAsm(_, _, effects, span) ->
-        for item in effects.clobbers
-            if item == "memory" then hidden_event(sink, "inline assembly that may write memory", span)
+        if asm_may_write(effects.memory) then hidden_event(sink, "inline assembly that may write memory", span)
     _ -> ()
 
 private event_write(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string], params: Set[string],
@@ -1296,9 +1295,11 @@ private event_write(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string]
     event_check(e, sink, checked_with(w.constraint), w.place.span)
 end event_write
 
-// A `where` predicate run on a value about to be bound or stored: a call of its function.
-private event_check(e: *Emit, sink: &EventSink, predicate: Option[string], at: Span) =
-    if predicate.is_some() then event_call(e, sink, predicate.unwrap(), at)
+// The `where` predicates run on a value about to be bound or stored: a call of each one's function.
+private event_check(e: *Emit, sink: &EventSink, predicates: Buf[string], at: Span)
+    for name in predicates
+        event_call(e, sink, name, at)
+end event_check
 
 // A store: to a local of the frame's own it writes no edge, but it writes that local -- a root's
 // death where the local is one. Anywhere else, the edges `note_store` names.
@@ -1375,9 +1376,9 @@ private event_node(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string],
             if dispatch.is_some() then event_call(e, sink, dispatch.unwrap().name, x.span)
 
             event_check(e, sink, checked_with(check), x.span)
-        TConstrainedCheck(_, target) -> event_check(e, sink, predicate_of(target), x.span)
-        TConstrainedValid(_, target) -> event_check(e, sink, predicate_of(target), x.span)
-        TConstrainedStep(_, target, _, _) -> event_check(e, sink, predicate_of(target), x.span)
+        TConstrainedCheck(value, target) -> event_check(e, sink, value_predicates(value, target), x.span)
+        TConstrainedValid(_, target) -> event_check(e, sink, checked_with(Some(target)), x.span)
+        TConstrainedStep(_, target, _, _) -> event_check(e, sink, checked_with(Some(target)), x.span)
         TCall(name, _, _, _) -> event_call(e, sink, name, x.span)
         TCompare(_, cmps) ->
             for cmp in cmps
@@ -1413,7 +1414,9 @@ private event_node(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string],
                                                s"'${shown(name)}' is asked whether it is the only reference", x.span,
                                                ""))
                 None -> ()
-        TAtomic(op, _, _, _, at, _) ->
+        TAtomic(op, addr, _, _, at, _) ->
+            event_check(e, sink, checked_with(atomic_result_check(op, addr)), x.span)
+
             if op != "load"
                 val es = edge_sink()
 

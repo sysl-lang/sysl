@@ -202,7 +202,7 @@ main()
 Some(ab) None
 ```
 
-**`?` converts between error types through [`From`](#a-converts-through-from)**, so `map_err` is for
+**`?` converts between error types through [`From`](#a--converts-through-from)**, so `map_err` is for
 a transformation the type system does not know about, such as rewording a message or renumbering a
 code, rather than for joining two layers of a program. Where the two error types are not related by
 a `From` block, write `step().map_err(to_mine)?`.
@@ -220,7 +220,7 @@ unwrap(self) -> T = self match
 
 `unwrap_failed` writes `panic:`, the words and `caller_location()` to standard error, and calls
 `abort()` ([what stopping looks like](#what-stopping-looks-like)). The
-[`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line) on
+[`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line) on
 both is what makes the location the line that called `unwrap`.
 
 So "a bug stops the program" does not require the compiler to know every way of stopping. Two
@@ -316,7 +316,7 @@ unseen — handle it ('?', 'match', '.unwrap()'), or write '_ = …' to drop it 
 **Reading the value in any way is what silences it**: `?`, a `match`, a binding, a method call such as
 `.unwrap()` or `.is_ok()`, passing it to a function, returning it. Where dropping it really is
 meant — a temporary file removed on the way out, where a removal that fails changes nothing — **`_ =`
-drops it on purpose** ([`_` discards a part](/reference/expressions/#discards-a-part)), and the call
+drops it on purpose** ([`_` discards a part](/reference/expressions/#_-discards-a-part)), and the call
 still runs:
 
 ```sysl
@@ -341,7 +341,7 @@ count 0
 count 1
 ```
 
-The rule follows the position, not the form, as [statement position](/reference/expressions/#statement-position-discards-a-block-s-value)
+The rule follows the position, not the form, as [statement position](/reference/expressions/#statement-position-discards-a-blocks-value)
 does: a branch of an `if` or an arm of a `match` in statement position, a loop body, a `defer`ed
 call and the last line of a function returning nothing each drop what they compute, and each is
 told at the call. A generic body is told once, where it is written, when what it drops is a
@@ -450,7 +450,7 @@ A body yielding something a `?` cannot carry is told so in the words a declared 
 `(n: int) -> half(n)? + 1` yields an `int`, and its `?` "may only be used in a function returning
 Option, not int". **`?`s propagating two different errors name neither**, since nothing says which
 the closure returns. Where the body names it — its last line a call returning `Result[int, Fault]`,
-say — each `?` converts into it [through `From`](#a-converts-through-from); where nothing does, you
+say — each `?` converts into it [through `From`](#a--converts-through-from); where nothing does, you
 write the type where the closure is stored or passed:
 
 ```sysl
@@ -695,7 +695,7 @@ error return trace (origin first):
 ### What records a site
 
 - **A `?` on a `Result` that takes its failure arm** records the position of the `?`, after any
-  [`From` conversion](#a-converts-through-from) — the conversion is part of the hop, not a frame of
+  [`From` conversion](#a--converts-through-from) — the conversion is part of the hop, not a frame of
   its own.
 - **An `Err(...)` a function hands back as its result** is the origin: the body's value, the value
   of a `return`, or an arm of an `if` or a `match` in either place, as deeply as they nest. A
@@ -864,7 +864,7 @@ reports its whole chain when it is switched back in.
   before a store is made current, never to the current one. What a store holds is read only through
   `sysl.debug` while it is current.
 - **On a freestanding target the switch is one store of a pointer**, and recording or pruning pays
-  one call to the [hook](#a-trace-per-core-or-inside-the-task-s-own-map) that answers it — never a
+  one call to the [hook](#a-trace-per-core-or-inside-the-tasks-own-map) that answers it — never a
   `?` that succeeds. A kernel's switch code written in assembly may write
   `sysl_error_trace_current` itself. On a hosted target the trace stays the thread's own object, so
   recording pays nothing for the switch: `use_error_trace` copies the live trace out to the store
@@ -926,7 +926,7 @@ println(parse("").expect("a number"))
 ```
 
 prints `panic: a number: "empty input" (main.sysl:3:22)` — the line that called `expect`, since it
-is [`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line)
+is [`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line)
 — and then
 
 ```text
@@ -1002,7 +1002,7 @@ before the program stops. So `defer` is for releasing a resource, not for restor
 | `T::Succ` past `T::Last`, `T::Pred` below `T::First` | below |
 | overflow of `+`, `-`, `*` where an operand came through a ranged type | below |
 | in a **debug build**, overflow of a plain `+`, `-`, `*`, a unary `-`, or a written integer conversion | `i8(200)`, `x * 2` past the width |
-| the same in **every build**, inside a [`@checked`](/reference/attributes/#checked-integer-overflow-that-traps-in-every-build) function or block, or in a package that says [`checked_overflow = true`](/reference/packages/#overflow-that-traps-in-every-build) | `x * 2` past the width |
+| the same in **every build**, inside a [`@checked`](/reference/attributes/#checked--integer-overflow-that-traps-in-every-build) function or block, or in a package that says [`checked_overflow = true`](/reference/packages/#overflow-that-traps-in-every-build) | `x * 2` past the width |
 
 **A build is debug or release, and the one difference is integer overflow.** `sysl test` and `sysl
 run` build in debug; `sysl build` and every other command build in release; `--debug` and
@@ -1141,7 +1141,7 @@ does [`T::Make(p)`](/reference/reflection/#building-a-value-a-field-at-a-time) m
 value with a field still `None`: `'P' was made from a partial value whose field 'P.y' is None
 (main.sysl:8:8)`. So does an integer overflow, naming the operation and its types — `integer
 overflow: int * int (main.sysl:3:13)`, `integer overflow: -i8`, `integer overflow: u8(int)`; inside
-a [`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line)
+a [`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line)
 function it names the caller's line, as a bounds check there does. On a freestanding target the
 report needs no allocator and no formatter: the text is a constant, and the trap follows.
 
@@ -1149,7 +1149,7 @@ report needs no allocator and no formatter: the text is a constant, and the trap
 `Ring`'s count — by subscript or `remove` — is reported as an array's index is and then
 traps; an `insert` past the count says `insertion index 5 is past length 3`. **Their report names
 the caller's line, as an array's does**: the members are
-[`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line), so
+[`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line), so
 `b[5]` on line 4 reports `index 5 out of bounds for length 3 (main.sysl:4:6)`, the bracket's column
 as an array's report gives it.
 
@@ -1157,7 +1157,7 @@ The location is the bracket's line and column, with the file named by its path i
 fetched package's file by its coordinate), so no build directory appears in it. The exit status is
 still the trap's, so a [`should_trap`](/reference/attributes/#a-test-passes-by-returning) test
 recognises it, and can also check the message. The report goes through a weak function a program
-may replace ([below](#reporting-a-failure-to-an-embedder-sysl-trap)); the trap still follows
+may replace ([below](#reporting-a-failure-to-an-embedder-sysl_trap)); the trap still follows
 whatever it does. The locations cost
 one string per check in the image; `bounds_locations = false` in the manifest, or
 `--no-bounds-locations` on the command line, leaves them out and keeps the values:
@@ -1363,7 +1363,7 @@ println(Ec.try(e.ec).is_none())
 true
 ```
 
-[`attributes.md`](/reference/attributes/#bitfields-an-in-field-in-exactly-n-bits) has the field
+[`attributes.md`](/reference/attributes/#bitfields--an-in-field-in-exactly-n-bits) has the field
 rule. A value of the enum obtained any other way is already one of its variants, so `try` accepts
 only an integer or such a field. `try` is a library member of every [simple
 enum](/reference/traits/#a-block-over-every-simple-enum); a data enum has none.
@@ -1580,6 +1580,31 @@ println(e, h)
 A predicate may read module constants, so a range and a table's size can share one definition.
 Where both a range and a predicate are written, **the range is checked first**, so a value the range
 rejects never reaches the predicate.
+
+**A subtype declared over another one asks everything both ask.** The base may itself be a constrained
+type, at any depth, through an alias or a `new`; a value of the type passes the checks of every
+declaration along the way, the innermost first, and the message names the one that refused it:
+
+```sysl
+type Even = int where value % 2 == 0
+type Small = Even within 0..9
+
+var s: Small = 4
+
+s += 2
+println(s, Small::Valid(8), Small::Valid(5), Small::Valid(10))
+
+s++
+println(s)
+```
+
+```output trap
+6 true false false
+```
+
+The increment stops with `value refused by the 'where' predicate of 'Even'`. Two ranges leave what is
+inside both, so `Wide::Last` is 5 for a `type Wide = Narrow within 0..9` over a
+`type Narrow = int within 0..5`.
 
 A non-boolean predicate is reported against the type, without exposing the name of the function the
 compiler generates to hold it:
@@ -1943,7 +1968,7 @@ every other member.
 ### Except rendering, which a derivation may replace
 
 The second refusal above applies only to an *unmarked* block. Write
-[`override`](/reference/traits/#override-when-the-overlap-is-deliberate) and the block replaces the
+[`override`](/reference/traits/#override--when-the-overlap-is-deliberate) and the block replaces the
 inherited one:
 
 ```sysl
@@ -2126,7 +2151,8 @@ Raw integer arithmetic wraps, and a wrapped result that reaches a produce site i
 range check may not catch. On a `Slot = u8 within 0..<200`, `Slot(150) + Slot(150)` is 300, which
 wraps to 44, and 44 is in range.
 
-So **where an operand came through a `within` type and the operands' declared ranges permit a result
+So **where an operand came through a `within` type (its own range, or that of a type it is declared
+over) and the operands' declared ranges permit a result
 the base width cannot hold, `+`, `-` and `*` detect overflow and trap.** A range narrow enough that
 its results always fit keeps the plain instruction, so a counter, an index and an `x + 1` cost
 nothing extra. A left shift is checked separately: it has no overflow intrinsic, so a bit pushed out
@@ -2199,7 +2225,12 @@ The two sites that come from the type itself rather than from a slot are:
 - **a compound assignment and an increment**, which compute and store in one step and so are checked
   between the two. `a += e` produces exactly what `a = a + e` produces: the operator is applied to a
   base value either way, so `t += 120` on a `Temp = int within -100..100` holding `-50` gives `70`,
-  rather than an error because 120 is out of range.
+  rather than an error because 120 is out of range. An [atomic](/library/sync/) `add`, `sub`, `and`,
+  `or` or `xor` of a word of the type is checked the same way, before the word is written.
+
+A value is asked **every** check of its type, those of the types it is declared over included. A
+value that already has one of those types has passed that type's checks, so only the remaining ones
+run: making a `Small` of an `Even` above asks the range alone.
 
 A value that **already has** the type is not re-checked when it is merely read, passed along, or
 copied — it could not have got there unchecked. Passing one to a *different* subtype over the same
@@ -2328,7 +2359,7 @@ The set is small and closed, and every attribute in it concerns **integer bounds
 |---|---|---|
 | `T::First` | the lower bound | a `T`, a constant, no argument |
 | `T::Last` | the upper bound | a `T`; one *below* the written bound where the range is exclusive |
-| `T::Valid(x)` | whether `x` is in range | takes the **base**; a `bool`, and **total** — it never traps |
+| `T::Valid(x)` | whether `T(x)` would succeed: every range and every predicate holds | takes the **base**; a `bool`, and **total** — it does not trap |
 | `T::Succ(x)` | the next value | a `T` from a `T`; traps at `T::Last` |
 | `T::Pred(x)` | the previous value | a `T` from a `T`; traps at `T::First` |
 | `T::Range` | the range itself | only as a `for` loop's iterable, `First..Last` inclusive, the variable a `T` |
@@ -2393,6 +2424,21 @@ cast after `Valid` returns true is the ordinary way to obtain a value of the typ
 `Succ` and `Pred` **trap** rather than saturating or wrapping, for the same reason: a step past the
 end is not a value of the type, so producing one is the mistake, and no single alternative result
 would suit every caller.
+
+**On a type with a `where` predicate**, `First`, `Last`, `Min`, `Max`, `Succ` and `Pred` give a `T` like
+any other, so they trap where the predicate refuses the integer they arrive at: the predicate says
+nothing about where the next admitted value is. `T::Range` walks every integer between the ends, so it
+is refused for such a type while compiling, as a counted `for` over two of its values is:
+
+```sysl
+type Even = int within 0..9 where value % 2 == 0
+
+for k in Even::Range do println(k)
+```
+
+```error
+'Even::Range' walks every integer between its bounds, and Even's 'where' predicate need not hold for each of them
+```
 
 Two forms are refused. `Range` is meaningful only as an iterable; it names nothing a program can
 hold, because a range is not a type a program can name:
@@ -2715,7 +2761,7 @@ does not have. It has four parts, and **none of them applies to a program that d
 invariants**, since each concerns a clause.
 
 This is a separate question from whether two parameters may overlap at all, which is what a
-function's [`@disjoint(...)`](/reference/attributes/#disjoint-parameters-whose-memory-nothing-else-reaches)
+function's [`@disjoint(...)`](/reference/attributes/#disjoint--parameters-whose-memory-nothing-else-reaches)
 promises the optimizer; the two rules are independent.
 
 **A pointer whose target is constrained by a clause it cannot see is refused where it is created:**
@@ -3000,8 +3046,9 @@ println(half(10), half(7))
 ```
 
 `require` is checked **on entry**. `ensure` is checked **before every return**, including early
-ones: an early `return` that violates the postcondition traps exactly as the fall-through path
-would. Both take an optional message after a comma.
+ones and a `?` handing a failure back: an early `return` that violates the postcondition traps exactly
+as the fall-through path would. It is checked [last of all](#when-an-ensure-is-checked), once the
+function's `defer`s have run. Both take an optional message after a comma.
 
 **The message is any `string` the compiler can compute**, the same reading an `@assert`'s message
 gets: a literal, a `const`, a `val` that folds, a concatenation of them, a name from another module.
@@ -3141,6 +3188,147 @@ reverse(xs: []int)
 
 ```error
 'k' is bound inside this 'ensure', and 'old' is evaluated on entry, before 'k' exists
+```
+
+### When an `ensure` is checked
+
+**A postcondition describes what the caller gets, so it is checked when nothing else is left to
+happen**: the value being returned is worked out, the function's `defer`s have run, its locals have been
+let go of and their destructors have run, and then the clauses are read, in the order they are written.
+A `defer` that undoes what a clause promises therefore breaks the promise:
+
+```sysl
+struct Lock
+    held: int
+
+    enter(*self)
+        ensure self.held == 1
+
+        self.held = 1
+
+        defer self.held = 0
+
+var l = Lock(0)
+
+println("entering")
+l.enter()
+```
+
+```output trap
+entering
+```
+
+And one that restores what a clause promises keeps it:
+
+```sysl
+struct Lock
+    held: int
+    turns: int
+
+    with_lock(*self) -> int
+        ensure self.held == 0 && result == self.turns
+
+        self.held = 1
+
+        defer self.held = 0
+
+        self.turns += 1
+        self.turns
+
+var l = Lock(0, 0)
+
+println(l.with_lock(), l.held)
+```
+
+```output
+1 0
+```
+
+**Every way out that answers a caller is checked**: the body's last value, a `return` from any depth of
+nested blocks and loops, and a `?` that hands a failure back — where `result` is that failure. A
+promise about a success alone says so:
+
+```sysl
+struct Tank
+    level: int
+
+    fill(*self, n: int) -> Result[int, string]
+        ensure result.is_err() || self.level > old(self.level)
+
+        val more = checked(n)?
+
+        self.level += more
+
+        Ok(self.level)
+
+checked(n: int) -> Result[int, string] = if n > 0 then Ok(n) else Err("nothing to add")
+
+var t = Tank(2)
+
+println(t.fill(3))
+println(t.fill(0))
+```
+
+```output
+Ok(5)
+Err(nothing to add)
+```
+
+In an [`async`](/reference/async/) function the check runs as the task finishes, not at the call that
+made it. A way out with no caller to answer checks nothing: a call to an
+[`@abandons`](/reference/declarations/) function, and a task let go of before it finished. A `become` is
+refused in a function with an `ensure`, and a call in tail position there is an ordinary call.
+
+**What a clause may name** is what exists before the body does, since the clauses stand above it: the
+parameters, `result`, `old(…)`, and a module's own names. No local of the body is in scope there, so
+none can be read after it is gone. What a clause reads is kept until the last clause has read it:
+
+- **A parameter reads as the body left it.** One the body assigned reads its last value; `old(n)` is
+  the value it arrived with.
+- **A parameter the clauses name, and what `old` kept, are let go of after the check.** Where this
+  function holds the last share, a destructor runs then, and it is the one thing of the function's that
+  a clause does not see. A parameter no clause names goes with the locals, before the check.
+- **`result` holds its own count**, so a reference or a view it carries is alive while a clause reads it,
+  whatever the function let go of.
+- **A parameter the body gave away cannot be read.** A [`@unique`](/reference/memory/) value handed on by
+  value, or one a [`@consumes`](/reference/attributes/) member emptied, holds nothing by the time the
+  clauses run, on any path that gave it away. A clause can say what it was with `old`:
+
+```sysl
+@unique
+struct Handle
+    fd: int
+
+shut(h: Handle) -> int = h.fd
+
+finish(h: Handle) -> int
+    ensure h.fd > 0
+
+    shut(h)
+
+println(finish(Handle(3)))
+```
+
+```error
+'h' is read here after it was moved into
+```
+
+**A clause says what must hold, and leaves nowhere.** A `?` or a `return` inside a `require` or an
+`ensure` would answer the caller from the middle of the check, so each is refused:
+
+```sysl
+parse(s: string) -> Result[int, string] = if s == "" then Err("empty") else Ok(int(s.len))
+
+size(s: string) -> Result[int, string]
+    require parse(s)? < 100
+
+    parse(s)
+
+println(size("abc"))
+```
+
+```error
+a '?' in a 'require' would leave the function from the middle of the check
 ```
 
 Like a constraint, a violated contract **traps**, and contracts are checked in **every** build. There

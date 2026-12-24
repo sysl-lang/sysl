@@ -476,7 +476,7 @@ The rule is one rule for every form whose alternatives share a type: the branche
 body's last line and its early `return`s where [its result is read off
 it](/reference/declarations/#the-result-type), and the elements of an
 [array literal](/reference/arrays/). It is also the rule for
-[a generic call's arguments](/reference/generics/#from-the-expected-type).
+[a generic call's arguments](/reference/generics/#inference-is-bidirectional).
 
 It reaches inside a construction, part by part, as `Some(Cell(k))` shows. It does not reach inside a
 variable: one that already holds an `Option[Cell]` is not an `Option[&Cell]`, and the two disagree.
@@ -683,6 +683,32 @@ println(at, code)
 ```output
 2 14
 ```
+
+**A value that leaves a type argument open is settled by its siblings in the same way**: a `None`, an
+`Ok` or an `Err`, an empty `[]` beside a view. It may stand in a `break` or in the `else`, and where
+each result knows a different part, as `Ok(k)` and `Err("…")` do, the parts are put together:
+
+```sysl
+half(n: int) -> Option[int] = if n % 2 == 0 then Some(n / 2) else None
+
+val first = for n in [3, 5, 8]
+    if n % 2 == 0 then break half(n)
+else None
+
+val found = for n in [3, 5, 7]
+    if n > 9 then break Ok(n)
+else Err("none above nine")
+
+println(first, found)
+```
+
+```output
+Some(4) Err(none above nine)
+```
+
+Results that all leave the same argument open settle nothing between them. The binding's
+[first use](/reference/declarations/#a-generic-value-takes-its-type-arguments-from-its-first-use) may
+then say it, and with no such use each is refused where it stands.
 
 ### `do … while`
 

@@ -91,7 +91,7 @@ println("hinted")
 hinted
 ```
 
-A program wanting the hint itself calls [`sysl.sync.spin_hint()`](/library/sync/#spin-hint), which is
+A program wanting the hint itself calls [`sysl.sync.spin_hint()`](/library/sync/#spin_hint), which is
 this function with RISC-V's real `pause` in place of the `nop`.
 
 **Arms use square brackets rather than a `match` arm's `->`.** sysl writes brackets around things
@@ -742,6 +742,8 @@ println(sum(&n))
 ```
 
 Without the claim `sum` reads `*p` twice, since the block might have written it; with it, once.
+A reference, string or buffer read out of storage is likewise counted while a block that may write
+memory runs, here or in a function called: the block may overwrite what kept it alive.
 
 **A claim never lets the block be dropped.** A block that claims everything is still run, where it
 is written and as many times as it is written: two `wfi` in a row that avoid memory and preserve
@@ -848,13 +850,58 @@ The one exception is an output bound to the same machine register as an input, a
 `in n : "eax"` and `out v : "eax"`, which states that the two share it. An `inout` is not an
 exception: its register is its own, and it shares it with no other input.
 
-**An output is a fresh value, made of none of the inputs.** For the same reason — the compiler does
-not read the instructions — it does not guess that an output is an input copied through. An arm that
-does copy an address from an input to an output takes that address out of the
-[borrow check's](/reference/memory/#a-borrowed-pointer-cannot-escape) sight, as an
-[address carried as an integer](/reference/memory/#an-address-as-an-integer-leaves-the-analysis)
-is out of it. An `inout`'s result is no different: it is what the instructions left in the register,
-whatever arrived there.
+**An output that is a pointer may be any pointer that went in.** For the same reason, that the
+compiler does not read the instructions, the
+[borrow check](/reference/memory/#a-borrowed-pointer-cannot-escape) takes such an output to be made of
+every pointer among the inputs. An `inout a -> b` reads `a` and writes `b`, so it is both. Unless the
+arm says `avoids memory`, the output may also be a pointer read from where one of the inputs points. So
+the address of a local does not leave its function by way of a block:
+
+```sysl
+var last: *int = null
+
+remember()
+    var n = 5
+    val p = &n
+    var q: *int = null
+
+    asm
+        [aarch64, thumb]
+            "mov {q}, {p}"
+            in p : reg
+            out q : reg
+            avoids memory
+        [x86_64]
+            "movq {p}, {q}"
+            in p : reg
+            out q : reg
+            avoids memory
+        [riscv64, riscv32]
+            "mv {q}, {p}"
+            in p : reg
+            out q : reg
+            avoids memory
+        [craft, wasm32] unavailable "not shown here"
+
+    last = q
+
+remember()
+```
+
+```error
+which outlives 'remember'
+```
+
+A pointer that goes in is lent for the block, as one handed to an `extern` is. **An arm that may write
+memory** — one that says neither `preserves memory` nor `avoids memory` — may also store it where
+another of its inputs points, if what is there can hold a pointer: `str {p}, [{slot}]` with a
+`slot: **int` puts `p` in the caller's storage, and a local's address may not go there. A store to
+module storage that the instructions name by a symbol of their own is not seen.
+
+**An integer output is a number**, whatever the instructions made it from. An
+[address carried as an integer](/reference/memory/#an-address-as-an-integer-leaves-the-analysis) is
+outside the borrow check, and so is an address that goes in as one. An output declared `usize` is how
+a block says that what it computes is not to be followed.
 
 ## The words this construct uses
 
@@ -994,7 +1041,7 @@ accepts.
 
 There are no operands at the top of a file, but there are constants: **`{NAME}` names a `const` in
 scope, and the compiler writes its value into the instructions**, exactly as
-[a function's block](#a-constant-in-a-function-s-block) writes one. This lets a layout shared between the assembly and a struct be stated once. The entry code of an exception
+[a function's block](#a-constant-in-a-functions-block) writes one. This lets a layout shared between the assembly and a struct be stated once. The entry code of an exception
 handler reserves a frame and saves registers at fixed offsets; written with `sizeof` and `offsetof`,
 the assembly follows any field added to `Frame`:
 
@@ -1391,7 +1438,7 @@ can promise, because it is everything the compiler controls.
 `x + y` may be computed while compiling, merged with an identical one, or moved past a
 `write_sysreg("fpcr", …)` that changes the rounding mode, and its flags read through
 `read_sysreg("fpsr")` may never be raised. A function whose floating point has to follow those
-writes is marked [`@strict_fp`](/reference/attributes/#strict-fp-floating-point-that-follows-the-environment-it-runs-in),
+writes is marked [`@strict_fp`](/reference/attributes/#strict_fp--floating-point-that-follows-the-environment-it-runs-in),
 and [`sysl.fenv`](/library/fenv/) reads and sets the environment on every machine that has one.
 
 **The processor is a separate matter.** An `msr` is not a memory access, so no
@@ -1466,10 +1513,10 @@ functions of the library, in scope with no import as `println` is. Each takes no
 | `nop()` | nothing, taking one slot | yes | yes | yes |
 
 The busy-wait hint, `yield` on Arm and `pause` elsewhere, is
-[`sysl.sync.spin_hint()`](/library/sync/#spin-hint), which every processor has an answer for.
+[`sysl.sync.spin_hint()`](/library/sync/#spin_hint), which every processor has an answer for.
 
 Each is an ordinary function whose body is an `asm` block holding the one instruction, marked
-[`@inline(always)`](/reference/attributes/#noinline-inline-and-cold-what-the-optimizer-is-told-about-a-definition), so at every optimization
+[`@inline(always)`](/reference/attributes/#noinline-inline-and-cold--what-the-optimizer-is-told-about-a-definition), so at every optimization
 level the caller holds the instruction itself and no call. `isb()`, among the barriers above, is
 written the same way. Nothing about them is the compiler's: the source is
 `library/sysl/instructions.sysl`, and a program's own function is written as they are.
@@ -1518,7 +1565,7 @@ idle()
 **A processor without an instruction refuses the call**, naming the target and the processors that
 have it, so a module that uses one and is also built for other processors puts those lines behind an
 `#if` for one of them. A library function's refusal is a `compile_error` in a
-[`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line)
+[`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line)
 function, which is why it is told at the program's call. The system registers and maintenance forms
 are AArch64's alone:
 

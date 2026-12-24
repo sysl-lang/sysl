@@ -479,7 +479,7 @@ wrong, producing a spurious empty line between every pair.
 about the *line* — and they have to come from somewhere, because a terminal in raw mode shows nothing
 as it is typed and a mistake cannot be corrected without them.
 
-They come from [`sysl.term.edit`](/library/term/#reading-a-line-sysl-term-edit), which is this trait's
+They come from [`sysl.term.edit`](/library/term/#reading-a-line--sysltermedit), which is this trait's
 other consumer: it edits where nothing else will, and hands back whole lines the same way a `Lines`
 does — an `Iterate` whose `Item` is `string`. **So the two are interchangeable at a call site**, as a
 `*Iterate[string]`, and which one a
@@ -710,7 +710,7 @@ println(input.read(window).len, input.failed())
 **`lines`, `read_all`, `read_all_text` and `read_exact` stop at any empty read**, so none of them
 spins on a source with nothing yet, and none of them waits for it either: what they had is what they
 answer, and a last line may be a part of one. Use them over a descriptor that waits, or ask the reader
-afterwards which it was and wait with [`sysl.io.wait`](#waiting-with-a-time-limit-sysl-io-wait).
+afterwards which it was and wait with [`sysl.io.wait`](#waiting-with-a-time-limit--sysliowait).
 `read_failure` needs the `os` capability, as `sysl.fs` does; `would_block` needs nothing, so a board
 whose `sysl_io_read` hook answers `EWOULDBLOCK` negated gets the same three answers.
 

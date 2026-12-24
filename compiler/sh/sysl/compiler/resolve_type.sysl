@@ -3617,8 +3617,14 @@ check_const_admits(a: &Analysis)
         if simple_enum_type(t) && const_misread(a, cx, key, v, t, mark) then continue
 
         t match
-            Constrained(cd) ->
-                if const_fits(a, v, folded.unwrap(), underlying(t)) then const_admitted(a, v, t, cd)
+            Constrained(_) ->
+                if const_fits(a, v, folded.unwrap(), underlying(t))
+                    // A range of a type it is declared over holds its values too, and is named where
+                    // it is the one that refuses the constant.
+                    for link in all_checks(t)
+                        link match
+                            Constrained(cd) -> if !const_admitted(a, v, t, link, cd) then break
+                            _ -> ()
             _ -> const_fits(a, v, folded.unwrap(), t)
 end check_const_admits
 
@@ -3681,7 +3687,15 @@ private const_type_refused(a: &Analysis, v: ValueDecl, t: Type) -> bool
     end if
 
     t match
-        Constrained(cd) -> return cd.pred_fn.is_some()
+        // A predicate the type states itself was told at the declaration; one a type it is declared
+        // over states is told here, the chain being known only now.
+        Constrained(cd) ->
+            if cd.pred_fn.is_some() then return true
+            if !predicated(t) then return false
+
+            a.fault(v.scope, v.span, s"'${v.name}' is a ${type_show(t)}, which is declared over a type whose " +
+                    const_predicate_why())
+            return true
         Unknown -> return true
         _ -> ()
 
@@ -3774,31 +3788,37 @@ private const_fits(a: &Analysis, v: ValueDecl, value: Const, t: Type) -> bool
     true
 end const_fits
 
-private const_admitted(a: &Analysis, v: ValueDecl, t: Type, cd: &ConstrainedType)
-    if cd.pred_fn.is_some() || cd.lo.is_none() || cd.hi.is_none() then return
+// Whether a constant's value is inside the range one link of its type's chain states, said where it is
+// not.
+private const_admitted(a: &Analysis, v: ValueDecl, t: Type, link: Type, cd: &ConstrainedType) -> bool
+    if cd.pred_fn.is_some() || cd.lo.is_none() || cd.hi.is_none() then return true
 
     val value = range_end(a, v.scope, v.init.unwrap())
     val lo = cd.lo.unwrap()
     val hi = cd.hi.unwrap()
     val top = if cd.exclusive_hi then s"under ${end_text(hi)}" else end_text(hi)
-    val holds = s"it holds ${end_text(lo)} to $top"
+    val whose = if type_eq(link, t) then "it" else s"${type_show(link)}, which it is declared over,"
+    val holds = s"$whose holds ${end_text(lo)} to $top"
 
     // A NaN is the one float no range admits, every comparison with it being false -- and the one
     // folded value that is no end of a range, so it is asked after on its own.
     if value.is_none()
-        if folds_to_nan(a, v.scope, v.init.unwrap()) then
-            a.fault(v.scope, v.init.unwrap().span,
-                    s"'${v.name}' is nan, which ${type_show(t)} does not admit — $holds")
-        return
+        if !folds_to_nan(a, v.scope, v.init.unwrap()) then return true
+
+        a.fault(v.scope, v.init.unwrap().span,
+                s"'${v.name}' is nan, which ${type_show(t)} does not admit — $holds")
+        return false
     end if
 
     val n = value.unwrap()
     val above = end_cmp(n, lo) >= 0
     val under = if cd.exclusive_hi then end_cmp(n, hi) < 0 else end_cmp(n, hi) <= 0
 
-    if !above || !under then
-        a.fault(v.scope, v.init.unwrap().span,
-                s"'${v.name}' is ${end_text(n)}, which ${type_show(t)} does not admit — $holds")
+    if above && under then return true
+
+    a.fault(v.scope, v.init.unwrap().span,
+            s"'${v.name}' is ${end_text(n)}, which ${type_show(t)} does not admit — $holds")
+    false
 end const_admitted
 
 // Whether a constant's initializer folds to a NaN.

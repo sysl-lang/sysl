@@ -781,7 +781,7 @@ private extern "__errno_location" errno_location() -> *i32
 | `__NAME__` | `string` | the `name` in the `sysl.hocon` of the package the file belongs to — as a default, the caller's |
 | `__VERSION__` | `string` | the `version` in the `sysl.hocon` of the package the file belongs to — as a default, the caller's |
 | `__TARGET__` | `string` | the name of the target the build is for, as `--target` takes it — the host's own name where none was given |
-| `__CALLER__` | `*u8` | where the enclosing function was called from, as a NUL-terminated `file:line:column` — see [`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line) |
+| `__CALLER__` | `*u8` | where the enclosing function was called from, as a NUL-terminated `file:line:column` — see [`@track_caller`](/reference/attributes/#track_caller--a-function-that-reports-its-callers-line) |
 
 `__LINE__` and `__COLUMN__` are ordinary integer literals, so each takes the type its context asks
 for and is range-checked with it.
@@ -1814,6 +1814,81 @@ call(() ->
 11
 ```
 
+**On a block's last line, `name = value` after a comma is the call's named argument.** `big, once = true`
+could be an assignment to two places, but where the line runs into the call's `)` it is the block's
+value and then the argument. More arguments may follow it, on that line or after a comma that ends it:
+
+```sysl
+check(f: int -> bool, once: bool = false, limit: int = 0) = println(f(3), once, limit)
+
+check(x ->
+    val big = x > 0
+    big, once = true)
+
+check(x ->
+    val big = x > 0
+    big, once = true,
+    limit = 5)
+```
+
+```output
+true true 0
+true true 5
+```
+
+The line is still the assignment wherever it cannot be the argument, or says that it is not:
+
+- a **line break before the `)`** ends the line as a statement of the block;
+- **a value for each place**, `a, b = b, a`, since no argument without a name follows a named one, and
+  likewise a tuple written out with a part for each place, `a, b = (b, a)`;
+- a last place that is **not a plain name**, or a `_` among the places;
+- **parentheses round the places**, which make it the assignment on any line.
+
+So one value that is taken apart, as the last thing a block does, is written `(a, b) = …`:
+
+```sysl
+call(f: () -> unit) = f()
+pair(n: int) -> (int, int) = (n, n * 2)
+
+var a = 1
+var b = 2
+
+call(() ->
+    (a, b) = pair(3))
+println(a, b)
+
+call(() ->
+    a, b = pair(4)
+)
+println(a, b)
+```
+
+```output
+3 6
+4 8
+```
+
+Without them the line names a parameter, and a call with no such parameter is refused with the
+spelling to use:
+
+```sysl
+call(f: () -> unit) = f()
+pair(n: int) -> (int, int) = (n, n * 2)
+
+var a = 1
+var b = 2
+
+call(() ->
+    a, b = pair(3))
+```
+
+```error
+To assign to several places on a block's last line, write the places in parentheses, '(a, b) = …'
+```
+
+Where the call does have the parameter and the value is a tuple with a part for each place, both
+readings would do, and the call is refused rather than one of them chosen.
+
 **`then`, `else` and `do` do not open blocks inside brackets, and neither does the trailing block's
 `:`.** An `if` written across lines puts its `else` back at the *outer* margin, which is a dedent
 belonging to the bracket rather than to the block. A branch used as an argument is written in its
@@ -1873,7 +1948,7 @@ The exclusions follow from the same rule:
 - **`=`, every assignment operator and `->`** are binary but already open an indented block — a
   function body, a match arm, a
   [binding's value](/reference/declarations/#the-value-may-be-an-indented-block), an
-  [assignment's value](/reference/expressions/#an-assignment-s-value-may-be-an-indented-block) — and
+  [assignment's value](/reference/expressions/#an-assignments-value-may-be-an-indented-block) — and
   one token cannot mean both "a block starts here" and "the line continues". A value too long for its
   line therefore goes *under* the `=` as a block rather than after it as a continuation, and the same
   holds of `+=`, `:=` and every other assignment operator, which are assignments as much as `=` is.

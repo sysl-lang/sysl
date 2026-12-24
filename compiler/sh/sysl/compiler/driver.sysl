@@ -2243,6 +2243,15 @@ end lower_for_c
 private link_lowered_text(path: string, text: string, t: Target, cc: Option[string], level: string,
                           exe: string, standalone: bool, links: Buf[string],
                           archives: Buf[string]) -> Result[unit, Refusal]
+    defer release_archives()
+
+    link_with_held(path, text, t, cc, level, exe, standalone, links, archives)
+end link_lowered_text
+
+// The same, the archives it holds (`held_files.sysl`) left held for a caller that may link again.
+private link_with_held(path: string, text: string, t: Target, cc: Option[string], level: string,
+                       exe: string, standalone: bool, links: Buf[string],
+                       archives: Buf[string]) -> Result[unit, Refusal]
     val clang = find_clang(t, cc) match
         Err(why) -> return Err(Refusal(why))
         Ok(found) -> found
@@ -2257,7 +2266,7 @@ private link_lowered_text(path: string, text: string, t: Target, cc: Option[stri
     // second copy of every one of them in front of the linker.
     // **Nor where the build was told to compile it from source** (`--no-std-lib`): its bodies are in
     // the text too, and its C is among the objects below.
-    val linked_std = std_linked(t, level, standalone).map_err((why) -> Refusal(why))?
+    val linked_std = std_for_link(t, level, standalone).map_err((why) -> Refusal(why))?
 
     // **Which standard module this build got, and by which route**, then where it looks and which
     // heap it allocates through -- what `--verbose` says ahead of the command lines, in the
@@ -2286,10 +2295,11 @@ private link_lowered_text(path: string, text: string, t: Target, cc: Option[stri
     // **The roots' kept halves go before the standard module's archive**, since what they define
     // calls into it and a linker that scans each archive once, left to right, has to meet the caller
     // first.
-    link_with.extend(archives.view())
+    for item in archives
+        link_with.push(held_archive(item))
 
     linked_std match
-        Some(found) -> link_with.push(found.archive)
+        Some(found) -> link_with.push(held_archive(found.archive))
         None -> ()
 
     build_native(clang, text, link_with, exe, t, level, links, probed) match
@@ -2300,7 +2310,7 @@ private link_lowered_text(path: string, text: string, t: Target, cc: Option[stri
 
     discard_objects(objects)
     Ok(())
-end link_lowered_text
+end link_with_held
 
 // `sysl run [--target <name>] [--cc <path>] [-O<level>] <path> [-- <args>]` -- one program, built and
 // then executed, with the shell hearing whatever the program exited with.
@@ -2313,8 +2323,24 @@ end link_lowered_text
 // bytes matches (`run_cache.sysl`). The check is here rather than beside the link, and that is the
 // whole of what it buys: the lowering below is the expensive half, so a cache consulted after it
 // would have saved the linker's second and paid the analyzer's minutes.
+//
+// **A kept program removed before it could be started is built again** (`held_files.sysl` says who
+// removes one).
 run_native_program(path: string, named_target: Option[string], cc: Option[string], level: string,
                    args: Buf[string]) -> Result[int, Failure]
+    for _ in 0..<CacheAttempts
+        run_attempt(path, named_target, cc, level, args)? match
+            Some(code) -> return Ok(code)
+            None -> ()
+
+    Err(Said(Refusal(s"the program was built $CacheAttempts times and each time removed from the run cache " +
+        "before it could be started — something is clearing the cache while this runs")))
+end run_native_program
+
+// One attempt: what the program exited with, or nothing where it was gone from the cache before it
+// could be started.
+private run_attempt(path: string, named_target: Option[string], cc: Option[string], level: string,
+                    args: Buf[string]) -> Result[Option[int], Failure]
     val t = target_for(path, named_target).map_err(said)?
 
     heap_refusal(path, t).map_err(said)?
@@ -2328,7 +2354,7 @@ run_native_program(path: string, named_target: Option[string], cc: Option[string
     key match
         Some(one) -> run_cache_hit(one) match
             Some(built) ->
-                if !explaining() then return started(built, args, None).map_err(said)
+                if !explaining() then return started_kept(built, args).map_err(said)
             None -> ()
         None -> ()
 
@@ -2350,7 +2376,7 @@ run_native_program(path: string, named_target: Option[string], cc: Option[string
             val kept = link_into_cache(path, emitted.text, t, cc, level, reserved, false, emitted.links,
                                        emitted.archives).map_err(said)?
 
-            started(kept, args, None).map_err(said)
+            started_kept(kept, args).map_err(said)
         None ->
             val dir = make_temp_dir("sysl-run-") match
                 Err(_) -> return Err(Said(Refusal("no directory to build in")))
@@ -2366,28 +2392,59 @@ run_native_program(path: string, named_target: Option[string], cc: Option[string
                     return Err(Said(why))
                 Ok(_) -> ()
 
-            started(exe, args, staging).map_err(said)
-end run_native_program
+            started(exe, args, staging).map((code) -> Some(code)).map_err(said)
+end run_attempt
 
 // A link whose product is a cache entry: made under a pending name beside the slot and published
 // onto it (`sysl.fs.publish_file`), so another run that finds the slot finds a whole executable or none.
 //
 // **The linker still writes the file**, which is what the cache has always relied on for the
 // executable bit -- a rename moves a name and leaves the mode the linker gave the file alone.
+//
+// **The directory may be cleared while the link writes into it**, taking the objects and the program
+// with it. A file of this build's own stands beside them for as long as the link takes, so a failure
+// with that file gone is the clearing's and not the program's, and the link is made again.
 private link_into_cache(path: string, text: string, t: Target, cc: Option[string], level: string,
                         slot: string, standalone: bool, links: Buf[string],
                         archives: Buf[string]) -> Result[string, Refusal]
     val pending = pending_name(slot)
+    val standing = s"$pending.linking"
 
-    link_lowered_text(path, text, t, cc, level, pending, standalone, links, archives) match
-        Err(why) ->
-            _ = remove_file(pending)
-            return Err(why)
-        Ok(_) -> ()
+    defer release_archives()
 
-    // Kept under the key the files the build read come to (`settle_run_entry`), and sealed.
-    settle_run_entry(pending, slot).map_err((at) -> Refusal(s"cannot put the program it built at $at"))
+    for n in 1..CacheAttempts
+        _ = make_dir_all(parent_of(slot).unwrap_or("."))
+
+        val stands = write_text(standing, "").is_ok()
+
+        val made = link_with_held(path, text, t, cc, level, pending, standalone, links, archives) match
+            Err(why) -> Err(why)
+            // Kept under the key the files the build read come to (`settle_run_entry`), and sealed.
+            Ok(_) -> settle_run_entry(pending, slot)
+                .map_err((at) -> Refusal(s"cannot put the program it built at $at"))
+
+        val cleared = stands && !is_file(standing)
+
+        remove_file(standing).unwrap_or(())
+
+        made match
+            Ok(exe) -> return Ok(exe)
+            Err(why) ->
+                remove_file(pending).unwrap_or(())
+
+                if !cleared || n == CacheAttempts then return Err(why)
+
+    Err(Refusal(s"cannot put the program it built at $slot"))
 end link_into_cache
+
+// A kept program started: what it exited with, or nothing where it is no longer there to be started.
+private started_kept(exe: string, args: Buf[string]) -> Result[Option[int], Refusal]
+    call_program_hook(exe)
+
+    started(exe, args, None) match
+        Ok(code) -> Ok(Some(code))
+        Err(why) -> if is_file(exe) then Err(why) else Ok(None)
+end started_kept
 
 // The child, with whatever this run has to take away once it has ended.
 //
@@ -2401,6 +2458,9 @@ private started(exe: string, args: Buf[string], staging: Option[string]) -> Resu
     var env = running_compiler_env()
 
     env.push(Var(run_parent_variable(), s"${pid()}"))
+
+    for v in readers_temp_vars()
+        env.push(v)
 
     val state = run_child(exe, args.view(), "", env.view()) match
         Err(_) ->
@@ -2570,6 +2630,10 @@ struct TestBuild
     // How many `@tests` files `--file` left out of the build (`test_selection.sysl`); zero is the
     // whole tree, which answers any `--file` and is kept under the whole tree's key.
     dropped_files: usize
+
+    // Set where a name `--file` gave has no test (`untested_files`): nothing was analyzed, and the rest
+    // of this build is empty.
+    untested: Option[Untested] = None
 end TestBuild
 
 // `sysl test [--target <name>] <path>` -- the same program lowered as a **test build**.
@@ -2583,9 +2647,13 @@ end TestBuild
 //
 // **`within` is what `--file` named**: the `@tests` files nothing named and nothing kept needs are
 // left out before the analysis (`narrowed_test_units`), and their tests listed to be counted only.
+//
+// **`asked` is every name `--file` gave this suite** (`within` may be one shard's part of them), and a
+// name with no test ends the build here, over the parsed files (`TestBuild.untested`).
 test_build_of(path: string, named_target: Option[string],
               level: string = DefaultOptimization,
-              within: Buf[string] = buf(), compact: bool = true) -> Result[TestBuild, Failure]
+              within: Buf[string] = buf(), compact: bool = true,
+              asked: Buf[string] = buf()) -> Result[TestBuild, Failure]
     val t = test_target_of(path, named_target)?
 
     headers_refused(path)?
@@ -2596,6 +2664,26 @@ test_build_of(path: string, named_target: Option[string],
     val program = packaged_compilation_of(path, t)?
 
     phase_done("parse program")
+
+    if !asked.is_empty()
+        var others: Buf[string] = buf()
+        var programs: Buf[string] = buf()
+
+        // A binary's suite is its own file's tests; the refused programs are the package's.
+        if chosen_binary_for(path).is_none() && is_directory(path)
+            programs = refused_files(path)
+
+            binaries_of(path) match
+                Ok(found) ->
+                    for b in found
+                        others.push(b.file)
+                Err(_) -> ()
+        end if
+
+        val untested = untested_files(program.units, programs, others, asked)
+
+        if untested.is_some() then return Ok(unbuilt_tests(t, false, untested))
+    end if
 
     val narrowed = narrowed_test_units(program.units, within)
     val built = test_build_from(program with { units = narrowed.units }, false, level, path, true, compact)?
@@ -2613,18 +2701,14 @@ end test_build_of
 // a second or so for the compiler's own tree, and none of the analysis. What the build's C read is the
 // build child's list exactly, since the run cache keys the binary on it.
 test_build_restored(path: string, named_target: Option[string],
-                    stash: string) -> Result[TestBuild, Failure]
+                    s: StashedBuild) -> Result[TestBuild, Failure]
     val t = test_target_of(path, named_target)?
 
     headers_refused(path)?
     _ = packaged_compilation_of(path, t)?
 
-    val s = stash_read(stash) match
-        Some(read) -> read
-        None -> return Err(said(Refusal(s"the compiled tests at $stash could not be read")))
-
     clear_files_read()
-    note_files_read(s.files_read)
+    note_digests(s.files_read, s.digests)
 
     // The link is timed as the build child's phases were (`SYSL_TIMINGS=1`).
     phase_start()
@@ -2636,11 +2720,21 @@ end test_build_restored
 // The same for a tree that **is** the standard module (`sysl test <root> --std`), which is how the
 // library's own tests are run: there is no library beside it and no artifact to link, because the
 // bodies the tests call are the ones being compiled.
-std_test_build_of(path: string, named_target: Option[string]) -> Result[TestBuild, Failure]
+std_test_build_of(path: string, named_target: Option[string],
+                  asked: Buf[string] = buf()) -> Result[TestBuild, Failure]
     val t = test_target_of(path, named_target)?
+    val program = std_compilation_of(path, t)?
+    val untested = untested_files(program.units, buf(), buf(), asked)
 
-    Ok(test_build_from(std_compilation_of(path, t)?, true, DefaultOptimization)?)
+    if untested.is_some() then return Ok(unbuilt_tests(t, true, untested))
+
+    Ok(test_build_from(program, true, DefaultOptimization)?)
 end std_test_build_of
+
+// The test build that was not made: the answer is in `untested`.
+private unbuilt_tests(t: Target, standalone: bool, untested: Option[Untested]) -> TestBuild =
+    TestBuild(Emitted("", buf(), buf(), buf(), buf(), buf(), buf(), buf()), buf(), t, standalone, 0,
+              untested)
 
 // One program from a package's `tests/refused/`, compiled exactly as the package's test build is --
 // the same target, features and optimization, the package's own modules and dependencies in scope --

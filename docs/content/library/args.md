@@ -103,8 +103,8 @@ main(args: [][]u8)
 
 The two hold the same arguments in the same order, the program's own path first, and an empty argument
 is an empty slice as it is an empty string. [`Scan` and `Options`](#reading-options-the-scanner) read
-text, so a program that takes bytes reads its own options. `sysl run` reads its own command line as
-text, so an argument after `--` that is not UTF-8 stops it there; the built program takes one.
+[either one](#a-command-line-of-bytes). `sysl run` passes on what follows its `--` byte for byte, so a
+program run that way is given what the built one would be.
 
 A `const` view is accepted in the same position, `[]const string` or `[]const []const u8`, because a
 program that only reads its arguments may say so and it costs the entry point nothing — the two
@@ -322,7 +322,7 @@ Six constructors build an option — `flag` and `option` for one written both wa
 three more build the single-dash words of a C compiler's command line, `dash_flag`, `dash_option`
 and `prefix_option` ([below](#single-dash-words-and-families)). Only
 `name` and the table are required of `options`; `about`, `version` and `operands` are
-[defaults](/reference/functions/), so a program writes the ones it has.
+[defaults](/reference/declarations/#default-parameters-and-named-arguments), so a program writes the ones it has.
 
 **An option is named by the value that declares it**, not by a string or an index:
 
@@ -549,6 +549,50 @@ longest-match is the rule gcc's own option table follows. A single-dash name tha
 declared letters is no ambiguity either: the declared word wins, and a word that is not exactly it
 (`-pedant`) is still read as its letters. The same rule then covers every case — the most specific
 declaration that can take the word reads it.
+
+### A command line of bytes
+
+**`parse`, `parse_or_exit`, `scan` and `scan_all` take bytes as readily as text**, so a program whose
+`main` takes `[][]u8` hands them its arguments and describes its options as any other does. What the user
+wrote comes back in the type it was given: `value`, `values`, `positionals`, `Given` and `Operand` hold
+bytes, exactly as they stood, for [`sysl.fs`](/library/fs/#a-path-is-text-or-it-is-bytes) and
+[a child](/library/process/#an-argument-that-is-not-text) to take as they are. An option's *name* is text
+at either type, being matched against the names in the table.
+
+```sysl
+import sysl.args.*
+
+var define = short_option('D', "macro", "define a macro")
+var output = short_option('o', "file", "write the result here")
+var warn   = prefix_option("W", "warning", "turn a warning on or off")
+var spec   = options("cc", [define, output, warn], operands = "<file...>")
+
+val name: []const u8 = [255, u8('.'), u8('c')]
+
+parse(spec, ["cc".bytes, "-DDEBUG=1".bytes, "-o".bytes, name, "-Wall".bytes, "--".bytes, name]) match
+    Ok(Ready(p)) ->
+        println("same file:", p.value(output).unwrap() == p.positionals[0], p.positionals[0])
+        println("macro:", p.values(define)[0] == "DEBUG=1".bytes)
+    Ok(_)  -> println("outcome")
+    Err(e) -> println("error:", e.message())
+
+val unknown: []const u8 = [u8('-'), u8('-'), u8('n'), 255]
+
+parse(spec, ["cc".bytes, unknown]) match
+    Err(e) -> println("error:", e.message())
+    _      -> println("read")
+```
+
+```output
+same file: true [255, 46, 99]
+macro: true
+error: unknown option --n�
+```
+
+A message is always text that can be shown: bytes in an option's name that are not UTF-8 appear as
+U+FFFD, as [`from_utf8_lossy`](/library/text/) writes them. The types are generic in what a word is,
+with `string` standing where nothing is said, so `Parsed` is the text one and a function handed the
+other writes `Parsed[[]u8]`.
 
 ### Help and version
 

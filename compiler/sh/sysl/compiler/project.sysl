@@ -2,7 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.{Source, source}
 import sysl.buf.{Buf, buf}
-import sysl.fs.{current_dir, entries, is_file, link_metadata, metadata, read_bytes}
+import sysl.fs.{current_dir, is_file, link_metadata, metadata}
 import sysl.text.{split, Search}
 
 // Which files one invocation compiles, and which module each of them is in.
@@ -148,7 +148,7 @@ collect(root: string, os: Option[Os]) -> Result[Buf[Found], Selection]
 
         // A path with nothing at it is told so, which is a different mistake from a file that is
         // there and cannot be read.
-        read_bytes(root) match
+        build_bytes(root) match
             Err(_) ->
                 if metadata(root).is_err()
                     return Err(Selection(s"cannot read $root: '$root' does not exist"))
@@ -266,11 +266,11 @@ absolute_path(path: string) -> string
 end absolute_path
 
 // Whether a path names a directory on this machine.
-is_directory(path: string) -> bool
-    metadata(path) match
+is_directory(path: string) -> bool = read_as_directory(path) match
+    Some(known) -> known
+    None -> metadata(path) match
         Err(_) -> false
         Ok(meta) -> meta.is_dir()
-end is_directory
 
 // The project a command's path argument names: the directory itself, or the one holding the file it
 // names -- **always absolute**. Everything derived from it (the `vendor/` it holds, the cache paths
@@ -313,7 +313,7 @@ private walk_tree(root: string, excluded: Buf[string], skipped: Buf[string], pat
             editor_text(file) match
                 Some(text) -> out.push(Found(source(file, text.bytes), dir))
                 None ->
-                    read_bytes(file) match
+                    build_bytes(file) match
                         Err(_) -> ()
                         Ok(bytes) -> out.push(Found(source(file, bytes), dir))
         end if
@@ -545,7 +545,7 @@ end Contents
 // same way, unless it is an editor's unsaved file, which was never on disk to begin with, or a link
 // whose target is missing, which is still there to be reported by whatever reads it.
 private contents(root: string, path: string, os: Option[Os], within: Option[string]) -> Result[Contents, Selection]
-    val names = entries(path) match
+    val names = build_names(path) match
         Ok(found) -> found
         Err(NotFound) if path != absolute_path(root) -> return Ok(Contents(buf(), buf()))
         Err(e) -> return Err(Selection(s"cannot read $root: ${io_refusal(path, e)}"))
@@ -558,11 +558,13 @@ private contents(root: string, path: string, os: Option[Os], within: Option[stri
     for item in sorted
         val full = join_path(path, item)
 
-        val dir = metadata(full) match
-            Ok(m) -> m.is_dir()
-            // A link whose target is missing is still an entry, so it is asked of the name itself.
-            Err(NotFound) -> if link_metadata(full).is_err() && editor_text(full).is_none() then continue else false
-            Err(_) -> false
+        val dir = read_as_directory(full) match
+            Some(known) -> known
+            None -> metadata(full) match
+                Ok(m) -> m.is_dir()
+                // A link whose target is missing is still an entry, so it is asked of the name itself.
+                Err(NotFound) -> if link_metadata(full).is_err() && editor_text(full).is_none() then continue else false
+                Err(_) -> false
 
         if !dir
             files.push(full)
