@@ -159,7 +159,7 @@ end Complex
 ```
 
 Plus `Add`, `Sub`, `Mul`, `Div`, `Neg`, `Eq`, `Display` and
-[`Magnitude`](/library/math/#magnitude-how-big-when-that-is-not-which-is-greater) — with `Add`,
+[`Magnitude`](/library/math/#magnitude--how-big-when-that-is-not-which-is-greater) — with `Add`,
 `Sub`, `Mul` and `Div` written **twice each**, once for another complex number and once for a real on
 the right.
 

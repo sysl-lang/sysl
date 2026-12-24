@@ -21,7 +21,7 @@ executable condition does not supply on its own, and the backend that discharges
 no proof-only build, no specification subset the compiler declines to execute, and a check the prover
 proves redundant is still compiled — a program whose emitted code depended on whether a prover was
 available, and on how long it was given, is one nobody could reason about. The single exception is
-[ghost code](#ghost-what-costs-nothing-to-say), and it is legible in the source rather than in a
+[ghost code](#ghost--what-costs-nothing-to-say), and it is legible in the source rather than in a
 flag.
 
 ## `for all` and `for some`
@@ -666,7 +666,7 @@ of some other type, or by C, which are the writer's promise to keep exactly as e
 about raw memory is ([the memory model](/reference/memory/)).
 
 **It is wired to the same switch as the check.** The one clause that does not run is one naming a
-[ghost function](#ghost-what-costs-nothing-to-say), and such a clause is not told to the optimizer
+[ghost function](#ghost--what-costs-nothing-to-say), and such a clause is not told to the optimizer
 either — by that same test, rather than by a second one that could drift from it. There is no build
 mode, flag or optimization level that strips a check sysl emitted, and were one ever added it would
 have to take the assumption with it: an optimizer told something the program no longer establishes is

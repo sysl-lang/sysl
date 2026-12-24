@@ -97,7 +97,7 @@ main()
 'A' is a constant, so its value is known while compiling, and it reads 'n', which the body binds and which holds a value only once the program runs. A name bound to such a value is a 'val'
 ```
 
-Its type follows the rule for a module's `const` — [a scalar](/reference/modules/#const-a-value) —
+Its type follows the rule for a module's `const` — [a scalar](/reference/modules/#const--a-value) —
 and a value its type does not admit is refused while compiling. It has no storage of its own, so
 nothing assigns to it and `&` does not reach it.
 
@@ -1021,7 +1021,7 @@ shape, which is the same property that makes a tuple pattern irrefutable.
 
 A literal, a range, or a **variant** is a *test*, and a binding has no other arm to take when the
 test does not match, so each is refused with that as the reason. Those belong in a `match` (see
-[Patterns](../patterns/)).
+[Patterns](/reference/patterns/)).
 
 **A pattern binding may state the type of the whole value**, written after the pattern as a plain
 binding writes it after the name. It is the position the value is read in, so a literal inside the
@@ -1231,6 +1231,10 @@ true
 A generic function's result is the body's type in terms of its parameters, so `pair` above is
 `(T, T)` and each call fixes `T`. A literal body takes the literal's own type, as a `val`'s
 initializer does — `byte() = 255` is an `int`; a function that wants a `u8` writes `-> u8`.
+
+A `return` earlier in the body is held to the type its last line comes to. Where the two differ only
+in a box — a last line that is a `Cell` and a `return` of a `&Cell` — the result is the reference,
+and the value [is boxed](/reference/statements/#a-value-beside-a-reference-is-boxed).
 
 **A body that is an assignment written `=` is `unit`**, plain or compound, to a variable, a field or
 an element, because [that assignment is](/reference/expressions/#assignment): the store is what the
@@ -2191,7 +2195,7 @@ println(1)
 **The one value that may hold one is a C function pointer that says so**, `@abandons *extern(int) ->
 never`: a call through it is held to what a call to an abandoning function is, and a C function
 taking one is the catch point that `lua_pcall` and libpng's `setjmp` are. It is how a callback that
-raises is handed to C — see [`@abandons *extern`](/reference/ffi/#abandons-extern-a-callback-that-may-jump-past-c).
+raises is handed to C — see [`@abandons *extern`](/reference/ffi/#abandons-extern--a-callback-that-may-jump-past-c).
 
 ### Clauses
 
@@ -3076,6 +3080,54 @@ plain
 as before: two routes out of one argument, and nothing to choose between them that is not a
 preference among conversions.
 
+**Last of all, a part of a literal that has a type of its own chooses by it.** An array literal, a
+tuple or a value given to a generic constructor is read part by part at whichever parameter it is
+passed to, so `[1u8, 2]` fits a `[]const u8` and, by widening each element, a `[]const u16`. The
+suffix names the type, so the first is meant. A typed variable, a call, a conversion, a character or
+arithmetic with a typed operand names one as a suffix does, wherever in the literal it stands: in a
+repeat, a nested array, or one arm of an `if`:
+
+```sysl
+g(x: []const u8) -> string = "u8"
+g(x: []const u16) -> string = "u16"
+h(x: Option[[]const u8]) -> string = "u8"
+h(x: Option[[]const u16]) -> string = "u16"
+t(x: (u8, long)) -> string = "u8"
+t(x: (u16, long)) -> string = "u16"
+
+val b: u8 = 3
+
+println(g([1u8, 2]), g([1, 2u16]), g([b * 2]), g([0u8; 4]))
+println(g(if b > 2 then [1u8] else [2]), h(Some([1u8])), t((1u8, 2)))
+```
+
+```output
+u8 u16 u8 u8
+u8 u8 u8
+```
+
+A literal whose parts are all bare says nothing, and its call stays ambiguous where no rule above
+decides it. Where a part's type is one that none of the declarations holds there, each would take it
+by a conversion, and the refusal names the type:
+
+```sysl
+g(x: []const u16) -> string = "u16"
+g(x: []const u32) -> string = "u32"
+
+println(g([1u8, 2]))
+```
+
+```error
+'g' is ambiguous here — 2 of its declarations take these arguments:
+    g(x: []const u16)
+    g(x: []const u32)
+An element here is byte, and none of these takes it at that type
+```
+
+**A named argument is weighed at the parameter it names**, whatever order the names are written in:
+over a `long` and a `u64`, `g(n = 3)` means the `long` one as `g(3)` does, and `g(x = [1u8, 2])`
+chooses as `g([1u8, 2])` does.
+
 **An address chooses by the type the context wants**, which is the mechanism a generic function's
 address already uses. With no expected type there is nothing to read, and the address is refused
 rather than guessed at.
@@ -3215,7 +3267,7 @@ calls:
 
 A **type's own member and a trait's member of one name** do overload: they are one set, told apart
 by the arguments, and collide only where a call could not tell them apart
-([traits](/reference/traits/#a-type-s-own-member-and-a-trait-s-share-a-name)).
+([traits](/reference/traits/#a-types-own-member-and-a-traits-share-a-name)).
 
 ### Overloading an `extern`
 
@@ -3255,7 +3307,7 @@ was written, `'outer.inner'`, and a closure written in one as `the closure in 'o
 calls it**, and a nested function has neither: it is called with the frame of the function around it,
 under a name no file wrote. Each is refused, each is told, and a function carrying two hears about both.
 `@no_alloc`, `@no_block` and the other `@no_<capability>` promises are refused too, for the reason
-[`@no_alloc`](/reference/attributes/#no-alloc-on-a-function-one-entry-point-that-makes-no-heap-storage)
+[`@no_alloc`](/reference/attributes/#no_alloc-on-a-function--one-entry-point-that-makes-no-heap-storage)
 gives.
 
 ```sysl
@@ -5344,7 +5396,7 @@ println(f64(Phase(3)) + f64(Phase(n)))
 
 `new`, `within` and `where` are contextual words, so a function or field may still be named `where`.
 See [errors and contracts](/reference/errors/) for what a bound costs and when it is checked, and for
-[how a `new` type converts](/reference/errors/#a-new-type-s-name-converts-from-whatever-its-base-s-name-converts-from).
+[how a `new` type converts](/reference/errors/#a-new-types-name-converts-from-whatever-its-bases-name-converts-from).
 
 ### A `new` type may take parameters
 

@@ -215,7 +215,8 @@ alternatives, bindings — is covered on [patterns and matching](/reference/patt
 The branches of an `if` and the arms of a `match` must agree on one type; there is no subtyping among
 concrete types for them to widen to. A **bare literal** is the exception, because it has no type of
 its own. It takes the type of the branch beside it, just as it takes the type of the other operand
-in `n + 1` and of the other bound in `0..<xs.len`.
+in `n + 1` and of the other bound in `0..<xs.len`. A value beside a reference to one is the other
+exception: [it is boxed](#a-value-beside-a-reference-is-boxed).
 
 ```sysl
 width(n: usize) -> usize = n
@@ -425,6 +426,79 @@ f(true)
 
 ```error
 cannot infer the type argument 'T' of 'Err' here — annotate the expected type
+```
+
+## A value beside a reference is boxed
+
+**A branch whose value is an `X` joins a sibling that is a `&X`, or a `&Trait` that `X` implements, by
+being boxed**, whichever of them is written first. The whole form is then the reference, and the
+branch that was one already passes through untouched:
+
+```sysl
+trait Named
+    name(*self) -> string
+
+struct Cell
+    n: int
+
+struct Dog
+    n: int
+
+impl Named for Cell
+    name(*self) -> string = s"cell ${self.n}"
+
+impl Named for Dog
+    name(*self) -> string = s"dog ${self.n}"
+
+run(k: int, shared: &Cell, other: &Named)
+    val a = if k == 0 then Cell(k) else shared
+    val b = k match
+        0 -> Some(shared)
+        1 -> Some(Cell(k))
+        _ -> None
+    val c = if k == 0 then Dog(k) elif k == 1 then Cell(k) else other
+
+    println(a === shared, b.map(r -> r.n).unwrap_or(-1), c.name())
+
+val cell: &Cell = Cell(8)
+
+for k in 0..<3 do run(k, cell, Dog(9))
+```
+
+```output
+false 8 dog 0
+true 1 cell 1
+true -1 dog 9
+```
+
+The rule is one rule for every form whose alternatives share a type: the branches of an `if` and an
+`elif` chain, the arms of a `match`, a function's clauses, a loop's `break` values and its `else`, a
+body's last line and its early `return`s where [its result is read off
+it](/reference/declarations/#the-result-type), and the elements of an
+[array literal](/reference/arrays/). It is also the rule for
+[a generic call's arguments](/reference/generics/#inference-is-bidirectional).
+
+It reaches inside a construction, part by part, as `Some(Cell(k))` shows. It does not reach inside a
+variable: one that already holds an `Option[Cell]` is not an `Option[&Cell]`, and the two disagree.
+Only a box is supplied, never a wider number inside a construction, and only where a reference is in
+sight — a `Cell` beside a `Dog` has nothing to meet at, though both implement `Named`:
+
+```sysl
+struct Cell
+    n: int
+
+struct Dog
+    n: int
+
+f(c: bool, n: int)
+    val a = if c then Cell(n) else Dog(n)
+    println(a.n)
+
+f(true, 1)
+```
+
+```error
+if branches have different types: Cell and Dog
 ```
 
 ## Loops

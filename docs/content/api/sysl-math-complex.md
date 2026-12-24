@@ -32,7 +32,7 @@ about to take the root of.
 
 ## Index
 
-[`Complex`](#complex) [Add for Complex[F]](#add-for-complexf) [Add for Complex[F]](#add-for-complexf-1) [Add for f32](#add-for-f32) [Add for real](#add-for-real) [Display for Complex[F]](#display-for-complexf) [Div for Complex[F]](#div-for-complexf) [Div for Complex[F]](#div-for-complexf-1) [Div for f32](#div-for-f32) [Div for real](#div-for-real) [Eq for Complex[F]](#eq-for-complexf) [Magnitude for Complex[F]](#magnitude-for-complexf) [Mul for Complex[F]](#mul-for-complexf) [Mul for Complex[F]](#mul-for-complexf-1) [Mul for f32](#mul-for-f32) [Mul for real](#mul-for-real) [Neg for Complex[F]](#neg-for-complexf) [One for Complex[F]](#one-for-complexf) [Sub for Complex[F]](#sub-for-complexf) [Sub for Complex[F]](#sub-for-complexf-1) [Sub for f32](#sub-for-f32) [Sub for real](#sub-for-real) [Zero for Complex[F]](#zero-for-complexf)
+[`Complex`](#complex) [Add for Complex\[F\]](#add-for-complexf) [Add for Complex\[F\]](#add-for-complexf-1) [Add for f32](#add-for-f32) [Add for real](#add-for-real) [Display for Complex\[F\]](#display-for-complexf) [Div for Complex\[F\]](#div-for-complexf) [Div for Complex\[F\]](#div-for-complexf-1) [Div for f32](#div-for-f32) [Div for real](#div-for-real) [Eq for Complex\[F\]](#eq-for-complexf) [Magnitude for Complex\[F\]](#magnitude-for-complexf) [Mul for Complex\[F\]](#mul-for-complexf) [Mul for Complex\[F\]](#mul-for-complexf-1) [Mul for f32](#mul-for-f32) [Mul for real](#mul-for-real) [Neg for Complex\[F\]](#neg-for-complexf) [One for Complex\[F\]](#one-for-complexf) [Sub for Complex\[F\]](#sub-for-complexf) [Sub for Complex\[F\]](#sub-for-complexf-1) [Sub for f32](#sub-for-f32) [Sub for real](#sub-for-real) [Zero for Complex\[F\]](#zero-for-complexf)
 
 ## Types
 
@@ -88,13 +88,13 @@ that width and nothing else.
 
 ## Implementations
 
-### Add for Complex[F]
+### Add for Complex\[F\]
 
 ```sysl
 impl[F: Float] Add for Complex[F]
 ```
 
-### Add for Complex[F]
+### Add for Complex\[F\]
 
 ```sysl
 impl[F: Float] Add[F] for Complex[F]
@@ -112,7 +112,7 @@ impl Add[Complex[f32], Complex[f32]] for f32
 impl Add[Complex[real], Complex[real]] for real
 ```
 
-### Display for Complex[F]
+### Display for Complex\[F\]
 
 ```sysl
 impl[F: Float + Display] Display for Complex[F]
@@ -141,7 +141,7 @@ The bound is `Float + Display` rather than `Float`, because rendering a part mea
 its own rendering and `Float` does not require one. Both widths have it, so nothing a program can
 reach is excluded -- the compound bound is what says why.
 
-### Div for Complex[F]
+### Div for Complex\[F\]
 
 ```sysl
 impl[F: Float] Div for Complex[F]
@@ -162,7 +162,7 @@ quotient has an argument as well as a magnitude, and a zero divisor fixes neithe
 no complex number to answer with, and the value meaning exactly that is what comes back. A caller
 that has a direction in mind knows it, and `is_zero` is the test.
 
-### Div for Complex[F]
+### Div for Complex\[F\]
 
 ```sysl
 impl[F: Float] Div[F] for Complex[F]
@@ -180,13 +180,13 @@ impl Div[Complex[f32], Complex[f32]] for f32
 impl Div[Complex[real], Complex[real]] for real
 ```
 
-### Eq for Complex[F]
+### Eq for Complex\[F\]
 
 ```sysl
 impl[F: Float] Eq for Complex[F]
 ```
 
-### Magnitude for Complex[F]
+### Magnitude for Complex\[F\]
 
 ```sysl
 impl[F: Float] Magnitude for Complex[F]
@@ -202,13 +202,13 @@ It is the type's own `abs` and nothing more. What the trait adds is that a gener
 a routine bounded by `[T: Magnitude]` compares sizes without naming what they come out at, which
 is what lets one elimination run over the reals and over the plane.
 
-### Mul for Complex[F]
+### Mul for Complex\[F\]
 
 ```sysl
 impl[F: Float] Mul for Complex[F]
 ```
 
-### Mul for Complex[F]
+### Mul for Complex\[F\]
 
 ```sysl
 impl[F: Float] Mul[F] for Complex[F]
@@ -226,25 +226,25 @@ impl Mul[Complex[f32], Complex[f32]] for f32
 impl Mul[Complex[real], Complex[real]] for real
 ```
 
-### Neg for Complex[F]
+### Neg for Complex\[F\]
 
 ```sysl
 impl[F: Float] Neg for Complex[F]
 ```
 
-### One for Complex[F]
+### One for Complex\[F\]
 
 ```sysl
 impl[F: Float] One for Complex[F]
 ```
 
-### Sub for Complex[F]
+### Sub for Complex\[F\]
 
 ```sysl
 impl[F: Float] Sub for Complex[F]
 ```
 
-### Sub for Complex[F]
+### Sub for Complex\[F\]
 
 ```sysl
 impl[F: Float] Sub[F] for Complex[F]
@@ -262,7 +262,7 @@ impl Sub[Complex[f32], Complex[f32]] for f32
 impl Sub[Complex[real], Complex[real]] for real
 ```
 
-### Zero for Complex[F]
+### Zero for Complex\[F\]
 
 ```sysl
 impl[F: Float] Zero for Complex[F]

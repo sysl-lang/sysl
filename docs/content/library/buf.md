@@ -1099,7 +1099,7 @@ allocator left, since the spare room comes from
 Taking in a slot nobody wrote is not a crash, but its value is unspecified; write every slot you
 claim.
 
-**That is why only a buffer of an [`AnyBits`](/library/core/#anybits-storage-whose-every-bit-pattern-is-a-value)
+**That is why only a buffer of an [`AnyBits`](/library/core/#anybits--storage-whose-every-bit-pattern-is-a-value)
 type has `spare` and `set_len`.** For such a type every bit pattern is *some* value, so the worst a
 stale slot holds is a wrong number. A `bool`, an enum, a `char`, a string or a `&T` has bit patterns
 that are no value at all, and a buffer of one is refused the call where it is written:

@@ -26,7 +26,7 @@ What the annotations here change is in the library page, `library/codec.md`.
 
 ## Index
 
-[`path_room`](#path_room) [`decode`](#decode) [`encode`](#encode) [`refusal`](#refusal) [`CodecError`](#codecerror) [`content`](#content) [`default`](#default) [`deny_unknown`](#deny_unknown) [`Fault`](#fault) [`flatten`](#flatten) [`Path`](#path) [`rename`](#rename) [`skip`](#skip) [`Step`](#step) [`tag`](#tag) [`Token`](#token) [`Codec`](#codec) [`Decode`](#decode-1) [`Decoder`](#decoder) [`Default`](#default-1) [`Encode`](#encode-1) [`Encoder`](#encoder) [Decode for bool](#decode-for-bool) [Decode for Buf[T]](#decode-for-buft) [Decode for char](#decode-for-char) [Decode for f32](#decode-for-f32) [Decode for Map[K, V]](#decode-for-mapk-v) [Decode for Option[T]](#decode-for-optiont) [Decode for real](#decode-for-real) [Decode for Set[K]](#decode-for-setk) [Decode for string](#decode-for-string) [Default for bool](#default-for-bool) [Default for Buf[T]](#default-for-buft) [Default for Map[K, V]](#default-for-mapk-v) [Default for Option[T]](#default-for-optiont) [Default for PVec[T, K]](#default-for-pvect-k) [Default for real](#default-for-real) [Default for Set[K]](#default-for-setk) [Default for string](#default-for-string) [Display for CodecError](#display-for-codecerror) [Display for Fault](#display-for-fault) [Display for Path](#display-for-path) [Encode for bool](#encode-for-bool) [Encode for Buf[T]](#encode-for-buft) [Encode for char](#encode-for-char) [Encode for f32](#encode-for-f32) [Encode for Map[K, V]](#encode-for-mapk-v) [Encode for Option[T]](#encode-for-optiont) [Encode for real](#encode-for-real) [Encode for Set[K]](#encode-for-setk) [Encode for string](#encode-for-string) [Encode for T](#encode-for-t) [Eq for CodecError](#eq-for-codecerror)
+[`path_room`](#path_room) [`decode`](#decode) [`encode`](#encode) [`refusal`](#refusal) [`CodecError`](#codecerror) [`content`](#content) [`default`](#default) [`deny_unknown`](#deny_unknown) [`Fault`](#fault) [`flatten`](#flatten) [`Path`](#path) [`rename`](#rename) [`skip`](#skip) [`Step`](#step) [`tag`](#tag) [`Token`](#token) [`Codec`](#codec) [`Decode`](#decode-1) [`Decoder`](#decoder) [`Default`](#default-1) [`Encode`](#encode-1) [`Encoder`](#encoder) [Decode for bool](#decode-for-bool) [Decode for Buf\[T\]](#decode-for-buft) [Decode for char](#decode-for-char) [Decode for f32](#decode-for-f32) [Decode for Map\[K, V\]](#decode-for-mapk-v) [Decode for Option\[T\]](#decode-for-optiont) [Decode for real](#decode-for-real) [Decode for Set\[K\]](#decode-for-setk) [Decode for string](#decode-for-string) [Default for bool](#default-for-bool) [Default for Buf\[T\]](#default-for-buft) [Default for Map\[K, V\]](#default-for-mapk-v) [Default for Option\[T\]](#default-for-optiont) [Default for PVec\[T, K\]](#default-for-pvect-k) [Default for real](#default-for-real) [Default for Set\[K\]](#default-for-setk) [Default for string](#default-for-string) [Display for CodecError](#display-for-codecerror) [Display for Fault](#display-for-fault) [Display for Path](#display-for-path) [Encode for bool](#encode-for-bool) [Encode for Buf\[T\]](#encode-for-buft) [Encode for char](#encode-for-char) [Encode for f32](#encode-for-f32) [Encode for Map\[K, V\]](#encode-for-mapk-v) [Encode for Option\[T\]](#encode-for-optiont) [Encode for real](#encode-for-real) [Encode for Set\[K\]](#encode-for-setk) [Encode for string](#encode-for-string) [Encode for T](#encode-for-t) [Eq for CodecError](#eq-for-codecerror)
 
 ## Constants
 
@@ -341,7 +341,7 @@ fault is the one kept.
 impl Decode for bool
 ```
 
-### Decode for Buf[T]
+### Decode for Buf\[T\]
 
 ```sysl
 impl[T] Decode for Buf[T]
@@ -359,13 +359,13 @@ impl Decode for char
 impl Decode for f32
 ```
 
-### Decode for Map[K, V]
+### Decode for Map\[K, V\]
 
 ```sysl
 impl[K: Hash + Eq, V] Decode for Map[K, V]
 ```
 
-### Decode for Option[T]
+### Decode for Option\[T\]
 
 ```sysl
 impl[T] Decode for Option[T]
@@ -377,7 +377,7 @@ impl[T] Decode for Option[T]
 impl Decode for real
 ```
 
-### Decode for Set[K]
+### Decode for Set\[K\]
 
 ```sysl
 impl[K: Hash + Eq] Decode for Set[K]
@@ -395,25 +395,25 @@ impl Decode for string
 impl Default for bool
 ```
 
-### Default for Buf[T]
+### Default for Buf\[T\]
 
 ```sysl
 impl[T] Default for Buf[T]
 ```
 
-### Default for Map[K, V]
+### Default for Map\[K, V\]
 
 ```sysl
 impl[K: Hash + Eq, V] Default for Map[K, V]
 ```
 
-### Default for Option[T]
+### Default for Option\[T\]
 
 ```sysl
 impl[T] Default for Option[T]
 ```
 
-### Default for PVec[T, K]
+### Default for PVec\[T, K\]
 
 ```sysl
 impl[T, count K] Default for PVec[T, K]
@@ -425,7 +425,7 @@ impl[T, count K] Default for PVec[T, K]
 impl Default for real
 ```
 
-### Default for Set[K]
+### Default for Set\[K\]
 
 ```sysl
 impl[K: Hash + Eq] Default for Set[K]
@@ -461,7 +461,7 @@ impl Display for Path
 impl Encode for bool
 ```
 
-### Encode for Buf[T]
+### Encode for Buf\[T\]
 
 ```sysl
 impl[T] Encode for Buf[T]
@@ -481,7 +481,7 @@ A character is a string of one.
 impl Encode for f32
 ```
 
-### Encode for Map[K, V]
+### Encode for Map\[K, V\]
 
 ```sysl
 impl[K: Hash + Eq, V] Encode for Map[K, V]
@@ -489,7 +489,7 @@ impl[K: Hash + Eq, V] Encode for Map[K, V]
 
 A map with `string` keys is an object; with any other key, a sequence of `[key, value]` pairs.
 
-### Encode for Option[T]
+### Encode for Option\[T\]
 
 ```sysl
 impl[T] Encode for Option[T]
@@ -503,7 +503,7 @@ impl[T] Encode for Option[T]
 impl Encode for real
 ```
 
-### Encode for Set[K]
+### Encode for Set\[K\]
 
 ```sysl
 impl[K: Hash + Eq] Encode for Set[K]

@@ -64,7 +64,7 @@ enum Change
 ```
 
 `Watch` is what `add` answers: the watch an event names, and what `remove` takes. `Watcher` has
-[`sysl.io.wait.Wait`](/library/io/#waiting-with-a-time-limit-sysl-io-wait), so `readable(timeout)` waits
+[`sysl.io.wait.Wait`](/library/io/#waiting-with-a-time-limit--sysliowait), so `readable(timeout)` waits
 on it directly.
 
 **`read()` answers paths as `string`s, and `read[[]u8]()` as the bytes the kernel reported.** Linux stores
