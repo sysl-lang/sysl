@@ -1269,8 +1269,7 @@ private read_stmt(cx: &LendCx, r: &FnRead, s: TStmt) = s match
     TReturn(value) -> if value.is_some() then r.sum.answer = fact_join(r.sum.answer, eval(cx, r, value.unwrap()))
     TVarDecl(_, ty, _, _) -> read_release(cx, r, ty)
     TAsm(_, _, effects, _) ->
-        if asm_may_write(effects.memory) && r.sum.opaque == ""
-            r.sum.opaque = "inline assembly may write any memory"
+        if says_it_writes(effects) && r.sum.opaque == "" then r.sum.opaque = "inline assembly may write any memory"
     _ -> ()
 
 private read_node(cx: &LendCx, r: &FnRead, e: TExpr) = *e.kind match
@@ -1575,13 +1574,24 @@ private judge_write_in(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope
                        window: Option[Span], w: TWrite) =
     if in_window(window, w.place.span) then judge_write(cx, r, lent, is_body, scope, said, w.place, w.op)
 
+// Whether a block says `clobbers "memory"`, which is what this check reads as able to write what is lent.
+// **A block that makes no claim is not refused here**, though the count checks take it to write
+// (`asm_may_write`): a barrier's and a channel's spin, a spinlock's, `black_box` and the multi-word
+// arithmetic of a `BigInt` are such blocks, and a scope that lends anything may call them all.
+private says_it_writes(effects: AsmEffects) -> bool
+    for item in effects.clobbers
+        if item == "memory" then return true
+
+    false
+end says_it_writes
+
 // A block of assembly written in the scope itself, judged as a call to a function holding it is.
 private judge_asm_in(cx: &LendCx, lent: Lent, scope: Scope, said: &Said, window: Option[Span], s: TStmt) = s match
     TAsm(_, _, effects, at) ->
-        if !said.done && asm_may_write(effects.memory) && in_window(window, at)
+        if !said.done && says_it_writes(effects) && in_window(window, at)
             val o = hit_origin(lent, "")
 
-            cx.a.fault(scope, at, "this 'asm' block does not say 'preserves memory', so it may write what " +
+            cx.a.fault(scope, at, "this 'asm' block says 'clobbers \"memory\"', so it may write what " +
                        s"'${o.0}' reaches, and '${o.0}' is lent to the threads of this scope. Say 'preserves " +
                        "memory' or 'avoids memory' if that is true of the instructions, or run the block after " +
                        "the scope returns")
