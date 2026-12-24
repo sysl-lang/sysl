@@ -1,0 +1,284 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// **Which of several `extern`s of one name a call means is decided as it is for functions**
+// (`reference/declarations.md § Overloading an extern`): the same tie-breaks, the same ambiguity in
+// the same words, and never the order the declarations were written in.
+//
+// The oracle is the function set itself. Every case is one list of declarations written four ways --
+// as functions and as `extern`s, in the order given and reversed -- and one list of calls: the four
+// programs have to print the same answers, or be refused with the same text. Each C function answers
+// a number of its own, so the choice is read off a program that ran.
+
+// One declaration of a name: its parameters, the C function behind it, and what that answers.
+private struct XolDecl
+    name: string
+    params: string
+    symbol: string
+    answers: int
+end XolDecl
+
+private xol_shim() -> string =
+    "#include <stddef.h>\n" +
+    "typedef struct { const void *p; size_t n; } view;\n" +
+    "typedef struct { unsigned char a; int b; } pair8;\n" +
+    "typedef struct { unsigned short a; int b; } pair16;\n" +
+    "int who_int(int x) { return 1; }\n" +
+    "int who_long(long x) { return 2; }\n" +
+    "int who_u32(unsigned x) { return 32; }\n" +
+    "int who_u64(unsigned long x) { return 64; }\n" +
+    "int who_int_int(int x, int k) { return 11; }\n" +
+    "int who_f32(float x) { return 132; }\n" +
+    "int who_real(double x) { return 164; }\n" +
+    "int who_f32s(float x, float y) { return 232; }\n" +
+    "int who_reals(double x, double y) { return 264; }\n" +
+    "int who_int_tail(int x, ...) { return 301; }\n" +
+    "int who_long_tail(long x, ...) { return 302; }\n" +
+    "int who_view8(view x) { return 8; }\n" +
+    "int who_view16(view x) { return 16; }\n" +
+    "int who_pair8(pair8 x) { return 108; }\n" +
+    "int who_pair16(pair16 x) { return 116; }\n" +
+    "int who_bytes(unsigned char *x) { return 408; }\n" +
+    "int who_ints(int *x) { return 432; }\n" +
+    "int who_takes32(int (*f)(unsigned)) { return 500 + f(3); }\n" +
+    "int who_takes64(int (*f)(unsigned long)) { return 600 + f(3); }\n"
+
+private xol_decls() -> Buf[XolDecl]
+    var out: Buf[XolDecl] = buf()
+
+    out.push(XolDecl("up", "x: u32", "who_u32", 32))
+    out.push(XolDecl("up", "x: u64", "who_u64", 64))
+    out.push(XolDecl("lu", "x: u64", "who_u64", 64))
+    out.push(XolDecl("lu", "x: long", "who_long", 2))
+    out.push(XolDecl("il", "x: long", "who_long", 2))
+    out.push(XolDecl("il", "x: int", "who_int", 1))
+    out.push(XolDecl("dl", "x: int, k: int = 0", "who_int_int", 11))
+    out.push(XolDecl("dl", "x: long", "who_long", 2))
+    out.push(XolDecl("fr", "x: f32", "who_f32", 132))
+    out.push(XolDecl("fr", "x: real", "who_real", 164))
+    out.push(XolDecl("two", "x: f32, y: f32", "who_f32s", 232))
+    out.push(XolDecl("two", "x: real, y: real", "who_reals", 264))
+    out.push(XolDecl("tail", "x: long, ...", "who_long_tail", 302))
+    out.push(XolDecl("tail", "x: int, ...", "who_int_tail", 301))
+    out.push(XolDecl("vw", "x: []const u16", "who_view16", 16))
+    out.push(XolDecl("vw", "x: []const u8", "who_view8", 8))
+    out.push(XolDecl("tp", "x: (u16, int)", "who_pair16", 116))
+    out.push(XolDecl("tp", "x: (u8, int)", "who_pair8", 108))
+    out.push(XolDecl("pt", "x: *u8", "who_bytes", 408))
+    out.push(XolDecl("pt", "x: *int", "who_ints", 432))
+    out
+end xol_decls
+
+// The declarations as sysl functions or as `extern`s, one a line so that a call stands at the same
+// place in every writing, with what a call may be written over.
+private xol_program(foreign: bool, reversed: bool, calls: string) -> string
+    val decls = xol_decls()
+    var out = ""
+
+    for i in 0..<decls.len()
+        val d = if reversed then decls[decls.len() - 1 - i] else decls[i]
+
+        out = out + (if foreign then s"extern \"${d.symbol}\" ${d.name}(${d.params}) -> int\n"
+                     else s"${d.name}(${d.params}) -> int = ${d.answers}\n")
+
+    out + "const K = 3120\nval yes = true\nval b: u8 = 3\nval n: int = 3\nval w: long = 3\n" +
+        "val s: i16 = 3\nval f = 1.5f32\nvar y: u8 = 1\n\n" + calls
+end xol_program
+
+private xol_files(foreign: bool, reversed: bool, calls: string) -> []const (string, string) =
+    [("shim.c", xol_shim()), ("main.sysl", xol_program(foreign, reversed, calls))]
+
+// The calls print this in all four writings.
+private xol_answers(calls: string, expected: string)
+    if xvr_no_library() then return
+
+    for foreign in [false, true]
+        for reversed in [false, true]
+            val said = xvr_ran(xol_files(foreign, reversed, calls))
+
+            assert_eq(said, expected, s"extern: $foreign, reversed: $reversed")
+end xol_answers
+
+private xol_refusal(foreign: bool, reversed: bool, calls: string) -> string =
+    xvr_ir([("main.sysl", xol_program(foreign, reversed, calls))])
+
+// -- what a call means -----------------------------------------------------------------------------
+
+@test("a bare literal, by position and by name, picks the extern it would pick among functions")
+xol_literals()
+    xol_answers("println(lu(3), lu(-3), lu(60 * 52), lu(K), lu(x = 3), lu(3u64))\n" +
+                "println(il(3), il(x = 3), il(4567890123), up(4567890123), up(x = 3u64))\n" +
+                "println(fr(1.5), fr(2), fr(1.5f32), two(1.0, 2), two(y = 1.0, x = 2))\n",
+                "2 2 2 2 2 64\n1 1 2 64 64\n164 164 132 264 264\n")
+
+@test("a typed argument picks the extern it is exactly, or the narrowest it widens to")
+xol_typed()
+    xol_answers("println(il(n), il(w), il(b), il(s), up(b), lu(s))\n" +
+                "println(two(f, 2.0), two(2.0 * 3, f), pt(&y))\n",
+                "1 2 1 1 32 2\n232 232 408\n")
+
+@test("an extern that needed no default beats one that did")
+xol_defaults()
+    xol_answers("println(dl(3), dl(n), dl(b), dl(3, 4), dl(3, k = 4))\n", "2 2 2 11 11\n")
+
+@test("the parts of an array, a tuple and a branch decide between externs as between functions")
+xol_parts()
+    xol_answers("println(vw([1u8, 2]), vw([b, 2]), vw([1, 300]))\n" +
+                "println(tp((1u8, 2)), tp((b, 2)), tp((300, 2)))\n" +
+                "println(up(if yes then 3u64 else 4), up(if yes then 3 else 4u32), up(if yes then 3 else 4))\n",
+                "8 8 16\n108 108 116\n64 32 32\n")
+
+@test("a variadic extern is chosen by its named parameters, whatever its tail carries")
+xol_variadics()
+    xol_answers("println(tail(3), tail(3, 9), tail(n, 9, 1.5), tail(b, 9), tail(w, 9), tail(4567890123, 9))\n",
+                "301 301 301 301 302 302\n")
+
+// -- what no call means ----------------------------------------------------------------------------
+
+@test("a literal two externs take equally is ambiguous, in the words a function's call gets")
+xol_ambiguous()
+    if xvr_no_library() then return
+
+    val said = xol_refusal(true, false, "println(up(3))\n")
+
+    assert(said.contains("error: 'up' is ambiguous here — 2 of its declarations take these arguments:\n" +
+                         "    up(x: u32)\n    up(x: u64)\n" +
+                         "Annotate an argument, or name the type a literal is meant at\n"), said)
+end xol_ambiguous
+
+@test("every call refused among functions is refused among externs, word for word")
+xol_refused_alike()
+    if xvr_no_library() then return
+
+    val ambiguous = ["up(3)", "up(x = 3)", "up(60 * 52)", "up(K)", "vw([1, 2])", "tp((1, 2))", "pt(null)", "pt(x = null)", "two(s, 2)"]
+    val unfit = ["up(\"s\")", "up(1, 2)", "up(-3)", "up(z = 3)", "up(missing)", "up(3, x = 3)", "pt(1.5)",
+                 "tail()", "tail(\"s\", 9)", "tp((1.5, 2))"]
+    var calls = ""
+
+    for c in ambiguous
+        calls = calls + s"println($c)\n"
+
+    for c in unfit
+        calls = calls + s"println($c)\n"
+
+    for reversed in [false, true]
+        val functions = xol_refusal(false, reversed, calls)
+
+        assert_eq(xvr_count(functions, "is ambiguous here"), ambiguous.len, functions)
+        assert_eq(xol_refusal(true, reversed, calls), functions, s"reversed: $reversed")
+end xol_refused_alike
+
+@test("a call no extern fits is shown each as it was written")
+xol_roster_as_written()
+    if xvr_no_library() then return
+
+    val said = xol_refusal(true, false, "println(pt(1.5))\n")
+
+    assert(said.contains("no 'pt' takes these arguments — the declarations of that name are:\n" +
+                         "    pt(x: *u8)\n    pt(x: *int)\n"), said)
+end xol_roster_as_written
+
+// -- addresses -------------------------------------------------------------------------------------
+
+@test("the address of an overloaded extern is the one the wanted type names, in either order")
+xol_addresses()
+    xol_answers("take32(g: *extern(u32) -> int) -> int = g(3)\n\n" +
+                "val p: *extern(u64) -> int = &up\nval q: *extern(u32) -> int = &up\n\n" +
+                "println(p(3), q(3), take32(&up))\n", "64 32 32\n")
+
+@test("an extern taking a function's address is chosen by the function's type")
+xol_address_as_argument()
+    if xvr_no_library() then return
+
+    val pair = ["extern \"who_takes32\" cb(g: *extern(u32) -> int) -> int\n",
+                "extern \"who_takes64\" cb(g: *extern(u64) -> int) -> int\n"]
+    val rest = "extern \"who_u32\" one32(x: u32) -> int\nextern \"who_u64\" one64(x: u64) -> int\n\n" +
+               "println(cb(&one32), cb(&one64))\n"
+
+    assert_eq(xvr_ran([("shim.c", xol_shim()), ("main.sysl", pair[0] + pair[1] + rest)]), "532 664\n")
+    assert_eq(xvr_ran([("shim.c", xol_shim()), ("main.sysl", pair[1] + pair[0] + rest)]), "532 664\n")
+end xol_address_as_argument
+
+// -- what trying a declaration leaves behind -------------------------------------------------------
+
+@test("an extern tried and not chosen is not declared in the output")
+xol_the_rest_are_not_reached()
+    if xvr_no_library() then return
+
+    val ir = xol_refusal(true, false, "println(lu(3))\n")
+
+    assert(ir.contains("declare i32 @who_long(i64)"), ir)
+    assert(!ir.contains("@who_u64"), "the one not chosen is declared")
+end xol_the_rest_are_not_reached
+
+@test("and the capability it needs is not asked of a call that means another")
+xol_needs_of_the_chosen_alone()
+    if xvr_no_library() then return
+
+    val far = "@needs(os)\nextern \"who_long\" mag(x: long) -> int\n\n"
+    val near = "extern \"who_int\" mag(x: int) -> int\n\n"
+
+    for order in [far + near, near + far]
+        assert_eq(xvr_ran([("shim.c", xol_shim()), ("main.sysl", "import m\n\nprintln(m.quiet())\n"),
+                           ("m/m.sysl", s"module m\n@no_os\n\n${order}quiet() -> int = mag(3)\n")]), "1\n")
+end xol_needs_of_the_chosen_alone
+
+// -- one name from several modules -----------------------------------------------------------------
+
+@test("a call through a module names it in the ambiguity, as a function's does")
+xol_through_a_module()
+    if xvr_no_library() then return
+
+    val said = xvr_ir([("main.sysl", "import m\n\nprintln(m.up(3), m.up(3u64))\n"),
+                       ("m/m.sysl", "module m\n\nextern \"who_u32\" up(x: u32) -> int\n" +
+                                    "extern \"who_u64\" up(x: u64) -> int\n")])
+
+    assert(said.contains("'m.up' is ambiguous here — 2 of its declarations take these arguments:\n" +
+                         "    m.up(x: u32)\n    m.up(x: u64)\n"), said)
+    assert_eq(xvr_count(said, "error: "), 1)
+end xol_through_a_module
+
+private xol_two_modules(main: string, first: string) -> []const (string, string) =
+    [("shim.c", xol_shim()), ("main.sysl", main),
+     ("m/m.sysl", s"module m\n\n${first}extern \"who_int\" mag(x: int) -> int\n"),
+     ("n/n.sysl", "module n\n\nextern \"who_long\" mag(x: long) -> int\n")]
+
+// `reference/modules.md § Resolution`: two wildcards offering one name make the bare name an error,
+// and a function's call has always said so.
+@test("an extern two wildcards offer is ambiguous, called or addressed, and neither import's order settles it")
+xol_two_wildcards()
+    if xvr_no_library() then return
+
+    val uses = "println(mag(3))\nval p: *extern(int) -> int = &mag\n"
+
+    for item in [("import m.*\nimport n.*\n", "'m.*' and 'n.*'"), ("import n.*\nimport m.*\n", "'n.*' and 'm.*'")]
+        val files = xol_two_modules(item.0 + uses, "")
+        val said = xvr_ir(files[1..])
+
+        assert_eq(xvr_count(said, s"error: 'mag' is offered by ${item.1} — import it selectively, or " +
+                                  "write the module it comes from"), 2, said)
+    end for
+end xol_two_wildcards
+
+@test("which a selector, a written module and the file's own declaration each settle")
+xol_two_wildcards_settled()
+    if xvr_no_library() then return
+
+    val both = "import m.*\nimport n.*\n"
+
+    assert_eq(xvr_ran(xol_two_modules(both + "import n.mag\n\nprintln(mag(3))\n", "")), "2\n")
+    assert_eq(xvr_ran(xol_two_modules("import m\nimport n\nimport m.*\nimport n.*\n\n" +
+                                      "println(m.mag(3), n.mag(3))\n", "")), "1 2\n")
+    assert_eq(xvr_ran(xol_two_modules(both + "\nextern \"who_u32\" mag(x: u32) -> int\n\nprintln(mag(3))\n", "")),
+              "32\n")
+end xol_two_wildcards_settled
+
+@test("an extern a module keeps to a file does not stand in front of another wildcard's")
+xol_a_private_extern_is_no_offer()
+    if xvr_no_library() then return
+
+    for imports in ["import m.*\nimport n.*\n\n", "import n.*\nimport m.*\n\n"]
+        assert_eq(xvr_ran(xol_two_modules(imports + "println(mag(3))\n", "private ")), "2\n")
+end xol_a_private_extern_is_no_offer

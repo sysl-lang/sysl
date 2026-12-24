@@ -3357,6 +3357,41 @@ extern "strlen" size(s: *u8) -> usize
 extern "strnlen" size(s: *u8, cap: usize) -> usize
 ```
 
+**Which one a call means is decided as it is for functions** ([Overloading](#overloading)): the same
+tie-breaks, for a literal given by position or by name, inside an array or a tuple, or in a branch,
+and the same refusal where two fit equally. The order the declarations are written in decides
+nothing:
+
+```sysl
+extern "labs" mag(x: long) -> long
+extern "abs" mag(x: int) -> int
+
+val far: long = -40
+
+println(mag(-3), mag(far))
+```
+
+```output
+3 40
+```
+
+```sysl
+extern "htonl" swap(x: u32) -> u32
+extern "bswap64" swap(x: u64) -> u64
+
+println(swap(3))
+```
+
+```error
+'swap' is ambiguous here — 2 of its declarations take these arguments:
+    swap(x: u32)
+    swap(x: u64)
+Annotate an argument, or name the type a literal is meant at
+```
+
+A variadic one is chosen by its named parameters, since the tail names none. An address is of the
+declaration whose parameters are the ones the wanted `*extern` type states.
+
 **Two naming the *same* symbol are refused.** That is one C function claimed at two signatures, and
 the symbol is what gets emitted — both calls would reach the same code with different arguments, and
 nothing downstream could tell which had been meant.
