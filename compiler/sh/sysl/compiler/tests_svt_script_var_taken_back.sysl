@@ -1,0 +1,732 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A store that keeps a local's address is allowed where the frame takes it back on every way out
+// (`reference/memory.md`, the borrow rule). In a file with top-level statements a function reaches a
+// top-level `var` through the address its environment holds, and that address was read as a pointer any
+// call or atomic might change (`keeps_flow.sysl`'s `moved_pointer`): the store before the call and the
+// clear after it were two places, and the store was refused. The binding is one place, named as
+// module storage is (`place_loc`, `nested.sysl`'s `entry_slot_of`), and a variable of a function's own
+// frame that a nested function captured keeps its name across a call too (`environment_address`).
+//
+// The axes: how the store and the clear are spelled (`=`, `atomic_store`, `slot_put`, a multiple
+// assignment, a callee), what stands between them, what is stored into (the variable, a field, an
+// element, what the variable points at), which functions reach it (one environment, two, nested two
+// deep, generic, a closure), and the way out (the end, an early `return`, `?`, a loop's `break`, a
+// `defer`). What is accepted runs at -O0 and -O2 with its output checked; a refusal is analysis only.
+//
+// Not crossed: a function declared inside a closure that clears the variable for it. What a callee
+// overwrites is settled before closures' modes are (`entry_loc`), so it names no capture, and the
+// store is refused.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private svt_outcome(text: string, level: string) -> (string, int)
+    val root = make_temp_dir("sysl-svt").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end svt_outcome
+
+private svt_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", "2"]
+        val out = svt_outcome(text, level)
+
+        assert_eq(out.0, want)
+        assert_eq(out.1, 0)
+end svt_prints
+
+private svt_refused(text: string, part: string)
+    if xvr_no_library() then return
+
+    val out = svt_outcome(text, DefaultOptimization)
+
+    assert_eq(out.1, -1, out.0)
+    assert(out.0.index_of(part).is_some(), out.0)
+end svt_refused
+
+// -- taken back ------------------------------------------------------------------------------------
+
+@test("a store into a script's 'var' taken back after a call is accepted")
+svt_assigned()
+    svt_prints(raw"""
+        var head: *int = null
+
+        published()
+            var n = 4
+
+            head = &n
+            println(*head)
+            head = null
+
+        published()
+        println(head == null)
+        """, "4\ntrue\n")
+
+@test("an atomic store into a script's 'var' is taken back by an atomic store, and by '='")
+svt_atomic()
+    svt_prints(raw"""
+        import sysl.sync.*
+
+        var head: *int = null
+
+        by_atomic()
+            var n = 4
+
+            atomic_store(&head, &n, Release)
+            println(*head)
+            atomic_store(&head, null, Release)
+
+        by_assignment()
+            var n = 5
+
+            atomic_store(&head, &n, Release)
+            println(*head)
+            head = null
+
+        of_assignment()
+            var n = 6
+
+            head = &n
+            println(*head)
+            atomic_store(&head, null, Release)
+
+        by_atomic()
+        by_assignment()
+        of_assignment()
+        println(head == null)
+        """, "4\n5\n6\ntrue\n")
+
+@test("a 'slot_put' into a script's 'var' is taken back by '='")
+svt_slot_put()
+    svt_prints(raw"""
+        var head: *int = null
+
+        published()
+            var n = 4
+
+            slot_put(&head, &n)
+            println(*head)
+            head = null
+
+        published()
+        println(head == null)
+        """, "4\ntrue\n")
+
+@test("a field and an element of a script's 'var' are taken back by name")
+svt_parts()
+    svt_prints(raw"""
+        struct Holder
+            p: *int
+            q: *int
+
+        var holder = Holder(null, null)
+        var cells: [2]*int = [null, null]
+
+        in_field()
+            var n = 4
+
+            holder.p = &n
+            println(*holder.p)
+            holder.p = null
+
+        in_element()
+            var n = 5
+
+            cells[1] = &n
+            println(*cells[1])
+            cells[1] = null
+
+        whole()
+            var n = 6
+
+            holder.q = &n
+            println(*holder.q)
+            holder = Holder(null, null)
+
+        in_field()
+        in_element()
+        whole()
+        println(holder.p == null && holder.q == null && cells[1] == null)
+        """, "4\n5\n6\ntrue\n")
+
+@test("two of a script's variables are each taken back, one at a time and together")
+svt_two_variables()
+    svt_prints(raw"""
+        var a: *int = null
+        var b: *int = null
+
+        apart()
+            var n = 4
+
+            a = &n
+            b = &n
+            println(*a + *b)
+            b = null
+            println(*a)
+            a = null
+
+        together()
+            var n = 5
+
+            a, b = &n, &n
+            println(*a + *b)
+            a, b = null, null
+
+        apart()
+        together()
+        println(a == null && b == null)
+        """, "8\n4\n10\ntrue\n")
+
+@test("a function that clears a script's 'var' takes back what its caller stored, whichever group each is in")
+svt_cleared_by_a_callee()
+    svt_prints(raw"""
+        var head: *int = null
+
+        forget()
+            head = null
+
+        beside()
+            var n = 4
+
+            head = &n
+            println(*head)
+            forget()
+
+        var between = 1
+
+        after()
+            var n = 5
+
+            head = &n
+            println(*head + between)
+            forget()
+
+        set(p: *int)
+            head = p
+
+        through_set()
+            var n = 6
+
+            set(&n)
+            println(*head)
+            head = null
+
+        beside()
+        after()
+        through_set()
+        println(head == null)
+        """, "4\n6\n6\ntrue\n")
+
+@test("a function nested two deep and a generic one store into a script's 'var' and take it back")
+svt_nested()
+    svt_prints(raw"""
+        var head: *int = null
+
+        outer()
+            inner()
+                var n = 4
+
+                head = &n
+                println(*head)
+                head = null
+
+            inner()
+
+            var m = 5
+
+            forget()
+                head = null
+
+            head = &m
+            println(*head)
+            forget()
+
+        shown[T: Display](v: T)
+            var n = 6
+
+            head = &n
+            println(v, *head)
+            head = null
+
+        outer()
+        shown("six")
+        println(head == null)
+        """, "4\n5\nsix 6\ntrue\n")
+
+@test("every way out takes a script's 'var' back: a return, a '?', a break and a 'defer'")
+svt_every_way_out()
+    svt_prints(raw"""
+        var head: *int = null
+
+        early(stop: bool)
+            var n = 4
+
+            head = &n
+            println(*head)
+
+            if stop
+                head = null
+                return
+            end if
+
+            println("on")
+            head = null
+
+        turns()
+            loop
+                var n = 5
+
+                head = &n
+                println(*head)
+                head = null
+                break
+
+        deferred()
+            var n = 6
+
+            defer head = null
+
+            head = &n
+            println(*head)
+
+        asked(r: Result[int, string]) -> Result[int, string]
+            var n = 7
+
+            head = &n
+            println(*head)
+            head = null
+
+            val got = r?
+
+            Ok(got)
+
+        early(true)
+        early(false)
+        turns()
+        deferred()
+        println(asked(Err("no")).is_err())
+        println(head == null)
+        """, "4\n4\non\n5\n6\n7\ntrue\ntrue\n")
+
+@test("a variable of a function's own frame that a nested function captured is taken back across a call")
+svt_captured_in_a_function()
+    svt_prints(raw"""
+        main()
+            var head: *int = null
+
+            published()
+                var n = 4
+
+                head = &n
+                println(*head)
+                head = null
+
+            published()
+            println(head == null)
+        """, "4\ntrue\n")
+
+@test("a closure holding a script's 'var' by reference stores into it and takes it back")
+svt_closure()
+    svt_prints(raw"""
+        var head: *int = null
+
+        val at_top = () ->
+            var n = 4
+
+            head = &n
+            println(*head)
+            head = null
+
+        in_a_function()
+            val f = () ->
+                var n = 5
+
+                head = &n
+                println(*head)
+                head = null
+
+            f()
+
+        two_deep()
+            val f = () ->
+                val g = () ->
+                    var n = 6
+
+                    head = &n
+                    println(*head)
+                    head = null
+
+                g()
+
+            f()
+
+        wipe(p: **int)
+            *p = null
+
+        by_a_callee()
+            val f = () ->
+                var n = 7
+
+                head = &n
+                println(*head)
+                wipe(&head)
+
+            f()
+
+        at_top()
+        in_a_function()
+        two_deep()
+        by_a_callee()
+        println(head == null)
+        """, "4\n5\n6\n7\ntrue\n")
+
+// -- not taken back --------------------------------------------------------------------------------
+
+private val SvtOutlives = "is the address of a local of 'published', and it is stored in 'head', which outlives 'published'"
+
+@test("a store into a script's 'var' that is not taken back is refused")
+svt_left()
+    svt_refused(raw"""
+        var head: *int = null
+
+        published()
+            var n = 4
+
+            head = &n
+            println(*head)
+
+        published()
+        """, SvtOutlives)
+
+    svt_refused(raw"""
+        import sysl.sync.*
+
+        var head: *int = null
+
+        published()
+            var n = 4
+
+            atomic_store(&head, &n, Release)
+            println(*head)
+
+        published()
+        """, SvtOutlives)
+
+@test("clearing another of a script's variables, or another field or element, takes nothing back")
+svt_wrong_place_cleared()
+    svt_refused(raw"""
+        var head: *int = null
+        var other: *int = null
+
+        published()
+            var n = 4
+
+            head = &n
+            println(*head)
+            other = null
+
+        published()
+        """, SvtOutlives)
+
+    svt_refused(raw"""
+        struct Holder
+            p: *int
+            q: *int
+
+        var holder = Holder(null, null)
+
+        published()
+            var n = 4
+
+            holder.p = &n
+            println(*holder.p)
+            holder.q = null
+
+        published()
+        """, "which outlives 'published'")
+
+    svt_refused(raw"""
+        var cells: [2]*int = [null, null]
+
+        published()
+            var n = 4
+
+            cells[0] = &n
+            println(*cells[0])
+            cells[1] = null
+
+        published()
+        """, "which outlives 'published'")
+
+@test("a local that shadows a script's 'var' is another place, so clearing it takes nothing back")
+svt_shadowed()
+    svt_refused(raw"""
+        var head: *int = null
+
+        published()
+            var n = 4
+
+            head = &n
+            println(*head)
+
+            if n == 4
+                var head: *int = &n
+
+                println(*head)
+                head = null
+
+        published()
+        """, SvtOutlives)
+
+    svt_refused(raw"""
+        var head: *int = null
+
+        outer()
+            var n = 4
+
+            head = &n
+
+            var head: *int = null
+
+            forget()
+                head = null
+
+            forget()
+            println(n)
+
+        outer()
+        """, "which outlives 'outer'")
+
+@test("a callee that clears another variable, or clears on one way only, takes nothing back")
+svt_callee_does_not_clear()
+    svt_refused(raw"""
+        var head: *int = null
+        var other: *int = null
+
+        forget()
+            other = null
+
+        published()
+            var n = 4
+
+            head = &n
+            println(*head)
+            forget()
+
+        published()
+        """, SvtOutlives)
+
+    svt_refused(raw"""
+        var head: *int = null
+
+        forget(really: bool)
+            if really then head = null
+
+        published()
+            var n = 4
+
+            head = &n
+            println(*head)
+            forget(false)
+
+        published()
+        """, SvtOutlives)
+
+@test("one way out that leaves the address behind is refused: a return, a '?', a break")
+svt_one_way_left()
+    svt_refused(raw"""
+        var head: *int = null
+
+        published(stop: bool)
+            var n = 4
+
+            head = &n
+            println(*head)
+
+            if stop then return
+
+            head = null
+
+        published(true)
+        """, SvtOutlives)
+
+    svt_refused(raw"""
+        var head: *int = null
+
+        published(r: Result[int, string]) -> Result[int, string]
+            var n = 4
+
+            head = &n
+            println(*head)
+
+            val got = r?
+
+            head = null
+            Ok(got)
+
+        println(published(Err("no")).is_err())
+        """, SvtOutlives)
+
+    svt_refused(raw"""
+        var head: *int = null
+
+        published()
+            var n = 4
+
+            loop
+                head = &n
+                println(*head)
+
+                if n == 4 then break
+
+                head = null
+
+        published()
+        """, SvtOutlives)
+
+@test("a clear followed by another store is refused, whoever makes the store")
+svt_stored_again()
+    svt_refused(raw"""
+        var head: *int = null
+
+        set(p: *int)
+            head = p
+
+        published()
+            var n = 4
+
+            head = &n
+            println(*head)
+            head = null
+            set(&n)
+
+        published()
+        """, "'set' keeps its parameter 'p' (it is stored in 'head'), and '&n' is the address of a local of 'published'")
+
+@test("a place read through a script's 'var' may be another once something wrote the variable")
+svt_through_a_moved_pointer()
+    svt_refused(raw"""
+        struct Node
+            p: *int
+
+        var spare = Node(null)
+        var first = Node(null)
+        var head: *Node = &first
+
+        turn()
+            head = &spare
+
+        published()
+            var n = 4
+
+            head.p = &n
+            turn()
+            head.p = null
+
+        published()
+        """, "which outlives 'published'")
+
+@test("a closure that leaves its local's address in a script's 'var', or clears another, is refused")
+svt_closure_left()
+    svt_refused(raw"""
+        var head: *int = null
+
+        val f = () ->
+            var n = 4
+
+            head = &n
+            println(*head)
+
+        f()
+        """, "it is stored in 'head', which outlives")
+
+    svt_refused(raw"""
+        var head: *int = null
+        var other: *int = null
+
+        val f = () ->
+            var n = 4
+
+            head = &n
+            println(*head)
+            other = null
+
+        f()
+        """, "it is stored in 'head', which outlives")
+
+@test("a closure that outlives its frame holds a copy, so what it clears is not the script's 'var'")
+svt_closure_copy()
+    svt_refused(raw"""
+        var head: *int = null
+
+        wipe(p: **int)
+            *p = null
+
+        copied() -> &Fn() -> unit
+            () -> wipe(&head)
+
+        published()
+            var n = 4
+            val w = copied()
+
+            head = &n
+            println(*head)
+            w()
+
+        published()
+        """, SvtOutlives)
+
+@test("a closure's store into a variable of the frame around it names the variable")
+svt_closure_place_named()
+    svt_refused(raw"""
+        main()
+            var head: *int = null
+
+            val f = () ->
+                var n = 4
+
+                head = &n
+                println(*head)
+
+            f()
+        """, "it is stored in 'head', which")
+
+@test("a nested function that leaves the address in a variable of the frame around it is refused")
+svt_captured_in_a_function_left()
+    svt_refused(raw"""
+        main()
+            var head: *int = null
+            var other: *int = null
+
+            published()
+                var n = 4
+
+                head = &n
+                println(*head)
+                other = null
+
+            published()
+            println(head == null)
+        """, SvtOutlives)

@@ -167,9 +167,13 @@ private[container] struct DequeCore[T]
         val bigger_len = if self.elems.len == 0 then 8usize else self.elems.len * 2
         var bigger: []Option[T] = [None; bigger_len]
 
+        // Copied rather than moved, since a walk may still be reading the old ring; so every element is in
+        // both, and neither lets go of one.
         for i in 0..<self.count
-            bigger[i] = self.elems[self.seat(i)]
+            slot_put(&bigger[i], self.elems[self.seat(i)])
 
+        slot_spent(self.elems)
+        slot_spent(bigger)
         self.elems = bigger
         self.head = 0
     end grow
@@ -178,9 +182,8 @@ private[container] struct DequeCore[T]
     push_back(*self, v: T)
         if self.count == self.elems.len then self.grow()
 
-        val s = self.seat(self.count)
-
-        self.elems[s] = Some(v)
+        // The slot past the last element holds 'None', so nothing in it is let go of.
+        slot_put(&self.elems[self.seat(self.count)], Some(v))
         self.count += 1
     end push_back
 
@@ -193,16 +196,16 @@ private[container] struct DequeCore[T]
         if self.count == self.elems.len then self.grow()
 
         self.head = (self.head + self.elems.len - 1) & (self.elems.len - 1)
-        self.elems[self.head] = Some(v)
+        slot_put(&self.elems[self.head], Some(v))
         self.count += 1
     end push_front
 
     pop_front(*self) -> Option[T]
         if self.count == 0 then return None
 
-        val v = self.elems[self.head]
+        val v = slot_take(&self.elems[self.head])
 
-        self.elems[self.head] = None
+        slot_put(&self.elems[self.head], None)
         self.head = (self.head + 1) & (self.elems.len - 1)
         self.count -= 1
         v
@@ -214,9 +217,9 @@ private[container] struct DequeCore[T]
         self.count -= 1
 
         val s = self.seat(self.count)
-        val v = self.elems[s]
+        val v = slot_take(&self.elems[s])
 
-        self.elems[s] = None
+        slot_put(&self.elems[s], None)
         v
     end pop_back
 

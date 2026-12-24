@@ -111,12 +111,12 @@ drain_plan(e: *Emit, xs: Buf[TStmt], k: usize, tail: Option[TExpr]) -> Option[Dr
 end drain_plan
 
 // `place = value` as a statement: an ordinary write, or a store standing as one.
-private stmt_store(s: TStmt) -> Option[(TExpr, TExpr)] = s match
+stmt_store(s: TStmt) -> Option[(TExpr, TExpr)] = s match
     TWriteStmt(w) -> if w.op == "=" && w.dispatch.is_none() then Some((w.place, w.value)) else None
     TExprStmt(x) -> expr_store(x)
     _ -> None
 
-private expr_store(x: TExpr) -> Option[(TExpr, TExpr)] = *x.kind match
+expr_store(x: TExpr) -> Option[(TExpr, TExpr)] = *x.kind match
     TStore(place, value, _, _) -> Some((place, value))
     // A struct's `invariant` is re-checked after the write, which still lets go of the old storage
     // first; the check reads the struct's fields, and the elements now live in the new storage.
@@ -124,14 +124,14 @@ private expr_store(x: TExpr) -> Option[(TExpr, TExpr)] = *x.kind match
     _ -> None
 
 // The local a path starts from: `a`, `a.f`, `p.f.g` through a pointer.
-private path_root(x: TExpr) -> Option[string] = *x.kind match
+path_root(x: TExpr) -> Option[string] = *x.kind match
     TLoad(n, _) -> Some(n)
     TField(r, _, _) -> path_root(r)
     TDeref(r, _) -> path_root(r)
     _ -> None
 
 // Whether two paths spell one place.
-private same_path(a: TExpr, b: TExpr) -> bool = (*a.kind, *b.kind) match
+same_path(a: TExpr, b: TExpr) -> bool = (*a.kind, *b.kind) match
     (TLoad(x, _), TLoad(y, _)) -> x == y
     (TField(ra, ia, _), TField(rb, ib, _)) -> ia == ib && same_path(ra, rb)
     (TDeref(ra, _), TDeref(rb, _)) -> same_path(ra, rb)
@@ -252,8 +252,11 @@ private fresh_storage(xs: Buf[TStmt], k: usize, d: string) -> bool
     false
 end fresh_storage
 
-// Whether `name` is read anywhere in `s` other than as the operand of a length.
+// Whether `name` is read anywhere in `s` other than as the operand of a length. A `slot_spent` reads
+// nothing.
 private stmt_mentions(s: TStmt, name: string) -> bool
+    if spent_place(s).is_some() then return false
+
     val loads: &SlotCount = SlotCount(0)
     val lengths: &SlotCount = SlotCount(0)
 

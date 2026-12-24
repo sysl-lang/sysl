@@ -5777,7 +5777,9 @@ private written_through(scope: Scope, place: TExpr) -> Span
     var parts: Buf[TExpr] = buf()
 
     *place.kind match
-        TField(r, _, _) -> parts.push(r)
+        // A closure's capture is read out of the closure, whose span is the whole literal, and the
+        // reader wrote the capture's name.
+        TField(r, _, _) -> if !is_closure_literal(texpr_type(r)) then parts.push(r)
         TIndex(r, i, _) ->
             parts.push(r)
             parts.push(i)
@@ -7734,7 +7736,7 @@ private refuse_unbounded(cx: &KeepsCx, faults: &KeepFaults, f: TFunc)
         if !w.kept then continue
 
         for at in w.locs
-            val lasting = lasting_storage(cx, f, at.loc)
+            val lasting = lasting_storage(at.loc)
 
             if lasting != ""
                 faults.items.push((scope, at.at, lead + s"but it stores '$pname' in $lasting " +
@@ -7749,49 +7751,12 @@ end refuse_unbounded
 // refusal, or nothing: module storage, or one of the entry file's top-level bindings, which the
 // program's outermost block holds until it exits (`reference/memory.md § The entry file's statements
 // are the outermost block`).
-private lasting_storage(cx: &KeepsCx, f: TFunc, loc: string) -> string
-    if loc.starts_with("g:") then return "module storage"
-    if entry_binding_loc(cx, f, loc) then return "a top-level 'var' of the file the program starts in"
+private lasting_storage(loc: string) -> string
+    if loc.starts_with(EntryMark) || loc.starts_with(s"d:$EntryMark")
+        return "a top-level 'var' of the file the program starts in"
 
-    ""
+    if loc.starts_with("g:") then "module storage" else ""
 end lasting_storage
-
-// Whether `loc` is one of the entry file's top-level bindings. A function declared in the entry file
-// reaches one through its environment, its first parameter, so the location is named after that
-// parameter (`p0:.saved`, or `d:p0:.saved>{…}` for what the field points at); the environment's field
-// is the binding's address (`nested.sysl`'s `entry_slot_of`).
-private entry_binding_loc(cx: &KeepsCx, f: TFunc, loc: string) -> bool
-    if f.params.is_empty() then return false
-
-    var rest = ""
-
-    if loc.starts_with("d:p0:.") then rest = loc[6..<loc.bytes.len]
-    else if loc.starts_with("p0:.") then rest = loc[4..<loc.bytes.len]
-    else return false
-
-    f.params[0].1 match
-        Ptr(env, _, _) -> *env match
-            Struct(st) ->
-                for field in st.fields
-                    val label = field.0
-
-                    if !rest.starts_with(label) then continue
-
-                    val after = rest[label.bytes.len..<rest.bytes.len]
-
-                    // What follows the label is a path into the binding: a field, an element, what
-                    // it points at, or an offset nobody can name (`?`, a buffer's slots).
-                    if after != "" && !after.starts_with(".") && !after.starts_with("[") &&
-                       !after.starts_with(">") && !after.starts_with("?")
-                        continue
-
-                    if cx.an.tables.entry_env_slots.has(s"${st.base}.$label") then return true
-                end for
-
-                false
-            _ -> false
-        _ -> false
-end entry_binding_loc
 
 private promise_broken(cx: &KeepsCx, f: TFunc, pname: string, how: string, closure: bool,
                        trait_name: Option[string]) -> string

@@ -1,0 +1,193 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.Map
+
+// The calls a body makes that its statements do not hold, as `@no_alloc`, `@needs` and `@no_block` are
+// held to them.
+//
+// **What a promise is about is what RUNS**, and the compiler writes some of it: the condition of a
+// `require`, an `ensure`, an `invariant` or a `variant` is evaluated at run time wherever it names no
+// `@ghost` function, and so is every `old(...)` an `ensure` reads. The walks these checks are written
+// over pass clauses by (`TWalk.clauses`), so what a clause runs is handed to them here as blocks of its
+// own: each is asked about as the body is, and refused in words that say it is a clause.
+//
+// The other calls nothing in the tree makes -- a `where` predicate, a struct's `invariant` -- are named
+// by the node or the write that runs them (`reaches.sysl`'s `node_refs` and `write_refs`), and said here
+// as what they are.
+
+// One clause that runs, as a block holding its condition, and the word it was written with.
+struct ClauseRun
+    word: string
+    body: TBlock
+
+// One call a body runs that its statements do not hold, as a block to ask about, and what a refusal of it
+// says after the promise.
+struct HiddenRun
+    said: string
+    body: TBlock
+
+// What the checks know of the hidden calls of a program: which functions are `@ghost`, and where each body
+// lets go of a value whose destructor arrives at a seed (`let_goes.sysl`).
+struct Hidden
+    ghosts: Buf[string]
+    points: Map[string, Buf[LetGo]]
+
+// Every hidden call of `f`: the clauses it runs, and the destructors. `f` carries the name the call graph
+// files it under.
+hidden_runs(h: &Hidden, f: TFunc) -> Buf[HiddenRun]
+    var out: Buf[HiddenRun] = buf()
+
+    for c in clauses_run(f, h.ghosts)
+        out.push(HiddenRun(s", and a '${c.word}' clause runs with its function unless it names a '@ghost' one", c.body))
+
+    for item in let_go_runs(h, f.name, f.body)
+        out.push(item)
+
+    out
+end hidden_runs
+
+// The destructors run by what is filed under `key`; `like` is any block of the same body.
+let_go_runs(h: &Hidden, key: string, like: TBlock) -> Buf[HiddenRun]
+    var out: Buf[HiddenRun] = buf()
+
+    for p in h.points.get(key).unwrap_or(buf())
+        var stmts: Buf[TStmt] = buf()
+
+        stmts.push(TExprStmt(destructor_call(p)))
+        out.push(HiddenRun(s", and the '${type_show(p.ty)}' here is let go of in this body",
+                           like with { stmts = stmts, result = None, interp = None }))
+    end for
+
+    out
+end let_go_runs
+
+// The `@ghost` functions of a program, by the names a call carries: a clause naming one is a proof
+// obligation and is not laid down (`emit_stmt.sysl`'s `ghostly`).
+ghost_names(a: &Analysis, funcs: Buf[TFunc]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for i in 0..<funcs.len()
+        if funcs[i].ghost then out.push(funcs[i].name)
+
+    for f in a.tables.abstracts
+        if f.ghost then out.push(abstract_key(a, f))
+
+    out
+end ghost_names
+
+// The clauses of `f` that run: its contract, and those of the loops in it.
+clauses_run(f: TFunc, ghosts: Buf[string]) -> Buf[ClauseRun]
+    var out: Buf[ClauseRun] = buf()
+    val sink = &out
+
+    for item in f.requires
+        note_clause(sink, f, ghosts, "require", item.cond)
+
+    for item in f.ensures
+        note_clause(sink, f, ghosts, "ensure", item.cond)
+
+    for item in f.olds
+        note_clause(sink, f, ghosts, "ensure", item)
+
+    walk_block_stmts(f.body, stmt_walk(false, s -> note_loop_clause(sink, f, ghosts, s)))
+    out
+end clauses_run
+
+private note_loop_clause(out: *Buf[ClauseRun], f: TFunc, ghosts: Buf[string], s: TStmt) = s match
+    TInvariant(cond, _) -> note_clause(out, f, ghosts, "invariant", cond)
+    TVariantCheck(_, _, e) -> note_clause(out, f, ghosts, "variant", e)
+    _ -> ()
+
+private note_clause(out: *Buf[ClauseRun], f: TFunc, ghosts: Buf[string], word: string, cond: TExpr)
+    if names_ghost(cond, ghosts) then return
+
+    var stmts: Buf[TStmt] = buf()
+
+    stmts.push(TExprStmt(cond))
+    out.push(ClauseRun(word, f.body with { stmts = stmts, result = None, interp = None }))
+end note_clause
+
+// Whether a clause names a `@ghost` function anywhere, an instance of a generic one included.
+private names_ghost(cond: TExpr, ghosts: Buf[string]) -> bool
+    if ghosts.is_empty() then return false
+
+    val hits: &Counted = Counted(0)
+
+    walk_texpr(cond, expr_walk(true, e -> if calls_ghost(e, ghosts) then hits.n += 1))
+    hits.n > 0
+end names_ghost
+
+private calls_ghost(e: TExpr, ghosts: Buf[string]) -> bool = *e.kind match
+    TCall(name, _, _, _) ->
+        for g in ghosts
+            if name == g || name.contains("{") && name.starts_with(s"$g.") then return true
+
+        false
+    _ -> false
+
+// Each body with the clauses it runs beside its statements, which is what a call graph is made of: a
+// caller arrives at what its callee's `require` calls exactly as at what its body does.
+with_clauses(funcs: Buf[TFunc], ghosts: Buf[string]) -> Buf[TFunc]
+    var out: Buf[TFunc] = buf()
+
+    for f in funcs
+        val clauses = clauses_run(f, ghosts)
+
+        if clauses.is_empty()
+            out.push(f)
+            continue
+        end if
+
+        var stmts: Buf[TStmt] = buf()
+
+        for s in f.body.stmts
+            stmts.push(s)
+
+        for c in clauses
+            for s in c.body.stmts
+                stmts.push(s)
+
+        out.push(f with { body = f.body with { stmts = stmts } })
+    end for
+
+    out
+end with_clauses
+
+// What a refusal says is reached, where the function is one the compiler wrote from a declaration: the
+// `where` predicate of a constrained type, or a struct's `invariant`. Nothing for a function anybody
+// calls by name.
+//
+// The name is read back only where a type is declared under what is left of it, `pred` and `inv` being
+// names a module may give a function of its own.
+hidden_body(a: &Analysis, who: string) -> Option[string]
+    val key = a.tables.members.func_origin.get(who).unwrap_or(who)
+
+    for item in [(pred_key(""), "the 'where' predicate"), (inv_key(""), "the 'invariant'")]
+        if !key.ends_with(item.0) then continue
+
+        val base = key[0..<key.bytes.len - item.0.bytes.len]
+
+        if a.tables.types.get(base).is_some() then return Some(s"${item.1} of '${qualified_name(base)}'")
+
+    None
+end hidden_body
+
+// What was reached, as the start of a refusal says it.
+reached_phrase(a: &Analysis, who: string, shown: string) -> string = hidden_body(a, who) match
+    Some(what) -> s"this runs $what"
+    None -> s"this reaches '$shown'"
+
+// The way out a refusal adds where the call is one no line of the body makes.
+hidden_way_out(a: &Analysis, who: string) -> string
+    for item in destructors_of(a)
+        if item.1 == who then
+            return "; a destructor runs where the last holder lets go, so hand the value back to the caller"
+
+    if hidden_body(a, who).is_none() then return ""
+
+    if a.tables.members.func_origin.get(who).unwrap_or(who).ends_with(pred_key("")) then
+        return "; it runs wherever a value of the type is made, so be handed one already made"
+
+    "; it runs wherever the struct is made or written into, so leave both to the caller"
+end hidden_way_out
