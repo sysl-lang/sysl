@@ -1,0 +1,612 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+
+// **What is held in storage outside a body may be read back out of it and held somewhere else**
+// (`reference/memory.md § Taken back before it returns`): `o.next = &x`, then `move(o)` doing
+// `o.last = o.next`, then `o.next = &spare` leaves the frame's `x` in `o.last`. So the walk of a body's
+// ways (`keeps_flow.sysl`) is told, at each piece, what the way there holds, and the piece is asked where
+// it puts what it reads of that:
+//
+// - a store, or a declaration, of a value read out of a place that holds it (`o.last = o.next`);
+// - a call handed such a value (`stash(o.next)`), wherever the callee keeps it;
+// - a call handed a pointer such a place is reached through (`move(o)`), wherever the callee lets out
+//   what it reads along the way to the place (`read_path_of`) -- through an object, wherever any body
+//   the call may land in does.
+//
+// Each is held at the new place for the reason it was held at the old one, so a refusal still says where
+// the body let the address go. Overwriting both places takes it back; a move before the store moves
+// nothing, since the way there holds nothing yet. A local given such a value holds it (`l:<local>`)
+// until it is written again, which is no place anything is held past the call (`flow_exit`).
+
+// One body's reads of what it stored outside itself. `now` is what the way to the piece being asked
+// holds, and `deeper` whether what is held there lets something tracked be read so many steps further
+// through it. `any_depth` is a walk that follows whatever is read through its parameter, at any depth.
+struct Moves
+    cx: &KeepsCx
+    org: &Origins
+    body: TBlock
+    now: Buf[KeptAt]
+    deeper: &Fn(KeptAt) -> Buf[int]
+    any_depth: bool
+
+    // Every local with what gives it a value: its initializer, or the value a pattern or a loop takes
+    // it out of (`true`). Gathered the first time something is held.
+    givers: Buf[(string, TExpr, bool)]
+    gathered: bool
+
+    // Whether a place no location names is the body's own storage, so that a store there lets nothing go.
+    own_place: &Fn(TExpr) -> bool
+end Moves
+
+moves_of(cx: &KeepsCx, org: &Origins, body: TBlock, any_depth: bool, deeper: &Fn(KeptAt) -> Buf[int],
+         own_place: &Fn(TExpr) -> bool) -> &Moves =
+    Moves(cx, org, body, buf(), deeper, any_depth, buf(), false, own_place)
+
+// One thing a piece does that may hold a value somewhere: a call, or a store of `value` at `place` (or
+// into the local `name`). `sites` are the nodes a keep it makes itself is told by, and `within` every
+// node evaluated before it.
+private struct MoveOp
+    call: Option[TExpr]
+    name: string
+    place: Option[TExpr]
+    value: Option[TExpr]
+    sites: Buf[usize]
+    within: Buf[usize]
+end MoveOp
+
+// Adds to `evs` what a piece moves, `walk` being the walk of the piece. `evs` holds what the piece does
+// with what is tracked itself, which another call of the same piece may move on.
+moved_events(m: &Moves, walk: &Fn(&TWalk) -> unit, evs: &EvBuf)
+    if m.now.is_empty()
+        var stored = false
+
+        for ev in evs.items
+            if !ev.clear && ev.loc != "" then stored = true
+
+        if !stored then return
+    end if
+
+    val ops = ops_of(walk)
+
+    if ops.is_empty() then return
+
+    // What is held as each of these begins: with who put it there, or -1 for the way to the piece.
+    var held: Buf[(KeptAt, int)] = buf()
+
+    for p in m.now
+        held.push((p, -1))
+
+    for ev in evs.items
+        if !ev.clear && ev.loc != "" && !ev.loc.starts_with(CopyMark) then held.push((kept_at(ev, ev.loc), maker_of(ops, ev.site)))
+
+    var at: usize = 0
+
+    // A local written whole holds nothing it held before.
+    for op in ops
+        if op.name != "" && holds_place(m.now, s"l:${op.name}")
+            evs.items.push(cleared_ev(s"l:${op.name}", op.value.unwrap().span))
+
+    while at < held.len()
+        val p = held[at].0
+        val by = held[at].1
+
+        at += 1
+
+        // Nothing takes back what is held where nobody can name, so there is no reading it in between.
+        if p.loc == "" || p.loc.starts_with("j") || p.loc.index_of("?").is_some() then continue
+
+        for k in 0..<ops.len()
+            // What a call stores itself, and what is stored once it has answered, it did not read.
+            if by == int(k) || (by >= 0 && comes_before(ops[k], ops[usize(by)])) then continue
+
+            for loc in moved_to(m, ops[k], p)
+                val moved = KeptAt(loc, p.how, p.at, p.site)
+
+                if loc == p.loc && by == -1 && !op_clears(evs, loc) then continue
+                if holds_move(held, moved) && by != -1 then continue
+                if holds_event(evs, moved) then continue
+
+                evs.items.push(FlowEv(false, loc, p.how, p.at, p.site))
+                held.push((moved, int(k)))
+            end for
+        end for
+    end while
+end moved_events
+
+private op_clears(evs: &EvBuf, loc: string) -> bool
+    for ev in evs.items
+        if ev.clear && clears_loc(ev.loc, loc) then return true
+
+    false
+end op_clears
+
+private holds_place(xs: Buf[KeptAt], loc: string) -> bool
+    for x in xs
+        if x.loc == loc || clears_loc(loc, x.loc) then return true
+
+    false
+end holds_place
+
+private holds_move(held: Buf[(KeptAt, int)], k: KeptAt) -> bool
+    for h in held
+        if h.1 >= 0 && h.0.loc == k.loc && h.0.how == k.how && same_site(h.0, k) then return true
+
+    false
+end holds_move
+
+private holds_event(evs: &EvBuf, k: KeptAt) -> bool
+    for ev in evs.items
+        if !ev.clear && ev.loc == k.loc && ev.how == k.how && same_site(kept_at(ev, ev.loc), k) then return true
+
+    false
+end holds_event
+
+// Which of a piece's calls and stores made a keep, by the node it is told by.
+private maker_of(ops: Buf[MoveOp], site: usize) -> int
+    for k in 0..<ops.len()
+        for s in ops[k].sites
+            if s == site then return int(k)
+
+    -1
+end maker_of
+
+// Whether `a` is done by the time `b` begins, being part of what `b` is handed.
+private comes_before(a: MoveOp, b: MoveOp) -> bool
+    for s in a.sites
+        for w in b.within
+            if s == w then return true
+
+    false
+end comes_before
+
+private ops_of(walk: &Fn(&TWalk) -> unit) -> Buf[MoveOp]
+    var ops: Buf[MoveOp] = buf()
+
+    walk(TWalk(false, e -> op_of_expr(ops, e), w -> op_of_write(ops, w), s -> s match
+        TVarDecl(n, _, init, _) -> ops.push(store_op(n, None, init))
+        _ -> ()))
+
+    ops
+end ops_of
+
+private op_of_write(ops: Buf[MoveOp], w: TWrite)
+    val whole = whole_write(w)
+
+    ops.push(store_op(written_local(whole.place), Some(whole.place), whole.value))
+end op_of_write
+
+private op_of_expr(ops: Buf[MoveOp], e: TExpr)
+    *e.kind match
+        TStore(place, v, _, _) -> ops.push(store_op(written_local(place), Some(place), v))
+        TCall(_, args, _, _) -> ops.push(call_op(e, args))
+        TVCall(recv, _, args, _, _) -> ops.push(call_op(e, with_receiver(recv, args)))
+        TCallPtr(_, args, _, _) -> ops.push(call_op(e, args))
+        _ -> ()
+end op_of_expr
+
+private written_local(place: TExpr) -> string = *place.kind match
+    TLoad(n, _) -> n
+    _ -> ""
+
+private store_op(name: string, place: Option[TExpr], v: TExpr) -> MoveOp
+    var one: Buf[TExpr] = buf()
+
+    one.push(v)
+    MoveOp(None, name, place, Some(v), nodes_of(one), nodes_within(one))
+end store_op
+
+private call_op(e: TExpr, args: Buf[TExpr]) -> MoveOp =
+    MoveOp(Some(e), "", None, None, nodes_of(args), nodes_within(args))
+
+private nodes_of(es: Buf[TExpr]) -> Buf[usize]
+    var out: Buf[usize] = buf()
+
+    for e in es
+        out.push(node_id(e))
+
+    out
+end nodes_of
+
+private nodes_within(es: Buf[TExpr]) -> Buf[usize]
+    var out: Buf[usize] = buf()
+
+    for e in es
+        walk_texpr(e, expr_walk(false, x -> if node_id(x) != node_id(e) then out.push(node_id(x))))
+
+    out
+end nodes_within
+
+// Every place `op` puts what `p` holds.
+private moved_to(m: &Moves, op: MoveOp, p: KeptAt) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if op.value.is_some()
+        if !carried(m, op.value.unwrap(), p, 0) then return out
+
+        if op.place.is_none()
+            out.push(s"l:${op.name}")
+            return out
+        end if
+
+        // A store at a place nobody can name is somebody else's storage, for good, unless it is shown to
+        // be the body's own.
+        val at = place_loc(m.org, op.place.unwrap())
+
+        if at != "" || !(m.own_place)(op.place.unwrap()) then out.push(at)
+
+        return out
+    end if
+
+    *op.call.unwrap().kind match
+        TCall(name, args, _, _) -> moved_by(m, name, args, 0, p, &out)
+        TVCall(recv, slot, args, _, _) ->
+            val handed = with_receiver(recv, args)
+
+            for k in 0..<handed.len()
+                if carried(m, handed[k], p, 0)
+                    for item in vcall_keeps(m.cx, recv, slot, k)
+                        put_moved(m, handed, item.1, &out)
+                end if
+
+                if !reaches(m, handed[k], p, 0).is_empty()
+                    for item in vcall_reads(m.cx, recv, slot, k)
+                        put_moved(m, handed, item.1, &out)
+                end if
+            end for
+
+            for name in landing(m.cx, recv, slot)
+                moved_by(m, name, handed, if calls_closure(recv) then 1 else 0, p, &out)
+        TCallPtr(callee, args, _, _) ->
+            for j in 0..<args.len()
+                if carried(m, args[j], p, 0)
+                    for item in pointer_keeps(m.cx, callee, j)
+                        put_moved(m, args, item.1, &out)
+                end if
+
+                for r in reaches(m, args[j], p, 0)
+                    for item in pointer_reads(m.cx, callee, j, r.0, r.1)
+                        put_moved(m, args, item.1, &out)
+            end for
+        _ -> ()
+
+    out
+end moved_to
+
+// Every place the body `name` puts what `p` holds, reached through its arguments from `first` on. **A
+// pointer on the way that the callee holds is not what it points at**: `watch(o)` keeping `o` itself
+// reads the place whenever it is next used, by which time it has been overwritten or is refused.
+private moved_by(m: &Moves, name: string, args: Buf[TExpr], first: usize, p: KeptAt, out: *Buf[string])
+    for j in first..<args.len()
+        if carried(m, args[j], p, 0)
+            for item in keeps_of(m.cx, name, j).locs
+                put_moved(m, args, item, out)
+        end if
+
+        for r in reaches(m, args[j], p, 0)
+            val lets = if m.any_depth then deep_path_of(m.cx, name, j, r.1) else read_path_of(m.cx, name, j, r.0, r.1)
+
+            if lets.locs.is_empty() then continue
+
+            val itself = keeps_of(m.cx, name, j).locs
+
+            for item in lets.locs
+                if !holds_keep(itself, item) then put_moved(m, args, item, out)
+        end for
+    end for
+end moved_by
+
+private holds_keep(xs: Buf[KeptAt], k: KeptAt) -> bool
+    for x in xs
+        if x.loc == k.loc && same_site(x, k) then return true
+
+    false
+end holds_keep
+
+// A task holds what it was handed until it is awaited, which the pointer it was handed already says.
+private put_moved(m: &Moves, args: Buf[TExpr], item: KeptAt, out: *Buf[string])
+    if item.loc.starts_with("j") then return
+
+    val loc = translate_loc(m.org, args, item.loc)
+
+    if !holds_string(*out, loc) then out.push(loc)
+end put_moved
+
+private calls_closure(recv: TExpr) -> bool = erased_trait(texpr_type(recv)) match
+    Some(Trait(n, _, _)) -> fn_is_call(n)
+    _ -> false
+
+// Every body a call through an object may land in, where the program sees every table.
+private landing(cx: &KeepsCx, recv: TExpr, slot: int) -> Buf[string]
+    var out: Buf[string] = buf()
+    val tr = erased_trait(texpr_type(recv))
+
+    if tr.is_none() || slot < 0 then return out
+
+    for vt in trait_tables(cx.tables, tr.unwrap())
+        if usize(slot) < vt.slots.len() && !holds_string(out, vt.slots[usize(slot)].target)
+            out.push(vt.slots[usize(slot)].target)
+
+    out
+end landing
+
+// **Whether the value of `e` may be what `p` holds**: read out of the place itself, out of a local given
+// it, answered by a call that reads it, or built around any of those.
+private carried(m: &Moves, e: TExpr, p: KeptAt, depth: int) -> bool
+    if depth > 24 then return true
+    if is_integer_type(texpr_type(e)) || !may_hold_pointer(m.cx, texpr_type(e)) then return false
+
+    *e.kind match
+        TLoad(n, _) -> held_in(m, place_loc(m.org, e), p) || given(m, n, p, depth)
+        TGlobal(_, _, _) -> held_in(m, place_loc(m.org, e), p)
+        TDeref(_, _) -> held_in(m, place_loc(m.org, e), p)
+        TField(r, _, _) ->
+            val loc = place_loc(m.org, e)
+
+            if loc == "" then carried(m, r, p, depth + 1) else held_in(m, loc, p) || through_given(m, r, p, depth)
+        TIndex(r, _, _) ->
+            val loc = place_loc(m.org, e)
+
+            if loc != "" then held_in(m, loc, p) || through_given(m, r, p, depth)
+            else is_array_type(texpr_type(r)) && carried(m, r, p, depth + 1)
+        TCast(v, _) -> carried(m, v, p, depth + 1)
+        TFloorCast(v, _) -> carried(m, v, p, depth + 1)
+        TStore(_, v, _, _) -> carried(m, v, p, depth + 1)
+        TAddrOf(_, _) -> false
+        TCall(name, args, ty, _) -> answers_moved(m, name, args, ty, p, depth)
+        TVCall(recv, slot, args, ty, _) ->
+            val handed = with_receiver(recv, args)
+
+            for name in landing(m.cx, recv, slot)
+                if answers_moved(m, name, handed, ty, p, depth) then return true
+
+            false
+        _ ->
+            for x in value_parts(e)
+                if carried(m, x, p, depth + 1) then return true
+
+            false
+end carried
+
+private answers_moved(m: &Moves, name: string, args: Buf[TExpr], ty: Type, p: KeptAt, depth: int) -> bool
+    for j in 0..<args.len()
+        if carried(m, args[j], p, depth + 1) && answers_arg(m.cx, name, args, j, ty, false) then return true
+
+        for r in reaches(m, args[j], p, depth + 1)
+            if m.any_depth
+                if through_answers_of(m.cx, name, j) then return true
+            else if read_answers_path_of(m.cx, name, j, r.0, r.1) then return true
+    end for
+
+    false
+end answers_moved
+
+// Whether a local a pattern or a loop binds was taken out of what `p` holds: such a name has no store
+// for the walk to see.
+private given(m: &Moves, n: string, p: KeptAt, depth: int) -> bool
+    for g in givers(m)
+        if g.2 && g.0 == n && carried(m, g.1, p, depth + 1) then return true
+
+    false
+end given
+
+// A field or an element of a local a pattern binds is part of what the pattern took.
+private through_given(m: &Moves, r: TExpr, p: KeptAt, depth: int) -> bool = *r.kind match
+    TLoad(n, _) -> given(m, n, p, depth)
+    TField(x, _, _) -> through_given(m, x, p, depth)
+    TIndex(x, _, _) -> is_array_type(texpr_type(x)) && through_given(m, x, p, depth)
+    _ -> false
+
+private givers(m: &Moves) -> Buf[(string, TExpr, bool)]
+    if m.gathered then return m.givers
+
+    m.gathered = true
+    walk_block_stmts(m.body, TWalk(false, e -> give_expr(m, e), w -> (), s -> s match
+        TVarDecl(n, _, init, _) -> m.givers.push((n, init, false))
+        _ -> ()))
+    m.givers
+end givers
+
+private give_expr(m: &Moves, e: TExpr)
+    *e.kind match
+        TMatch(scrutinee, arms, _) ->
+            for arm in arms
+                for pat in arm.patterns
+                    give_names(m, pat, scrutinee)
+        TIf(cond, _, _, _) -> give_terms(m, cond)
+        TWhile(cond, _, _, _) -> give_terms(m, cond)
+        TForEach(n, _, seq, _, _, _) -> m.givers.push((n, seq, true))
+        TIterate(_, _, init, _, pat, _, _, _) -> give_names(m, pat, init)
+        _ -> ()
+end give_expr
+
+private give_terms(m: &Moves, cond: Buf[TCondTerm])
+    for term in cond
+        term match
+            TCondIs(subject, patterns, _) ->
+                for pat in patterns
+                    give_names(m, pat, subject)
+            TCondTest(_) -> ()
+end give_terms
+
+private give_names(m: &Moves, pat: TPattern, from: TExpr)
+    var names: Buf[string] = buf()
+
+    pattern_names(pat, &names)
+
+    for n in names
+        m.givers.push((n, from, true))
+end give_names
+
+// Whether reading the place `loc` may read what `p` holds: the same place, one it is part of, one inside
+// it, or one reached through it as far in as something tracked is read.
+private held_in(m: &Moves, loc: string, p: KeptAt) -> bool
+    if loc == "" then return false
+
+    // What only a pointer read there reaches is not in the value read.
+    apart(named(m, loc, 0), named(m, p.loc, 0)) match
+        None -> false
+        Some(d) -> d.0 == 0 && (d.1 == 0 || m.any_depth || holds_step(m.deeper(p), d.1))
+end held_in
+
+private holds_step(xs: Buf[int], n: int) -> bool
+    for x in xs
+        if x == n || (x > 64 && n > 0) then return true
+
+    false
+end holds_step
+
+// **Every way an argument reaches the place `p` holds something at**: how many steps in it is read, and
+// the field of the argument's pointee the first step goes through (`read_path_of`), or none where that
+// is not known. What sits further in than the place is read as many steps further.
+private reaches(m: &Moves, arg: TExpr, p: KeptAt, depth: int) -> Buf[(int, string)]
+    var out: Buf[(int, string)] = buf()
+
+    if depth > 8 || is_integer_type(texpr_type(arg)) || !may_hold_pointer(m.cx, texpr_type(arg)) then return out
+
+    var one: Buf[TExpr] = buf()
+
+    one.push(arg)
+
+    val base = if read_through(texpr_type(arg), 0) then translate_loc(m.org, one, "p0:") else ""
+
+    if base != ""
+        apart(named(m, base, 0), named(m, p.loc, 0)) match
+            None -> ()
+            Some(d) ->
+                val inside = d.1 == 0
+
+                if d.0 != 0 || inside || m.any_depth then push_reach(&out, 1 + d.0, d.2)
+
+                for k in m.deeper(p)
+                    if k >= d.1 then push_reach(&out, 1 + d.0 + k - d.1, d.2)
+    end if
+
+    // A value built around a pointer reaches what the pointer does, and the address of a local holding
+    // one reaches it a step further in.
+    *arg.kind match
+        TLoad(n, _) -> reach_given(m, n, p, depth, 0, &out)
+        TAddrOf(place, _) ->
+            if local_name(place) is Some(n) then reach_given(m, n, p, depth, 1, &out)
+        _ ->
+            for x in value_parts(arg)
+                for r in reaches(m, x, p, depth + 1)
+                    push_reach(&out, r.0, "")
+
+    out
+end reaches
+
+private local_name(place: TExpr) -> Option[string] = *place.kind match
+    TLoad(n, _) -> Some(n)
+    TField(r, _, _) -> local_name(r)
+    TIndex(r, _, _) -> if is_array_type(texpr_type(r)) then local_name(r) else None
+    _ -> None
+
+private reach_given(m: &Moves, n: string, p: KeptAt, depth: int, further: int, out: *Buf[(int, string)])
+    for g in givers(m)
+        if g.0 != n then continue
+
+        for r in reaches(m, g.1, p, depth + 1)
+            push_reach(out, r.0 + further, if further == 0 && !g.2 then r.1 else "")
+    end for
+end reach_given
+
+private push_reach(out: *Buf[(int, string)], k: int, path: string)
+    for r in *out
+        if r.0 == k && (r.1 == path || r.1 == "") then return
+
+    out.push((k, path))
+end push_reach
+
+// A location said from the place its pointer was read out of, where it is named through a local holding
+// that pointer: `d:@vm.con`, after `val vm = s.vm`, is `d:p0:.vm>{*VM}.con`.
+private named(m: &Moves, loc: string, depth: int) -> string
+    if !loc.starts_with("d:@") || depth > 8 then return loc
+
+    val n = local_of(loc[1..<loc.bytes.len])
+
+    for g in givers(m)
+        if g.2 || g.0 != n then continue
+
+        val at = named(m, place_loc(m.org, g.1), depth + 1)
+
+        if at == "" || at.index_of("?").is_some() then return loc
+
+        val root = if at.starts_with("d:") then at else s"d:$at"
+
+        return s"$root>{${type_show(texpr_type(g.1))}}" + loc["d:@".bytes.len + n.bytes.len..<loc.bytes.len]
+    end for
+
+    loc
+end named
+
+// **How two places lie to each other**, or nothing where they are apart: the steps from `outer` in to
+// `inner`, the steps the other way, and the path the first of the former takes, its elements all alike.
+// Two elements told by different constants are apart; any others may be one. A place nobody can name
+// (`?`) may be any inside what is named before it.
+private apart(outer: string, inner: string) -> Option[(int, int, string)]
+    val a = pieces(outer)
+    val b = pieces(inner)
+
+    if a.is_empty() || b.is_empty() || a[0] != b[0] then return None
+
+    val n = if a.len() < b.len() then a.len() else b.len()
+
+    for i in 1..<n
+        if a[i] == b[i] then continue
+        if a[i].starts_with("[=") && b[i].starts_with("[=") || !a[i].starts_with("[") || !b[i].starts_with("[")
+            return None
+    end for
+
+    var ahead = 0
+    var behind = 0
+    var path = ""
+
+    for i in n..<b.len()
+        if b[i].starts_with(">") then ahead += 1
+        else if ahead == 0 then path = path + (if b[i].starts_with("[") then "[]" else b[i])
+    end for
+
+    for i in n..<a.len()
+        if a[i].starts_with(">") then behind += 1
+
+    Some((ahead, behind, path))
+end apart
+
+// A location cut into its root and each step after it, up to the first nobody can name.
+private pieces(loc: string) -> Buf[string]
+    val whole = if loc.starts_with("d:") then loc[2..<loc.bytes.len] else loc
+    val b = whole.bytes
+    var out: Buf[string] = buf()
+    var from: usize = 0
+    var i: usize = 0
+    var nested = 0
+
+    while i < b.len
+        val c = b[i]
+
+        // A module's own name is dotted: the root of `g:` ends where its symbol does, which only the
+        // last of its segments tells, so it is cut like any other -- two symbols alike up to a dot
+        // differ after it.
+        if nested == 0 && i > from && (c == u8('.') || c == u8('[') || c == u8('>'))
+            out.push(whole[from..<i])
+            from = i
+        end if
+
+        if c == u8('{') || c == u8('[') then nested += 1
+        if c == u8('}') || c == u8(']') then nested -= 1
+        i += 1
+    end while
+
+    if from < b.len then out.push(whole[from..<b.len])
+
+    var known: Buf[string] = buf()
+
+    for piece in out
+        if !piece.starts_with(">") && piece.index_of("?").is_some() then break
+
+        known.push(piece)
+    end for
+
+    known
+end pieces
