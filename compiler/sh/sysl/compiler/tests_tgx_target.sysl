@@ -3,7 +3,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
-import sysl.text.{Search, split, str_builder}
+import sysl.text.{replace_all, Search, split, str_builder}
 import sysl.fs.{exists, make_dir_all, make_temp_dir, remove_dir_all, write_text}
 import sysl.slices.sort_by
 
@@ -11,7 +11,7 @@ import sysl.slices.sort_by
 // `tests_target.sysl` asks of the registry's names: what each row records about its floating-point
 // unit, its `va_list` and its thread storage, what is said to clang beyond the triple, what naming a
 // target changes about the module that comes out -- and what it does not, which is any part of a
-// layout but the width of a word.
+// layout but the width of a word and where an integer of more than 64 bits sits (`WideInts`).
 
 // The names of the targets a registry query answered, one to a line, in registry order.
 private tgx_names(ts: Buf[Target]) -> string
@@ -637,23 +637,73 @@ tgx_the_shared_types_are_nearly_all()
     assert(shared > 250, s"$shared shared")
 end tgx_the_shared_types_are_nearly_all
 
-@test("targets of one width lay an aggregate out the same way, which is why Layout takes a Word")
+// **The width of a word does not settle a layout.** An integer of more than 64 bits sits where the
+// machine's C compiler puts it (`WideInts`), which 32-bit Arm and WebAssembly answer differently, so a
+// type holding one may differ between them -- and no other type may.
+@test("targets of one width differ only in a type holding an integer past 64 bits, and only where they put one differently")
 tgx_one_width_one_layout()
     if !tgx_ready() then return
 
     val shared = tgx_shared_names()
+    var moved_at_32 = 0
 
     for bits in [16usize, 32, 64]
         val group = tgx_of_width(bits)
-        val first = tgx_type_lines(group[0], shared)
+        var lines: Buf[Buf[string]] = buf()
 
-        assert(!first.is_empty(), s"$bits-bit")
+        for item in group
+            lines.push(tgx_type_lines(item, shared))
+
+        assert(!lines[0].is_empty(), s"$bits-bit")
 
         for i in 1..<group.len()
-            assert(tgx_type_lines(group[i], shared) == first,
-                s"${group[i].name} against ${group[0].name} at $bits-bit")
+            for j in 0..<i
+                val pair = s"${group[i].name} against ${group[j].name} at $bits-bit"
+
+                if wide_ints_of(group[i].cpu) == wide_ints_of(group[j].cpu)
+                    assert(lines[i] == lines[j], pair)
+                    continue
+                end if
+
+                assert_eq(lines[i].len(), lines[j].len(), pair)
+
+                for k in 0..<lines[i].len()
+                    val a = lines[i][k]
+                    val b = lines[j][k]
+
+                    if a != b
+                        assert(a.contains("i128") || b.contains("i128"), s"$pair\n$a\n$b")
+                        assert_eq(tgx_in_words(a), tgx_in_words(b), pair)
+
+                        if bits == 32 then moved_at_32 += 1
+                    end if
+                end for
+            end for
     end for
+
+    assert(moved_at_32 > 0, "no type holding a wide integer moved, so nothing was asked of one")
 end tgx_one_width_one_layout
+
+// Where those integers sit on the two 32-bit machines that part, as numbers: a layout worked out from
+// the word alone would give both of them one answer.
+@test("a u128 sits on eight bytes on a 32-bit Arm and on sixteen on WebAssembly, and what holds one follows it")
+tgx_a_wide_integer_sits_where_c_puts_it()
+    val arm = layout_for(tgx_row("thumb-freestanding"))
+    val wasm = layout_for(tgx_row("wasm32-freestanding"))
+
+    assert_eq(arm.word_bits, wasm.word_bits)
+
+    // Width, then the size and the boundary on Arm and on WebAssembly.
+    for (bits, arm_size, arm_align, wasm_size, wasm_align) in [(64, 8usize, 8usize, 8usize, 8usize),
+                                                               (65, 16, 8, 16, 8), (96, 16, 8, 16, 8),
+                                                               (128, 16, 8, 16, 16), (129, 24, 8, 32, 16),
+                                                               (192, 24, 8, 32, 16), (256, 32, 8, 32, 16)]
+        val t = Integer(bits, false, false, None)
+
+        assert_eq((arm.size(t), arm.align(t)), (arm_size, arm_align), s"u$bits on Arm")
+        assert_eq((wasm.size(t), wasm.align(t)), (wasm_size, wasm_align), s"u$bits on WebAssembly")
+    end for
+end tgx_a_wide_integer_sits_where_c_puts_it
 
 @test("and an operating system decides no part of a layout")
 tgx_an_os_decides_no_layout()
@@ -700,7 +750,7 @@ tgx_a_width_reaches_only_a_word()
     assert_eq(heads[2], heads[0])
 end tgx_a_width_reaches_only_a_word
 
-@test("and a width decides how wide a word is, and nothing else about a type")
+@test("and a width decides how wide a word is, and nothing else about a type but where a wide integer in it sits")
 tgx_a_width_decides_only_the_word()
     if !tgx_ready() then return
 
@@ -730,7 +780,8 @@ tgx_a_width_decides_only_the_word()
 
     // What each moved line is, asked of 32 against 64: an i32 against an i64, or an enum whose
     // payload holds a word and is laid down as more units of its widest alignment -- the same line
-    // but for an array's count.
+    // but for an array's count. The unit itself is a wide integer's boundary, eight bytes on the 32-bit
+    // machine and sixteen on the 64-bit one, which is C's answer for each and not the word's.
     val thirty_two = lines[1]
     val sixty_four = lines[2]
 
@@ -738,12 +789,16 @@ tgx_a_width_decides_only_the_word()
         val a = thirty_two[i]
         val b = sixty_four[i]
 
-        if a != b && !(a.starts_with("%enum.") && tgx_uncounted(a) == tgx_uncounted(b))
+        if a != b && !(a.starts_with("%enum.") && tgx_in_words(a) == tgx_in_words(b))
             assert(a.contains("i32"), s"\n$a\n$b")
             assert(b.contains("i64"), s"\n$a\n$b")
         end if
     end for
 end tgx_a_width_decides_only_the_word
+
+// A type line as it reads whatever boundary a wide integer sits on: a run of units of sixteen bytes read
+// as one of eight, and no counts.
+private tgx_in_words(s: string) -> string = replace_all(tgx_uncounted(s), "[ x i128]", "[ x i64]")
 
 // A type line with every array's count taken out, `[23 x i128]` read as `[ x i128]`.
 private tgx_uncounted(s: string) -> string

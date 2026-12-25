@@ -83,6 +83,67 @@ private vcr_exits(text: string) -> string
         Err(why) -> why
         Ok((out, clean)) -> if clean then s"it exited cleanly: $out" else ""
 
+// ---- where one sits ----
+
+// The addresses are LLVM's and the sizes sysl's, so a size that falls short of a stride is a copy, or a
+// block from the heap, too small for what is written into it.
+@test("a vector of three lanes takes four lanes' room, in a struct, an array and a box")
+vcr_an_odd_vector_takes_a_power_of_two()
+    if !vcr_ready() then return
+
+    assert_eq(vcr_ran(raw"""
+        struct Three
+            v: <3>f32
+            b: f32
+        end Three
+
+        var ts = [Three([1, 2, 3], 4), Three([5, 6, 7], 8)]
+
+        println(sizeof(<3>f32), sizeof([2]<3>f32), sizeof(Three))
+        println(usize(&ts[0].b) - usize(&ts[0]), usize(&ts[1]) - usize(&ts[0]))
+
+        val boxed = &ts[1]
+        var held = ts
+
+        println(boxed.v[2], boxed.b, held[0].b, held[1].v[0])
+        """), "16 32 32\n16 32\n7 8 4 5\n")
+end vcr_an_odd_vector_takes_a_power_of_two
+
+@test("an enum holding a vector wider than any integer's boundary is as long as its sizeof, alone, in a struct and in a buffer")
+vcr_an_enum_holding_a_wide_vector()
+    if !vcr_ready() then return
+
+    assert_eq(vcr_ran(raw"""
+        import sysl.buf.{Buf, buf}
+
+        enum Wide
+            Neither
+            Lanes(v: <4>f64)
+        end Wide
+
+        struct Beside
+            w: Wide
+            b: u8
+        end Beside
+
+        top(w: Wide) -> real = w match
+            Lanes(v) -> v[3]
+            Neither -> 0
+
+        var ws = [Beside(Lanes([1, 2, 3, 4]), 7), Beside(Neither, 9)]
+
+        println(usize(&ws[0].b) - usize(&ws[0]) == sizeof(Wide), usize(&ws[1]) - usize(&ws[0]) == sizeof(Beside))
+        println(usize(&ws[1]) % alignof(Wide), sizeof(Wide), alignof(Wide))
+
+        var kept: Buf[Beside] = buf()
+
+        for i in 0..<9
+            kept.push(ws[i % 2])
+
+        println(top(kept[8].w), kept[8].b, top(kept[7].w), kept[7].b)
+        """), "true true\n0 64 32\n4 7 0 9\n")
+end vcr_an_enum_holding_a_wide_vector
+
 // ---- lanes ----
 
 @test("a literal fills the lanes in order")

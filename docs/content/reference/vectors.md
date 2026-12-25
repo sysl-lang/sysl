@@ -20,6 +20,9 @@ println(c[0], c[3])
 11 44
 ```
 
+In memory a vector takes the power of two of bytes that holds its lanes, and is aligned to it (to eight
+bytes for a vector of sixteen on 32-bit Arm): `sizeof(<3>f32)` is 16 where `sizeof([3]f32)` is 12.
+
 That `+` is one machine instruction computing four additions. The two type constructors differ only
 in their brackets because a vector **is** an array whose operators work lane-wise: `[4]f32` is
 storage, and `<4>f32` is a register.

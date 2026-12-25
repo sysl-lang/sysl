@@ -1,7 +1,7 @@
 module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
-import sysl.text.{from_utf8_unchecked, str_builder}
+import sysl.text.{from_utf8_unchecked, Search, str_builder}
 
 // **What a C header for this program's exports would declare.**
 //
@@ -356,7 +356,26 @@ c_header_render(funcs: Buf[TFunc], name: string, vals: Buf[TVal] = buf(),
     // by-value member is the case a forward declaration does not serve.
     if any_laid_out(aggregates) then out.push(layout_macros())
 
+    val said = header_declarations(aggregates, storage, exports, defines.is_empty())
+
+    if said.contains("__int128") then out.push(int128_macro())
+
     out.push("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+    out.push(said)
+    out.push("#ifdef __cplusplus\n}\n#endif\n\n")
+    out.push(s"#endif /* $guarded */\n")
+    out.finish()
+end c_header_render
+
+// A 32-bit machine's C has no `__int128`: the integer of that size there is `_BitInt(128)`, which takes
+// `unsigned` in front of it as `__int128` does and is passed as sysl passes a `u128` there.
+private int128_macro() -> string =
+    "#if !defined(__SIZEOF_INT128__) && !defined(__int128)\n#define __int128 _BitInt(128)\n#endif\n\n"
+
+// What a header declares: the aggregates, the exported storage and a prototype for each function.
+private header_declarations(aggregates: Buf[Type], storage: Buf[TVal], exports: Buf[TFunc],
+                            no_defines: bool) -> string
+    var out = str_builder()
 
     for item in aggregates
         val written = c_aggregate_definition(item)
@@ -364,7 +383,7 @@ c_header_render(funcs: Buf[TFunc], name: string, vals: Buf[TVal] = buf(),
         // An anonymous member is written inside the type that holds it, and nowhere of its own.
         if !written.is_empty() then out.push(s"$written\n")
 
-    if exports.is_empty() && storage.is_empty() && defines.is_empty()
+    if exports.is_empty() && storage.is_empty() && no_defines
         // A header with nothing in it is worth writing rather than refusing: a build that exported
         // nothing is a build whose author forgot the attribute, and an empty header says so where a
         // missing file would read as a step that had not run.
@@ -382,10 +401,8 @@ c_header_render(funcs: Buf[TFunc], name: string, vals: Buf[TVal] = buf(),
 
         out.push("\n")
 
-    out.push("#ifdef __cplusplus\n}\n#endif\n\n")
-    out.push(s"#endif /* $guarded */\n")
     out.finish()
-end c_header_render
+end header_declarations
 
 // The headers the `c type`s a header spells were measured through, in the order met, each once and
 // none of the three every header includes.
