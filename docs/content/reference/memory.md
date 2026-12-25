@@ -2827,7 +2827,7 @@ struct Reading
     power: int
 
 bump(r: &Reading) = r.power += 1
-ascending(a: *int, b: *int) -> i32 = i32(*a - *b)
+ascending(a: *int, b: *int) -> i32 = *a - *b
 
 main()
     val r: &Reading = Reading(7)
@@ -2835,7 +2835,7 @@ main()
         s.spawn(() ->
             var xs = [3, 1, 2]
 
-            qsort(&xs[0], 3, 8, &ascending)
+            qsort(&xs[0], 3, 4, &ascending)
             r.power + xs[0]
         ).join())
     val later = &bump
