@@ -1,0 +1,217 @@
+module sh.sysl.compiler
+@tests
+
+// Alternatives that each know only a part of the type they share (`shapes.sysl`,
+// `reference/statements.md § A branch with no type of its own takes its sibling's`).
+//
+// The axes: **the shape** (a tuple with a wider part, a nested `Option`/`Result`, an empty array
+// beside a full one, a `None` inside a tuple, a struct with type arguments) × **the form** (array
+// elements, `if`, `match`, a loop, a function's and a closure's `return`s) × the order × the depth.
+// A map has no literal, so it has no cell.
+
+private shp_prints(text: string, expected: string)
+    if !rng_ready() then return
+
+    rng_prints(shp_decls + text, expected)
+
+private shp_refused(text: string, message: string)
+    if !lbr_ready() then return
+
+    val said = isc_diags(shp_decls + text)
+
+    assert(said.contains(message), said)
+end shp_refused
+
+private val shp_decls = raw"""
+    struct Cell
+        n: int
+
+    struct Two[A, B]
+        a: A
+        b: B
+
+    told(v: Option[Result[int, string]])
+        v match
+            Some(Ok(k)) -> println(k)
+            Some(Err(e)) -> println(e)
+            None -> println("none")
+
+    """
+
+@test("a Result inside an Option takes each side from the alternative that knows it, in every form")
+shp_nested_result() =
+    shp_prints(raw"""
+        by_if(c: bool) = if c then Some(Ok(1)) else Some(Err("if"))
+        by_if_back(c: bool) = if c then Some(Err("fi")) else Some(Ok(2))
+
+        by_match(k: int) =
+            val v = k match
+                0 -> None
+                1 -> Some(Ok(3))
+                _ -> Some(Err("match"))
+
+            v
+
+        by_loop(k: int) =
+            val v = for i in 0..<3
+                if i == k then break Some(Ok(i))
+            else Some(Err("loop"))
+
+            v
+
+        told(by_if(true))
+        told(by_if(false))
+        told(by_if_back(true))
+        told(by_if_back(false))
+        told(by_match(0))
+        told(by_match(1))
+        told(by_match(2))
+        told(by_loop(2))
+        told(by_loop(9))
+
+        for v in [Some(Err("array")), Some(Ok(4)), None]
+            told(v)
+        """, "1\nif\nfi\n2\nnone\n3\nmatch\n2\nloop\narray\n4\nnone\n")
+
+@test("a body's returns and its last line meet in a Result inside an Option, in a function and a closure")
+shp_returned_nested() =
+    shp_prints(raw"""
+        make(k: int) =
+            if k == 0 then return Some(Ok(1))
+            if k == 1 then return None
+
+            Some(Err("last"))
+
+        told(make(0))
+        told(make(1))
+        told(make(2))
+
+        run(k: int)
+            val f = (q: int) ->
+                if k == q then return Some(Err("early"))
+                Some(Ok(q))
+
+            told(f(0))
+
+        run(0)
+        run(1)
+        """, "1\nnone\nlast\nearly\n0\n")
+
+@test("an empty array beside a full one is an empty view, in either order and inside a tuple")
+shp_empty_array() =
+    shp_prints(raw"""
+        by_if(c: bool)
+            val v = if c then [] else [1, 2]
+            val w = if c then [3, 4, 5] else []
+
+            println(v.len, w.len)
+
+        by_match(k: int)
+            val v = k match
+                0 -> (k, [])
+                _ -> (k, [1, 2])
+
+            println(v.1.len)
+
+        make(k: int) =
+            if k == 0 then return []
+
+            [7, 8]
+
+        by_if(true)
+        by_if(false)
+        by_match(0)
+        by_match(1)
+        println(make(0).len, make(1)[1])
+
+        val rows = [[], [1, 2], [3]]
+
+        println(rows[0].len, rows[1].len, rows[2][0])
+        """, "0 3\n2 0\n0\n2\n0 8\n0 2 3\n")
+
+@test("a literal in a tuple or a struct takes the type its sibling knows, where a None beside it is open too")
+shp_literal_part() =
+    shp_prints(raw"""
+        run(k: int, r: &Cell, w: long)
+            val a = [(r, 0, None), (r, w, Some(1))]
+            val b = if k == 0 then Two(None, Some(1)) else Two(Some("a"), None)
+            val c = k match
+                0 -> Two(r, 0)
+                1 -> Two(r, 1)
+                _ -> Two(r, w)
+            val wide: long = a[0].1 + c.b
+
+            println(a[1].1, a[0].2.is_none(), b.a.is_some(), b.b.is_some(), wide)
+
+        run(0, Cell(8), 5000000000)
+        run(2, Cell(8), 5000000000)
+        """, "5000000000 true false true 0\n5000000000 true true false 5000000000\n")
+
+@test("a closure's return of a wider part and a last line of a literal meet at the wider")
+shp_closure_wider_return() =
+    shp_prints(raw"""
+        run(k: int, r: &Cell, w: long)
+            val f = (q: int) ->
+                if k == q then return (r, w)
+                (r, 0)
+
+            println(f(0).1)
+
+        run(0, Cell(8), 5000000000)
+        run(1, Cell(8), 5000000000)
+        """, "5000000000\n0\n")
+
+@test("two types of their own are not widened to meet, however deep they stand")
+shp_never_widened() =
+    shp_refused(raw"""
+        run(c: bool, n: int, w: long)
+            val v = if c then (n, None) else (w, Some(1))
+
+            println(v.0)
+
+        run(true, 1, 2)
+        """, "if branches have different types: (int, Option[int]) and (long, Option[int])")
+
+@test("array literals of two lengths, neither empty, do not meet")
+shp_two_lengths() =
+    shp_refused(raw"""
+        run(c: bool)
+            val v = if c then [1] else [1, 2]
+
+            println(v.len)
+
+        run(true)
+        """, "if branches have different types: [1]int and [2]int")
+
+@test("a part none of the alternatives knows is refused as it was")
+shp_nobody_knows() =
+    shp_refused(raw"""
+        val v = [Some(None), None]
+
+        println(v.len)
+        """, "cannot infer the type argument 'T' of 'None' here")
+
+@test("a literal too large for int is refused among alternatives as it is alone")
+shp_too_large_literal() =
+    shp_refused(raw"""
+        val v = [(1, 0), (1, 5000000000)]
+
+        println(v[1].1)
+        """, "the literal 5000000000 does not fit int")
+
+private shp_chain(depth: int, first: string) -> string
+    var e = "Some(Ok(1))"
+
+    for i in 0..<depth
+        val arm = if i == 0 then first else "Some(Err(\"x\"))"
+
+        e = s"(if k == $i then $arm else $e)"
+
+    s"run(k: int)\n    val v = $e\n\n    told(v)\n\nrun(0)\nrun(99)\n"
+end shp_chain
+
+@test("thirty ifs nested in one another are read once a level, settled and refused")
+shp_thirty_levels()
+    shp_prints(shp_chain(30, "Some(Err(\"in\"))"), "in\n1\n")
+    shp_refused(shp_chain(30, "2.5"), "cannot infer the type argument")
+end shp_thirty_levels

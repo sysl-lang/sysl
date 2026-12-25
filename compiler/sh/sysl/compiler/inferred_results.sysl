@@ -371,8 +371,37 @@ private body_result_type(a: &Analysis, scope: Scope, written: FuncDecl,
     a.closure_funcs.truncate(closures)
     a.closure_count = closure_rewind(a, counted)
 
-    if clean then body.ty else Unknown
+    if clean then made_again(a, body.ty) else Unknown
 end body_result_type
+
+// A type a thrown-away reading came to, with every generic type in it registered once more. The
+// reading's registrations went with it, and a value read against the type takes its parts' types from
+// it rather than asking for them: `Some(Ok(1))` at an `Option[Result[int, string]]` never names the
+// `Result`, which would be left with no layout.
+private made_again(a: &Analysis, ty: Type) -> Type
+    ty match
+        Struct(d) ->
+            for t in d.targs
+                made_again(a, t)
+
+            if is_tuple(d) then registered_tuple(a, d.targs)
+            else if !d.targs.is_empty() && a.tables.types.get(d.base).is_some() then
+                reinstantiate(a, d.base, d.targs)
+        Enum(d) ->
+            for t in d.targs
+                made_again(a, t)
+
+            if !d.targs.is_empty() && a.tables.types.get(d.base).is_some() then
+                reinstantiate(a, d.base, d.targs)
+        Ref(inner, _, _) -> made_again(a, *inner)
+        Weak(inner) -> made_again(a, *inner)
+        Ptr(inner, _, _) -> made_again(a, *inner)
+        Slice(inner, _) -> made_again(a, *inner)
+        Array(_, inner, _) -> made_again(a, *inner)
+        _ -> ()
+
+    ty
+end made_again
 
 // What a body comes to read as a result left to it would be -- in value position, nothing expected,
 // at the declaration's own terms -- and taken back, for a body whose function hands back `unit`
@@ -429,11 +458,14 @@ own_result_block(cx: &Analyzer, rest: Buf[Stmt]) -> TBlock
     val first = type_value_block(cx, rest, None, false)
 
     cx.merging -= 1
+
+    val early = cx.early_values.copy()
+    val settled = settled_by_values(cx, opened, rest, first.ty, early,
+                                    () -> type_value_block(cx, rest, None, false),
+                                    ty -> body_reads_at(cx, rest, ty))
+
     cx.unit_tail = was
     cx.open_result = was_open
-
-    val early = cx.early_values
-    val settled = settled_by_returns(cx, opened, rest, first.ty, early)
 
     if cx.merging == 0 then cx.partials.clear()
     if settled.is_some() then discard_trial(cx, opened) else keep_trial(cx)

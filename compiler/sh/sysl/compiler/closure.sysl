@@ -1912,7 +1912,10 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
         inner.merging -= 1
 
         // A body refused over a `return None` whose type its other values say (`return_meet.sysl`).
-        val settled = settled_by_returns(inner, opened, rest, body_yields(first), inner.early_values)
+        val told_early = inner.early_values.copy()
+        val settled = settled_by_values(inner, opened, rest, body_yields(first), told_early,
+                                        () -> closure_block(inner, rest, None),
+                                        ty -> closure_reads_at(inner, rest, ty))
 
         if inner.merging == 0 then inner.partials.clear()
 
@@ -1924,6 +1927,9 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
             read = Some(first)
         else
             var refused = refused_since(inner, opened)
+
+            // Read without a complaint, its values may still have come to different types.
+            val only_apart = !refused
             var early = inner.early_values.copy()
             val faults: Buf[(Span, string)] = buf()
 
@@ -1968,7 +1974,7 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
 
             // **Where the `?`s did not settle the body, its own values may have**: they say the result
             // before a `?` does, and each `?` converts into the error they name.
-            if (refused || yields == Never) && settled.is_some()
+            if (refused || yields == Never || only_apart) && settled.is_some()
                 refused = false
                 clash = None
                 yields = settled.unwrap()
@@ -2078,6 +2084,22 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
           false, contract.3, false, false, None, None, None, None,
           body_marks(inner, no_marks()), inner.owner, false, Some(cx.scope.src), false)
 end closure_body
+
+// Whether a closure's body, its `return`s with it, reads at a result of type `ty`. The reading is
+// thrown away.
+private closure_reads_at(inner: &Analyzer, rest: Buf[Stmt], ty: Type) -> bool
+    val was = inner.open_result
+    val tried = begin_trial(inner)
+
+    inner.open_result = ""
+
+    val held = closure_block(inner, rest, Some(ty))
+    val reads = !refused_since(inner, tried) && !disagree(held.ty, ty)
+
+    discard_trial(inner, tried)
+    inner.open_result = was
+    reads
+end closure_reads_at
 
 // A closure's body read against the result it is asked for, or for what it yields where nothing asked.
 private closure_block(inner: &Analyzer, rest: Buf[Stmt], result: Option[Type]) -> TBlock

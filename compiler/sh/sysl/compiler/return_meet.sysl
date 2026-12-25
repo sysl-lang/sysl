@@ -32,8 +32,8 @@ struct EarlyValue
 //
 // The type found is the box the values meet at, or else the last line's, which the `return`s are held
 // to wherever it has one, or else the `return`s' own.
-settled_by_returns(cx: &Analyzer, opened: Trial, rest: Buf[Stmt], last: Type,
-                   early: Buf[EarlyValue]) -> Option[Type]
+private settled_by_returns(cx: &Analyzer, opened: Trial, rest: Buf[Stmt], last: Type,
+                           early: Buf[EarlyValue]) -> Option[Type]
     if early.is_empty() || last == Unit then return None
 
     // A value left open is one refused itself, or a name for one (`val e = None`), whose refusal
@@ -60,6 +60,33 @@ settled_by_returns(cx: &Analyzer, opened: Trial, rest: Buf[Stmt], last: Type,
 
     returns_meet(early)
 end settled_by_returns
+
+// The result a body's values settle between them: what those that say their type settle for the rest,
+// where the body reads at it, or else what the parts each knows come to. `again` reads the body with
+// nothing expected and `reads_at` asks whether it reads at a type. Where neither holds, the first is
+// still what the body is told of.
+settled_by_values(cx: &Analyzer, opened: Trial, rest: Buf[Stmt], last: Type, early: Buf[EarlyValue],
+                  again: () -> TBlock, reads_at: Type -> bool) -> Option[Type]
+    val told = settled_by_returns(cx, opened, rest, last, early)
+
+    if told.is_some() && reads_at(told.unwrap()) then return told
+
+    settled_by_shapes(cx, opened, rest, last, early, again, reads_at).or_else(() -> told)
+end settled_by_values
+
+// The type of a body whose values do not agree as they were read, where each knows a part of it
+// (`shapes.sysl`). A body whose `return`s are held to its last line without a complaint is not asked.
+private settled_by_shapes(cx: &Analyzer, opened: Trial, rest: Buf[Stmt], last: Type, early: Buf[EarlyValue],
+                  again: () -> TBlock, reads_at: Type -> bool) -> Option[Type]
+    if early.is_empty() || last == Unit then return None
+
+    if !refused_since(cx, opened) then
+        if last == Never || early.all(e -> type_eq(e.ty, last)) || reads_at(last) then return None
+
+    val met = body_met(cx, rest, early, again)?
+
+    if reads_at(met) then Some(met) else None
+end settled_by_shapes
 
 // **A body one of whose values was lost to a mistake says nothing of the others' types.** The lost
 // value might have settled them, so `return None` beside a `Some(gone)` is not told that it has no
