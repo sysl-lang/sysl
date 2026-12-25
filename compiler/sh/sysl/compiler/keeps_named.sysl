@@ -1,0 +1,319 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **What a callee does with storage it can name without being handed it, and with storage it is handed
+// twice** (`reference/memory.md § Taken back before it returns`). A body is asked what it does with each
+// parameter as though nothing else named the same storage, which leaves two ways an address moves
+// unseen:
+//
+// - `shift() = told = next`, called while the caller holds the address of its local in `next`: the callee
+//   is handed nothing, and moves it from one module variable to another. It is asked what it lets out of
+//   what `next` holds as it begins (`module_moves_of`);
+// - `run(&o.cell, o)`: what the callee stores through one parameter it may move on through the other.
+//   Such a call is asked of the callee read with the two parameters naming one storage (`aliased_name`).
+//
+// Each is asked only where the caller shows it: the module variable holds the address at the call, and the
+// two arguments are places it can name.
+
+// What these questions gather over a program, each part the first time it is asked for.
+struct NamedStorage
+    // Every function by the module variables its body names, and by what it calls: from each function, or
+    // each slot of a trait's tables (`slot_key`), to those that call it.
+    mentions: Map[string, Buf[string]] = map()
+    callers: Map[string, Buf[string]] = map()
+    slots: Map[string, bool] = map()
+    gathered: bool = false
+
+    // The functions that name a module variable, themselves or through what they call.
+    naming: Map[string, Map[string, bool]] = map()
+
+    // Bodies read with some of their parameters naming one storage, under the name `aliased_name` gives,
+    // with the location each of those parameters stands for.
+    aliased: Map[string, (TFunc, Buf[(usize, string)])] = map()
+
+    // Why such a body is refused for an address of its own, or the empty string.
+    faults: Map[string, string] = map()
+
+    // Whether a body takes the address of a local.
+    addresses: Map[string, bool] = map()
+end NamedStorage
+
+// What stands between a function's name and the parameters it is read as aliasing, which no name holds.
+private val AliasMark = " <= "
+
+// The function a body read with aliased parameters was written as.
+plain_name(name: string) -> string = name.index_of(AliasMark) match
+    Some(at) -> name[0..<at]
+    None -> name
+
+// -- module variables --------------------------------------------------------------------------------
+
+// Whether a location is module storage, or reached through a pointer read out of it.
+module_loc(loc: string) -> bool = loc.starts_with("g:") || loc.starts_with("d:g:")
+
+// Whether `name`, or anything it calls, names the module variable a location is in.
+names_module(cx: &KeepsCx, name: string, loc: string) -> bool
+    gather_names(cx)
+
+    val whole = if loc.starts_with("d:") then loc[4..<loc.bytes.len] else loc[2..<loc.bytes.len]
+
+    // A module's own name is dotted, so any cut before a step may be where the symbol ends.
+    for i in 1..whole.bytes.len
+        if i < whole.bytes.len
+            val next = whole.bytes[i]
+
+            if next != u8('.') && next != u8('[') && next != u8('>') then continue
+        end if
+
+        val symbol = whole[0..<i]
+
+        if cx.named.mentions.has(symbol) && functions_naming(cx, symbol).has(name) then return true
+    end for
+
+    false
+end names_module
+
+private functions_naming(cx: &KeepsCx, symbol: string) -> Map[string, bool]
+    cx.named.naming.get(symbol) match
+        Some(m) -> return m
+        None -> ()
+
+    var out: Map[string, bool] = map()
+    var todo: Buf[string] = buf()
+
+    todo.extend(cx.named.mentions.get(symbol).unwrap_or(buf())[..])
+
+    while todo.pop() is Some(name)
+        if out.has(name) then continue
+
+        out.put(name, true)
+        todo.extend(cx.named.callers.get(name).unwrap_or(buf())[..])
+    end while
+
+    cx.named.naming.put(symbol, out)
+    out
+end functions_naming
+
+private gather_names(cx: &KeepsCx)
+    if cx.named.gathered then return
+
+    cx.named.gathered = true
+
+    for f in cx.funcs
+        walk_block_stmts(f.body, with_effects(cx.drops, true, TWalk(false, e -> note_names(cx, f.name, e), w -> (), s -> ())))
+end gather_names
+
+private note_names(cx: &KeepsCx, name: string, e: TExpr)
+    *e.kind match
+        TGlobal(symbol, _, _) -> file_under(&cx.named.mentions, symbol, name)
+        TField(_, _, _) -> note_entry(cx, name, e)
+        TDeref(_, _) -> note_entry(cx, name, e)
+        TCall(callee, _, _, _) -> file_under(&cx.named.callers, callee, name)
+        TVCall(recv, slot, _, _, _) ->
+            val key = s"$slot of ${type_show(texpr_type(recv))}"
+
+            file_under(&cx.named.callers, key, name)
+
+            if !cx.named.slots.has(key)
+                cx.named.slots.put(key, true)
+
+                for body in landing(cx, recv, slot)
+                    file_under(&cx.named.callers, body, key)
+            end if
+        _ -> ()
+end note_names
+
+private note_entry(cx: &KeepsCx, name: string, e: TExpr)
+    entry_slot_of(cx.an.tables, e) match
+        Some(slot) -> file_under(&cx.named.mentions, s"~${slot.unique}", name)
+        None -> ()
+
+private file_under(into: *Map[string, Buf[string]], key: string, name: string)
+    var xs = into.get(key).unwrap_or(buf())
+
+    if !xs.is_empty() && xs[xs.len() - 1] == name then return
+
+    xs.push(name)
+    into.put(key, xs)
+end file_under
+
+// -- one storage under two names ---------------------------------------------------------------------
+
+// **The callee read with the parameters that name one storage naming it alike**, where the arguments of a
+// call show some do: one is the place another points at, or part of it (`run(&o.cell, o)`), or is a module
+// variable the callee names too. A location through an element, or through a pointer read out of
+// something, is not told apart from its neighbours, so it aliases nothing. Nor is a body asked that a
+// call through an object or a pointer may reach, which is held to its signature.
+aliased_name(cx: &KeepsCx, o: &Origins, name: string, args: Buf[TExpr]) -> Option[string]
+    if args.is_empty() || cx.mistaken.has(name) then return None
+    if cx.dispatched.has(name) || cx.addressed.has(name) || cx.erased.has(name) then return None
+
+    val found = cx.find(name)
+
+    if found.is_none() then return None
+
+    val f = found.unwrap()
+    var bases: Buf[string] = buf()
+
+    for j in 0..<args.len()
+        bases.push(if j < f.params.len() then pointed_at(cx, o, f.params[j].1, args[j]) else "")
+
+    var pairs: Buf[(usize, string)] = buf()
+
+    for j in 0..<bases.len()
+        if bases[j] == "" then continue
+
+        if bases[j].starts_with("g:") && writes_of(cx, name, j) && names_module(cx, name, bases[j])
+            pairs.push((j, bases[j]))
+            continue
+        end if
+
+        val k = outermost(bases, j)
+
+        if k == j || !(writes_of(cx, name, j) || writes_of(cx, name, k)) then continue
+
+        val root = if bases[k].starts_with("g:") && writes_of(cx, name, k) && names_module(cx, name, bases[k])
+            bases[k]
+        else
+            s"p$k:"
+
+        pairs.push((j, root + bases[j][bases[k].bytes.len..<bases[j].bytes.len]))
+    end for
+
+    if pairs.is_empty() then return None
+
+    var said = name + AliasMark
+
+    for p in pairs
+        said = said + s"${p.0}=${p.1};"
+
+    if !cx.named.aliased.has(said) then cx.named.aliased.put(said, (f with { name = said }, pairs))
+
+    Some(said)
+end aliased_name
+
+// The place a pointer argument points at, where it can be named exactly and holds something a pointer
+// can be kept in; the empty string for any other argument.
+private pointed_at(cx: &KeepsCx, o: &Origins, t: Type, arg: TExpr) -> string
+    val inner = t match
+        Ptr(x, _, _) -> *x
+        _ -> return ""
+
+    if !may_hold_pointer(cx, inner) then return ""
+
+    val at = origin_of(o, arg)
+
+    if at == "-" || at.starts_with("d:") || at.index_of("?").is_some() || at.index_of("[").is_some() then "" else at
+end pointed_at
+
+// The argument that points at the most of what the one at `j` points into, the first of several alike.
+private outermost(bases: Buf[string], j: usize) -> usize
+    var out = j
+
+    for k in 0..<bases.len()
+        if k == j || bases[k] == "" || !part_of(bases[j], bases[k]) then continue
+        if bases[k] == bases[j] && k > j then continue
+
+        if bases[k].bytes.len < bases[out].bytes.len || (bases[k] == bases[out] && k < out) then out = k
+    end for
+
+    out
+end outermost
+
+private part_of(inner: string, outer: string) -> bool =
+    inner == outer || (inner.starts_with(outer) && inner.bytes[outer.bytes.len] == u8('.'))
+
+// The parameters a body is read as aliasing, none for a body as it was written.
+aliases_of(cx: &KeepsCx, name: string) -> Buf[(usize, string)] = cx.named.aliased.get(name) match
+    Some(a) -> a.1
+    None -> buf()
+
+// Whether the parameter at `j` is one of those naming the shared storage.
+shares_storage(pairs: Buf[(usize, string)], j: usize) -> bool
+    for p in pairs
+        if p.0 == j || p.1.starts_with(s"p$j:") then return true
+
+    false
+end shares_storage
+
+// **What a call keeps of its argument at `j` only because its parameters name one storage**: what the
+// body read so keeps, less what it keeps read as it was written.
+aliased_keeps(cx: &KeepsCx, name: string, alias: string, j: usize) -> Buf[KeptAt]
+    val pairs = aliases_of(cx, alias)
+    var plain: Buf[string] = buf()
+    var out: Buf[KeptAt] = buf()
+
+    for item in keeps_of(cx, name, j).locs
+        plain.push(said_aliased(pairs, item.loc))
+
+    for item in keeps_of(cx, alias, j).locs
+        if !holds_string(plain, item.loc) then out.push(item)
+
+    out
+end aliased_keeps
+
+private said_aliased(pairs: Buf[(usize, string)], loc: string) -> string
+    for p in pairs
+        val prefix = s"p${p.0}:"
+
+        if loc.starts_with(prefix) then return p.1 + loc[prefix.bytes.len..<loc.bytes.len]
+        if loc.starts_with("d:" + prefix) then return "d:" + p.1 + loc[prefix.bytes.len + 2..<loc.bytes.len]
+    end for
+
+    loc
+end said_aliased
+
+// Whether `f` takes the address of one of its locals, without which it has none to let out.
+takes_an_address(cx: &KeepsCx, f: TFunc) -> bool
+    cx.named.addresses.get(f.name) match
+        Some(b) -> return b
+        None -> ()
+
+    val seen: &TakenAddress = TakenAddress(false)
+
+    walk_block_stmts(f.body, expr_walk(false, e -> *e.kind match
+        TAddrOf(place, _) -> if local_root(buf(), place).is_some() then seen.taken = true
+        _ -> ()))
+
+    cx.named.addresses.put(f.name, seen.taken)
+    seen.taken
+end takes_an_address
+
+private struct TakenAddress
+    taken: bool
+
+// -- what a scope was lent ---------------------------------------------------------------------------
+
+// Whether a value of type `t` may be, or hold, one of the type shown as `want`.
+type_reaches(t: Type, want: string, seen: *Buf[string]) -> bool
+    val shown = type_show(t)
+
+    if shown == want then return true
+    if holds_string(*seen, shown) then return false
+
+    seen.push(shown)
+
+    t match
+        Ptr(inner, _, _) -> type_reaches(*inner, want, seen)
+        Ref(inner, _, _) -> type_reaches(*inner, want, seen)
+        Weak(inner) -> type_reaches(*inner, want, seen)
+        Volatile(inner) -> type_reaches(*inner, want, seen)
+        Array(_, elem, _) -> type_reaches(*elem, want, seen)
+        Slice(elem, _) -> type_reaches(*elem, want, seen)
+        Results(d) -> type_reaches(Struct(d), want, seen)
+        Constrained(d) -> type_reaches(d.base, want, seen)
+        Struct(d) ->
+            for item in d.fields
+                if type_reaches(item.1, want, seen) then return true
+
+            false
+        Enum(d) ->
+            for v in d.variants
+                for item in v.fields
+                    if type_reaches(item.1, want, seen) then return true
+
+            false
+        _ -> false
+end type_reaches

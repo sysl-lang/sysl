@@ -756,15 +756,54 @@ mip_taken_back_everywhere()
         end main
         """, "2 7 7 7\n")
 
-// TODO: un-ignore when a callee is asked what it moves out of module storage it was not handed.
-@test(ignore: "a callee handed nothing is not asked what it moves between two places in module storage")
+private const mip_modules: string = raw"""
+    var next: *int = &spare
+    var far: **int = &told
+
+    struct Reg
+        a: *int
+        b: *int
+    end Reg
+
+    var reg: Reg = Reg(&spare, &spare)
+
+    shift() = told = next
+    outer() = shift()
+    fields() = reg.b = reg.a
+    into(o: *Own) = o.mid = next
+    answer() -> *int = next
+    through() = told = *far
+
+    by_a_local()
+        val t = next
+
+        told = t
+    end by_a_local
+
+    round(n: int)
+        if n > 0
+            again(n - 1)
+        else
+            told = next
+    end round
+
+    again(n: int) = round(n)
+
+    trait Mover
+        shove(*self)
+
+    struct Shover
+        n: int
+
+    impl Mover for Shover
+        shove(*self) = told = next
+
+    """
+
+@test("an address a callee moves between two module variables is held, though it was handed nothing")
 mip_moved_within_a_module()
-    mip_all_refused(mip_moves + raw"""
-        var next: *int = &spare
-
-        shift() = told = next
-
-        by_a_module(o: *Own)
+    mip_all_refused(mip_moves + mip_modules + raw"""
+        by_a_module()
             var x = 1
 
             next = &x
@@ -772,12 +811,550 @@ mip_moved_within_a_module()
             next = &spare
         end by_a_module
 
+        by_two_calls()
+            var x = 1
+
+            next = &x
+            outer()
+            next = &spare
+        end by_two_calls
+
+        by_fields()
+            var x = 1
+
+            reg.a = &x
+            fields()
+            reg.a = &spare
+        end by_fields
+
+        by_an_object_handed(o: *Own)
+            var x = 1
+
+            next = &x
+            into(o)
+            next = &spare
+        end by_an_object_handed
+
+        by_an_answer()
+            var x = 1
+
+            next = &x
+            told = answer()
+            next = &spare
+        end by_an_answer
+
+        by_the_local()
+            var x = 1
+
+            next = &x
+            by_a_local()
+            next = &spare
+        end by_the_local
+
+        by_recursion()
+            var x = 1
+
+            next = &x
+            round(3)
+            next = &spare
+        end by_recursion
+
+        by_a_trait()
+            var x = 1
+            var s = Shover(1)
+            val m: *Mover = &s
+
+            next = &x
+            m.shove()
+            next = &spare
+        end by_a_trait
+
+        by_a_step_further()
+            var x = 1
+            var n = &x
+
+            far = &n
+            through()
+            far = &told
+        end by_a_step_further
+
+        by_a_chain()
+            var x = 1
+
+            reg.a = &x
+            fields()
+            reg.a = &spare
+            reg.b = &spare
+            next = &x
+            into_reg()
+            fields()
+            next = &spare
+            reg.a = &spare
+        end by_a_chain
+
+        into_reg() = reg.a = next
+
         main()
             var o = Own(Cell(&spare, &spare), &spare, None)
 
-            by_a_module(&o)
+            by_a_module()
+            by_two_calls()
+            by_fields()
+            by_an_object_handed(&o)
+            by_an_answer()
+            by_the_local()
+            by_recursion()
+            by_a_trait()
+            by_a_step_further()
+            by_a_chain()
         end main
-        """, ["by_a_module"])
+        """, ["by_a_module", "by_two_calls", "by_fields", "by_an_object_handed", "by_an_answer", "by_the_local",
+              "by_recursion", "by_a_trait", "by_a_step_further", "by_a_chain"])
+
+@test("a parameter a callee moves between two module variables is kept")
+mip_module_parameter()
+    mip_refused(mip_moves + mip_modules + raw"""
+        lend(p: *int)
+            next = p
+            shift()
+            next = &spare
+        end lend
+
+        f()
+            var x = 1
+
+            lend(&x)
+        end f
+
+        main() = f()
+        """, "'lend' keeps its parameter 'p'")
+
+@test("a callee that reads, puts back, clears or moves another module variable lets nothing go")
+mip_module_neighbours()
+    mip_prints(mip_moves + mip_modules + raw"""
+        peek() -> int = *next
+
+        put_back()
+            val t = next
+
+            next = &spare
+            next = t
+        end put_back
+
+        clears()
+            told = next
+            told = &spare
+        end clears
+
+        other() = told = reg.b
+
+        reads() -> int
+            var x = 1
+
+            next = &x
+
+            val seen = peek()
+
+            next = &spare
+            seen
+        end reads
+
+        puts_back()
+            var x = 1
+
+            next = &x
+            put_back()
+            next = &spare
+        end puts_back
+
+        cleared_by_it()
+            var x = 1
+
+            next = &x
+            clears()
+            next = &spare
+        end cleared_by_it
+
+        both_cleared()
+            var x = 1
+
+            next = &x
+            shift()
+            next = &spare
+            told = &spare
+        end both_cleared
+
+        moved_before()
+            var x = 1
+
+            shift()
+            next = &x
+            next = &spare
+            shift()
+        end moved_before
+
+        another_field()
+            var x = 1
+
+            reg.a = &x
+            other()
+            reg.a = &spare
+        end another_field
+
+        main()
+            val seen = reads()
+
+            puts_back()
+            cleared_by_it()
+            both_cleared()
+            moved_before()
+            another_field()
+            println(s"$seen ${*told} ${*next} ${*reg.a} ${*reg.b}")
+        end main
+        """, "1 7 7 7 7\n")
+
+// -- one storage handed twice -----------------------------------------------------------------------
+
+private const mip_twice: string = raw"""
+    var reg: Cell = Cell(&spare, &spare)
+
+    own_local(c: *Cell, o: *Own)
+        var x = 1
+
+        c.next = &x
+        o.mid = o.cell.next
+        c.next = &spare
+    end own_local
+
+    handed(c: *Cell, o: *Own, p: *int)
+        c.next = p
+        o.mid = o.cell.next
+        c.next = &spare
+    end handed
+
+    handed_on(c: *Cell, o: *Own, p: *int) = handed(c, o, p)
+
+    alike(c: *Cell, d: *Cell, p: *int)
+        c.next = p
+        d.last = d.next
+        c.next = &spare
+    end alike
+
+    named(c: *Cell, p: *int)
+        c.next = p
+        told = reg.next
+        c.next = &spare
+    end named
+
+    both_taken_back(c: *Cell, o: *Own, p: *int)
+        c.next = p
+        o.mid = o.cell.next
+        c.next = &spare
+        o.mid = &spare
+    end both_taken_back
+
+    other_field(c: *Cell, o: *Own, p: *int)
+        c.next = p
+        o.mid = o.cell.last
+        c.next = &spare
+    end other_field
+
+    only_read(c: *Cell, o: *Own, p: *int) -> int
+        c.next = p
+
+        val seen = *o.cell.next
+
+        c.next = &spare
+        seen
+    end only_read
+
+    """
+
+@test("an address stored through one parameter and moved through another naming the same storage is held")
+mip_handed_twice()
+    mip_all_refused(mip_moves + mip_twice + raw"""
+        by_part(o: *Own)
+            var x = 1
+
+            handed(&o.cell, o, &x)
+        end by_part
+
+        by_two_calls(o: *Own)
+            var x = 1
+
+            handed_on(&o.cell, o, &x)
+        end by_two_calls
+
+        by_one_twice(o: *Own)
+            var x = 1
+
+            alike(&o.cell, &o.cell, &x)
+        end by_one_twice
+
+        by_a_module()
+            var x = 1
+
+            named(&reg, &x)
+        end by_a_module
+
+        main()
+            var o = Own(Cell(&spare, &spare), &spare, None)
+
+            by_part(&o)
+            by_two_calls(&o)
+            by_one_twice(&o)
+            by_a_module()
+        end main
+        """, ["by_part", "by_two_calls", "by_one_twice", "by_a_module"])
+
+@test("a callee's own local let go through storage it was handed twice is refused at the call")
+mip_own_local_handed_twice()
+    mip_refused(mip_moves + mip_twice + raw"""
+        main()
+            var o = Own(Cell(&spare, &spare), &spare, None)
+            val p = &o
+
+            own_local(&p.cell, p)
+        end main
+        """, "'own_local' is handed storage it also names another way, through which it lets go of its own: " +
+             "'&x' is the address of a local of 'own_local'")
+
+@test("storage handed twice and taken back, read, or handed apart is lent")
+mip_handed_twice_neighbours()
+    mip_prints(mip_moves + mip_twice + raw"""
+        f(o: *Own) -> int
+            var x = 1
+            var mine = Own(Cell(&spare, &spare), &spare, None)
+
+            both_taken_back(&o.cell, o, &x)
+            other_field(&o.cell, o, &x)
+            handed(&mine.cell, o, &x)
+            own_local(&mine.cell, o)
+            only_read(&o.cell, o, &x)
+        end f
+
+        main()
+            var o = Own(Cell(&spare, &spare), &spare, None)
+            val seen = f(&o)
+
+            println(s"$seen ${*o.mid} ${*o.cell.next} ${*o.cell.last}")
+        end main
+        """, "1 7 7 7\n")
+
+// -- an object the frame made -----------------------------------------------------------------------
+
+private const mip_boxes: string = raw"""
+    struct Pair
+        p: *int
+        q: *int
+    end Pair
+
+    var kept: &Pair = Pair(&spare, &spare)
+
+    hand_out(r: &Pair) = told = r.p
+
+    """
+
+@test("an address stored in an object the frame made and read back out of it is held")
+mip_out_of_a_made_object()
+    mip_all_refused(mip_moves + mip_boxes + raw"""
+        by_a_call()
+            var x = 1
+            val r: &Pair = Pair(&spare, &spare)
+
+            r.p = &x
+            hand_out(r)
+            r.p = &spare
+        end by_a_call
+
+        by_itself()
+            var x = 1
+            val r: &Pair = Pair(&spare, &spare)
+
+            r.p = &x
+            told = r.p
+        end by_itself
+
+        by_the_object()
+            var x = 1
+            val r: &Pair = Pair(&spare, &spare)
+
+            r.p = &x
+            kept = r
+        end by_the_object
+
+        main()
+            by_a_call()
+            by_itself()
+            by_the_object()
+        end main
+        """, ["by_a_call", "by_itself", "by_the_object"])
+
+@test("an address in an object the frame made that is read, taken back, or kept beside another is lent")
+mip_made_object_neighbours()
+    mip_prints(mip_moves + mip_boxes + raw"""
+        cleared()
+            var x = 1
+            val r: &Pair = Pair(&spare, &spare)
+
+            r.p = &x
+            r.p = &spare
+            hand_out(r)
+            kept = r
+        end cleared
+
+        beside() -> int
+            var x = 1
+            val r: &Pair = Pair(&spare, &spare)
+
+            r.p = &x
+            told = r.q
+            *r.p
+        end beside
+
+        set(b: &Pair, p: *int)
+            val r = b
+
+            r.p = p
+            r.p = &spare
+        end set
+
+        lent()
+            var x = 1
+
+            set(kept, &x)
+        end lent
+
+        main()
+            cleared()
+            lent()
+            println(s"${beside()} ${*told} ${*kept.p}")
+        end main
+        """, "1 7 7\n")
+
+// -- what a scope was lent --------------------------------------------------------------------------
+
+private const mip_pool: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    var kept: Option[&sync Fn() -> int] = None
+    var last = ""
+
+    struct Pool
+        name: string
+        job: Option[&sync Fn() -> int]
+        jobs: Buf[&sync Fn() -> int]
+
+        @scoped(f)
+        run(*self, f: &sync Fn() -> int) = self.job = Some(f)
+
+        @scoped(f)
+        add(*self, f: &sync Fn() -> int) = self.jobs.push(f)
+
+        take(*self) -> Option[&sync Fn() -> int]
+            val j = self.job
+
+            self.job = None
+            j
+        end take
+
+        note(*self) = last = self.name
+
+        finish(*self) -> int
+            var sum = 0
+
+            if self.take() is Some(f) then sum += f()
+
+            for f in self.jobs
+                sum += f()
+
+            self.jobs = buf()
+            sum
+        end finish
+
+    """
+
+@test("a scope's own body that lets out what it was handed is refused where it is written")
+mip_scope_lets_out()
+    val tail = raw"""
+        end Pool
+
+        main()
+            var pool = Pool("p", None, buf())
+
+            println(pool.finish())
+        end main
+        """
+
+    mip_refused(mip_pool + "    leak(*self) = kept = self.job\n" + tail,
+                "'leak' lets out what 'run' is handed at 'f', which '@scoped(f)' promises is finished with before")
+    mip_refused(mip_pool + "    leak(self) = kept = self.job\n" + tail, "'leak' lets out what 'run' is handed at 'f'")
+    mip_refused(mip_pool + "    leak(*self) = kept = Some(self.jobs[0])\n" + tail,
+                "'leak' lets out what 'add' is handed at 'f'")
+    mip_refused(mip_pool + tail + "\nleak(p: *Pool) = kept = p.job\n", "'leak' lets out what 'run' is handed at 'f'")
+end mip_scope_lets_out
+
+@test("a scope that takes its jobs out, runs them, and keeps its own name elsewhere is no leak")
+mip_scope_keeps()
+    mip_prints(mip_pool + raw"""
+        end Pool
+
+        f() -> int
+            var xs = [1, 2, 3]
+            val v = xs[..]
+            var pool = Pool("p", None, buf())
+
+            pool.run(() -> v[0] + v[2])
+            pool.add(() -> v[1])
+            pool.note()
+            pool.finish()
+        end f
+
+        main() = println(s"${f()} $last")
+        """, "6 p\n")
+
+// TODO: un-ignore when what a scope's method answers is followed as the job it was lent.
+@test(ignore: "a job a scope's method answers may be kept by the frame that owns the scope")
+mip_scope_answers()
+    mip_outcome_refused(mip_pool + raw"""
+        end Pool
+
+        f() -> int
+            var xs = [1, 2, 3]
+            val v = xs[..]
+            var pool = Pool("p", None, buf())
+
+            pool.run(() -> v[0])
+            kept = pool.take()
+            pool.finish()
+        end f
+
+        main() = println(f())
+        """)
+
+// TODO: un-ignore when an object a body answers is asked what was stored in it.
+@test(ignore: "an address stored in an object the frame made and then answers is not followed out")
+mip_made_object_answered()
+    mip_outcome_refused(mip_moves + mip_boxes + raw"""
+        made() -> &Pair
+            var x = 1
+            val r: &Pair = Pair(&spare, &spare)
+
+            r.p = &x
+            r
+        end made
+
+        main() = println(*made().p)
+        """)
+
+// A program refused, whatever it is told.
+private mip_outcome_refused(text: string)
+    if xvr_no_library() then return
+
+    val out = mip_outcome(text)
+
+    assert_eq(out.1, -1, out.0)
+end mip_outcome_refused
 
 @test("an address a callee moves within storage a call answered is held once the frame takes it back")
 mip_address_taken_back()
