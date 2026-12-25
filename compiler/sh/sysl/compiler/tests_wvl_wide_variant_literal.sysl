@@ -1,0 +1,227 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A literal too large for `int` that would settle a generic enum's type argument is refused where
+// it stands** (`reference/types.md`), as it is in a binding, a generic call and a generic struct's
+// constructor. The enum's instantiation is never the one that happens to be registered first: that is
+// `E[T]` itself where the program names no other, a type whose `T` is nothing the program wrote.
+// Where the position settles the argument, the literal takes that type.
+
+private wvl_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end wvl_ready
+
+private wvl_enum() -> string =
+    "enum E[T] derives Eq\n    Hit(v: T)\n    Pair(a: T, b: T)\n    Miss\n\n"
+
+// Every diagnostic a program gives, each as `file:line:col: message`, one to a line; `g` is the text
+// of its module `g`, where it has one.
+private wvl_said(text: string, g: string = "") -> string
+    val root = wvl_tree(text, g)
+
+    val out = emit_llvm_text(root, None) match
+        Err(why) -> why.message
+        Ok(made) -> wvl_lines(root, made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end wvl_said
+
+private wvl_tree(text: string, g: string) -> string
+    val root = make_temp_dir("sysl-wvl").unwrap()
+
+    make_dir_all(s"$root/g").unwrap()
+    write_text(s"$root/sysl.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    if g != "" then write_text(s"$root/g/g.sysl", g).unwrap()
+
+    root
+end wvl_tree
+
+private wvl_lines(root: string, report: Buf[Placed]) -> string
+    val ordered = in_source_order(report)
+    var out = ""
+
+    for i in 0..<ordered.len()
+        val p = ordered[i]
+        val at = p.src.locate(p.diag.span.start)
+
+        if i > 0 then out += "\n"
+
+        // A place outside the program's own entry file says which file it is.
+        if !p.src.name.ends_with("main.sysl") then out += s"${p.src.name}:"
+
+        out += s"${at.line}:${at.col}: ${p.diag.message}"
+    end for
+
+    out
+end wvl_lines
+
+// What a program prints, or what its build said.
+private wvl_ran(text: string, g: string = "") -> string
+    val root = wvl_tree(text, g)
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end wvl_ran
+
+private wvl_unfit() -> string = "the literal 5000000000 does not fit int"
+
+@test("a too-wide literal in a generic enum's variant is refused at the literal")
+wvl_variant()
+    if !wvl_ready() then return
+
+    assert_eq(wvl_said(wvl_enum() + "val a = Hit(5000000000)\nprintln(a)\n"), s"6:13: ${wvl_unfit()}")
+    assert_eq(wvl_said(wvl_enum() + "println(Hit(5000000000))\n"), s"6:13: ${wvl_unfit()}")
+    assert_eq(wvl_said(wvl_enum() + "println(Hit(-5000000000))\n"),
+              "6:13: the literal -5000000000 does not fit int")
+end wvl_variant
+
+@test("and where nothing reads the value the construction made")
+wvl_unused()
+    if !wvl_ready() then return
+
+    assert_eq(wvl_said(wvl_enum() + "val a = Hit(5000000000)\nprintln(\"done\")\n"),
+              s"6:13: ${wvl_unfit()}")
+end wvl_unused
+
+@test("and through the enum's name, by the field's name, and through the module")
+wvl_qualified()
+    if !wvl_ready() then return
+
+    assert_eq(wvl_said(wvl_enum() + "println(E.Hit(5000000000))\n"), s"6:15: ${wvl_unfit()}")
+    assert_eq(wvl_said(wvl_enum() + "println(Hit(v = 5000000000))\n"), s"6:17: ${wvl_unfit()}")
+    assert_eq(wvl_said("import g\n\nprintln(g.Hit(5000000000))\n", "module g\n\n" + wvl_enum()),
+              s"3:15: ${wvl_unfit()}")
+end wvl_qualified
+
+@test("beside another value of the payload, one literal is told, at the leftmost that does not fit")
+wvl_pairs()
+    if !wvl_ready() then return
+
+    assert_eq(wvl_said(wvl_enum() + "println(Pair(1, 5000000000))\n"), s"6:17: ${wvl_unfit()}")
+    assert_eq(wvl_said(wvl_enum() + "println(Pair(5000000000, 5000000001))\n"), s"6:14: ${wvl_unfit()}")
+
+    val two = "enum P[A, B]\n    Both(a: A, b: B)\n\n"
+
+    assert_eq(wvl_said(two + "println(Both(5000000000, \"x\"))\n"), s"4:14: ${wvl_unfit()}")
+    assert_eq(wvl_said(two + "println(Both(\"x\", 5000000000))\n"), s"4:19: ${wvl_unfit()}")
+end wvl_pairs
+
+@test("what the program instantiates the enum at elsewhere does not change the answer")
+wvl_instantiated_elsewhere()
+    if !wvl_ready() then return
+
+    for at in ["int", "long", "string", "real"]
+        assert_eq(wvl_said(wvl_enum() + s"f(e: E[$at]) -> int = 1\n\nprintln(Hit(5000000000))\n"),
+                  s"8:13: ${wvl_unfit()}", at)
+end wvl_instantiated_elsewhere
+
+@test("a branch's arms and a value inside the payload are told once each, at the literal")
+wvl_arms()
+    if !wvl_ready() then return
+
+    val head = wvl_enum() + "val c = true\n"
+
+    assert_eq(wvl_said(head + "println(Hit(if c then 5000000000 else 1))\n"), s"7:23: ${wvl_unfit()}")
+    assert_eq(wvl_said(head + "println(if c then Hit(5000000000) else Hit(1))\n"), s"7:23: ${wvl_unfit()}")
+    assert_eq(wvl_said(head + "println(Hit((5000000000, 1)))\n"), s"7:14: ${wvl_unfit()}")
+    assert_eq(wvl_said(head + "println(Hit([1, 5000000000]))\n"), s"7:17: ${wvl_unfit()}")
+end wvl_arms
+
+@test("the neighbours say the same: a binding, a call, a struct, an Option, a tuple and an array")
+wvl_neighbours()
+    if !wvl_ready() then return
+
+    val head = "struct Box[T]\n    v: T\n\nid[T](x: T) -> T = x\n\n"
+
+    assert_eq(wvl_said(head + "val x = 5000000000\nprintln(x)\n"), s"6:9: ${wvl_unfit()}")
+    assert_eq(wvl_said(head + "println(id(5000000000))\n"), s"6:12: ${wvl_unfit()}")
+    assert_eq(wvl_said(head + "println(Box(5000000000))\n"), s"6:13: ${wvl_unfit()}")
+    assert_eq(wvl_said(head + "println(Some(5000000000))\n"), s"6:14: ${wvl_unfit()}")
+    assert_eq(wvl_said(head + "println((5000000000, 1))\n"), s"6:10: ${wvl_unfit()}")
+    assert_eq(wvl_said(head + "println([5000000000, 1])\n"), s"6:10: ${wvl_unfit()}")
+end wvl_neighbours
+
+@test("where the position settles the type argument the literal takes it")
+wvl_position_settles()
+    if !wvl_ready() then return
+
+    val head = wvl_enum() +
+               "take(e: E[long]) -> long = e match\n    Hit(v) -> v\n    _ -> 0\n\n" +
+               "both[T](e: E[T], x: T) -> T = e match\n    Hit(v) -> v\n    _ -> x\n\n" +
+               "ret() -> E[long] = Hit(5000000000)\n\n" +
+               "val w: long = 7\nval c = w == 7\nval typed: E[long] = Hit(5000000000)\n\n"
+
+    assert_eq(wvl_ran(head +
+                      "println(take(Hit(5000000000)), both(Hit(5000000000), w))\n" +
+                      "println(ret(), Hit(long(5000000000)), E[long].Hit(5000000000))\n" +
+                      "println(typed == Hit(5000000000), Hit(5000000000) == typed)\n" +
+                      "println(if c then Hit(5000000000) else typed)\n" +
+                      "println(if c then Hit(5000000000) else Hit(w))\n" +
+                      "println([Hit(5000000000), typed])\n" +
+                      "println(Pair(5000000000, w), Pair(w, 5000000000))\n"),
+              "5000000000 5000000000\n" +
+              "E.Hit(v: 5000000000) E.Hit(v: 5000000000) E.Hit(v: 5000000000)\n" +
+              "true true\n" +
+              "E.Hit(v: 5000000000)\n" +
+              "E.Hit(v: 5000000000)\n" +
+              "[E.Hit(v: 5000000000), E.Hit(v: 5000000000)]\n" +
+              "E.Pair(a: 5000000000, b: 7) E.Pair(a: 7, b: 5000000000)\n")
+end wvl_position_settles
+
+@test("a real literal needs no such refusal: it is a real, whatever its size")
+wvl_reals()
+    if !wvl_ready() then return
+
+    assert_eq(wvl_ran(wvl_enum() + "println(Hit(1e39) == Hit(1e39), Hit(-2.5))\n"),
+              "true E.Hit(v: -2.5)\n")
+
+@test("a variant given the wrong number of values is told the count and nothing else")
+wvl_count()
+    if !wvl_ready() then return
+
+    assert_eq(wvl_said(wvl_enum() + "val a = Hit(1, 2)\nprintln(a)\n"),
+              "6:9: variant 'Hit' has 1 field, but 2 values were given")
+
+@test("a generic enum's empty variant named through its module needs the position to settle it")
+wvl_empty_through_module()
+    if !wvl_ready() then return
+
+    val g = "module g\n\n" + wvl_enum()
+
+    assert_eq(wvl_said("import g\n\nval a = g.Miss\nprintln(1)\n", g),
+              "3:11: cannot infer the type argument 'T' of 'Miss' here — annotate the expected type")
+    assert_eq(wvl_said("import g\n\nprintln(g.Miss)\n", g),
+              "3:11: cannot infer the type argument 'T' of 'Miss' here — annotate the expected type")
+    assert_eq(wvl_ran("import g\n\nval c = false\nval a: g.E[long] = g.Miss\n" +
+                      "println(a == g.Miss, if c then g.Hit(3) else g.Miss)\n", g),
+              "true E.Miss\n")
+end wvl_empty_through_module

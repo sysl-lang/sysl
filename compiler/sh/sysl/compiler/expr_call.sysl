@@ -1024,7 +1024,21 @@ private named_call(cx: &Analyzer, span: Span, callee: Expr, name: string, args: 
 
         val v = variant_of(cx, name, expected)
 
-        if v.is_some() then return variant_call(cx, span, v.unwrap().0, v.unwrap().1, args)
+        if v.is_some()
+            val (en, meant) = v.unwrap()
+            val before = cx.an.complaints()
+            val made = variant_call(cx, span, en, meant, args)
+
+            if !of_generic_enum(en) then return made
+
+            // **A generic enum's instantiation is never the one that happens to be registered first**,
+            // which is often `E[T]` itself. Its variant comes here only to be told what is wrong with
+            // the values given, such as their count, so the construction has no type.
+            if cx.an.complaints() == before then
+                cx.fault(span, s"$UNSETTLED_TARG of '$name' here — annotate the expected type")
+
+            return bad_expr(span)
+        end if
 
     // A local holding a callable is called through it, and it wins over a declaration of the same
     // name for the reason the nearest binding always does.
@@ -2858,6 +2872,10 @@ private subtype_from(cx: &Analyzer, span: Span, t: TExpr, target: Type, written:
         _ -> bad_expr(span)
 end subtype_from
 
+private of_generic_enum(en: Type) -> bool = en match
+    Enum(d) -> !d.targs.is_empty()
+    _ -> false
+
 // A variant with what it carries.
 // Whether constructing the variant `v` of `en` from these values is a reading that stands alone --
 // the count, the field names and every value's type -- tried and thrown away whole.
@@ -3272,12 +3290,6 @@ private variant_instance(cx: &Analyzer, span: Span, named_at: Span, key: string,
 
     for i in 0..<targs.len()
         if targs[i] == Unknown
-            // A number too wide for `int` has no type of its own yet and takes the one its position
-            // gives it, so it is not a value that failed to read: the enclosing reading settles it.
-            for j in 0..<given.len()
-                if mentions_unknown(prov[j]) && literal_default(given[j]).is_some() then
-                    return VsNone
-
             if cx.merging > 0 then cx.partials.push((span, key, targs))
 
             voice_unsolved_variant(cx, named_at, ed, vd.name, field_refs, given, prov, i)
@@ -3299,10 +3311,10 @@ end variant_instance
 
 // **A variant whose instantiation the values could not settle says why, rather than being left for
 // a lookup that would call its enum undefined.** A value the provisional reading could not type --
-// `E.A(null)`, `E.A(None)`, `E.A(nope)` -- is read once more, for real, and says what it has to say;
-// only the leftmost speaks, as for a generic call. Where every value was read and a parameter is
-// still open, it is in nothing the variant carries (`C(n: int)` of an `E[T]`), and that is the
-// complaint, about the variant's name.
+// `E.A(null)`, `E.A(None)`, `E.A(nope)`, `E.A(5000000000)` -- is read once more, for real, and says
+// what it has to say; only the leftmost speaks, as for a generic call. Where every value was read and
+// a parameter is still open, it is in nothing the variant carries (`C(n: int)` of an `E[T]`), and
+// that is the complaint, about the variant's name.
 //
 // `given` is the values, each beside its field's type in `field_refs` and its own in `prov`.
 private voice_unsolved_variant(cx: &Analyzer, named_at: Span, ed: EnumDecl, name: string,
