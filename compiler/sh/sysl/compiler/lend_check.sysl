@@ -22,7 +22,7 @@ import sysl.container.{Map, map, Set, set}
 // answers each function gives (`LendSum`): what it writes through each parameter, which its caller
 // judges by the argument, and what its answer may point at. It crosses fields by **freshness**: a field
 // of a made object is made where every value the program ever stores into that field is made where it
-// is stored (`field_fresh`).
+// is stored (`field_fact`).
 //
 // **A call the check cannot read is refused** where something is lent: a call through a closure or a
 // trait in a build that cannot see every table, a function pointer, inline assembly that says
@@ -113,7 +113,8 @@ private fact_same(a: Fact, b: Fact) -> bool =
 // writes that are not reached from a parameter (`other`), those reached from module storage (`glob`),
 // those it writes through each parameter (`top`, `deep` as in `Fact`), why it may write anything at all
 // (`opaque`, empty otherwise), what its answer may point at, whether it or a callee starts a lend, and
-// what the raw pointers it stores through another pointer may lead to (`puts`).
+// what the addresses it stores through a pointer, or in module storage, may lead to, by the slot each
+// lands in (`puts`, `cell_key`).
 struct LendSum
     other: Set[string]
     glob: Set[string]
@@ -122,7 +123,7 @@ struct LendSum
     opaque: string
     answer: Fact
     lends: bool
-    puts: Fact
+    puts: Map[string, Fact]
 end LendSum
 
 private lend_sum_none(params: usize) -> &LendSum
@@ -133,7 +134,7 @@ private lend_sum_none(params: usize) -> &LendSum
         top.push(set())
         deep.push(set())
 
-    val s: &LendSum = LendSum(set(), set(), top, deep, "", fact_clean(), false, fact_clean())
+    val s: &LendSum = LendSum(set(), set(), top, deep, "", fact_clean(), false, map())
 
     s
 end lend_sum_none
@@ -194,6 +195,17 @@ private struct LendCx
     uses: Map[string, PointerUse]
     made: Map[string, (string, Span)]
     capture: string
+
+    // The slots something is stored in through a pointer or by name (`put_in`), and the fields and module
+    // variables whose address is taken; whether the program let C keep what may be lent, and the slots it
+    // may have stored such an address in through a raw pointer before the scope (`§ what C keeps`).
+    put_keys: Set[string] = set()
+    loose: Set[string] = set()
+    kept: bool = false
+    before: Set[string] = set()
+
+    // The bodies checked as scopes.
+    roots: Set[string] = set()
 end LendCx
 
 // Where a lend reaches a `*Trait`: the key it is filed under, the capture it is reached from
@@ -238,7 +250,7 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
         dtors.put(item.0, (item.1, item.2))
 
     val tables: Option[TraitTables] = if a.closed then Some(tables_by_trait(vtables)) else None
-    val cx: &LendCx = LendCx(a, byname, foreign, tables, boxed, set(), set(), map(), lend_sum_none(0),
+    val cx: &LendCx = LendCx(a, byname, foreign, tables, boxed, set(), set(), map(), lend_sum_none(1),
                              lend_sum_none(0), map(),
                              dtors, map(), false, map(), map(), set(), buf(), map(), map(), "")
     val found: &SiteSink = SiteSink(buf())
@@ -329,6 +341,19 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
 
     for f in funcs
         if wanted.has(f.name) then reached.push(f)
+
+    var lent: Set[string] = set()
+
+    for s in sites
+        for keys in s.keys
+            for k in keys
+                lent.add(k)
+
+    for f in funcs
+        note_kept(cx, lent, f)
+
+    for item in regions
+        cx.roots.add(item.0)
 
     lend_solve(cx, reached, entered)
 
@@ -663,6 +688,8 @@ private walk_whole(f: TFunc, v: &TWalk)
 
     for item in f.olds
         walk_texpr(item, v)
+
+    if f.variant.is_some() then walk_texpr(f.variant.unwrap(), v)
 end walk_whole
 
 // **The same walk, shown each call the tree does not say is one** as the call it is
@@ -675,14 +702,31 @@ private hidden_shown(cx: &LendCx, v: &TWalk, e: TExpr)
     v.on_expr(e)
 
     for item in hidden_calls(e)
-        if in_build(cx, item.0) then v.on_expr(item.0)
+        if in_build(cx, item.0) then v.on_expr(by_field(cx, item.0))
 end hidden_shown
+
+// A check of a struct's `invariant` as the call it is: its function takes the struct's fields, and the
+// check names the struct.
+private by_field(cx: &LendCx, call: TExpr) -> TExpr = *call.kind match
+    TCall(name, args, ty, tail) ->
+        if args.len() != 1 || !name.contains(inv_key("")) then return call
+
+        underlying(texpr_type(args[0])) match
+            Struct(d) ->
+                var fields: Buf[TExpr] = buf()
+
+                for i in 0..<d.fields.len()
+                    fields.push(TExpr(args[0].span, TField(args[0], int(i), d.fields[i].1)))
+
+                TExpr(call.span, TCall(name, fields, ty, tail))
+            _ -> call
+    _ -> call
 
 private hidden_write_shown(cx: &LendCx, v: &TWalk, w: TWrite)
     v.on_write(w)
 
     for item in hidden_write_calls(w)
-        if in_build(cx, item.0) then v.on_expr(item.0)
+        if in_build(cx, item.0) then v.on_expr(by_field(cx, item.0))
 end hidden_write_shown
 
 private in_build(cx: &LendCx, call: TExpr) -> bool = *call.kind match
@@ -765,15 +809,21 @@ private lend_solve(cx: &LendCx, funcs: Buf[TFunc], entered: Buf[string])
 
             cx.sums.put(f.name, now)
 
+            // What a scope's own body is handed is its frame's: no caller read here says what that is.
+            if cx.roots.has(f.name)
+                for item in now.puts
+                    stale_slot(cx, item.0, closure_fact(item.1))
+        end for
+
         // What C can call back into, as every foreign call writes it, and what a thread runs, as the call
         // that starts one does. **A thread's entry is no callback**: it runs beside the scope, never
         // inside another foreign call, and a scoped child it runs is judged as a root of its own.
-        val back = lend_sum_none(0)
+        val back = lend_sum_none(1)
         val started = lend_sum_none(0)
 
         for name in entered
             cx.sums.get(name) match
-                Some(s) -> join_whole(if thread_entry(cx, name) then started else back, s)
+                Some(s) -> if thread_entry(cx, name) then join_whole(started, s) else join_callback(cx, back, s)
                 None -> ()
 
         if !same_sum(cx.back, back) || !same_sum(cx.started, started) then cx.grew = true
@@ -789,6 +839,32 @@ end lend_solve
 private thread_entry(cx: &LendCx, name: string) -> bool = cx.funcs.get(name) match
     Some(f) -> f.declared_in == "sysl.threads" || f.declared_in.starts_with("sysl.threads.")
     None -> false
+
+// What a function C can call back into writes, answers and stores. **What C hands it is what C has**:
+// what the foreign call that runs it was handed, and what the program let C keep (`foreign_answer`), so
+// what it writes through its parameters is kept apart, under the first one here.
+private join_callback(cx: &LendCx, out: &LendSum, s: &LendSum)
+    if out.opaque == "" then out.opaque = s.opaque
+
+    for k in s.other
+        out.other.add(k)
+
+    for k in s.glob
+        out.glob.add(k)
+
+    for i in 0..<s.top.len()
+        for k in s.top[i]
+            out.top[0].add(k)
+
+        for k in s.deep[i]
+            out.top[0].add(k)
+    end for
+
+    out.answer = fact_join(out.answer, fact_own(s.answer))
+
+    for item in s.puts
+        stale_slot(cx, item.0, closure_fact(item.1))
+end join_callback
 
 // Whether a foreign function takes code to run.
 private takes_code(x: TExtern) -> bool
@@ -808,7 +884,11 @@ end takes_code
 // opaque only ever starts.
 private same_sum(a: &LendSum, b: &LendSum) -> bool
     if (a.opaque == "") != (b.opaque == "") || a.lends != b.lends || !fact_same(a.answer, b.answer) ||
-        !fact_same(a.puts, b.puts) then return false
+        a.puts.len() != b.puts.len() then return false
+
+    for item in a.puts
+        if !fact_same(item.1, b.puts.get(item.0).unwrap_or(fact_clean())) then return false
+
     if a.other.len() != b.other.len() || a.glob.len() != b.glob.len() || a.top.len() != b.top.len() then return false
 
     for i in 0..<a.top.len()
@@ -862,7 +942,6 @@ private callee_sum(cx: &LendCx, name: string) -> &LendSum
 
     s.opaque = "its body is not in this build"
     s.answer = fact_unknown()
-    s.puts = fact_unknown()
     s
 end callee_sum
 
@@ -882,9 +961,9 @@ end callee_sum
 private foreign_sum(cx: &LendCx, x: TExtern) -> &LendSum
     val s = lend_sum_none(x.params.len())
 
-    s.answer = fact_unknown()
-
     if is_buffer_symbol(x.symbol)
+        s.answer = fact_unknown()
+
         for i in 0..<x.params.len()
             repr(x.params[i]) match
                 Ptr(inner, false, _) -> s.top[i].add(deref_key(cx, x.params[i], *inner))
@@ -892,8 +971,6 @@ private foreign_sum(cx: &LendCx, x: TExtern) -> &LendSum
 
         return s
     end if
-
-    s.puts = fact_unknown()
 
     cx.exports.get(x.symbol) match
         Some(names) ->
@@ -905,9 +982,20 @@ private foreign_sum(cx: &LendCx, x: TExtern) -> &LendSum
             return s
         None -> ()
 
+    s.answer = foreign_answer(cx, x)
+
     if c_sink(x) then return s
 
-    join_whole(s, cx.back)
+    if s.opaque == "" then s.opaque = cx.back.opaque
+
+    for k in cx.back.other
+        s.other.add(k)
+
+    for k in cx.back.glob
+        s.glob.add(k)
+
+    for k in cx.back.top[0]
+        note_write(s, s.answer, k)
 
     // The library's own thread start: C is handed the entry there and nowhere else.
     if std_module(module_of(x.name)) && takes_code(x) then join_whole(s, cx.started)
@@ -930,6 +1018,11 @@ end foreign_sum
 private join_answered(out: &LendSum, s: &LendSum)
     if out.opaque == "" then out.opaque = s.opaque
 
+    out.answer = fact_join(out.answer, s.answer)
+
+    for item in s.puts
+        out.puts.put(item.0, fact_join(out.puts.get(item.0).unwrap_or(fact_clean()), item.1))
+
     for k in s.other
         out.other.add(k)
 
@@ -951,12 +1044,15 @@ end join_answered
 // in the program.
 private foreign_into(cx: &LendCx, s: &LendSum, name: string, t: Type, fact: Fact, seen: *Set[string])
     underlying(t) match
-        Ptr(inner, read_only, _) -> if !read_only then foreign_write(cx, s, name, *inner, fact, deref_key(cx, t, *inner), seen)
+        Ptr(inner, read_only, _) ->
+            if !read_only && !is_code(*inner) then
+                foreign_write(cx, s, name, *inner, fact, deref_key(cx, t, *inner), seen)
         Slice(elem, read_only) -> if !read_only then foreign_write(cx, s, name, *elem, fact, slots_key(cx, *elem), seen)
         Array(_, elem, _) -> foreign_into(cx, s, name, *elem, fact, seen)
         Struct(d) ->
             for i in 0..<d.fields.len()
-                foreign_into(cx, s, name, d.fields[i].1, fact_join(fact, field_fact(cx, t, int(i))), seen)
+                if !plain_value(d.fields[i].1) then
+                    foreign_into(cx, s, name, d.fields[i].1, fact_join(fact, field_fact(cx, t, int(i))), seen)
         Enum(d) ->
             for variant in d.variants
                 for item in variant.fields
@@ -972,6 +1068,15 @@ private foreign_write(cx: &LendCx, s: &LendSum, name: string, t: Type, fact: Fac
     end if
 
     note_write(s, fact, key)
+
+    // C may leave in a pointer there any address it has.
+    if pointee_of_raw(t).is_some() then put_in(cx, s, cell_key(t), s.answer)
+
+    underlying(t) match
+        Struct(d) ->
+            for i in 0..<d.fields.len()
+                if pointee_of_raw(d.fields[i].1).is_some() then put_in(cx, s, ff_key(t, int(i)), s.answer)
+        _ -> ()
 
     // A type is walked again where it is reached from somewhere it was not before.
     if seen.add(s"${mangle(t)} ${fact.top != 0} ${fact.unknown} ${fact.lent}")
@@ -1005,17 +1110,18 @@ end LocalDef
 
 // What `early_locals` reads of a body: its locals' writes, its `ref` names, the locals one write or
 // call may put into one another, and where each lend the body starts is started. Beside them, the
-// pointers each block of assembly leaves, by local and where the block is; and, for the raw pointers a
-// local holds that something else is handed the address of (`addressed`), what the body stores through
-// a pointer to a pointer (`stored`) and the calls that may store one.
+// pointers each block of assembly leaves, by local and where the block is; and, for the locals holding
+// addresses that something else is handed the address of (`addressed`, with the slot of the part it is
+// the address of), what the body stores through a pointer to such a slot (`stored`) and the calls that
+// may store one.
 private struct DefSink
     defs: Buf[LocalDef]
     aliases: Map[string, TExpr]
     groups: Buf[Buf[string]]
     starts: Buf[usize]
     blocks: Buf[(string, usize)]
-    addressed: Set[string]
-    stored: Buf[TExpr]
+    addressed: Buf[(string, string)]
+    stored: Buf[(string, TExpr)]
     putters: Buf[Putter]
 end DefSink
 
@@ -1029,7 +1135,7 @@ end Putter
 
 // `plain` reads each local as what is written into it, early or not: where a capture came from.
 private read_function(cx: &LendCx, f: TFunc, plain: bool = false) -> &FnRead
-    val sink: &DefSink = DefSink(buf(), map(), buf(), buf(), buf(), set(), buf(), buf())
+    val sink: &DefSink = DefSink(buf(), map(), buf(), buf(), buf(), buf(), buf(), buf())
 
     walk_block_stmts(f.body, with_hidden(cx, TWalk(true, e -> note_def_expr(cx, sink, e),
                                                    w -> note_def_write(sink, w.place, w.value),
@@ -1055,8 +1161,8 @@ end read_function
 // what the lend captures, is the lend's. A pointer a block of assembly leaves may lead anywhere, as a
 // foreign function's answer may -- but for the block at `but`, where one is named.
 //
-// **A raw pointer whose address is handed on is whatever is stored through it as well**: by the body, or
-// by a call (`LendSum.puts`) other than the one at `but`.
+// **A local whose address is handed on is whatever is stored through a pointer to its type as well**: by
+// the body, or by a call (`LendSum.puts`) other than the one at `but`.
 private solve_locals(cx: &LendCx, r: &FnRead, but: Option[usize])
     for i in 0..<r.f.params.len()
         r.locals.put(r.f.params[i].0, fact_param(i))
@@ -1079,43 +1185,42 @@ private solve_locals(cx: &LendCx, r: &FnRead, but: Option[usize])
                 r.locals.put(d.name, now)
                 changed = true
 
-        if !r.sink.addressed.is_empty()
-            val put = stored_fact(cx, r, but)
+        for item in r.sink.addressed
+            val old = r.locals.get(item.0).unwrap_or(fact_clean())
+            val now = fact_join(old, stored_fact(cx, r, item.1, but))
 
-            for name in r.sink.addressed
-                val old = r.locals.get(name).unwrap_or(fact_clean())
-                val now = fact_join(old, put)
-
-                if !fact_same(now, old)
-                    r.locals.put(name, now)
-                    changed = true
-        end if
+            if !fact_same(now, old)
+                r.locals.put(item.0, now)
+                changed = true
+        end for
 
         if !changed then return
 end solve_locals
 
-// What the body, and the calls it makes but for the one at `but`, may store through a pointer to a raw
+// What the body, and the calls it makes but for the one at `but`, may store in the slot `key` through a
 // pointer.
-private stored_fact(cx: &LendCx, r: &FnRead, but: Option[usize]) -> Fact
+private stored_fact(cx: &LendCx, r: &FnRead, key: string, but: Option[usize]) -> Fact
     var out = fact_clean()
 
     for item in r.sink.stored
-        out = fact_join(out, eval(cx, r, item))
+        if item.0 == key then out = fact_join(out, eval(cx, r, item.1))
 
     for p in r.sink.putters
         if but.is_some() && p.at == but.unwrap() then continue
         if p.callees.is_empty() then out = fact_join(out, fact_unknown())
 
         for name in p.callees
-            out = fact_join(out, answer_of(cx, r, callee_sum(cx, name).puts, p.args))
+            callee_sum(cx, name).puts.get(key) match
+                Some(put) -> out = fact_join(out, answer_of(cx, r, put, p.args))
+                None -> ()
     end for
 
     out
 end stored_fact
 
-// Whether `t` is a pointer something may store a raw pointer through.
+// Whether `t` is a pointer something may store an address through.
 private leads_to_pointer(t: Type) -> bool = underlying(t) match
-    Ptr(inner, read_only, _) -> !read_only && pointee_of_raw(*inner).is_some()
+    Ptr(inner, read_only, _) -> !read_only && leads(*inner)
     _ -> false
 
 private note_putter(sink: &DefSink, callees: Buf[string], args: Buf[TExpr], at: Span)
@@ -1160,9 +1265,11 @@ private note_def_stmt(sink: &DefSink, s: TStmt) = s match
         sink.groups.push(group)
     _ -> ()
 
-private note_def_write(sink: &DefSink, place: TExpr, value: TExpr) = frame_root(place) match
+private note_def_write(sink: &DefSink, named: TExpr, value: TExpr) = frame_root(sink.aliases, named) match
     Some(name) -> sink.defs.push(LocalDef(name, value, value.span.start, false, false))
     None ->
+        val place = named_place(sink.aliases, named)
+
         // A write into an object: what it writes and where now travel together.
         var group: Buf[string] = buf()
 
@@ -1170,13 +1277,12 @@ private note_def_write(sink: &DefSink, place: TExpr, value: TExpr) = frame_root(
         mentioned(value, &group)
         sink.groups.push(group)
 
-        if holds_raw(place) then sink.stored.push(value)
+        // A field is followed by its type (`field_fact`), and a module variable by its name.
+        val through = *place.kind match
+            TField(_, _, _) -> false
+            _ -> module_root(place).is_none()
 
-// Whether a place may be a raw pointer another pointer leads to; a field is followed by its type
-// (`field_fresh`).
-private holds_raw(place: TExpr) -> bool = *place.kind match
-    TField(_, _, _) -> false
-    _ -> pointee_of_raw(texpr_type(place)).is_some()
+        if through && leads(texpr_type(place)) then sink.stored.push((cell_key(texpr_type(place)), value))
 
 // The names a pattern binds, each holding what the subject holds -- an enum's payload, or the subject
 // itself -- or, under a pattern that takes a struct apart, a field of it (`wild`).
@@ -1241,10 +1347,18 @@ private note_def_expr(cx: &LendCx, sink: &DefSink, e: TExpr) = *e.kind match
         note_putter(sink, table_callees(cx, recv, slot).unwrap_or(buf()), with_receiver(recv, args), e.span)
     TCallPtr(_, args, _, _) -> note_putter(sink, buf(), args, e.span)
     TAddrOf(place, _) ->
-        if pointee_of_raw(texpr_type(place)).is_some()
-            frame_root(place) match
-                Some(name) -> sink.addressed.add(name)
-                None -> ()
+        // Only a slot something is stored in through a pointer matters.
+        if !cx.put_keys.is_empty() && leads(texpr_type(place))
+            frame_root(sink.aliases, place) match
+                Some(name) ->
+                    val key = cell_key(texpr_type(place))
+
+                    if cx.put_keys.has(key) then sink.addressed.push((name, key))
+                None -> *named_place(sink.aliases, place).kind match
+                    TField(recv, i, _) -> if cx.loose.add(ff_key(texpr_type(recv), i)) then cx.grew = true
+                    TGlobal(symbol, _, _) -> if cx.loose.add(var_key(symbol)) then cx.grew = true
+                    _ -> ()
+        end if
     _ -> ()
 
 // Whether a call starts a lend: its callee, or a closure it runs, makes a lent closure.
@@ -1260,11 +1374,13 @@ end starts_lend
 
 // The local a write lands in, where it lands in the frame: the local itself, or a part of it held by
 // value.
-private frame_root(place: TExpr) -> Option[string] = *place.kind match
-    TLoad(name, _) -> Some(name)
-    TField(r, _, _) -> frame_root(r)
+private frame_root(aliases: Map[string, TExpr], place: TExpr) -> Option[string] = *place.kind match
+    TLoad(name, _) -> aliases.get(name) match
+        Some(p) -> frame_root(aliases, p)
+        None -> Some(name)
+    TField(r, _, _) -> frame_root(aliases, r)
     TIndex(r, _, _) -> underlying(texpr_type(r)) match
-        Array(_, _, _) -> frame_root(r)
+        Array(_, _, _) -> frame_root(aliases, r)
         _ -> None
     _ -> None
 
@@ -1335,18 +1451,325 @@ end early_locals
 
 private ff_key(t: Type, i: int) -> string = s"${mangle(underlying(t))}#$i"
 
-// Whether every value the program stores into field `i` of a `t` is made where it is stored.
-private field_fresh(cx: &LendCx, t: Type, i: int) -> bool = !cx.stale.has(ff_key(t, i))
+// What was put in a slot, whoever asks: nothing where every value the program stores there is made
+// where it is stored; what was lent; or -- where some store put something of any other provenance
+// there -- anything.
+private slot_fact(cx: &LendCx, key: string) -> Fact =
+    if !cx.stale.has(key) then fact_clean() elif cx.wild.has(key) then fact_unknown() else fact_lent()
 
-// What a field holds where it is not fresh: what was lent, or -- where some store put something of
-// any other provenance there -- anything.
-private field_fact(cx: &LendCx, t: Type, i: int) -> Fact =
-    if field_fresh(cx, t, i) then fact_clean() else if cx.wild.has(ff_key(t, i)) then fact_unknown() else fact_lent()
+// What field `i` of a `t` holds. One whose address is taken somewhere (`loose`) holds what is stored
+// through a pointer to its type as well.
+private field_fact(cx: &LendCx, t: Type, i: int) -> Fact
+    if cx.stale.is_empty() then return fact_clean()
 
-private stale_field(cx: &LendCx, t: Type, i: int, f: Fact)
+    val key = ff_key(t, i)
+    val put = slot_fact(cx, key)
+
+    if !cx.loose.has(key) then return put
+
+    underlying(t) match
+        Struct(d) -> fact_join(put, slot_fact(cx, cell_key(d.fields[usize(i)].1)))
+        _ -> put
+end field_fact
+
+// The same of a module variable of type `t`.
+private var_fact(cx: &LendCx, symbol: string, t: Type) -> Fact
+    if cx.stale.is_empty() then return fact_clean()
+
+    val key = var_key(symbol)
+    val put = slot_fact(cx, key)
+
+    if cx.loose.has(key) then fact_join(put, slot_fact(cx, cell_key(t))) else put
+end var_fact
+
+private stale_slot(cx: &LendCx, key: string, f: Fact)
     if fact_is_clean(f) then return
-    if cx.stale.add(ff_key(t, i)) then cx.grew = true
-    if fact_wild(f) && cx.wild.add(ff_key(t, i)) then cx.grew = true
+    if cx.stale.add(key) then cx.grew = true
+    if fact_wild(f) && cx.wild.add(key) then cx.grew = true
+end stale_slot
+
+private stale_field(cx: &LendCx, t: Type, i: int, f: Fact) =
+    if !fact_is_clean(f) then stale_slot(cx, ff_key(t, i), f)
+
+private var_key(symbol: string) -> string = s"$$g $symbol"
+
+// The slot a value of `t` is in when all that is known is that a pointer leads there: one for each
+// type, and one for every raw pointer, since a cast makes any of them another.
+private cell_key(t: Type) -> string =
+    if pointee_of_raw(t).is_some() then "$c *" else s"$$c ${mangle(underlying(t))}"
+
+// Whether something may be written through a value of `t`, or through what it holds by value.
+private leads(t: Type) -> bool
+    underlying(t) match
+        Ptr(_, _, _) -> return true
+        Ref(_, sync, _) -> return !sync
+        Weak(_) -> return true
+        Slice(_, _) -> return true
+        Array(_, elem, _) -> return leads(*elem)
+        Struct(d) ->
+            for item in d.fields
+                if leads(item.1) then return true
+        Enum(d) ->
+            if d.simple then return false
+
+            for variant in d.variants
+                for item in variant.fields
+                    if leads(item.1) then return true
+        _ -> ()
+
+    false
+end leads
+
+// A body's store of `f` into the slot `key`, through a pointer or into module storage. The slot is stale
+// for the whole program with what `f` holds whoever calls the body; and the body's answer keeps it, for
+// the callers whose arguments it speaks of and whose locals it may land in.
+private put_in(cx: &LendCx, s: &LendSum, key: string, f: Fact)
+    if fact_is_clean(f) then return
+    if cx.put_keys.add(key) then cx.grew = true
+
+    s.puts.put(key, fact_join(s.puts.get(key).unwrap_or(fact_clean()), f))
+    stale_slot(cx, key, fact_own(f))
+end put_in
+
+// A fact without what the caller's arguments answer.
+private fact_own(f: Fact) -> Fact = Fact(f.unknown, 0, 0, f.global, f.lent, f.in_unknown, 0, f.in_global, f.in_lent)
+
+// A fact of a body nothing in the build hands its parameters: a scope's closure, or what C calls.
+private closure_fact(f: Fact) -> Fact = if fact_same(f, fact_own(f)) then f else fact_unknown()
+
+// What the pointers stored behind a value of `t` may lead to, by what the program put in the slots
+// there.
+private stored_behind(cx: &LendCx, t: Type, seen: *Set[string]) -> Fact
+    if cx.stale.is_empty() || plain_value(t) || !seen.add(mangle(t)) then return fact_clean()
+
+    var out = fact_clean()
+
+    underlying(t) match
+        Ptr(inner, _, _) ->
+            out = stored_behind(cx, *inner, seen)
+
+            if leads(*inner) then out = fact_join(out, slot_fact(cx, cell_key(*inner)))
+        Ref(inner, _, _) -> out = stored_behind(cx, *inner, seen)
+        Slice(elem, _) -> out = stored_behind(cx, *elem, seen)
+        Array(_, elem, _) -> out = stored_behind(cx, *elem, seen)
+        Struct(d) ->
+            for i in 0..<d.fields.len()
+                if leads(d.fields[i].1) then
+                    out = fact_join(out, fact_join(field_fact(cx, t, int(i)), stored_behind(cx, d.fields[i].1, seen)))
+        Enum(d) ->
+            for variant in d.variants
+                for item in variant.fields
+                    out = fact_join(out, stored_behind(cx, item.1, seen))
+        _ -> ()
+
+    out
+end stored_behind
+
+private behind_cast(cx: &LendCx, from: Type) -> Fact
+    var seen: Set[string] = set()
+
+    stored_behind(cx, from, &seen)
+end behind_cast
+
+// Whether what a pointer to a `t` leads to holds a slot the program may have put a lent address in
+// through a raw pointer, at any time (`kept_by_write`).
+private stored_before(cx: &LendCx, t: Type, seen: *Set[string]) -> bool
+    if cx.before.is_empty() || plain_value(t) || !seen.add(mangle(t)) then return false
+
+    underlying(t) match
+        Ptr(inner, _, _) ->
+            return leads(*inner) && cx.before.has(cell_key(*inner)) || stored_before(cx, *inner, seen)
+        Array(_, elem, _) -> return stored_before(cx, *elem, seen)
+        Struct(d) ->
+            for i in 0..<d.fields.len()
+                if cx.before.has(ff_key(t, int(i))) || stored_before(cx, d.fields[i].1, seen) then return true
+        _ -> ()
+
+    false
+end stored_before
+
+// -- what C keeps -----------------------------------------------------------------------------------
+
+// **C answers no address the program did not let it have.** What a foreign call answers, and what it
+// puts through a pointer to a pointer, leads to C's own storage; to what its own pointer arguments
+// reach; to what a function C can call back into answered; and to what the program let C keep: an
+// argument of a parameter the declaration's `@keeps` names, an object given away by `into_raw`, and an
+// address stored through a raw pointer, where C's own storage may be, in a type the function answers a
+// pointer to. **The declaration is trusted**, as it is everywhere (`reference/ffi.md § @keeps`): a C
+// function that keeps a pointer and does not say so, or answers a type its declaration does not name, is
+// not seen here.
+//
+// What was kept is asked of the **whole program**, not of what a scope runs, since C may have been handed
+// it at any time before; and it is asked by type (`may_be_lent`), since what is lent now was made by code
+// this check does not follow. **A module variable the program put such a value in, or handed to a call
+// beside one, holds what is lent** in the same way: the scope's own code may read it there.
+private note_kept(cx: &LendCx, lent: Set[string], f: TFunc)
+    if std_module(f.declared_in) then return
+
+    walk_whole(f, TWalk(true, e -> kept_by_node(cx, lent, e), w -> kept_by_write(cx, lent, w.place, w.value), s -> ()))
+end note_kept
+
+private kept_by_node(cx: &LendCx, lent: Set[string], e: TExpr) = *e.kind match
+    TCall(name, args, _, _) -> cx.externs.get(name) match
+        Some(x) ->
+            for i in 0..<args.len()
+                if i < x.kept.len() && x.kept[i] && may_be_lent(cx, lent, args[i]) then cx.kept = true
+        None -> note_handed_beside(cx, lent, args)
+    TCallPtr(callee, args, _, _) ->
+        val keeps = pointee_of_raw(texpr_type(callee)).unwrap_or(Unit) match
+            CFn(_, _, marked) -> !marked.is_empty()
+            _ -> false
+
+        if keeps
+            for item in args
+                if may_be_lent(cx, lent, item) then cx.kept = true
+    TIntoRaw(value, _) -> if may_be_lent(cx, lent, value) then cx.kept = true
+    TStore(place, value, _, _) -> kept_by_write(cx, lent, place, value)
+    _ -> ()
+
+// A call handed a module variable, or its address, and a value that may be lent.
+private note_handed_beside(cx: &LendCx, lent: Set[string], args: Buf[TExpr])
+    if args.len() < 2 then return
+
+    for i in 0..<args.len()
+        val symbol = handed_variable(args[i])
+
+        if symbol.is_none() then continue
+
+        for j in 0..<args.len()
+            if j != i && names_lent(cx, lent, args[j]) then stale_slot(cx, var_key(symbol.unwrap()), fact_lent())
+end note_handed_beside
+
+private handed_variable(x: TExpr) -> Option[string] = *x.kind match
+    TAddrOf(place, _) -> handed_variable(place)
+    _ -> if leads(texpr_type(x)) then module_root(x) else None
+
+// Whether a value is made out of a local that may lead to what some scope lends. One that names none was
+// made on the spot.
+private names_lent(cx: &LendCx, lent: Set[string], x: TExpr) -> bool
+    if plain_value(texpr_type(x)) then return false
+
+    val met: &NamedLent = NamedLent(false)
+
+    walk_texpr(x, expr_walk(false, e -> note_lent_name(cx, lent, met, e)))
+    met.found && may_be_lent(cx, lent, x)
+end names_lent
+
+private struct NamedLent
+    found: bool
+end NamedLent
+
+private note_lent_name(cx: &LendCx, lent: Set[string], met: &NamedLent, e: TExpr) = *e.kind match
+    TLoad(_, ty) -> if !met.found && leads_to_lent(cx, lent, ty) then met.found = true
+    _ -> ()
+
+private kept_by_write(cx: &LendCx, lent: Set[string], place: TExpr, value: TExpr)
+    module_root(place) match
+        Some(symbol) ->
+            if names_lent(cx, lent, value) then stale_slot(cx, var_key(symbol), fact_lent())
+
+            return
+        None -> ()
+
+    if !leads(texpr_type(place)) || !through_raw(place) || !may_be_lent(cx, lent, value) then return
+
+    *place.kind match
+        TField(recv, i, _) -> cx.before.add(ff_key(texpr_type(recv), i))
+        _ -> cx.before.add(cell_key(texpr_type(place)))
+
+    // A struct stored whole stores each of its fields.
+    underlying(texpr_type(place)) match
+        Struct(d) ->
+            for i in 0..<d.fields.len()
+                if leads(d.fields[i].1) then cx.before.add(ff_key(texpr_type(place), int(i)))
+        _ -> ()
+end kept_by_write
+
+private through_raw(place: TExpr) -> bool = *place.kind match
+    TDeref(inner, _) -> pointee_of_raw(texpr_type(inner)).is_some()
+    TField(r, _, _) -> through_raw(r)
+    TIndex(r, _, _) -> pointee_of_raw(texpr_type(r)).is_some() || through_raw(r)
+    _ -> false
+
+// Whether a value may lead to what some scope lends, by its type alone, or by the place it is the address
+// of.
+private may_be_lent(cx: &LendCx, lent: Set[string], x: TExpr) -> bool = *x.kind match
+    TNullLit(_) -> false
+    TStrLit(_) -> false
+    TCast(operand, _) -> may_be_lent(cx, lent, operand)
+    TConstView(arg, _) -> may_be_lent(cx, lent, arg)
+    TAddrOf(place, _) -> leads_to_lent(cx, lent, texpr_type(place)) || place_lent(cx, lent, place)
+    _ -> pointee_of_raw(texpr_type(x)) match
+        Some(inner) -> !is_code(inner) && (pointed_lent(cx, lent, inner) || leads_to_lent(cx, lent, inner))
+        None -> leads_to_lent(cx, lent, texpr_type(x))
+
+private is_code(t: Type) -> bool = t match
+    CFn(_, _, _) -> true
+    _ -> false
+
+// Whether a raw pointer to a `t` may lead into a lent object: one to a number leads anywhere.
+private pointed_lent(cx: &LendCx, lent: Set[string], t: Type) -> bool = underlying(t) match
+    Struct(_) -> lent.has(object_key(cx, t))
+    Enum(_) -> lent.has(object_key(cx, t))
+    _ -> true
+
+private leads_to_lent(cx: &LendCx, lent: Set[string], t: Type) -> bool
+    if plain_value(t) then return false
+
+    // A raw pointer held by value, which a lend's own walk does not follow.
+    underlying(t) match
+        Ptr(inner, _, _) -> return !is_code(*inner) && pointed_lent(cx, lent, *inner)
+        Struct(d) ->
+            for item in d.fields
+                if pointee_of_raw(item.1).is_some() && leads_to_lent(cx, lent, item.1) then return true
+        _ -> ()
+
+    var keys: Set[string] = set()
+    var seen: Set[string] = set()
+
+    lend_keys(cx, t, &keys, &seen, true)
+
+    for k in keys
+        if lent.has(k) then return true
+
+    false
+end leads_to_lent
+
+// Whether a place is inside an object some scope lends.
+private place_lent(cx: &LendCx, lent: Set[string], place: TExpr) -> bool = *place.kind match
+    TLoad(_, _) -> false
+    TGlobal(_, _, _) -> false
+    TField(r, _, _) -> place_lent(cx, lent, r)
+    TDeref(inner, ty) ->
+        if pointee_of_raw(texpr_type(inner)).is_some() then pointed_lent(cx, lent, ty) else lent.has(object_key(cx, ty))
+    TIndex(r, _, ty) -> underlying(texpr_type(r)) match
+        Array(_, _, _) -> place_lent(cx, lent, r)
+        Slice(elem, _) -> lent.has(slots_key(cx, *elem))
+        _ -> pointed_lent(cx, lent, ty)
+    _ -> true
+
+// What `x` may answer, in terms of its arguments.
+private foreign_answer(cx: &LendCx, x: TExtern) -> Fact
+    var out = if cx.kept then fact_unknown() else fact_clean()
+    var bits = 0u64
+    var met: Set[string] = set()
+
+    if stored_before(cx, x.ret_ty, &met) then out = fact_join(out, fact_held(fact_unknown()))
+
+    for i in 0..<x.params.len()
+        if plain_value(x.params[i]) || is_code(pointee_of_raw(x.params[i]).unwrap_or(Unit)) then continue
+
+        var seen: Set[string] = set()
+
+        if i < 64 then bits = bits | u64(1) << u64(i) else out = fact_unknown()
+
+        out = fact_join(out, stored_behind(cx, x.params[i], &seen))
+    end for
+
+    if x.variadic then bits = 0xffffffffffffffff
+
+    fact_join(fact_join(out, cx.back.answer), Fact(false, bits, bits, false, false, false, bits, false, false))
+end foreign_answer
 
 // Whether a value of `t` is plain data, holding no address and no count.
 private plain_value(t: Type) -> bool = underlying(t) match
@@ -1375,18 +1798,28 @@ private eval(cx: &LendCx, r: &FnRead, x: TExpr) -> Fact = *x.kind match
     TLoad(name, ty) -> r.aliases.get(name) match
         Some(place) -> eval(cx, r, place)
         None -> r.locals.get(name).unwrap_or(if plain_value(ty) then fact_clean() else fact_unknown())
-    TField(recv, i, _) ->
-        val base = *recv.kind match
-            TDeref(inner, _) -> fact_deepen(eval(cx, r, inner))
-            _ -> eval(cx, r, recv)
+    TField(recv, i, _) -> fact_join(eval(cx, r, recv), field_fact(cx, texpr_type(recv), i))
+    TDeref(inner, ty) ->
+        val got = fact_deepen(eval(cx, r, inner))
 
-        if field_fresh(cx, texpr_type(recv), i) then base else fact_join(base, field_fact(cx, texpr_type(recv), i))
-    TDeref(inner, _) -> fact_deepen(eval(cx, r, inner))
-    TGlobal(_, ty, _) -> if plain_value(ty) then fact_clean() else fact_global()
+        if cx.put_keys.is_empty() || !leads(ty) then got else fact_join(got, slot_fact(cx, cell_key(ty)))
+    TGlobal(symbol, ty, _) -> if plain_value(ty) then fact_clean() else fact_join(fact_global(), var_fact(cx, symbol, ty))
     TAddrOf(place, _) -> address_fact(cx, r, place)
     TTempAddr(value, _) -> held_fact(cx, r, value)
     TNullLit(_) -> fact_clean()
-    TCast(operand, _) -> eval(cx, r, operand)
+    TFuncAddr(_, _, _) -> fact_clean()
+    // A pointer to a struct made a pointer to something else keeps what the struct's fields hold, which
+    // the new type does not say.
+    TCast(operand, ty) ->
+        val got = eval(cx, r, operand)
+
+        pointee_of_raw(texpr_type(operand)) match
+            Some(from) ->
+                val to = pointee_of_raw(ty)
+
+                if to.is_some() && type_eq(from, to.unwrap()) || plain_value(from) && plain_value(to.unwrap_or(Unit)) then got
+                else fact_join(got, fact_held(behind_cast(cx, from)))
+            None -> got
     TErase(operand, _, _) -> eval(cx, r, operand)
     TConstView(arg, _) -> eval(cx, r, arg)
     TStrView(arg) -> eval(cx, r, arg)
@@ -1445,14 +1878,33 @@ private eval(cx: &LendCx, r: &FnRead, x: TExpr) -> Fact = *x.kind match
     TSeq(exprs) -> if exprs.is_empty() then fact_clean() else eval(cx, r, exprs[exprs.len() - 1])
     _ -> if plain_value(texpr_type(x)) then fact_clean() else fact_unknown()
 
-// What the address of a place is: where the place is, and what it holds.
+// What the address of a place is: where the place is, and what it holds. **The address of a guarded
+// field leads to nothing lent**: the field is reached only under its lock, so a lend stops there, and
+// writing it is what the lock is for (`reference/memory.md § A guarded value crosses with its lock`).
+// What the field holds is judged as anything read is.
 private address_fact(cx: &LendCx, r: &FnRead, place: TExpr) -> Fact
     val held = held_fact(cx, r, place)
+
+    if in_guarded_field(place) then return held
 
     object_of(cx, r, place) match
         Some(o) -> fact_join(o.0, held)
         None -> held
 end address_fact
+
+// Whether a place is a field `@guards` names, or a part of one held by value.
+private in_guarded_field(place: TExpr) -> bool = *place.kind match
+    TField(recv, i, _) ->
+        val named = underlying(texpr_type(recv)) match
+            Struct(d) -> !d.guarded.is_empty() && i >= 0 && usize(i) < d.fields.len() &&
+                holds_string(d.guarded, d.fields[usize(i)].0)
+            _ -> false
+
+        named || in_guarded_field(recv)
+    TIndex(recv, _, _) -> underlying(texpr_type(recv)) match
+        Array(_, _, _) -> in_guarded_field(recv)
+        _ -> false
+    _ -> false
 
 private held_fact(cx: &LendCx, r: &FnRead, x: TExpr) -> Fact =
     if plain_value(texpr_type(x)) then fact_clean() else fact_held(eval(cx, r, x))
@@ -1526,19 +1978,44 @@ private note_write(s: &LendSum, fact: Fact, key: string)
         if (fact.deep & bit) != 0 then s.deep[i].add(key)
 end note_write
 
-private read_write(cx: &LendCx, r: &FnRead, place: TExpr, value: TExpr)
+private read_write(cx: &LendCx, r: &FnRead, named: TExpr, value: TExpr)
+    val place = named_place(r.aliases, named)
+
     // A field written with something not made is stale for the whole program.
-    *place.kind match
-        TField(recv, i, _) -> stale_field(cx, texpr_type(recv), i, eval(cx, r, value))
-        _ -> ()
+    val field = *place.kind match
+        TField(recv, i, _) ->
+            stale_field(cx, texpr_type(recv), i, eval(cx, r, value))
+            true
+        _ -> false
 
     object_of(cx, r, place) match
         Some(o) ->
             note_write(r.sum, o.0, o.1)
 
-            if holds_raw(place) then r.sum.puts = fact_join(r.sum.puts, eval(cx, r, value))
-        None -> ()
+            if !field && leads(texpr_type(place)) then put_in(cx, r.sum, cell_key(texpr_type(place)), eval(cx, r, value))
+        // The standard library's own module storage is no way for a program to reach what it lends.
+        None -> module_root(place) match
+            Some(symbol) ->
+                if !std_module(r.f.declared_in) && leads(texpr_type(place)) then
+                    put_in(cx, r.sum, var_key(symbol), eval(cx, r, value))
+            None -> ()
 end read_write
+
+// The place a `ref` name stands for, or `place` itself.
+private named_place(aliases: Map[string, TExpr], place: TExpr) -> TExpr = *place.kind match
+    TLoad(name, _) -> aliases.get(name) match
+        Some(p) -> named_place(aliases, p)
+        None -> place
+    _ -> place
+
+// The module variable a place is in, where no pointer is followed to reach it.
+private module_root(place: TExpr) -> Option[string] = *place.kind match
+    TGlobal(symbol, _, _) -> Some(symbol)
+    TField(r, _, _) -> module_root(r)
+    TIndex(r, _, _) -> underlying(texpr_type(r)) match
+        Array(_, _, _) -> module_root(r)
+        _ -> None
+    _ -> None
 
 private read_stmt(cx: &LendCx, r: &FnRead, s: TStmt) = s match
     TReturn(value) -> if value.is_some() then r.sum.answer = fact_join(r.sum.answer, eval(cx, r, value.unwrap()))
@@ -1644,12 +2121,14 @@ private slot_writes(op: string) -> bool =
 
 // A callee's writes in the caller's terms. A closure a scoped call runs (`made`) was made on the spot,
 // so what it writes through its own environment is what its captures reach, which the closure's
-// fields already say (`field_fresh`).
+// fields already say (`field_fact`).
 private take_call(cx: &LendCx, r: &FnRead, s: &LendSum, args: Buf[TExpr], made: bool)
     if s.opaque != "" && r.sum.opaque == "" then r.sum.opaque = s.opaque
     if s.lends then r.sum.lends = true
 
-    r.sum.puts = fact_join(r.sum.puts, if made then s.puts else answer_of(cx, r, s.puts, args))
+    if !s.puts.is_empty()
+        for item in s.puts
+            put_in(cx, r.sum, item.0, if made then closure_fact(item.1) else answer_of(cx, r, item.1, args))
 
     for k in s.other
         r.sum.other.add(k)
@@ -2134,9 +2613,10 @@ private judge_hidden(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: 
         if said.done then return
         if !in_window(window, item.0.span) || !in_build(cx, item.0) then continue
 
-        *item.0.kind match
+        *by_field(cx, item.0).kind match
             TCall(name, args, _, _) ->
-                val shown = if item.1 == "" then callee_shown(cx, name) else item.1
+                val shown = if item.1 != "" then item.1 elif name.contains(inv_key("")) then "invariant"
+                            elif name.contains(pred_key("")) then "where" else callee_shown(cx, name)
 
                 judge_call(cx, r, lent, is_body, scope, said, item.0.span, shown, one_name(name), args)
             _ -> ()

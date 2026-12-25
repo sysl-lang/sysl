@@ -2738,6 +2738,73 @@ println(sum)
 5
 ```
 
+**What a foreign call answers leads to C's own storage, or to an address the program let C have**: what
+the call's own pointer arguments reach, what a function C can call back into answered, and what C was
+given to keep. So a child may allocate and free, and open, use and close a handle:
+
+```sysl
+import sysl.threads.scope
+
+extern malloc(n: usize) -> *u8
+extern free(p: *u8)
+
+struct Reading
+    power: int
+
+val r: &Reading = Reading(7)
+
+val sum = scope((s) ->
+    s.spawn(() ->
+        val p = malloc(16)
+
+        p[0] = 1
+
+        val got = r.power + int(p[0])
+
+        free(p)
+        got
+    ).join())
+
+println(sum)
+```
+
+```output
+8
+```
+
+while a write through the answer of a call that was handed what is lent is refused:
+
+```sysl
+import sysl.threads.scope
+
+extern "strchr" c_strchr(s: *const u8, c: i32) -> *u8
+
+struct Name
+    text: [4]u8
+
+val n: &Name = Name([104, 105, 33, 0])
+
+scope((s) -> s.spawn(() ->
+    val at = c_strchr(&n.text[0], 105)
+
+    at[0] = 65
+).join())
+```
+
+```error
+this '=' writes 'at[0]', which 'n' reaches, and 'n' is lent to the threads of this scope, which may be reading it at the same moment
+```
+
+**What C was given to keep is what the program says it keeps**: an argument of a parameter the
+declaration's [`@keeps`](/reference/ffi/#keeps--a-c-function-that-holds-on-to-a-pointer) names, an
+object given away by `into_raw`, and an address stored through a raw pointer in a struct or a pointer
+of a type the `extern` answers a pointer to, anywhere in the program and at any time. Where one of
+those may lead to what is lent, by its type, a foreign call may answer it. The declaration is trusted:
+a C function that keeps a pointer it was handed and whose `extern` does not say so, or that answers a
+`*u8` to such a struct, may hand a lent object back unseen. A function C can call back into is handed only
+what C has, so its writes through its own parameters are judged by what the foreign call that may run
+it was handed.
+
 A symbol the program exports itself runs only that function, and is judged by its body. The standard
 library's output (every `println` and `eprints`) and a scoped thread's join and lock waits run no code
 of the program's and write nothing they are handed, so a child that prints beside a lend is not

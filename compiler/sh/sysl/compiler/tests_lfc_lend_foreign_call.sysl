@@ -222,6 +222,169 @@ lfc_exported()
     lfc_refused(lfc_lent(), called, "c_run(&back, &b.m)")
 end lfc_exported
 
+// What a foreign call answers (`lend_check.sysl`'s `foreign_answer`): C's own storage, what its
+// arguments reach, and what the program let C keep.
+private lfc_heap() -> string = "extern malloc(n: usize) -> *u8\nextern free(p: *u8)\n"
+
+private lfc_kept(keeps: string) -> string =
+    keeps + "extern \"lfc_keep\" c_keep(p: *i32)\nextern \"lfc_kept\" c_kept() -> *i32\n"
+
+@test("lfc_ a child allocates and frees, and opens, uses and closes a handle, made there or before the scope")
+lfc_handles()
+    if xvr_no_library() then return
+
+    val file = "extern \"fopen\" c_fopen(path: *const u8, mode: *const u8) -> *Stream\n" +
+        "extern \"fputc\" c_fputc(c: i32, f: *Stream) -> i32\nextern \"fclose\" c_fclose(f: *Stream) -> i32\n\n" +
+        "struct Stream\n    spare: u8\n\nopened() -> *Stream = c_fopen(c\"/dev/null\", c\"w\")\n"
+    val used = "c_fputc(65, f)\nc_fclose(f)"
+    val record = "import sysl.raw.ptr_cast\n" + lfc_heap() + "\nstruct Rec\n    at: *i32\n    k: int\n"
+
+    lfc_accepted(lfc_heap(), "val p = malloc(16)\np[0] = 3\nfree(p)", "val p = malloc(16)\nfree(p)")
+    lfc_accepted(file, "val f = c_fopen(c\"/dev/null\", c\"w\")\n" + used)
+    lfc_accepted(file, "val f = opened()\n" + used)
+    lfc_accepted(file + "\nval f = opened()\n", used)
+    lfc_accepted(record, "val o: &Box = Box(3, 4)\nval h = ptr_cast[*Rec](malloc(16))\nh.at = &o.m\n*h.at = 5\nfree(ptr_cast[*u8](h))")
+    lfc_refused(lfc_lent(), record, "val h = ptr_cast[*Rec](malloc(16))\nh.at = &b.m\n*h.at = 5")
+end lfc_handles
+
+@test("lfc_ a foreign call answers what it is handed: written where that is the child's own, refused where it is lent")
+lfc_answered()
+    if xvr_no_library() then return
+
+    val chr = "extern \"strchr\" c_strchr(s: *const u8, c: i32) -> *u8\n\nstruct Txt\n    d: [4]u8\n\n" +
+        "val q: &Txt = Txt([104, 105, 33, 0])\n\nfind(s: *const u8) -> *u8 = c_strchr(s, 105)\n"
+    val num = "extern \"strtol\" c_strtol(s: *const u8, end: **u8, base: i32) -> i64\n\nstruct Txt\n    d: [4]u8\n\n" +
+        "val q: &Txt = Txt([49, 50, 0, 0])\n"
+    val own = "var t: [4]u8 = [49, 105, 33, 0]\n"
+
+    for call in ["c_strchr(&t[0], 105)", "find(&t[0])"]
+        lfc_accepted(chr, s"${own}val w = $call\nw[0] = 65\nassert(t[1] == 65 && q.d[1] == 105)")
+
+    for call in ["c_strchr(&q.d[0], 105)", "find(&q.d[0])"]
+        lfc_refused("'q' is lent to the threads of this scope", chr, s"val w = $call\nw[0] = 65")
+
+    lfc_accepted(num, own + "var end: *u8 = null\nc_strtol(&t[0], &end, 10)\nend[0] = 65\nassert(t[1] == 65 && q.d[1] == 50)")
+    lfc_refused("'q' is lent to the threads of this scope", num, "var end: *u8 = null\nc_strtol(&q.d[0], &end, 10)\nend[0] = 65")
+end lfc_answered
+
+@test("lfc_ what the program let C keep may be answered: by '@keeps', 'into_raw', a store into C's storage, a callback")
+lfc_keeping()
+    if xvr_no_library() then return
+
+    val held = lfc_kept("@keeps(p)\n")
+    val take = "*c_kept() = 4"
+    val rec = "struct Rec\n    at: *i32\n\nextern \"lfc_make\" c_make() -> *Rec\nextern \"lfc_now\" c_now() -> *Rec\n" +
+        "stored(h: *Rec, k: &Box)\n    h.at = &k.m\n"
+    val give = "static var g: *i32 = null\n\n@export(\"lfc_give\")\ngive() -> *i32 = g\n\nset(k: &Box)\n    g = &k.m\n" +
+        lfc_kept("")
+    val other = "struct Other\n    z: int\n\n@keeps(p)\nextern \"putenv\" c_hold(p: *Other)\nhold(o: &Other)\n    c_hold(&*o)\n" +
+        lfc_heap()
+
+    lfc_refused(lfc_lent(), held + "register(k: &Box)\n    c_keep(&k.m)\n", take)
+    lfc_refused(lfc_lent(), rec, "*c_now().at = 4")
+    lfc_refused(lfc_lent(), give, take)
+    lfc_refused(lfc_lent(), "extern \"lfc_box\" c_box() -> *Box\n\naway(k: &Box) -> *Box = k.into_raw()\n", "c_box().m = 4")
+    lfc_accepted(other, "val p = malloc(16)\nfree(p)\nif b.n == 9 then hold(Other(1))")
+end lfc_keeping
+
+@test("lfc_ a function C may call back into writes what the foreign call was handed, not the child's other storage")
+lfc_callbacks()
+    if xvr_no_library() then return
+
+    val back = "@export(\"lfc_back\")\nback(p: *i32)\n    poke(p)\n\n" + lfc_heap() +
+        "extern \"putenv\" c_run(f: *extern(*i32) -> unit, p: *const i32)\n"
+
+    lfc_accepted(back, lfc_mine("poke(&e)\nval p = malloc(16)\nfree(p)\nif b.n == 9 then c_run(&back, &e)"))
+    lfc_refused(lfc_lent(), back, "c_run(&back, &b.m)")
+end lfc_callbacks
+
+@test("lfc_ an address stored through a pointer to a slot, or in a module variable, is found where it is read")
+lfc_slots()
+    if xvr_no_library() then return
+
+    val hold = "struct Hold\n    at: *i32\n\nstruct Pair\n    r: &Box\n\nset(p: **i32, q: *i32)\n    *p = q\n\n" +
+        "swap_in(p: *&Box, q: &Box)\n    *p = q\n\nfill(p: *Option[*i32], q: *i32)\n    *p = Some(q)\n"
+    val stat = "static var g: *i32 = null\nstatic var h: &Box = Box(8, 9)\n\nset(p: **i32, q: *i32)\n    *p = q\n"
+
+    val mine = "val own: &Box = Box(3, 4)\n"
+
+    // Each shape twice: handed what is lent, and handed the child's own.
+    for c in [("val h: &Hold = Hold(null)\nset(&h.at, ", "&b.m", "&own.m", ")\n*h.at = 3"),
+              ("val h: &Hold = Hold(null)\nval pp = &h.at\n*pp = ", "&b.m", "&own.m", "\n*h.at = 3"),
+              ("var o: Option[*i32] = None\nfill(&o, ", "&b.m", "&own.m", ")\no match\n    Some(q) -> *q = 7\n    None -> ()"),
+              ("var o: &Box = Box(5, 6)\nswap_in(&o, ", "b", "Box(3, 4)", ")\no.m = 7"),
+              ("val h: &Pair = Pair(Box(5, 6))\nswap_in(&h.r, ", "b", "Box(3, 4)", ")\nh.r.m = 7"),
+              ("var o: &Box = Box(5, 6)\nref x = o\nx = ", "b", "Box(3, 4)", "\no.m = 7")]
+        lfc_refused(lfc_lent(), hold, mine + c.0 + c.1 + c.3)
+        lfc_accepted(hold, mine + c.0 + c.2 + c.3)
+    end for
+
+    lfc_refused("which this scope lends to the thread spawned at", stat, "", "g = &b.m\n*g = 4")
+    lfc_refused("which this scope lends to the thread spawned at", stat, "", "set(&g, &b.m)\n*g = 4")
+    lfc_refused("which this scope lends to the thread spawned at", stat, "", "h = b\nh.m = 4")
+    lfc_refused("which this scope lends to the thread spawned at", stat + "\nkeep(k: &Box)\n    h = k\n", "", "keep(b)\nh.m = 4")
+    lfc_accepted("import sysl.buf.{Buf, buf}\n\nstatic var log: Buf[int] = buf()\n", "", "log.push(3)")
+    lfc_refused("this '=' writes 'c[0].m', a field of a 'Box' that 'b' reaches", "import sysl.buf.{Buf, buf}\n",
+                "val c: Buf[&Box] = buf()\nc.push(b)\nc[0].m = 5")
+    lfc_accepted("import sysl.buf.{Buf, buf}\n", "val c: Buf[&Box] = buf()\nc.push(b)\nc.push(Box(3, 4))\nassert(c[0].m == 2)")
+end lfc_slots
+
+@test("lfc_ a 'Mutex' over a number is written under its lock, and what is lent beside it is not")
+lfc_counter()
+    if xvr_no_library() then return
+
+    val lock = "import sysl.threads.Mutex\n\nval m: &sync Mutex[int] = Mutex.new(0)\n"
+    val inside = "import sysl.threads.Mutex\n\nstruct Count\n    k: int\n    m: Mutex[int]\n\n" +
+        "val c: &Count = Count(1, Mutex.new(0))\n"
+    val part = "import sysl.threads.Mutex\n\nstruct Hits\n    a: i32\n\nval m: &sync Mutex[Hits] = Mutex.new(Hits(0))\n"
+
+    lfc_accepted(lock, "m.with(v -> *v += 1)", "m.with(v -> *v += 1)")
+    lfc_accepted(lock, "val p = m.lock_raw()\n*p += 1\nm.unlock_raw()")
+    lfc_accepted(inside, "c.m.with(v -> *v += c.k)")
+    lfc_accepted(part, "m.with(v -> poke(&v.a))")
+    lfc_refused(lfc_lent(), lock, "m.with(v ->\n    *v += 1\n    b.m = 9)")
+    lfc_refused(lfc_lent(), lock, "m.with(v -> poke(&b.m))")
+end lfc_counter
+
+// The writes the compiler makes run where the program wrote no call.
+@test("lfc_ a clause, a predicate or an invariant that writes what is lent is refused where it is checked")
+lfc_clauses()
+    if xvr_no_library() then return
+
+    val bump = "@noinline\nbump(p: &Box) -> int\n    p.m += 1\n    int(p.m)\n\n"
+    val inv = bump + "struct Inv\n    q: &Box\n    k: int\n    invariant bump(q) > 0\n"
+    val any = bump + "struct Inv[T]\n    q: &Box\n    k: T\n    invariant bump(q) > 0\n"
+
+    // A function of one clause each, called with what is lent and with the child's own.
+    for c in ["    require bump(p) > 0\n", "    ensure bump(p) > 0\n", "    ensure result > old(bump(p)) - 9\n",
+              "    variant n + 0 * bump(p)\n"]
+        val f = s"${bump}f(p: &Box, n: int) -> int\n${c}    if n == 0 then 1 else f(p, n - 1)\n"
+
+        lfc_refused(lfc_through_arg("f"), f, "f(b, 2)")
+        lfc_accepted(f, "f(Box(3, 4), 2)")
+    end for
+
+    for c in ["invariant bump(", "variant 0 - bump("]
+        val before = "var i = 0\nval o: &Box = Box(3, 4)\n\nwhile i < 2\n    "
+
+        lfc_refused(lfc_through_arg("bump"), bump, s"$before${c}b)${if c.starts_with("inv") then " > 0" else ""}\n    i += 1")
+        lfc_accepted(bump, s"$before${c}o)${if c.starts_with("inv") then " > 0" else ""}\n    i += 1")
+    end for
+
+    lfc_refused(lfc_lent(), inv, "val i = Inv(b, 1)")
+    lfc_refused(lfc_lent(), any, "val i = Inv[int](b, 1)")
+    lfc_accepted(inv, "var i = Inv(Box(3, 4), 1)\ni.k = 4")
+
+    // A predicate sees the value alone and module storage, so a scope's frame is out of its reach.
+    lfc_refused("undefined name 'b'", "type Pos = int where b.m > value\n", "var k = 3\nval p = Pos(k)")
+    lfc_refused("which this scope lends to the thread spawned at",
+                "static var g: &Box = Box(8, 9)\n\nhits(x: int) -> bool\n    g.m += 1\n    x > 0\n\ntype Pos = int where hits(value)\n",
+                "", "g = b\nvar k = 3\nval p = Pos(k)")
+end lfc_clauses
+
+private lfc_through_arg(name: string) -> string =
+    s"this '$name' writes through 'b', which reaches what 'b' does, and 'b' is lent to the threads of this scope"
+
 @test("lfc_ the library's own foreign calls run in a scope that lends")
 lfc_library()
     if xvr_no_library() then return
