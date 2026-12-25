@@ -51,7 +51,7 @@ struct KeptWhy
         var out = if self.kept then "1" else "0"
 
         for item in self.locs
-            out = out + ";" + item.loc
+            out = out + (if item.home then ";=" else ";") + item.loc + (if item.slots == "" then "" else "@" + item.slots)
 
         out
     end sig
@@ -2750,7 +2750,7 @@ private read_back_locs(t: &Track, locs: Buf[KeptAt]) -> Buf[KeptAt]
     var out: Buf[KeptAt] = buf()
 
     for item in locs
-        out.push(KeptAt(read_back_loc(t, item.loc, 0), item.how, item.at, item.site))
+        out.push(item with { loc = read_back_loc(t, item.loc, 0) })
 
     out
 end read_back_locs
@@ -3135,7 +3135,7 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
                         named
 
                     if loc.starts_with("j:") && said_already(evs, loc, args[j]) then continue
-                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j]))
+                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j], item.home, slots_of(t, name, args, j)))
 
                 // **A buffer holding what is tracked, lent by address, lets out whatever the callee
                 // lets out of what it reads through the pointer** -- the handle copied somewhere, an
@@ -3251,14 +3251,14 @@ private track_call_locs(t: &Track, name: string, j: usize, arg: TExpr) -> Buf[Ke
     if lent || !reads.is_empty()
         if lent
             for item in read_of(t.cx, name, j, 1).locs
-                out.push(item)
+                if !item.home then out.push(item)
         end if
 
         for k in reads
             if lent && k == 1 then continue
 
             for item in read_of(t.cx, name, j, k).locs
-                if !in_place_of(item.loc, j) then out.push(item)
+                if !item.home && !in_place_of(item.loc, j) then out.push(item)
         end for
 
         return out
@@ -3271,10 +3271,127 @@ private track_call_locs(t: &Track, name: string, j: usize, arg: TExpr) -> Buf[Ke
 
     for k in steps_left(t, arg)
         for item in read_path_of(t.cx, name, j, k, hand_path(t, arg, k)).locs
-            out.push(item)
+            out.push(if goes_home(t.cx, name, item, j, k) then item with { home = true } else item)
 
     out
 end track_call_locs
+
+// **Whether what a callee reads `steps` through its parameter at `j` ends up in the object it came from**:
+// read one step in, it sits in what the pointer points at -- or in a buffer or a box held there -- and put
+// back in place through the same pointer, it is held by the same object as before. A walk past that object
+// says so (`KeptAt.home`), and one following the value into the call keeps nothing for it.
+//
+// A buffer's slots are not in place: the buffer may be shared with an object that lasts longer, so what
+// lands in them went home only where it was read out of that same buffer (`refills`). Nor is a read any
+// further in: what is moved out of storage the object points at gains a new holder.
+private goes_home(cx: &KeepsCx, name: string, item: KeptAt, j: usize, steps: int) -> bool =
+    item.home || (steps == 1 && (refills(cx, name, item, j) ||
+        (in_place_of(item.loc, j) && item.loc.index_of(SlotsMark).is_none())))
+
+// The buffer a member of `Buf` is called on, where it sits in what a parameter of the body points at:
+// what a member keeps of its other arguments, it keeps in that buffer's slots (`KeptAt.slots`).
+private slots_of(t: &Track, name: string, args: Buf[TExpr], j: usize) -> string
+    if j == 0 then "" else buffer_place(t.org, name, args)
+end slots_of
+
+private buffer_place(org: &Origins, name: string, args: Buf[TExpr]) -> string
+    if !is_buffer_member(name) || args.is_empty() then return ""
+
+    val at = *args[0].kind match
+        TAddrOf(place, _) -> place_loc(org, place)
+        _ -> place_loc(org, args[0])
+
+    if at.starts_with("p") then at else ""
+end buffer_place
+
+// The same for an element written in place: `self.items[i] = v` stores to `*self.items.index_place(i)`.
+private slots_written(org: &Origins, place: TExpr) -> string = *place.kind match
+    TDeref(x, _) -> *x.kind match
+        TCall(name, args, _, _) -> buffer_place(org, name, args)
+        _ -> ""
+    _ -> ""
+
+// **Whether what a callee puts in the slots of a buffer its parameter's pointee holds came out of that
+// buffer**: `self.items.push(self.items[0])`, a heap sifting its own elements. It did where the body never
+// puts another buffer in that field, and nothing it reads along any other field of the pointee is put
+// there by the same expression, asked field by field on the way to the buffer (`read_path_of`).
+private refills(cx: &KeepsCx, name: string, item: KeptAt, j: usize) -> bool
+    val prefix = s"p$j:"
+    val f = cx.find(name)
+
+    if f.is_none() || j >= f.unwrap().params.len() || !item.slots.starts_with(prefix) then return false
+    if may_rebind(cx, f.unwrap(), item.slots) then return false
+
+    var ty = f.unwrap().params[j].1 match
+        Ptr(inner, _, _) -> *inner
+        Ref(inner, _, _) -> *inner
+        _ -> return false
+
+    var rest = item.slots[prefix.bytes.len..<item.slots.bytes.len]
+    var path = ""
+
+    loop
+        val st = ty match
+            Struct(d) -> d
+            _ -> return false
+
+        if st.base == module_qualify("sysl.buf", "Buf") then return true
+        if st.union_layout then return false
+
+        var next: Option[Type] = None
+        var along = ""
+
+        for field in st.fields
+            val step = "." + field.0
+
+            if path_within(rest, step)
+                next = Some(field.1)
+                along = step
+        end for
+
+        if next.is_none() then return false
+
+        for field in st.fields
+            if "." + field.0 == along then continue
+
+            for other in read_path_of(cx, name, j, 1, s"$path.${field.0}").locs
+                if other.slots == item.slots && same_site(other, item) then return false
+        end for
+
+        ty = next.unwrap()
+        rest = rest[along.bytes.len..<rest.bytes.len]
+        path = path + along
+    end loop
+end refills
+
+// Whether a body may put another buffer in the place `slots`, after which its slots are no longer those
+// of the buffer that was there: a store that may be to it, or a call that may store through a pointer it
+// is handed. A member of `Buf` is handed the buffer itself, by value, and writes only its slots.
+private may_rebind(cx: &KeepsCx, f: TFunc, slots: string) -> bool
+    val org = origins_of(cx, f)
+    val found: Buf[bool] = buf()
+
+    // An element of that very buffer is not the field the buffer sits in.
+    val stores = (place: TExpr, ty: Type) ->
+        if may_hold_pointer(cx, ty) && slots_written(org, place) != slots
+            val loc = place_loc(org, place)
+
+            if !loc.starts_with("l:") && !loc.starts_with("g:") &&
+               (!loc.starts_with("p") || paths_overlap(loc, slots)) then found.push(true)
+
+    walk_block_stmts(f.body, with_effects(cx.drops, true, TWalk(false, e -> *e.kind match
+        TStore(place, v, _, _) -> stores(place, texpr_type(v))
+        TCall(callee, args, _, _) ->
+            for k in 0..<args.len()
+                val pointer = is_ptr_type(texpr_type(args[k])) || boxed(texpr_type(args[k]))
+
+                if pointer && !is_buffer_member(callee) && writes_of(cx, callee, k) then found.push(true)
+        TCallPtr(_, _, _, _) -> found.push(true)
+        TVCall(_, _, _, _, _) -> found.push(true)
+        _ -> (), w -> stores(w.place, texpr_type(w.value)), s -> ())))
+
+    !found.is_empty()
+end may_rebind
 
 private track_vcall_locs(t: &Track, recv: TExpr, slot: int, k: usize, arg: TExpr) -> Buf[(string, KeptAt)]
     val kept = vcall_keeps(t.cx, recv, slot, k)
@@ -3325,7 +3442,7 @@ private track_pointer_locs(t: &Track, callee: TExpr, j: usize, arg: TExpr) -> Bu
 
         for left in reads
             for item in pointer_reads(t.cx, callee, j, left, "")
-                if !in_place_of(item.1.loc, j) then out.push(item)
+                if !item.1.home && !in_place_of(item.1.loc, j) then out.push(item)
 
         return out
     end if
@@ -3385,7 +3502,7 @@ private captures_kept(t: &Track, evs: &EvBuf, st: &StructType, args: Buf[TExpr])
         if !carries(t, arg) then continue
 
         for item in read_path_of(t.cx, body, 0, capture_steps(arg), s".${st.fields[c].0}${capture_rest(t, arg)}").locs
-            val loc = outlasting_loc(item.loc, item.how)
+            val loc = if item.home then None else outlasting_loc(item.loc, item.how)
 
             if loc.is_some()
                 evs.items.push(kept_ev(loc.unwrap(), s"it is captured by a closure, which lets it out (${item.how})", arg))
@@ -3914,7 +4031,7 @@ private stored(t: &Track, evs: &EvBuf, place: TExpr, v: TExpr)
     // `ptr_cast` that turns one back into a pointer is the program's own responsibility.
     if !carries(t, v) || is_integer_type(texpr_type(v)) then return
 
-    evs.items.push(kept_ev(loc, s"it is stored in '${place_said(t.scope, place)}'", v))
+    evs.items.push(kept_ev(loc, s"it is stored in '${place_said(t.scope, place)}'", v, false, slots_written(t.org, place)))
 end stored
 
 // A place as the reader wrote it, rebuilt from the tree: module storage by its name, a field after
@@ -4667,7 +4784,8 @@ private passes_object_answer(cx: &KeepsCx, name: string) -> bool
             var out = false
 
             for w in ways_answered(f)
-                if w.failure.is_some() then continue
+                // A way that answers a variant holding nothing, `None`, hands nothing on.
+                if w.failure.is_some() || empty_variant(w.value) then continue
 
                 out = object_answer(cx, f, w.value, 0)
 
@@ -4702,7 +4820,7 @@ private object_answers(cx: &KeepsCx, f: TFunc, es: Buf[TExpr], depth: int) -> bo
     var some = false
 
     for x in es
-        if !may_hold_pointer(cx, texpr_type(x)) then continue
+        if !may_hold_pointer(cx, texpr_type(x)) || empty_variant(x) then continue
         if !object_answer(cx, f, x, depth + 1) then return false
 
         some = true
@@ -4710,6 +4828,10 @@ private object_answers(cx: &KeepsCx, f: TFunc, es: Buf[TExpr], depth: int) -> bo
 
     some
 end object_answers
+
+private empty_variant(e: TExpr) -> bool = *e.kind match
+    TEnumNew(_, _, args) -> args.is_empty()
+    _ -> false
 
 // Whether an argument is the address of a buffer holding what is tracked.
 // `&work`, or -- in a body lent one (`walk_vessel`) -- the pointer itself handed on.

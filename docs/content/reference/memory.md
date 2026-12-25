@@ -1142,6 +1142,11 @@ end run
 'keep' keeps its parameter 'p' (it is passed to 'push', which keeps it), and '&x' is the address of a local of 'run'
 ```
 
+**What a callee puts back in the object it read it out of has not left it**: `self.last = self.next`, a
+list filtered into a new buffer and stored back in its field, an element pushed onto the buffer it was
+read from. Whoever reaches the object reached the value before. An element put in *another* buffer of the
+object has left, since that buffer may be shared with something that lasts longer.
+
 A pointer the callee **read out of** what it was handed — `q.first()` answering `self.head` — is
 somebody else's address, and is the caller's to keep.
 

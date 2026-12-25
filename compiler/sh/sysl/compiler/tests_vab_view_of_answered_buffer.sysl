@@ -776,6 +776,318 @@ vab_frame_near_misses()
         end f
         """, 1)
 
+// -- put back in the object it was read out of (`keeps.sysl`'s `goes_home`, `refills`) -------------
+
+// A list of callbacks filtered into a new buffer and put back, as a signal drops its dead listeners.
+private const vab_signal: string = raw"""
+    struct Signal
+        deps: Buf[&Fn() -> unit]
+
+        notify(*self)
+            var live: Buf[&Fn() -> unit] = buf()
+
+            for f in self.deps.view()
+                f()
+                live.push(f)
+
+            self.deps = live
+        end notify
+    end Signal
+
+    """
+
+@test("a list filtered and put back, in a closure over the object holding it, lets nothing out")
+vab_home_in_a_closure()
+    vab_accepts(vab_signal + raw"""
+        trait View
+            measure(&self) -> int
+
+        struct Bar
+            open: &Signal
+
+        impl View for Bar
+            measure(&self) -> int
+                val f = tap(self.open)
+
+                f()
+                int(self.open.deps.len())
+            end measure
+
+        tap(open: &Signal) -> &Fn() -> unit = () -> open.notify()
+
+        keep(p: *int)
+            val s: &Signal = Signal(buf())
+
+            s.deps.push(() -> stash.push(&spare))
+
+            val b: &View = Bar(s)
+
+            assert(b.measure() == 1)
+        end keep
+        """, 1)
+
+@test("the same, reached through a field of a struct lent beside the address")
+vab_home_through_a_struct()
+    vab_accepts(vab_signal + raw"""
+        struct Survey
+            inner: *int
+            pane: &Signal
+
+        settle(s: *Survey) = s.pane.notify()
+
+        keep(p: *int)
+            var s = Survey(p, Signal(buf()))
+
+            s.pane.deps.push(() -> stash.push(&spare))
+            settle(&s)
+        end keep
+        """, 1)
+
+@test("a field moved to another of the same object stays in it, through a closure and through a struct")
+vab_home_between_fields()
+    val pair = raw"""
+        struct Pair
+            a: &Fn() -> unit
+            b: &Fn() -> unit
+
+            turn(*self) = self.b = self.a
+
+        """
+
+    vab_accepts(pair + raw"""
+        trait View
+            measure(&self) -> int
+
+        struct Bar
+            open: &Pair
+
+        impl View for Bar
+            measure(&self) -> int
+                val f = tap(self.open)
+
+                f()
+                1
+            end measure
+
+        tap(open: &Pair) -> &Fn() -> unit = () -> open.turn()
+
+        keep(p: *int)
+            val b: &View = Bar(Pair(() -> (), () -> ()))
+
+            assert(b.measure() == 1)
+        end keep
+        """, 0)
+    vab_accepts(pair + raw"""
+        struct Survey
+            inner: *int
+            pane: &Pair
+
+        settle(s: *Survey) = s.pane.turn()
+
+        keep(p: *int)
+            var s = Survey(p, Pair(() -> (), () -> ()))
+
+            settle(&s)
+        end keep
+        """, 0)
+
+// A queue of addresses beside a second one, reached through a struct that holds a reference to it.
+private const vab_queue: string = raw"""
+    struct Lists
+        items: Buf[*int]
+        spares: Buf[*int]
+
+        again(*self) = self.items.push(self.items[0])
+
+        fill(*self) = self.items.push(self.spares[0])
+
+        over(*self) = self.items[0] = self.spares[0]
+
+        leak(*self) = stash.push(self.items[0])
+    end Lists
+
+    struct Queue
+        lists: Lists
+
+        again(*self) = self.lists.items.push(self.lists.items[0])
+
+        fill(*self) = self.lists.items.push(self.lists.spares[0])
+    end Queue
+
+    struct Survey[T]
+        q: &T
+
+    """
+
+@test("an element put back in the buffer it was read out of stays there")
+vab_home_in_the_same_slots()
+    vab_accepts(vab_queue + raw"""
+        settle(s: *Survey[Lists]) = s.q.again()
+
+        keep(p: *int)
+            var s = Survey(Lists(one(p), buf()))
+
+            settle(&s)
+            assert(*s.q.items[1] == 41)
+        end keep
+        """, 0)
+    vab_accepts(vab_queue + raw"""
+        settle(s: *Survey[Queue]) = s.q.again()
+
+        keep(p: *int)
+            var s = Survey(Queue(Lists(one(p), buf())))
+
+            settle(&s)
+            assert(*s.q.lists.items[1] == 41)
+        end keep
+        """, 0)
+    vab_accepts(vab_queue + raw"""
+        tap(q: &Lists) -> &Fn() -> unit = () -> q.again()
+
+        keep(p: *int)
+            val f = tap(Lists(one(p), buf()))
+
+            f()
+        end keep
+        """, 0)
+
+@test("elements exchanged in place, beside a count and through a method of the same object, stay there")
+vab_home_exchanged()
+    vab_accepts(raw"""
+        struct Heap
+            items: Buf[*int]
+            moves: int
+
+            sift(*self)
+                val x = self.items[0]
+
+                self.items[0] = self.items[1]
+                self.items[1] = x
+                self.moves += 1
+            end sift
+
+            settle(*self) = self.sift()
+        end Heap
+
+        struct Survey
+            inner: *int
+            heap: &Heap
+
+        run(s: *Survey) = s.heap.settle()
+
+        keep(p: *int)
+            val items = one(p)
+
+            items.extend(one(&spare).view())
+
+            var s = Survey(p, Heap(items, 0))
+
+            run(&s)
+            assert(*s.heap.items[1] == 41)
+        end keep
+        """, 0)
+
+@test("one put in a buffer the body swapped into the field is let out")
+vab_away_to_a_new_buffer()
+    vab_keeps(vab_queue + raw"""
+        struct Swapped
+            items: Buf[*int]
+
+            move(*self)
+                val x = self.items[0]
+
+                self.items = stash
+                self.items.push(x)
+            end move
+        end Swapped
+
+        settle(s: *Survey[Swapped]) = s.q.move()
+
+        keep(p: *int)
+            var s = Survey(Swapped(one(p)))
+
+            settle(&s)
+        end keep
+        """)
+
+@test("one put in another buffer of the object, which may be shared, is let out")
+vab_away_to_other_slots()
+    vab_keeps(vab_queue + raw"""
+        settle(s: *Survey[Lists]) = s.q.over()
+
+        keep(p: *int)
+            stash.push(&spare)
+
+            var s = Survey(Lists(stash, one(p)))
+
+            settle(&s)
+        end keep
+        """)
+    vab_keeps(vab_queue + raw"""
+        settle(s: *Survey[Lists]) = s.q.fill()
+
+        keep(p: *int)
+            var s = Survey(Lists(stash, one(p)))
+
+            settle(&s)
+        end keep
+        """)
+    vab_keeps(vab_queue + raw"""
+        settle(s: *Survey[Queue]) = s.q.fill()
+
+        keep(p: *int)
+            var s = Survey(Queue(Lists(stash, one(p))))
+
+            settle(&s)
+        end keep
+        """)
+    vab_keeps(vab_queue + raw"""
+        tap(q: &Lists) -> &Fn() -> unit = () -> q.fill()
+
+        keep(p: *int)
+            val f = tap(Lists(stash, one(p)))
+
+            f()
+        end keep
+        """)
+
+@test("and so is one put in module storage, or in another object")
+vab_away_from_the_object()
+    vab_keeps(vab_queue + raw"""
+        settle(s: *Survey[Lists]) = s.q.leak()
+
+        keep(p: *int)
+            var s = Survey(Lists(one(p), buf()))
+
+            settle(&s)
+        end keep
+        """)
+    vab_keeps(vab_queue + raw"""
+        struct Two
+            mine: &Lists
+            theirs: &Lists
+
+            move(*self)
+                var live: Buf[*int] = buf()
+
+                for q in self.mine.items.view()
+                    live.push(q)
+
+                self.theirs.items = live
+            end move
+        end Two
+
+        val last: &Lists = Lists(buf(), buf())
+
+        settle(s: *Two) = s.move()
+
+        keep(p: *int)
+            var s = Two(Lists(one(p), buf()), last)
+
+            settle(&s)
+        end keep
+        """)
+
 // -- what is not followed yet ----------------------------------------------------------------------
 
 // TODO: un-ignore when a walk of anything read at any depth tells a buffer refilled in place from one
