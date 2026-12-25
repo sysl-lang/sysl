@@ -490,7 +490,8 @@ would be a type error somewhere else naming two types of one spelling. The impor
 naming both declarations. The spelling counted is the one the file could write bare: its own
 file-private declarations and the module's public ones, but not a sibling file's file-private one,
 which this file cannot see. An enum variant is not counted, since the type expected of a bare variant
-already says whose it is. A wildcard claims nothing, so it still yields to the module, as above.
+already says whose it is; a struct imported under the name of a module's own variant is what a call
+constructs wherever that enum is not expected. A wildcard claims nothing, so it still yields to the module, as above.
 
 ```sysl
 import sysl.math.max
