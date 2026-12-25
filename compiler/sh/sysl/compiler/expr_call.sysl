@@ -139,14 +139,16 @@ private call_read(cx: &Analyzer, span: Span, callee: Expr, args: Buf[Expr],
             written_call(cx, span, head, open, targs, args, expected)
         // `f[A](x)` has no comma to tell its brackets from a subscript, so it arrives as an index
         // and is re-read here where the name is one a generic declares -- and only where nothing
-        // nearer holds the name: a local shadowing the function is what is indexed. A function the
+        // nearer holds the name: a local shadowing the function is what is indexed, and so is an array
+        // the module declares, or the file imports by name, beside a wildcard's function. A function the
         // entry file's body keeps is one too, out of reach from here, and told so.
         Index(head, one, open) ->
             val name = written_name_of(cx, head)
 
             if name.is_some() && cx.lookup(name.unwrap()).is_none() &&
                (names_a_function(cx, name.unwrap()) || cx.nested_of(name.unwrap()).is_some() ||
-                holds_string(cx.an.tables.entry_captures, name.unwrap()))
+                holds_string(cx.an.tables.entry_captures, name.unwrap())) &&
+               (cx.nested_of(name.unwrap()).is_some() || !storage_nearest(cx, name.unwrap()))
                 var targs: Buf[Expr] = buf()
 
                 targs.push(one)
@@ -605,7 +607,8 @@ private written_call(cx: &Analyzer, span: Span, head: Expr, bracket: Span, targs
 
     // A type wearing the same brackets: `Pair[int, string](1, "a")` names its instantiation as
     // plainly as an annotation on what receives it would.
-    if cx.lookup(name.unwrap()).is_none() && !names_a_function(cx, name.unwrap()) &&
+    if cx.lookup(name.unwrap()).is_none() &&
+       (!names_a_function(cx, name.unwrap()) || type_nearer_than_code(cx, name.unwrap())) &&
        lookup_type_key(cx.an, cx.scope, name.unwrap()).is_some() then
         return applied_type_call(cx, span, bracket, name.unwrap(), targs, args, expected)
 
@@ -896,10 +899,10 @@ private named_call(cx: &Analyzer, span: Span, callee: Expr, name: string, args: 
         if wanted.is_some() then
             return variant_call(cx, span, wanted.unwrap().0, wanted.unwrap().1, args)
 
-        // **A variant one wildcard offers beside another's function or storage of its spelling** --
+        // **A variant one wildcard offers beside another's function, storage or type of its spelling** --
         // the standard module's auto-import being one of the wildcards -- is the two-wildcard case,
         // which nothing but the enum's position above settles.
-        val tie = wildcard_kind_tie(cx, name)
+        val tie = wildcard_kind_tie(cx, name, true)
 
         if !tie.is_empty() then return cx.err(span, ambiguous_offer(name, tie))
 
@@ -914,6 +917,8 @@ private named_call(cx: &Analyzer, span: Span, callee: Expr, name: string, args: 
 
         if both.is_some() && value_callable(cx, both.unwrap().0) then
             return call_value(cx, span, callee, args, expected)
+
+        if storage_nearest(cx, name) then return nearest_storage_call(cx, span, callee, name, args, expected)
     end if
 
     var tkey = if shadowed then None else lookup_type_key(cx.an, cx.scope, name)
@@ -926,9 +931,10 @@ private named_call(cx: &Analyzer, span: Span, callee: Expr, name: string, args: 
        variant_of(cx, name, expected).is_some() then
         tkey = None
 
-    // A type an import offers is no answer where a function or an `extern` is nearer: the file's own
-    // `extern` is called, not the constructor of a wildcard's struct of the spelling.
-    if tkey.is_some() && code_nearer_than_type(cx, name, tkey.unwrap()) then tkey = None
+    // A type an import offers is no answer where a function, an `extern` or a variant is nearer: the
+    // file's own `extern` is called, and its own enum's variant constructed, rather than a wildcard's
+    // struct of the spelling.
+    if tkey.is_some() && nearer_than_type(cx, name, tkey.unwrap()) then tkey = None
 
     // A conversion, where no declaration claims the name.
     //
@@ -1053,6 +1059,23 @@ private named_call(cx: &Analyzer, span: Span, callee: Expr, name: string, args: 
 
     function_call(cx, span, anchor_of(callee), name, args, expected)
 end named_call
+
+// A call of a name whose nearest declaration is module storage. **Storage that holds nothing callable
+// is still what the name means**, so the call is refused rather than handed to a declaration further
+// out that the reader did not name.
+private nearest_storage_call(cx: &Analyzer, span: Span, callee: Expr, name: string, args: Buf[Expr],
+                             expected: Option[Type]) -> TExpr
+    val held = texpr_type(sandboxed_reading(cx, callee).0)
+    val pointer = repr(held) match
+        CFn(_, _, _) -> true
+        _ -> false
+
+    if held == Unknown || pointer || callable_of(cx.an, held).is_some() then
+        return call_value(cx, span, callee, args, expected)
+
+    cx.err(span, s"'$name' is ${type_show(held)} and is not callable — a callable is a closure, or a " +
+                 "value of a type that implements the call trait")
+end nearest_storage_call
 
 // -- the forms the compiler answers by name ------------------------------------------------------
 
@@ -3335,13 +3358,6 @@ own_function_name(cx: &Analyzer, written: string) -> bool
 
     !with_unshadowed(cx, visible_keys(cx, overload_keys(cx.an, here)), here, plain).is_empty()
 end own_function_name
-
-// Whether the file imports a function of this spelling by name.
-function_bound_by_name(cx: &Analyzer, written: string) -> bool
-    val bound = cx.scope.imports.name_key(written)
-
-    bound.is_some() && !visible_keys(cx, overload_keys(cx.an, bound.unwrap())).is_empty()
-end function_bound_by_name
 
 function_keys_of(cx: &Analyzer, written: string) -> Buf[string]
     // A module bound to a name is written before a dot, so `unicode.is_alpha` is the module's key
