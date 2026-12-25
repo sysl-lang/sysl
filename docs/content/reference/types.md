@@ -1755,8 +1755,9 @@ That line should be `Shape.Circle(1)`. The qualified form works at a constructio
 **Where no type is expected, a neighbour or the variant's own payload can still say which enum is
 meant.** A branch of an `if`, an arm of a `match` or an element of an array literal whose variant
 belongs to one enum alone settles its siblings, and a construction whose payload fits only one of the
-candidates — by the number of values, their names or their types — is that candidate's. A bare name
-fits only a variant that carries nothing:
+candidates — by the number of values, their names or their types — is that candidate's. A generic
+enum's variant fits where the values settle type arguments it can be made at. A bare name fits only a
+variant that carries nothing:
 
 ```sysl
 enum Value

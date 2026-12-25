@@ -1,0 +1,220 @@
+module sh.sysl.compiler
+@tests
+
+// **A variant two wildcards both offer is settled by the expected type, and failing that by what the
+// call carries** (`reference/modules.md § Resolution`, `reference/types.md § A variant belongs to its
+// enum`): the count, the fields it names and their types, whether or not an enum takes type
+// parameters. Only where neither picks one is the use refused, naming the wildcards.
+//
+// The axes: what tells the payloads apart (type, count, name, a default, a bound, nothing); the enums
+// (plain, generic, generic with a parameter the variant carries nothing of); the position (nothing
+// expected, an expected type, a pattern, a branch beside another); what else has the name (another
+// wildcard's function, extern or struct, the standard module, a selector's variant).
+// `tests_wildcard_variant.sysl` has two plain enums, `tests_wks_wildcard_kinds.sysl` the other kinds.
+
+private const XwpPlain: string = "enum E\n    Hit(n: usize)\n    Gone"
+private const XwpGeneric: string = "enum G[T]\n    Hit(v: T)\n    Gone(code: T)"
+
+// As `sysl.args`'s `Arg` is: `Hit` carries nothing of `T`.
+private const XwpOpen: string = "enum G[T = string]\n    Hit(c: char)\n    Word(v: T)"
+
+private xwp_files(a: string, b: string, main: string) -> []const (string, string) =
+    [("main.sysl", main), ("a/a.sysl", s"module a\n\n$a\n"), ("b/b.sysl", s"module b\n\n$b\n")]
+
+// The body prints this under both orders of the imports.
+private xwp_answers(a: string, b: string, body: string, expected: string)
+    for imports in ["import a.*\nimport b.*\n\n", "import b.*\nimport a.*\n\n"]
+        assert_eq(xvr_ran(xwp_files(a, b, imports + body)), expected, imports + body)
+
+// The body is refused once, naming the two wildcards in the order they were written.
+private xwp_refused(a: string, b: string, body: string)
+    for item in [("import a.*\nimport b.*\n\n", "'a.*' and 'b.*'"), ("import b.*\nimport a.*\n\n", "'b.*' and 'a.*'")]
+        val said = xvr_ir(xwp_files(a, b, item.0 + body))
+
+        assert_eq(xvr_count(said, s"is offered by ${item.1} — import it selectively, or " +
+                                  "write the module it comes from"), 1, item.0 + body + said)
+        assert_eq(xvr_count(said, "error: "), 1, said)
+    end for
+end xwp_refused
+
+// The body is refused once, in these words.
+private xwp_says(a: string, b: string, body: string, part: string)
+    for imports in ["import a.*\nimport b.*\n\n", "import b.*\nimport a.*\n\n"]
+        val said = xvr_ir(xwp_files(a, b, imports + body))
+
+        assert_eq(xvr_count(said, part), 1, imports + body + said)
+        assert_eq(xvr_count(said, "error: "), 1, said)
+    end for
+end xwp_says
+
+@test("the page's two examples: a payload only one library enum carries, and one two of them do")
+xwp_the_page()
+    if xvr_no_library() then return
+
+    for imports in ["import sysl.args.*\nimport sysl.encoding.*\n", "import sysl.encoding.*\nimport sysl.args.*\n"]
+        assert_eq(xvr_ran([("main.sysl", imports + "\nval e = Short(4)\n\nprintln(e)\n")]),
+                  "the output needs 4 bytes\n", imports)
+
+    val said = xvr_ir([("main.sysl", "import sysl.encoding.*\nimport sysl.fmt.*\n\nvar s = Short(4)\n")])
+
+    assert_eq(xvr_count(said, "error: 'Short' is offered by 'sysl.encoding.*' and 'sysl.fmt.*'"), 1, said)
+end xwp_the_page
+
+@test("a generic enum whose variant carries nothing of its parameter is told apart by the payload's type")
+xwp_open_by_type()
+    if xvr_no_library() then return
+
+    xwp_answers(XwpOpen, XwpPlain, "val x = Hit(4)\nprintln(x is E.Hit(4))\n", "true\n")
+    xwp_answers(XwpOpen, "enum E\n    Hit(s: string)", "val x = Hit(\"a\")\nprintln(x is E.Hit(\"a\"))\n", "true\n")
+
+@test("and where it is the one that fits, it is that enum's call, told what it leaves open")
+xwp_open_is_meant()
+    if xvr_no_library() then return
+
+    xwp_says(XwpOpen, "enum E\n    Hit(s: string)", "val x = Hit('c')\n",
+             "error: cannot infer the type argument 'T' of 'Hit' here — annotate the expected type")
+
+@test("a generic enum's variant is chosen by its payload's type, count and names")
+xwp_generic_is_meant()
+    if xvr_no_library() then return
+
+    xwp_answers(XwpGeneric, XwpPlain, "val x = Hit(\"a\")\nval y: a.G[string] = x\nprintln(y is Hit(\"a\"))\n", "true\n")
+    xwp_answers(XwpGeneric, "enum E\n    Hit(n: int, m: int)",
+                "val x = Hit(1)\nval y = Hit(1, 2)\nprintln(x is G.Hit(1), y is E.Hit(1, 2))\n", "true true\n")
+    xwp_answers(XwpGeneric, "enum E\n    Hit(n: int)", "val x = Hit(v = 1)\nval y = Hit(n = 2)\n" +
+                "println(x is G.Hit(1), y is E.Hit(2))\n", "true true\n")
+end xwp_generic_is_meant
+
+@test("two generic enums are told apart as two plain ones are")
+xwp_two_generics()
+    if xvr_no_library() then return
+
+    xwp_answers(XwpGeneric, "enum H[T]\n    Hit(v: T, w: T)",
+                "val x = Hit(1)\nval y = Hit(\"a\", \"b\")\nprintln(x is G.Hit(1), y is H.Hit(\"a\", \"b\"))\n", "true true\n")
+    xwp_answers(XwpGeneric, "enum H[T]\n    Hit(v: []T)", "val x = Hit(1)\nprintln(x is G.Hit(1))\n", "true\n")
+    xwp_refused(XwpGeneric, "enum H[T]\n    Hit(v: T)", "val x = Hit(1)\n")
+end xwp_two_generics
+
+@test("a payload both enums take, or neither does, is the refusal, a generic one among them")
+xwp_generic_ties()
+    if xvr_no_library() then return
+
+    xwp_refused(XwpGeneric, "enum E\n    Hit(n: int)", "val x = Hit(1)\n")
+    xwp_refused(XwpGeneric, "enum E\n    Hit(n: int)", "val x = Hit(1, 2)\n")
+    xwp_refused(XwpOpen, "enum E\n    Hit(c: char)", "val x = Hit('c')\n")
+    xwp_refused(XwpOpen, XwpPlain, "val x = Hit(true)\n")
+end xwp_generic_ties
+
+@test("a field left to its default counts as filled, and a value of two types as one that does not fit")
+xwp_defaults_and_agreement()
+    if xvr_no_library() then return
+
+    val defaulted = "enum G[T]\n    Hit(v: T, k: int = 5)"
+
+    xwp_answers(defaulted, "enum E\n    Hit(b: bool)", "val x = Hit(\"a\")\nprintln(x is G.Hit(\"a\", 5))\n", "true\n")
+    xwp_refused(defaulted, "enum E\n    Hit(b: bool)", "val x = Hit(true)\n")
+    xwp_answers("enum G[T]\n    Hit(v: T, w: T)", "enum E\n    Hit(n: int, s: string)",
+                "val x = Hit(1, \"a\")\nprintln(x is E.Hit(1, \"a\"))\n", "true\n")
+end xwp_defaults_and_agreement
+
+@test("a generic enum whose bound the payload does not meet does not fit it")
+xwp_bounds()
+    if xvr_no_library() then return
+
+    xwp_answers("trait Named\n    name(self) -> string\n\nenum G[T: Named]\n    Hit(v: T)", "enum E\n    Hit(n: int)",
+                "val x = Hit(1)\nprintln(x is E.Hit(1))\n", "true\n")
+
+@test("the expected type settles it whatever the payload fits, a generic enum's or the other")
+xwp_expected()
+    if xvr_no_library() then return
+
+    val int_one = "enum E\n    Hit(n: int)"
+
+    xwp_answers(XwpGeneric, int_one, "val x: E = Hit(1)\nval y: G[int] = Hit(1)\nprintln(x is Hit(1), y is Hit(1))\n",
+                "true true\n")
+    xwp_answers(XwpOpen, "enum E\n    Hit(c: char)", "val x: G[string] = Hit('c')\nprintln(x is Hit('c'))\n", "true\n")
+    xwp_answers(XwpOpen, int_one, "take(e: E) -> int = e match\n    Hit(n) -> n\n\nprintln(take(Hit(7)))\n", "7\n")
+    xwp_says(XwpOpen, int_one, "val x: E = Hit('c')\n", "error: 'n' of 'Hit' is int, but char was given")
+end xwp_expected
+
+@test("a pattern is the matched value's variant, and a payload settles the branch beside it")
+xwp_patterns_and_branches()
+    if xvr_no_library() then return
+
+    xwp_answers(XwpGeneric, XwpPlain, "val x = Hit(\"a\")\n\nx match\n    Hit(v) -> println(v)\n    Gone(_) -> println(0)\n",
+                "a\n")
+    xwp_answers(XwpGeneric, "enum E\n    Hit(n: int, m: int)\n    Only",
+                "val c = false\nval x = if c then Only else Hit(1, 2)\nprintln(x is E.Hit(1, 2))\n", "true\n")
+end xwp_patterns_and_branches
+
+@test("a variant that carries nothing is no answer to a call, nor one that carries something to a bare name")
+xwp_bare_and_called()
+    if xvr_no_library() then return
+
+    xwp_answers(XwpGeneric, XwpPlain, "val x = Gone\nval y = Gone(3)\nprintln(x is E.Gone, y is G.Gone(3))\n", "true true\n")
+
+@test("a payload in another's payload, and a closure's body, are read once at the enum they fit")
+xwp_nested()
+    if xvr_no_library() then return
+
+    xwp_answers(XwpGeneric, XwpPlain, "val x = Some(Hit(\"a\"))\nprintln(x is Some(G.Hit(\"a\")))\n", "true\n")
+    xwp_answers("enum G[F]\n    Run(f: F, n: int)", "enum E\n    Run(f: &Fn() -> int)",
+                "val k = 41\nval x = Run(() -> k + 1)\n\nx match\n    Run(f) -> println(f())\n", "42\n")
+end xwp_nested
+
+@test("another wildcard's function, extern or struct of the name is refused, whatever the payload")
+xwp_other_kinds()
+    if xvr_no_library() then return
+
+    for other in ["Hit(s: string) -> int = 1", "extern \"abs\" Hit(x: int) -> int", "struct Hit\n    s: string"]
+        xwp_refused(XwpGeneric, other, "val x = Hit(1)\n")
+        xwp_answers(XwpGeneric, other, "val x: G[int] = Hit(1)\nprintln(x is Hit(1))\n", "true\n")
+    end for
+end xwp_other_kinds
+
+@test("the standard module is one of the wildcards, and its generic variants are told apart as any are")
+xwp_standard_module()
+    if xvr_no_library() then return
+
+    val a = "enum E\n    Some(a: int, b: int)\n    Ok(n: int)"
+
+    xwp_answers(a, "val far: int = 1", "val x = Some(3)\nval y = Some(3, 4)\nprintln(x.unwrap(), y is E.Some(3, 4))\n",
+                "3 true\n")
+
+    val both = xvr_ir(xwp_files(a, XwpPlain, "import a.*\n\nval x = Ok(1)\n"))
+
+    assert_eq(xvr_count(both, "error: 'Ok' is offered by 'sysl.*' and 'a.*'"), 1, both)
+
+    val open = xvr_ir(xwp_files(a, XwpPlain, "import a.*\n\nval x = Ok(\"a\")\n"))
+
+    assert_eq(xvr_count(open, "error: cannot infer the type argument 'E' of 'Ok'"), 1, open)
+end xwp_standard_module
+
+@test("a generic enum's variant imported by name is that enum's, beside another wildcard's")
+xwp_selector()
+    if xvr_no_library() then return
+
+    for body in ["val x = Hit(\"a\")\nprintln(x is Hit(\"a\"))\n", "val x = Hit(1)\nprintln(x is G.Hit(1))\n"]
+        assert_eq(xvr_ran(xwp_files(XwpGeneric, "enum E\n    Hit(n: int)", "import a.*\nimport b.*\nimport a.Hit\n\n" + body)),
+                  "true\n", body)
+
+@test("two enums of one module are told apart the same way")
+xwp_one_module()
+    if xvr_no_library() then return
+
+    val both = "enum E\n    Hit(n: int)\n\nenum G[T]\n    Hit(v: T)\n\n"
+
+    assert_eq(xvr_ran([("main.sysl", both + "val x = Hit(\"a\")\nprintln(x is G.Hit(\"a\"))\n")]), "true\n")
+
+    val said = xvr_ir([("main.sysl", both + "val x = Hit(1)\n")])
+
+    assert_eq(xvr_count(said, "error: 'Hit' is a variant of 'E' and 'G', and nothing here says which"), 1, said)
+end xwp_one_module
+
+@test("a generic enum's payload may be named, in any order, where its enum is the only one")
+xwp_named_payload()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("main.sysl", "enum G[T]\n    Hit(v: T, k: int)\n\nval x = Hit(k = 1, v = \"a\")\n" +
+                                     "val y = G.Hit(k = 2, v = 'c')\nprintln(x is Hit(\"a\", 1), y is Hit('c', 2))\n")]),
+              "true true\n")
