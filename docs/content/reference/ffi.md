@@ -2470,6 +2470,7 @@ not a warning:
 | `*const T` | `const T *`, and `uint8_t * const *` for a `*const *u8` |
 | `*unit` | `void *` — the opaque pointer an allocator or a context argument is |
 | a `*[N]T` parameter | `T name[N]`, the array C's caller passes by name; `const T name[N]` for `*const [N]T` |
+| an integer wider than the target's C has, behind a pointer | `void`, with the sysl type in a comment: `const void /* u256 */ *` for a `*const u256` on AArch64, and the same for a pointer to an array of them. Where C lays the integer out — a field, an exported variable, an exported `type` — it is `SYSL_ALIGNED(16) uint8_t name[32]`, its size and boundary in sysl |
 | a [`c type`](#c-type--a-width-only-the-c-compiler-can-work-out) | its C name, with the headers its file `@include`s included |
 
 ```sysl build=c
