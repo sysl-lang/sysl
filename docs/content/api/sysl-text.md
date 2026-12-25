@@ -325,7 +325,7 @@ it occupies two. `cluster_columns` carries the rule and the cases.
 
 **`columns` is the one to reach for by default, and this is the one to reach for when the text
 might hold emoji.** The reason is a cost rather than a preference. Segmenting text into clusters
-needs the Unicode Character Database -- 330 KB of tables -- and `columns` needs 502 ranges of its
+needs the Unicode Character Database -- 340 KB of tables -- and `columns` needs 508 ranges of its
 own and nothing else. `columns` is what lays out a diagnostic's caret and a table of numbers, on
 a board as much as on a workstation; a program that measures user-supplied text with emoji in it
 has asked for the database and gets it. `library/unicode.md` is where that trade is stated in
@@ -773,7 +773,7 @@ of locale this library does not have.
 is full casing and two characters; the simple mapping has none, so `to_upper("straße")` is
 `STRAßE`. `sysl.unicode.to_upper` carries the detail.
 
-**A program that never calls this links no table.** The database is 330 KB and `sysl.text` is not
+**A program that never calls this links no table.** The database is 340 KB and `sysl.text` is not
 optional -- it is what places a diagnostic's caret -- so the two facts have to be stated together
 or the first reads as a cost every program pays. It is not: the library is one archive with an
 object per C file, a member is pulled in only to resolve a symbol something already referenced,

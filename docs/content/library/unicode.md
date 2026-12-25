@@ -75,7 +75,7 @@ one.
 **`simple_fold` is the same key for one character**, for a caller that has a `char` and no heap: a
 case-insensitive matcher stepping through two strings, a regex engine's `(?i)`, a hash that must give
 `K` and `k` one bucket. It is CaseFolding.txt's statuses **C** and **S** — one character in, one out —
-from a table of 209 runs that allocates nothing and is linked only by a program that calls it.
+from a table of 219 runs that allocates nothing and is linked only by a program that calls it.
 
 ```sysl
 import sysl.unicode.{simple_fold, to_lower}
@@ -281,7 +281,7 @@ Nothing at all to a program that does not call into it.
 The standard library is compiled to an archive with one object per C file it carries, an archive
 member is pulled in only to resolve a symbol something already referenced, and the link then drops
 what nothing reaches. A program whose whole text is `println(1)` carries no table. A program that calls
-`to_upper` carries about 330 KB, nearly all of it the database.
+`to_upper` carries about 340 KB, nearly all of it the database.
 
 That is worth stating plainly because the argument against putting a Unicode table in the standard
 library has always been that `sysl.text` is not optional. It is not optional, and it does not follow:
@@ -294,5 +294,5 @@ own suite boots five emulated boards, uppercases `é` on each and reads the answ
 
 **On a small enough part it does not fit, and that is the honest number.** The sixth board in that
 suite is a micro:bit, whose nRF51 has 256 KB of flash; linking the database into it overflows by
-82,180 bytes. Nothing is wrong there — a 330 KB table does not go into a 256 KB part, and a board
+more than 80 KB. Nothing is wrong there — a 340 KB table does not go into a 256 KB part, and a board
 that wants case mapping needs room for it.

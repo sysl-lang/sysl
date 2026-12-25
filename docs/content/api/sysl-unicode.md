@@ -350,7 +350,7 @@ unicode_version() -> string
 ```
 
 The version of the Unicode Character Database this module answers from, as the standard writes
-it -- `"17.0.0"` and so on.
+it -- `"18.0.0"` and so on.
 
 It is here because a program that stores normalized text has to be able to say which version
 normalized it: normalization is stable across versions for characters that were already assigned,

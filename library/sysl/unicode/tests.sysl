@@ -49,7 +49,7 @@ sharp_s_has_no_simple_uppercase()
 // table would give the wrong uppercase. A sign that lowercases to an ordinary letter -- Kelvin to
 // `k`, Ohm to `ω`, Angstrom to `å` -- does not get that letter back, which uppercases to its own
 // capital; `ſ` and `ς` uppercase to the capitals of `s` and `σ`, which lowercase to `s` and `σ`;
-// `İ` and `ı` cross into ASCII from opposite ends. Each was compared against UnicodeData.txt 17.0.0.
+// `İ` and `ı` cross into ASCII from opposite ends. Each was compared against UnicodeData.txt 18.0.0.
 @test("the case mappings are the database's own, not one direction inverted")
 case_mapping_is_not_an_inverse()
     assert_eq(to_lower('\u{212a}'), 'k')
@@ -78,6 +78,25 @@ cherokee_and_georgian_case()
     assert_eq(to_upper('ა'), 'Ა')
     assert_eq(to_title('ა'), 'ა')
     assert_eq(to_lower('Ა'), 'ა')
+
+// Capitals Unicode 18 added, in both of the ways it adds one. U+0277 and U+AB4B are letters that had
+// no capital before it, so an older table leaves them as they are; U+1DF40 and U+1DF41 are new
+// together.
+@test("a letter that gained a capital in Unicode 18 maps to it and back")
+unicode_18_case_pairs()
+    for (small, capital) in [('\u{277}', '\u{a7dd}'), ('\u{27c}', '\u{a7e2}'), ('\u{ab4b}', '\u{ab6c}'),
+                             ('\u{ab4c}', '\u{ab6d}'), ('\u{1df41}', '\u{1df40}')] do
+        assert_eq(to_upper(small), capital)
+        assert_eq(to_title(small), capital)
+        assert_eq(to_lower(capital), small)
+        assert_eq(simple_fold(capital), small)
+        assert_eq(fold(s"${capital}"), s"${small}")
+        assert(is_upper(capital) && is_lower(small))
+        assert_eq(category(capital), Category.Lu)
+
+    // The ligature U+1DF95 is `ß` with a descender: `ß` under simple folding, `ss` under full.
+    assert_eq(simple_fold('\u{1df95}'), 'ß')
+    assert_eq(fold("\u{1df95}"), "ss")
 
 // Titlecase is a third answer rather than a synonym for uppercase, and the characters that exist to
 // show it are the digraphs: each of the three forms maps to the other two.
@@ -136,6 +155,23 @@ category_is_the_databases()
 @test("an unassigned code point is Cn")
 unassigned_is_cn()
     assert_eq(category(char(0x0378u32)), Category.Cn)
+
+// One of each kind of character Unicode 18 added, every one of them `Cn` before it: a letter of an
+// older script, the first and last of the seal characters and the code point after them, a Jurchen
+// ideograph, a mark, a letter number, a currency sign and an emoji.
+@test("the characters Unicode 18 added have their categories")
+unicode_18_categories()
+    assert_eq(category('\u{558}'), Category.Lm)
+    assert_eq(category('\u{10ed9}'), Category.Lo)
+    assert_eq(category('\u{3d000}'), Category.Lo)
+    assert_eq(category('\u{3fc3f}'), Category.Lo)
+    assert_eq(category('\u{3fc40}'), Category.Cn)
+    assert_eq(category('\u{18e00}'), Category.Lo)
+    assert_eq(category('\u{5c8}'), Category.Mn)
+    assert_eq(category('\u{12550}'), Category.Nl)
+    assert_eq(category('\u{20c2}'), Category.Sc)
+    assert_eq(category('\u{1fadd}'), Category.So)
+    assert(is_alpha('\u{3d000}') && is_mark('\u{5c8}'))
 
 // `is_upper` and `is_lower` are not `category(c) == Lu` and `== Ll`, and writing them that way is
 // the obvious mistake -- it was made here first and this case is what found it. The database's own
@@ -211,6 +247,17 @@ compat_differs_from_canonical()
     assert_eq(normalize(Form.Nfc, "ﬁ"), "ﬁ")
     assert_eq(normalize(Form.Nfkc, "²"), "2")
 
+// The trailing consonants that compose onto a syllable start at U+11A8. U+11A7 is the vowel before
+// them, one below the range, so it stays where it was written after a syllable that has no trailing
+// consonant yet.
+@test("the vowel below the Hangul trailing consonants does not compose")
+nfc_keeps_the_jamo_below_the_trailing_consonants()
+    assert_eq(normalize(Form.Nfc, "\u{ac00}\u{11a7}"), "\u{ac00}\u{11a7}")
+    assert_eq(normalize(Form.Nfc, "\u{1100}\u{1161}\u{11a7}"), "\u{ac00}\u{11a7}")
+    assert_eq(normalize(Form.Nfc, "\u{ac00}\u{11a8}"), "\u{ac01}")
+    assert_eq(normalize(Form.Nfc, "\u{ac00}\u{11c2}"), "\u{ac1b}")
+    assert_eq(normalize(Form.Nfc, "\u{ac00}\u{11c3}"), "\u{ac00}\u{11c3}")
+
 // Normalizing already-normal text is the identity, which is what makes it safe to run over anything.
 @test("normalizing is idempotent and leaves plain text alone")
 normalize_is_idempotent()
@@ -251,7 +298,7 @@ fold_reorders_casefold_introduced_mark()
 
 // -- canonical combining class --------------------------------------------------------------------
 
-// Each value is UnicodeData.txt 17.0.0's field 3 for that code point, one or more for every class a
+// Each value is UnicodeData.txt 18.0.0's field 3 for that code point, one or more for every class a
 // renderer places by: below, attached, overlay, nukta, virama, above, the double marks, a fixed
 // position class, and the spacing marks outside the BMP.
 @test("combining_class answers the database's own numbers")
@@ -275,6 +322,11 @@ combining_class_values()
     assert_eq(combining_class('\u{f71}'), 129)
     assert_eq(combining_class('\u{1d165}'), 216)
     assert_eq(combining_class('\u{1d16d}'), 226)
+    // Marks Unicode 18 added.
+    assert_eq(combining_class('\u{5c8}'), 10)
+    assert_eq(combining_class('\u{10ef4}'), 220)
+    assert_eq(combining_class('\u{10ef9}'), 230)
+    assert_eq(combining_class('\u{1d25b}'), 1)
 
 // Class 0 is most characters, and being a mark does not take one out of it.
 @test("a base, a class-0 mark and an unassigned code point answer 0")
@@ -289,7 +341,7 @@ combining_class_zero()
     assert_eq(combining_class('\u{378}'), 0)
     assert_eq(combining_class('\u{10ffff}'), 0)
 
-// Every code point at once, against what UnicodeData.txt 17.0.0 (the SHA-256 is in `unicode.sysl`)
+// Every code point at once, against what UnicodeData.txt 18.0.0 (the SHA-256 is in `unicode.sysl`)
 // gives: how many have a class, how many classes there are, the sum of the classes, and the sum of
 // each code point times its class, which moves if a class lands on a neighbor. Every one of them is
 // a mark.
@@ -317,10 +369,10 @@ combining_class_every_code_point()
                 total += u64(k)
                 weighted += u64(k) * u64(u)
 
-    assert_eq(marked, 968)
+    assert_eq(marked, 1002)
     assert_eq(classes, 55)
-    assert_eq(total, 181285u64)
-    assert_eq(weighted, 5274668163u64)
+    assert_eq(total, 188024u64)
+    assert_eq(weighted, 5727445755u64)
 
 @test("NFD puts marks in ascending order of class")
 nfd_orders_by_combining_class()
@@ -333,6 +385,13 @@ nfd_orders_by_combining_class()
     assert_eq(normalize(Form.Nfd, "a\u{300}\u{301}"), "a\u{300}\u{301}")
     // A class-0 mark is a wall that nothing moves across.
     assert_eq(normalize(Form.Nfd, "a\u{301}\u{20dd}\u{316}"), "a\u{301}\u{20dd}\u{316}")
+    // Two Arabic marks Unicode 18 added, 230 and 220, which move past each other and past an older
+    // mark in every form.
+    for f in [Form.Nfd, Form.Nfc, Form.Nfkd, Form.Nfkc] do
+        assert_eq(normalize(f, "\u{628}\u{10ef9}\u{10ef4}"), "\u{628}\u{10ef4}\u{10ef9}")
+        assert_eq(normalize(f, "\u{628}\u{10ef4}\u{10ef9}"), "\u{628}\u{10ef4}\u{10ef9}")
+        assert_eq(normalize(f, "\u{628}\u{64e}\u{10ef4}"), "\u{628}\u{64e}\u{10ef4}")
+        assert_eq(normalize(f, "\u{628}\u{10ef4}\u{64e}"), "\u{628}\u{64e}\u{10ef4}")
 
 // The same over every mark that has a class and no decomposition of its own: set after the highest
 // class it moves ahead of it, and set before the lowest it moves behind.
@@ -377,6 +436,35 @@ graphemes_join_and_pair()
     assert_eq(grapheme_count("\u{1f1e8}\u{1f1e6}\u{1f1ec}\u{1f1e7}".bytes), 2)
     assert_eq(grapheme_count("\u{1f1e8}\u{1f1e6}\u{1f1ec}\u{1f1e7} flags".bytes), 8)
 
+// Rule GB9c of UAX #29, as Unicode 18 has it: a conjunct linker (a virama) binds the consonant after
+// it, whatever came before the linker and however many extending marks come between. Until 18 the
+// rule needed a consonant in front of the linker as well.
+@test("a virama binds the consonant after it, with or without one before it")
+graphemes_bind_after_a_linker()
+    // Consonant, virama, consonant.
+    assert_eq(grapheme_count("\u{915}\u{94d}\u{924}".bytes), 1)
+    // Nothing before the virama, and then something that is not a consonant.
+    assert_eq(grapheme_count("\u{94d}\u{915}".bytes), 1)
+    assert_eq(grapheme_count("a\u{94d}\u{924}".bytes), 1)
+    assert_eq(grapheme_count("?\u{94d}\u{924}".bytes), 1)
+    // A linker that is a letter rather than a mark: it breaks from what is before it all the same.
+    assert_eq(grapheme_count("\u{1cf5}\u{915}".bytes), 1)
+    assert_eq(grapheme_count("a\u{1cf5}\u{915}".bytes), 2)
+    // Extending marks between the two do not undo it.
+    assert_eq(grapheme_count("\u{94d}\u{308}\u{308}\u{915}".bytes), 1)
+    // The rule carries across a chain.
+    assert_eq(grapheme_count("a\u{94d}\u{924}\u{94d}\u{915}".bytes), 1)
+
+@test("a consonant with no virama before it starts a cluster")
+graphemes_break_without_a_linker()
+    assert_eq(grapheme_count("\u{915}\u{924}".bytes), 2)
+    assert_eq(grapheme_count("\u{915}\u{308}\u{924}".bytes), 2)
+    // A virama binds a consonant and nothing else, and one binding is not carried past it.
+    assert_eq(grapheme_count("\u{94d}a".bytes), 2)
+    assert_eq(grapheme_count("\u{94d}\u{915}\u{924}".bytes), 2)
+    // A zero-width non-joiner after the virama asks for the break.
+    assert_eq(grapheme_count("\u{1cf5}\u{200c}\u{995}".bytes), 2)
+
 // The clusters are views onto the bytes they were made over, so a walk allocates nothing and each
 // piece can be read where it lies.
 @test("the walk answers the clusters in order")
@@ -408,12 +496,12 @@ graphemes_survive_malformed_bytes()
 
 // -- simple case folding --------------------------------------------------------------------------
 
-// **Every code point, against the data file.** `fold_pairs` is CaseFolding.txt 17.0.0 (SHA-256
-// ff8d8fefbf123574205085d6714c36149eb946d717a0c585c27f0f4ef58c4183) filtered to status C and S and
+// **Every code point, against the data file.** `fold_pairs` is CaseFolding.txt 18.0.0 (SHA-256
+// a004797658a457bec4dc11683e39f69249ea3b595b752dbea6721c4c9f587b0d) filtered to status C and S and
 // written out one pair per line, unmerged -- so it is independent of the run table `simple_fold`
-// reads. It was also checked against Python 3.15's `str.casefold` (Unicode 17.0.0): wherever the
-// full folding is one character it equals this table, and the only code points where it is longer
-// are the status F ones.
+// reads. It was also checked against Python 3.15's `str.casefold` (Unicode 17.0.0): over the
+// characters 17.0.0 has, wherever the full folding is one character it equals this table, and the
+// only code points where it is longer are the status F ones.
 @test("simple_fold agrees with CaseFolding.txt status C and S at every code point")
 simple_fold_matches_the_data_file_everywhere()
     var next: usize = 0
@@ -480,7 +568,7 @@ simple_fold_versus_to_lower()
     assert_eq(to_lower('ſ'), 'ſ')
     assert_eq(simple_fold('ſ'), 's')
 
-private val fold_pairs: [1512](u32, u32) = [
+private val fold_pairs: [1533](u32, u32) = [
     (0x00041, 0x00061),
     (0x00042, 0x00062),
     (0x00043, 0x00063),
@@ -1578,7 +1666,11 @@ private val fold_pairs: [1512](u32, u32) = [
     (0x0a7d8, 0x0a7d9),
     (0x0a7da, 0x0a7db),
     (0x0a7dc, 0x0019b),
+    (0x0a7dd, 0x00277),
+    (0x0a7e2, 0x0027c),
     (0x0a7f5, 0x0a7f6),
+    (0x0ab6c, 0x0ab4b),
+    (0x0ab6d, 0x0ab4c),
     (0x0ab70, 0x013a0),
     (0x0ab71, 0x013a1),
     (0x0ab72, 0x013a2),
@@ -1959,6 +2051,23 @@ private val fold_pairs: [1512](u32, u32) = [
     (0x16eb6, 0x16ed1),
     (0x16eb7, 0x16ed2),
     (0x16eb8, 0x16ed3),
+    (0x1df40, 0x1df41),
+    (0x1df48, 0x1df49),
+    (0x1df4a, 0x1df4b),
+    (0x1df4d, 0x1df4e),
+    (0x1df51, 0x1df52),
+    (0x1df68, 0x1df69),
+    (0x1df6a, 0x1df6b),
+    (0x1df6c, 0x1df6d),
+    (0x1df6e, 0x1df6f),
+    (0x1df72, 0x1df73),
+    (0x1df74, 0x1df75),
+    (0x1df76, 0x1df77),
+    (0x1df78, 0x1df79),
+    (0x1df7a, 0x1df7b),
+    (0x1df7c, 0x1df7d),
+    (0x1df7e, 0x1df7f),
+    (0x1df95, 0x000df),
     (0x1e900, 0x1e922),
     (0x1e901, 0x1e923),
     (0x1e902, 0x1e924),
