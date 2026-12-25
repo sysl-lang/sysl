@@ -1,0 +1,243 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// What a foreign call writes of what a scope lends (`lend_check.sysl`'s `foreign_into`), through any
+// function that hands C a pointer of its caller's.
+//
+// The axes and their cells: how the pointer travels to C (one function, two, a method, a trait object,
+// a closure, a recursive function, a generic one, an exported one, a field's address, an element's, a
+// view's data, a pointer to a pointer, a pointer in a struct); whose storage it leads to (the lend's,
+// the child's own); who calls (a child, the scope's body); what C is handed (a writable pointer, a
+// `*const` one, a number, a pointer to something counted, `...`). Skipped: a refusal of a struct passed
+// to C by value on every ABI, since the check reads types and not registers.
+
+// `child` run in a scoped child beside a lent `b`, `body` in the scope's own body.
+private lfc_program(before: string, child: string, body: string = "") -> string =
+    "import sysl.threads.scope\n" + before + """
+
+        extern "frexp" c_frexp(x: f64, e: *i32) -> f64
+
+        struct Box
+            n: i64
+            m: i32
+
+        @noinline
+        poke(p: *i32)
+            c_frexp(8.0, p)
+
+        val b: &Box = Box(1, 2)
+        val r = scope((s) ->
+            val j = s.spawn(() ->
+        """ + lfc_lines(child, "        ") + "        b.m)\n" + lfc_lines(body, "    ") +
+        "    j.join())\nprintln(r, b.n)\n"
+
+private lfc_lines(text: string, pad: string) -> string
+    var out = ""
+
+    for line in lines_of(text)
+        if line != "" then out += s"$pad$line\n"
+
+    out
+end lfc_lines
+
+// What building and running `text` says: the output, or the compiler's refusal.
+private lfc_run(text: string) -> (bool, string)
+    val root = make_temp_dir("sysl-lfc").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val made = build_native_program(root, None, None, DefaultOptimization, Some(exe))
+    val got = made match
+        Err(why) -> (false, failure_text(why))
+        Ok(_) -> capture(exe, [], "", [], true) match
+            Ok(o) -> (true, o.text)
+            Err(_) -> (false, "the program that was built could not be run")
+
+    remove_dir_all(root).unwrap_or(())
+    got
+end lfc_run
+
+private lfc_accepted(before: string, child: string, body: string = "")
+    val text = lfc_program(before, child, body)
+    val got = lfc_run(text)
+
+    assert(got.0 && got.1 == "2 1\n", s"$text\n${got.1}")
+end lfc_accepted
+
+private lfc_refused(part: string, before: string, child: string, body: string = "")
+    val text = lfc_program(before, child, body)
+    val got = lfc_run(text)
+
+    assert(!got.0 && got.1.contains(part), s"$text\n${got.1}")
+end lfc_refused
+
+private lfc_lent() -> string = "is lent to the threads of this scope"
+
+private lfc_through(name: string) -> string =
+    s"this '$name' writes through 'b.m', which reaches what 'b' does, and 'b' is lent to the threads of this scope"
+
+private lfc_mine(call: string) -> string = s"var e: i32 = 0\n$call\n"
+
+@test("lfc_ a function that hands C its parameter is refused what is lent, one and two deep, and takes the child's own")
+lfc_wrappers()
+    if xvr_no_library() then return
+
+    val two = "poke2(p: *i32)\n    poke(p)\n"
+
+    lfc_refused(lfc_through("poke"), "", "poke(&b.m)")
+    lfc_refused(lfc_through("poke2"), two, "poke2(&b.m)")
+    lfc_refused("this 'poke' writes through 'b.m', which this scope lends to the thread spawned at", "", "",
+                "poke(&b.m)")
+    lfc_refused("this 'c_frexp' writes through 'b.m', which this scope lends to the thread spawned at", "", "",
+                "c_frexp(8.0, &b.m)")
+    lfc_refused("this 'c_frexp' writes through 'p', which reaches what 'b' does", "", "val p = &b.m\nc_frexp(8.0, p)")
+    lfc_accepted("", lfc_mine("poke(&e)"), lfc_mine("poke(&e)"))
+    lfc_accepted(two, lfc_mine("poke2(&e)") + "val o: &Box = Box(3, 4)\npoke2(&o.m)")
+end lfc_wrappers
+
+@test("lfc_ a method, a trait object, a closure, a recursive and a generic function that hand C a pointer are judged alike")
+lfc_callables()
+    if xvr_no_library() then return
+
+    val method = "struct Pen\n    k: int\n\n    mark(*self, p: *i32)\n        poke(p)\n"
+    val object = "trait Marks\n    mark(*self, p: *i32)\n\nstruct Pen\n    k: int\n\nimpl Marks for Pen\n" +
+        "    mark(*self, p: *i32)\n        poke(p)\n"
+    val again = "again(p: *i32, n: int)\n    if n == 0 then poke(p) else again(p, n - 1)\n"
+    val wipe = "import sysl.raw.ptr_cast\n\nextern \"memset\" c_memset(p: *u8, c: i32, n: usize) -> *u8\n\n" +
+        "wipe[T](p: *T)\n    c_memset(ptr_cast[*u8](p), 0, sizeof(T))\n"
+
+    // What declares it, and the call around the pointer.
+    for c in [(method, "var w = Pen(1)\nw.mark(", ")"), (object, "val w: &Marks = Pen(1)\nw.mark(", ")"),
+              ("", "val f = (p: *i32) -> poke(p)\nf(", ")"), (again, "again(", ", 3)"), (wipe, "wipe(", ")")]
+        lfc_refused("writes through 'b.m', which reaches what 'b' does", c.0, c.1 + "&b.m" + c.2)
+        lfc_accepted(c.0, lfc_mine(c.1 + "&e" + c.2))
+    end for
+
+    lfc_refused(lfc_lent(), "", "val f = () -> poke(&b.m)\nf()")
+    lfc_refused(lfc_lent(), wipe, "wipe(&*b)")
+end lfc_callables
+
+@test("lfc_ a pointer worked out in the function from its parameter leads where the parameter does")
+lfc_derived()
+    if xvr_no_library() then return
+
+    val field = "of_field(b: *Box)\n    c_frexp(8.0, &b.m)\n"
+    val counted = "of_ref(b: &Box)\n    c_frexp(8.0, &b.m)\n"
+    val along = "along(p: *i32)\n    c_frexp(8.0, &p[1])\n"
+    val view = "of_view(v: []i32)\n    c_frexp(8.0, &v[0])\n\nstruct Rec\n    d: [4]i32\n\nval q: &Rec = Rec([1; 4])\n"
+
+    lfc_refused(lfc_lent(), field, "of_field(&*b)")
+    lfc_accepted(field, "var o = Box(3, 4)\nof_field(&o)")
+    lfc_refused("this 'of_ref' writes through 'b', which reaches what 'b' does", counted, "of_ref(b)")
+    lfc_accepted(counted, "of_ref(Box(3, 4))")
+    lfc_refused(lfc_through("along"), along, "along(&b.m)")
+    lfc_accepted(along, "var e: [2]i32 = [0; 2]\nalong(&e[0])")
+    lfc_refused("'q' is lent to the threads of this scope", view, "of_view(q.d[..])\nassert(q.d[1] == 1)")
+    lfc_accepted(view, "var e: [2]i32 = [0; 2]\nof_view(e[..])\nassert(q.d[1] == 1)")
+    lfc_accepted("import sysl.buf.{Buf, buf}\n", "var e: Buf[i32] = buf()\ne.push(3)\npoke(&e[0])\ne[0] = 5")
+end lfc_derived
+
+// A pointer C may load from what it is handed: out of a struct, by value or by address, or through a
+// pointer to a pointer.
+@test("lfc_ a pointer that a struct or another pointer hands C is written through as well")
+lfc_held()
+    if xvr_no_library() then return
+
+    val hold = "struct Hold\n    at: *i32\n\nextern \"lfc_take\" c_take(h: Hold)\nextern \"lfc_look\" c_look(h: *Hold)\n\n" +
+        "give(h: Hold)\n    c_take(h)\n\nshow(h: *Hold)\n    c_look(h)\n"
+    val twice = "extern \"lfc_two\" c_two(p: **i32)\n\ngive(p: **i32)\n    c_two(p)\n"
+    val number = "extern \"strtod\" c_strtod(s: *const u8, end: **u8) -> f64\n\nnumber(s: *const u8) -> f64\n" +
+        "    var end: *u8 = null\n    c_strtod(s, &end)\n"
+
+    lfc_refused(lfc_lent(), hold, "give(Hold(&b.m))")
+    lfc_refused(lfc_lent(), hold, "c_take(Hold(&b.m))")
+    lfc_refused(lfc_lent(), hold, "var h = Hold(&b.m)\nshow(&h)")
+    lfc_refused(lfc_lent(), twice, "var q = &b.m\ngive(&q)")
+    lfc_refused(lfc_lent(), twice, "var q = &b.m\nval pp = &q\nc_two(pp)")
+    lfc_refused(lfc_lent(), "of_held(h: &Rec)\n    c_frexp(8.0, h.at)\n\nstruct Rec\n    at: *i32\n\n" +
+                "var other: i32 = 0\nval q: &Rec = Rec(&other)\n", "of_held(q)")
+    lfc_accepted(number, "var text: [3]u8 = [49, 50, 0]\nassert(number(&text[0]) == 12.0)")
+end lfc_held
+
+@test("lfc_ a pointer handed on by its address is judged by what was stored through it, by sysl or by C")
+lfc_stored()
+    if xvr_no_library() then return
+
+    val set = "set(p: **i32, q: *i32)\n    *p = q\n"
+    val inner = "inner(p: **i32)\n    **p = 7\n"
+
+    lfc_refused(lfc_lent(), inner, "var q = &b.m\ninner(&q)")
+    lfc_accepted(inner, lfc_mine("var q = &e\ninner(&q)"))
+    lfc_refused(lfc_lent(), set, "var q: *i32 = null\nset(&q, &b.m)\n*q = 3")
+    lfc_accepted(set, lfc_mine("var q: *i32 = null\nset(&q, &e)\n*q = 3"))
+    lfc_refused(lfc_lent(), "", lfc_mine("var q = &e\nval pp = &q\n*pp = &b.m\n*q = 3"))
+end lfc_stored
+
+@test("lfc_ a lent object's array written through a view, and a lent 'Buf' through a pointer to a copy, are refused")
+lfc_views()
+    if xvr_no_library() then return
+
+    val first = "first(v: []i32)\n    v[0] = 9\n\nstruct Rec\n    d: [4]i32\n\nval q: &Rec = Rec([1; 4])\n"
+    val more = "import sysl.buf.{Buf, buf}\n\nmore(c: *Buf[i32])\n    c[0] = 5\n\nval q: Buf[i32] = buf()\nq.push(1)\n"
+
+    lfc_refused("'q' is lent to the threads of this scope", first, "first(q.d[..])\nassert(q.d[1] == 1)")
+    lfc_accepted(first, "var e: [2]i32 = [0; 2]\nfirst(e[..])\nassert(q.d[1] == 1)")
+    lfc_refused("'q' is lent to the threads of this scope", more, "var c = q\nmore(&c)")
+    lfc_accepted(more, "var c: Buf[i32] = buf()\nc.push(q[0])\nmore(&c)")
+end lfc_views
+
+@test("lfc_ a '*const' pointer and a number are handed to C; a pointer to a count and a variadic call are refused")
+lfc_handed()
+    if xvr_no_library() then return
+
+    val look = "extern strnlen(p: *const u8, n: usize) -> usize\nextern \"llabs\" c_llabs(n: i64) -> i64\n\n" +
+        "struct Name\n    d: [4]u8\n\nval q: &Name = Name([65, 0, 0, 0])\n\nsize(p: *const u8) -> usize = strnlen(p, 4)\n\n" +
+        "number(p: *i32)\n    c_llabs(i64(usize(p)))\n"
+    val named = "struct Named\n    s: string\n\nextern \"lfc_named\" c_named(p: *Named)\n\ngive(p: *Named)\n    c_named(p)\n"
+    val scan = "extern \"sscanf\" c_sscanf(s: *const u8, f: *const u8, ...) -> i32\n\nscan(p: *i32)\n" +
+        "    c_sscanf(c\"3\", c\"%d\", p)\n"
+
+    lfc_accepted(look, "assert(size(&q.d[0]) == 1)\nnumber(&b.m)")
+    lfc_refused("'c_named' is handed a writable pointer to a 'Named'", named, "var o = Named(\"x\")\ngive(&o)")
+    lfc_refused("'c_sscanf' reads its arguments as C likes", scan, "scan(&b.m)")
+end lfc_handed
+
+// The address of a function handed to C is a function C may call during any foreign call, with any
+// pointer it holds.
+@test("lfc_ an exported function that hands C its parameter is judged by its body, and by any pointer where C calls it")
+lfc_exported()
+    if xvr_no_library() then return
+
+    val back = "@export(\"lfc_back\")\nback(p: *i32)\n    poke(p)\n\n"
+    val named = back + "extern \"lfc_back\" c_back(p: *i32)\n"
+    val called = back + "extern \"lfc_run\" c_run(f: *extern(*i32) -> unit, p: *const i32)\n"
+
+    lfc_refused(lfc_lent(), named, "c_back(&b.m)")
+    lfc_refused(lfc_lent(), named, "val p = &b.m\nc_back(p)")
+    lfc_refused(lfc_lent(), called, "c_run(&back, &b.m)")
+end lfc_exported
+
+@test("lfc_ the library's own foreign calls run in a scope that lends")
+lfc_library()
+    if xvr_no_library() then return
+
+    lfc_accepted("import sysl.fs.read_text\nimport sysl.time.now\n",
+                 "val t = now()\nassert(read_text(\"/etc/hosts\").is_ok())", "val t = now()")
+    lfc_accepted("import sysl.threads.barrier\n\nval gate = barrier(2)\n", "gate.wait()", "gate.wait()")
+    lfc_accepted("import sysl.threads.channel\n\nvar slots: [4]int = [0; 4]\nvar ch = channel(slots[..])\nval c = &ch\n",
+                 "c.send(1)", "c.receive()")
+    lfc_accepted("import sysl.sync.SpinLock\nimport sysl.hint.black_box\n\nvar held = SpinLock(0)\nval l = &held\n",
+                 "l.with(() -> ())\nval x = black_box(b).m")
+    lfc_accepted("import sysl.container.{Map, map}\n", "var m: Map[string, int] = map()\nm.put(s\"k${b.m}\", 3)\n" +
+                 "assert(m.get(\"k2\").unwrap() == 3)\nval k = s.spawn(() -> b.n)\nassert(k.join() == 1)")
+    lfc_accepted("import sysl.fs.{create, make_temp_dir, remove_dir_all, write_text}\n",
+                 "val dir = make_temp_dir(\"lfc\").unwrap()\nwrite_text(s\"$dir/a\", \"x\").unwrap()\n" +
+                 "var f = create(s\"$dir/b\").unwrap()\nf.write(\"y\".bytes)\nf.close().unwrap()\nremove_dir_all(dir).unwrap()")
+    lfc_accepted("made() -> Result[&Box, string] = Ok(Box(3, 4))\n", "val o = made().unwrap()\npoke(&o.m)")
+    lfc_accepted("extern malloc(n: usize) -> *u8\nextern free(p: *u8)\n", "val p = malloc(8)\nassert(p != null)")
+end lfc_library
