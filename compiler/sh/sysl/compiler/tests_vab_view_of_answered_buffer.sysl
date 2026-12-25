@@ -1114,8 +1114,9 @@ vab_implementation_keeps_an_element()
         end f
         """)
 
-// TODO: un-ignore when the names a pattern binds are followed in the frame that lent the storage.
-@test(ignore: "a frame does not follow its address into a name a pattern binds")
+// -- names a pattern binds -------------------------------------------------------------------------
+
+@test("a frame follows its address into a name a match arm binds")
 vab_frame_pattern()
     vab_frame_refused(raw"""
         f()
@@ -1126,3 +1127,174 @@ vab_frame_pattern()
                 None -> ()
         end f
         """)
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+            val o = Some(&x)
+
+            o match
+                Some(q) -> stash.push(q)
+                None -> ()
+        end f
+        """)
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+
+            one(&x).pop() match
+                Some(q) -> stash.push(q)
+                None -> ()
+        end f
+        """)
+    vab_frame_refused(raw"""
+        give(p: *int) -> Result[*int, string] = Ok(p)
+
+        f()
+            var x = 41
+
+            give(&x) match
+                Ok(q) -> stash.push(q)
+                Err(_) -> ()
+        end f
+        """)
+
+@test("and into one an 'is' test binds, in an 'if' and in a 'while'")
+vab_frame_is()
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+            val o = Some(&x)
+
+            if o is Some(q) then stash.push(q)
+        end f
+        """)
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+            var o = Some(&x)
+
+            while o is Some(q)
+                stash.push(q)
+                o = None
+        end f
+        """)
+
+@test("and into one a nested, an alternative, a struct or an '@' pattern binds, and a guard's use of it")
+vab_frame_pattern_shapes()
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+            val o = Some((3, Some(&x)))
+
+            o match
+                Some((_, Some(q))) -> stash.push(q)
+                _ -> ()
+        end f
+        """)
+    vab_frame_refused(raw"""
+        enum Way
+            Left(p: *int)
+            Right(p: *int)
+
+        f()
+            var x = 41
+            val w = Right(&x)
+
+            w match
+                Left(q) | Right(q) -> stash.push(q)
+        end f
+        """)
+    vab_frame_refused(raw"""
+        struct Two
+            a: *int
+            b: int
+
+        f()
+            var x = 41
+            val t = Two(&x, 1)
+
+            t match
+                Two(q, _) -> stash.push(q)
+        end f
+        """)
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+            val o = Some(&x)
+
+            o match
+                all @ Some(_) -> stash.push(all.unwrap())
+                _ -> ()
+        end f
+        """)
+    vab_frame_refused(raw"""
+        keepit(p: *int) -> bool
+            stash.push(p)
+            true
+        end keepit
+
+        f()
+            var x = 41
+            val o = Some(&x)
+
+            o match
+                Some(q) if keepit(q) -> ()
+                _ -> ()
+        end f
+        """)
+
+@test("and into the variable of a loop over an array in place")
+vab_frame_array_loop()
+    vab_frame_refused(raw"""
+        f()
+            var x = 41
+
+            for q in [&x]
+                stash.push(q)
+        end f
+        """)
+
+@test("a name a pattern binds to another part of the value holds nothing of the frame's")
+vab_frame_pattern_accepted()
+    vab_frame_accepts(raw"""
+        f()
+            var x = 41
+
+            (&spare, &x) match
+                (p, q) ->
+                    stash.push(p)
+                    *q += 1
+        end f
+        """, 1)
+    vab_frame_accepts(raw"""
+        var seen: Buf[int] = buf()
+
+        f()
+            var x = 41
+
+            (7, &x) match
+                (n, q) -> seen.push(n + *q)
+        end f
+        """, 0)
+    vab_frame_accepts(raw"""
+        var errors: Buf[string] = buf()
+
+        parse(p: *int) -> Result[*int, string] = if *p > 0 then Ok(p) else Err("negative")
+
+        f()
+            var x = -41
+
+            parse(&x) match
+                Ok(q) -> *q += 1
+                Err(why) -> errors.push(why)
+        end f
+        """, 0)
+    vab_frame_accepts(raw"""
+        f()
+            var x = 41
+
+            Some(&x) match
+                Some(q) -> *q += 1
+                None -> ()
+        end f
+        """, 0)
