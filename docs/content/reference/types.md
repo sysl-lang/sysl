@@ -472,6 +472,22 @@ true true true true
 A NaN compares unequal to everything, itself included, as the third value shows; test for one with
 `is_nan()`.
 
+**A decimal literal too large for its type is refused** rather than read as an infinity, as an integer
+literal too large for its type is:
+
+```sysl
+val x: f32 = 1e300
+```
+
+```error
+the literal 1e300 does not fit f32, whose largest value is 3.4028235e38 — write 'f32.infinity' for an infinity
+```
+
+What is refused is a literal whose *nearest* value of the type is an infinity, so one a little past the
+largest finite value that rounds down to it is that value. A literal too small for its type rounds to
+zero and is accepted. Arithmetic and conversions that overflow give an infinity: `1e308 * 10.0` is one,
+and so is `f32(1e300)`, whose literal is a `real`.
+
 **The bare names have the outermost scope.** Anything the program declares or imports under the same
 name takes precedence — a local, a parameter, a `const`, a function — so a program that declares its
 own `infinity` keeps it:

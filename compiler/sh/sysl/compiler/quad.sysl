@@ -240,9 +240,43 @@ end quad_of_double
 // `num / den`, both positive, as the nearest value of a sixteen-bit float -- `bf16` where `brain`,
 // `f16` otherwise -- rounded once, to nearest with ties to even, and given `negative`'s sign. It is
 // held as the `real` it is, which is exact: every value of either format is a `double`.
-half_of_ratio(negative: bool, num: BigInt, den: BigInt, brain: bool) -> real
-    val fraction = if brain then 7 else 10
-    val top = if brain then 127 else 15
+half_of_ratio(negative: bool, num: BigInt, den: BigInt, brain: bool) -> real =
+    if brain then narrow_of_ratio(negative, num, den, 7, 127)
+    else narrow_of_ratio(negative, num, den, 10, 15)
+
+// A decimal literal's text as the nearest value of a float type narrower than a `double`, held as the
+// `real` it is -- rounded once, from the text, and so an infinity exactly where the nearest value is
+// one. The `double` nearest the text will not do: just below the half way to an infinity it is the
+// half way itself, which rounds the other way. `None` at every other type.
+narrow_of_text(text: string, t: Type) -> Option[real]
+    val (fraction, top) = t match
+        Floating(16, true, _) -> (7, 127)
+        Floating(16, false, _) -> (10, 15)
+        Floating(32, _, _) -> (23, 127)
+        _ -> return None
+
+    val (coef, exp) = exact_of_text(text)?
+    val negative = text.starts_with("-")
+    val m = if coef.sign() < 0 then negate(coef) else coef
+
+    if m.is_zero() then return Some(if negative then -0.0 else 0.0)
+
+    // Settled before any power is taken where the value is decades past either end, as `decimal_at`
+    // does: the largest `f32` is about 3.4e38 and the smallest about 1.4e-45.
+    val digits = int(bit_length(m) * 30103 / 100000) + 1
+
+    if exp + digits > 45 then return Some(if negative then -infinity else infinity)
+    if exp + digits < -50 then return Some(if negative then -0.0 else 0.0)
+
+    val num = if exp >= 0 then big_mul(m, big_pow(from_int(10), usize(exp))) else m
+    val den = if exp >= 0 then from_int(1) else big_pow(from_int(10), usize(-exp))
+
+    Some(narrow_of_ratio(negative, num, den, fraction, top))
+end narrow_of_text
+
+// `num / den`, both positive, as the nearest value of a float with `fraction` bits below the leading
+// one and normal exponents up to `top`, no wider than a `f32`.
+private narrow_of_ratio(negative: bool, num: BigInt, den: BigInt, fraction: int, top: int) -> real
     val (biased, field) = binary_of_ratio(num, den, fraction, 1 - top, top)
 
     var magnitude = infinity
@@ -251,14 +285,14 @@ half_of_ratio(negative: bool, num: BigInt, den: BigInt, brain: bool) -> real
         val hidden: long = if biased > 0 then long(1) << long(fraction) else 0
         val significand = real(to_u64(field).unwrap_or(0)) + real(hidden)
         // The weight of the significand's last bit, `2^(exponent - fraction)`, at most 2^120 and at
-        // least 2^-133 -- a normal `double` either way, so its pattern is written outright.
+        // least 2^-149 -- a normal `double` either way, so its pattern is written outright.
         val weight = (if biased == 0 then 1 else biased) - top - fraction
 
         magnitude = significand * real.from_bits(u64(weight + 1023) << 52)
     end if
 
     if negative then -magnitude else magnitude
-end half_of_ratio
+end narrow_of_ratio
 
 // A `double` as the nearest value of a sixteen-bit float, held as the `real` that value is. A NaN, an
 // infinity and a zero of either sign are already values of both formats.

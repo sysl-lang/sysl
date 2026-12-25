@@ -1027,6 +1027,9 @@ println(one / 4, big)
 0.25 16777216
 ```
 
+A decimal float is rounded to the nearest value of its type, and [one that would round to an infinity is
+refused](/reference/types/#infinity-and-nan).
+
 **A hexadecimal float follows C99**: a hex significand, an optional `.` and hex fraction, and a `p`
 exponent — a power of **two**, written in decimal. The `p` is required (hex digits include letters, so
 `0x1.b` is an integer and a field read), either case is accepted, and a suffix goes after the

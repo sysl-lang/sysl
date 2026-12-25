@@ -3379,8 +3379,29 @@ private literal_end(e: Expr) -> Option[RangeEnd]
 
     parsed match
         Some(d) -> Some(EndAt(d))
-        None -> None
+        None -> quad_end(e)
 end literal_end
+
+// A literal end past a `double`'s range, which only an `f128` holds and the fold would make an
+// infinity: the number it is written as.
+private quad_end(e: Expr) -> Option[RangeEnd]
+    val text = literal_text(e)
+
+    if !literal_overflows(text, real_type()) || literal_overflows(text, Floating(128, false, None)) then return None
+
+    val (coef, exp) = exact_of_text(text)?
+
+    Some(EndAt(if exp >= 0 then decimal_of(big_mul(coef, big_pow(from_int(10), usize(exp))), 0)
+               else decimal_of(coef, -exp)))
+end quad_end
+
+// A float literal's text, a negated one's with its sign; "" for anything else.
+private literal_text(e: Expr) -> string = *e.kind match
+    FloatLit(text, _) -> text
+    Unary(op, operand) -> *operand.kind match
+        FloatLit(text, _) -> if op == "-" then s"-$text" else ""
+        _ -> ""
+    _ -> ""
 
 // A folded float as a range end. An infinity is one of the two infinite ends; a finite value is the
 // decimal it is -- its short spelling where that reads back as the same double, and otherwise its
@@ -3530,6 +3551,17 @@ private bound_holds(a: &Analysis, scope: Scope, at: Span, base: Type, e: Expr) -
                 end if
             _ -> ()
         ConstFloat(f) -> b match
+            // An infinity is written by name; a literal that would round to one is refused.
+            Floating(_, _, _) ->
+                val past = overflowing_literal(cx, e, b)
+
+                if past.is_some()
+                    val written = literal_text(e)
+                    val said = if written != "" then s"the bound $written" else s"the literal ${past.unwrap()}"
+
+                    a.fault(scope, at, s"$said does not fit ${type_show(b)}")
+                    return false
+                end if
             Fixed(bits, frac, signed) ->
                 val raw = fixed_raw_of_double(real_bits(f), frac)
 
@@ -3616,6 +3648,12 @@ check_const_admits(a: &Analysis)
         // enum it is a variant of -- so the type is asked of the initializer as it is written.
         if simple_enum_type(t) && const_misread(a, cx, key, v, t, mark) then continue
 
+        // The fold holds a float as a `real` and so says nothing of a literal the constant's own type
+        // does not hold: the initializer is read at that type, which refuses the literal. Arithmetic
+        // that overflows is an infinity, and reads without complaint.
+        if (overflows_at(folded.unwrap(), t) || overflowing_literal(cx, v.init.unwrap(), underlying(t)).is_some()) &&
+           const_misread(a, cx, key, v, t, mark) then continue
+
         t match
             Constrained(_) ->
                 if const_fits(a, v, folded.unwrap(), underlying(t))
@@ -3627,6 +3665,15 @@ check_const_admits(a: &Analysis)
                             _ -> ()
             _ -> const_fits(a, v, folded.unwrap(), t)
 end check_const_admits
+
+// Whether a folded float is an infinity at a float type.
+private overflows_at(value: Const, t: Type) -> bool = value match
+    ConstFloat(f) -> underlying(t) match
+        Floating(16, brain, _) -> half_of_double(f, brain).abs() == infinity
+        Floating(32, _, _) -> f32(f).abs() == f32.infinity
+        Floating(_, _, _) -> f.abs() == infinity
+        _ -> false
+    _ -> false
 
 // Whether a constant's initializer is wrong as an expression before it is wrong as a constant, said
 // if so. The fold says nothing of a name that stands for nothing, and "not a constant expression"

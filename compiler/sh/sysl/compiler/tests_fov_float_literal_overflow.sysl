@@ -1,0 +1,361 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A decimal literal whose nearest value of its type is an infinity is refused where it stands**
+// (`reference/types.md § Infinity and NaN`), at every width and wherever a literal takes a type. One
+// past the largest finite value that rounds down to it is that value, one too small is a zero, and an
+// infinity that is named or computed is untouched.
+
+private fov_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end fov_ready
+
+// Every diagnostic a program gives, each as `line:col: message`, one to a line.
+private fov_said(text: string) -> string
+    val root = fov_tree(text)
+
+    val out = emit_llvm_text(s"$root/main.sysl", None) match
+        Err(why) -> why.message
+        Ok(made) -> fov_lines(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end fov_said
+
+private fov_tree(text: string) -> string
+    val root = make_temp_dir("sysl-fov").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    root
+end fov_tree
+
+private fov_lines(report: Buf[Placed]) -> string
+    val ordered = in_source_order(report)
+    var out = ""
+
+    for i in 0..<ordered.len()
+        val p = ordered[i]
+        val at = p.src.locate(p.diag.span.start)
+
+        if i > 0 then out += "\n"
+
+        out += s"${at.line}:${at.col}: ${p.diag.message}"
+
+    out
+end fov_lines
+
+// What a program prints, or what its build said.
+private fov_ran(text: string) -> string
+    val root = fov_tree(text)
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end fov_ran
+
+private fov_largest(name: string) -> string = name match
+    "f16" -> "65504"
+    "bf16" -> "3.3895314e38"
+    "f32" -> "3.4028235e38"
+    "f128" -> "1.189731495357231765085759326628007e4932"
+    _ -> "1.7976931348623157e308"
+
+// The refusal of `text`, a literal with its sign, at the type `name`.
+private fov_unfit(text: string, name: string) -> string
+    val sign = if text.starts_with("-") then "-" else ""
+    val end_word = if sign == "" then "largest" else "lowest"
+
+    s"the literal $text does not fit $name, whose $end_word value is $sign${fov_largest(name)} — write " +
+        s"'$sign$name.infinity' for an infinity"
+end fov_unfit
+
+private fov_refused(text: string, at: string, literal: string, name: string) =
+    assert_eq(fov_said(text), s"$at: ${fov_unfit(literal, name)}")
+
+@test("a literal past the largest value is refused at every width, either side of zero")
+fov_every_width()
+    if !fov_ready() then return
+
+    for item in [("f16", "65520.0"), ("bf16", "3.4e38"), ("f32", "1e300"), ("real", "1e999"), ("f128", "1.2e4932")]
+        val (name, text) = item
+        val col = name.len + 11
+
+        fov_refused(s"val x: $name = $text\nprintln(x)\n", s"1:$col", text, name)
+        fov_refused(s"val x: $name = -$text\nprintln(x)\n", s"1:$col", s"-$text", name)
+    end for
+
+    // The decimal exponent alone says so, however long.
+    fov_refused("val x: f32 = 1e999999999999\nprintln(x)\n", "1:14", "1e999999999999", "f32")
+end fov_every_width
+
+@test("the largest literal that rounds down to the largest value is it, and the next is refused")
+fov_the_boundary()
+    if !fov_ready() then return
+
+    // Half way between the largest value and the next power of two rounds to even, which is past it.
+    val f32_half = "340282356779733661637539395458142568448.0"
+    val bf16_half = "339617752923046005526922703901628039168.0"
+
+    assert_eq(fov_ran(raw"""
+        val h: f16 = 65519.999999999999999999999
+        val b: bf16 = 339617752923046005526922703901628039167.9
+        val s: f32 = 340282356779733661637539395458142568447.9
+        val n: f32 = -340282356779733661637539395458142568447.9
+        val r = 1.7976931348623158e308
+        val q: f128 = 1.18973149535723176508575932662800704e4932
+
+        println(h.bits() == 0x7bff, b.bits() == 0x7f7f, s.bits() == 0x7f7fffff, n.bits() == 0xff7fffff)
+        println(r.bits() == 0x7fefffffffffffff, q.bits() == 0x7ffeffffffffffffffffffffffffffff)
+        """), "true true true true\ntrue true\n")
+
+    fov_refused("val x: f16 = 65520.0\nprintln(x)\n", "1:14", "65520.0", "f16")
+    fov_refused(s"val x: bf16 = $bf16_half\nprintln(x)\n", "1:15", bf16_half, "bf16")
+    fov_refused(s"val x: f32 = $f32_half\nprintln(x)\n", "1:14", f32_half, "f32")
+    fov_refused("val x = 1.7976931348623159e308\nprintln(x)\n", "1:9", "1.7976931348623159e308", "real")
+    fov_refused("val x: f128 = 1.18973149535723176508575932662800708e4932\nprintln(x)\n", "1:15",
+                "1.18973149535723176508575932662800708e4932", "f128")
+end fov_the_boundary
+
+@test("the largest value each refusal names is accepted, and is the type's largest")
+fov_the_named_largest()
+    if !fov_ready() then return
+
+    var text = "import sysl.math.Float\n\n"
+
+    for name in ["f16", "bf16", "f32", "real"]
+        text += s"val ${name}_x: $name = ${fov_largest(name)}${if name == "f16" then ".0" else ""}\n"
+        text += s"println(${name}_x == $name.max_value())\n"
+
+    text += s"val q: f128 = ${fov_largest("f128")}\nprintln(q.bits() == 0x7ffeffffffffffffffffffffffffffff)\n"
+    assert_eq(fov_ran(text), "true\ntrue\ntrue\ntrue\ntrue\n")
+end fov_the_named_largest
+
+@test("a literal is rounded once to a narrow type, in a value, a constant and a module value")
+fov_rounded_once()
+    if !fov_ready() then return
+
+    assert_eq(fov_ran(raw"""
+        val m: f32 = 340282356779733661637539395458142568447.9
+        val again: f32 = m
+        const K: f32 = 340282356779733661637539395458142568447.9
+        const nine(x: f32) -> f32 = x
+        const Called: f32 = nine(340282356779733661637539395458142568447.9)
+        const Neg: f32 = -340282356779733661637539395458142568447.9
+
+        main()
+            val h: f16 = 1.00048828125000000000000000000000000000001
+            val s: f32 = 1.00000005960464477539062500000000000000001
+
+            println(again.bits() == m.bits(), K.bits() == m.bits(), Called.bits() == m.bits(), Neg.bits() == 0xff7fffff)
+            println(h.bits() == 0x3c01, s.bits() == 0x3f800001)
+        """), "true true true true\ntrue true\n")
+end fov_rounded_once
+
+@test("wherever a literal takes its type from its place")
+fov_every_place()
+    if !fov_ready() then return
+
+    val f = fov_unfit("1e300", "f32")
+
+    fov_refused("val x = 1e999\nprintln(x)\n", "1:9", "1e999", "real")
+    fov_refused("var x = 1e999\nprintln(x)\n", "1:9", "1e999", "real")
+    fov_refused("var x: f32 = 0.0\nx = 1e300\nprintln(x)\n", "2:5", "1e300", "f32")
+    fov_refused("take(x: f32) -> f32 = x\n\nprintln(take(1e300))\n", "3:14", "1e300", "f32")
+    fov_refused("ret() -> f32 = 1e300\n\nprintln(ret())\n", "1:16", "1e300", "f32")
+    fov_refused("val x: [2]f32 = [1.0, 1e300]\nprintln(x[0])\n", "1:23", "1e300", "f32")
+    fov_refused("val x: (f32, int) = (1e300, 1)\nprintln(x.0)\n", "1:22", "1e300", "f32")
+    fov_refused("struct S\n    a: f32\n\nprintln(S(1e300).a)\n", "4:11", "1e300", "f32")
+    fov_refused("struct G[T]\n    a: T\n\nprintln(G[f32](1e300).a)\n", "4:16", "1e300", "f32")
+    fov_refused("gen[T](a: T, b: T) -> T = a\n\nval y: f32 = 1.5\nprintln(gen(y, 1e300))\n", "4:16", "1e300", "f32")
+    fov_refused("val c = true\nval x: f32 = if c then 1e300 else 1.0\nprintln(x)\n", "2:24", "1e300", "f32")
+    fov_refused("val x: <4>f32 = 1e300\nprintln(x[0])\n", "1:17", "1e300", "f32")
+    fov_refused("println(1e999)\n", "1:9", "1e999", "real")
+
+    // A `new` type and a name for a type hold what their base does.
+    assert_eq(fov_said("type Meters = new f32\n\nval x: Meters = 1e300\nprintln(f32(x))\n"), s"3:17: $f")
+    assert(fov_said("type Alias = f32\n\nval x: Alias = 1e300\nprintln(x)\n").starts_with("3:16: the literal 1e300 does not fit "))
+end fov_every_place
+
+@test("in a generic enum's payload, where the position settles the argument")
+fov_enum_payload()
+    if !fov_ready() then return
+
+    val e = "enum E[T]\n    Hit(v: T)\n    Miss\n\n"
+
+    fov_refused(e + "val b: E[f32] = Hit(1e300)\nb match\n    Hit(v) -> println(v)\n    Miss -> ()\n", "5:21",
+                "1e300", "f32")
+    fov_refused(e + "val b = Hit(1e999)\nb match\n    Hit(v) -> println(v)\n    Miss -> ()\n", "5:13",
+                "1e999", "real")
+end fov_enum_payload
+
+@test("in a default, of a parameter and of a field")
+fov_defaults()
+    if !fov_ready() then return
+
+    fov_refused("take(x: f32 = 1e300) -> f32 = x\n\nprintln(take(1.0))\n", "1:15", "1e300", "f32")
+    fov_refused("struct S\n    a: int\n    b: f32 = 1e300\n\nprintln(S(1, 2.0).a)\n", "3:14", "1e300", "f32")
+end fov_defaults
+
+@test("in a constant, read or not, and among the operands of one")
+fov_constants()
+    if !fov_ready() then return
+
+    fov_refused("const C: f32 = 1e300\n\nprintln(1)\n", "1:16", "1e300", "f32")
+    fov_refused("const C: f32 = 1e300\n\nprintln(C)\n", "1:16", "1e300", "f32")
+    fov_refused("const C = 1e999\n\nprintln(1)\n", "1:11", "1e999", "real")
+    fov_refused("const C: f32 = 1.0 / 1e300\n\nprintln(1)\n", "1:22", "1e300", "f32")
+    fov_refused("main()\n    const C: f32 = 1e300\n    println(1)\n", "2:20", "1e300", "f32")
+    fov_refused("val m: f32 = 1e300\n\nmain()\n    println(1)\n", "1:14", "1e300", "f32")
+
+    // An untyped constant is the literal it stands for, and the refusal names it.
+    val named = "the constant 'A' (1e300) does not fit f32, whose largest value is 3.4028235e38 — write " +
+                "'f32.infinity' for an infinity"
+
+    assert_eq(fov_said("const A = 1e300\n\nval x: f32 = A\nprintln(x)\n"), s"3:14: $named")
+    assert_eq(fov_said("const A = 1e300\nconst B: f32 = A\n\nprintln(1)\n"), s"2:16: $named")
+end fov_constants
+
+@test("in a match pattern, alone and at the end of a range")
+fov_patterns()
+    if !fov_ready() then return
+
+    fov_refused("val x: f32 = 1.0\nx match\n    1e300 -> println(1)\n    _ -> println(2)\n", "3:5", "1e300", "f32")
+    fov_refused("val x = 1.0\nx match\n    0.0..1e999 -> println(1)\n    _ -> println(2)\n", "3:10", "1e999", "real")
+end fov_patterns
+
+@test("at the width its suffix names")
+fov_suffixed()
+    if !fov_ready() then return
+
+    fov_refused("println(1e300f32)\n", "1:9", "1e300", "f32")
+    fov_refused("println(-1e300f32)\n", "1:9", "-1e300", "f32")
+    fov_refused("println(65520.0f16)\n", "1:9", "65520.0", "f16")
+    fov_refused("println(3.4e38bf16)\n", "1:9", "3.4e38", "bf16")
+    fov_refused("println(1e999f64)\n", "1:9", "1e999", "real")
+    fov_refused("println(1e5000f128)\n", "1:9", "1e5000", "f128")
+end fov_suffixed
+
+@test("beside a typed operand it is read there where it fits, and at its default where it does not")
+fov_beside_an_operand()
+    if !fov_ready() then return
+
+    assert_eq(fov_ran(raw"""
+        val h: f32 = 1.5
+        val big: real = h * 1e300
+
+        println(big == 1.5e300, h < 1e300, 1e300 > h, h * 1e300 == big)
+        """), "true true true true\n")
+
+    fov_refused("val h: f32 = 1.5\nval x: f32 = h * 1e300\nprintln(x)\n", "2:18", "1e300", "f32")
+    fov_refused("var h: f32 = 1.5\nh += 1e300\nprintln(h)\n", "2:6", "1e300", "f32")
+end fov_beside_an_operand
+
+@test("an overload the literal does not fit is no candidate")
+fov_overloads()
+    if !fov_ready() then return
+
+    val two = "over(x: f16) -> string = \"f16\"\nover(x: f32) -> string = \"f32\"\n\n"
+
+    assert_eq(fov_ran(two + "println(over(1e10))\n"), "f32\n")
+    assert_eq(fov_ran("over(x: f16) -> string = \"f16\"\nover(x: f128) -> string = \"f128\"\n\nprintln(over(1e300))\n"),
+              "f128\n")
+    assert(fov_said(two + "println(over(1e39))\n").starts_with("4:9: no 'over' takes these arguments"))
+end fov_overloads
+
+@test("a type parameter's literal is held to what the parameter stands for")
+fov_type_parameter()
+    if !fov_ready() then return
+
+    val gen = "import sysl.math.Float\n\nsmall[T: Float](x: T) -> bool\n    val top: T = 1e10\n    x < top\n\n"
+
+    assert_eq(fov_ran(gen + "println(small(1.0f32), small(1.0))\n"), "true true\n")
+    fov_refused(gen + "println(small(1.0f16))\n", "4:18", "1e10", "f16")
+end fov_type_parameter
+
+@test("the literal of a conversion is a real, and only the conversion overflows")
+fov_conversions_and_arithmetic()
+    if !fov_ready() then return
+
+    assert_eq(fov_ran(raw"""
+        const Big: real = 1e308 * 10.0
+        const Narrow: f32 = f32(1e300)
+        val h: f32 = 3e38
+
+        println(f32(1e300), f16(-1e300), 1e308 * 10.0, h * 10.0, Big, Narrow)
+        """), "inf -inf inf inf inf inf\n")
+
+    fov_refused("println(f32(1e999))\n", "1:13", "1e999", "real")
+    fov_refused("println(f128(1e4000))\n", "1:14", "1e4000", "real")
+end fov_conversions_and_arithmetic
+
+@test("an infinity by name is one still, and a literal too small is a zero")
+fov_named_infinity_and_zero()
+    if !fov_ready() then return
+
+    assert_eq(fov_ran(raw"""
+        const Top: f32 = f32.infinity
+        val a: f16 = f16.infinity
+        val b: bf16 = -bf16.infinity
+
+        println(a, b, Top, infinity, -real.infinity, f128.infinity)
+
+        val z: f32 = 1e-300
+        val y: f16 = -1e-30
+        val x = 1e-999
+        val w: f128 = 1e-9999
+
+        println(z, y, x, w)
+        """), "inf -inf inf inf -inf inf\n0 -0 0 0\n")
+end fov_named_infinity_and_zero
+
+@test("an integer literal past a float's range is refused as it was")
+fov_integer_literal()
+    if !fov_ready() then return
+
+    assert_eq(fov_said("val h: f16 = 100000\nprintln(h)\n"), "1:14: the literal 100000 is not exactly an f16")
+    assert_eq(fov_ran("val h: f16 = 65504\nprintln(h.bits() == 0x7bff)\n"), "true\n")
+end fov_integer_literal
+
+@test("a range's bound past its base's largest value is refused, and one f128 holds is itself")
+fov_bounds()
+    if !fov_ready() then return
+
+    assert_eq(fov_said("type R = f32 within 0.0..1e300\n\nval x: R = 1.0\nprintln(x)\n").contains(
+                  "the bound 1e300 does not fit f32"), true)
+    assert_eq(fov_said("type R = real within -1e999..0.0\n\nval x: R = -1.0\nprintln(x)\n").contains(
+                  "the bound -1e999 does not fit real"), true)
+    assert_eq(fov_said("type R = f32 within 0.0..(1e300 * 2.0)\n\nval x: R = 1.0\nprintln(x)\n").contains(
+                  "the literal 1e300 does not fit f32"), true)
+    assert_eq(fov_ran("type R = f32 within 0.0..f32.infinity\n\nval x: R = f32.infinity\nprintln(x)\n"), "inf\n")
+
+    val wide = "type R = f128 within 0.0..1e4000\n\nvar v: f128 = 1e3000\n"
+
+    assert_eq(fov_ran(wide + "val x: R = v\nprintln(x > 1e2999)\n"), "true\n")
+    assert(!fov_ran(wide + "v = v * v\nval x: R = v\nprintln(x > 1e2999)\n").contains("true"))
+end fov_bounds

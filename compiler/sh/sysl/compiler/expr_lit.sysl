@@ -270,14 +270,83 @@ float_literal(cx: &Analyzer, span: Span, text: string, suffix: string,
         if refused.is_some() then cx.fault(span, refused.unwrap())
     end if
 
+    // One past the format's largest value is refused, as an integer past its type's is: the infinity it
+    // would round to has a name.
+    if literal_overflows(text, ty) then return cx.err(span, float_misfit(cx, text, ty, named))
+
     // At `f128` the literal is read from its text too: a `double` would round it to 53 bits first.
     if is_quad(ty)
         val (hi, lo) = quad_of_text(text).unwrap_or((0, 0))
 
         return TExpr(span, TQuadLit(hi, lo, ty))
 
-    TExpr(span, TFloatLit(double_bits(text), ty))
+    TExpr(span, TFloatLit(literal_bits(text, ty), ty))
 end float_literal
+
+// Whether a decimal literal's value, rounded to the nearest one `ty` has, is an infinity -- which is
+// not whether it is past the largest finite value: `3.4028235e38` is, and rounds down to it. A hex
+// float answers for itself (`hex_float.sysl`), and a type with no format of its own, a type parameter,
+// is asked again at what it stands for.
+literal_overflows(text: string, ty: Type) -> bool
+    if is_hex_float_text(text) then return false
+
+    ty match
+        Floating(128, _, _) -> (quad_of_text(text).unwrap_or((0, 0)).0 & QuadExponentBits) == QuadExponentBits
+        Floating(64, _, _) -> real_overflows(text)
+        Floating(_, _, _) -> narrow_of_text(text, ty).unwrap_or(0.0).abs() == infinity
+        _ -> false
+end literal_overflows
+
+private const QuadExponentBits: u64 = 0x7FFF000000000000
+
+private real_overflows(text: string) -> bool = parse_real(text).unwrap_or(0.0).abs() == infinity
+
+// The first float literal among an initializer's operands that its type does not hold, as written, `ty`
+// being the type the initializer is read at.
+overflowing_literal(cx: &Analyzer, e: Expr, ty: Type) -> Option[string] = *e.kind match
+    FloatLit(text, suffix) ->
+        val at = if suffix == "" then ty else scalar_type_named(cx, e.span, suffix).unwrap_or(ty)
+
+        if literal_overflows(text, at) then Some(text) else None
+    Unary(_, operand) -> overflowing_literal(cx, operand, ty)
+    Binary(_, l, r) -> overflowing_literal(cx, l, ty).or_else(() -> overflowing_literal(cx, r, ty))
+    _ -> None
+
+// What a float literal past its type's largest value is told: that value, and the infinity's name.
+private float_misfit(cx: &Analyzer, text: string, ty: Type, named: string) -> string
+    val negative = text.starts_with("-")
+    val sign = if negative then "-" else ""
+
+    val (name, largest) = ty match
+        Floating(16, true, _) -> ("bf16", "3.3895314e38")
+        Floating(16, false, _) -> ("f16", "65504")
+        Floating(32, _, _) -> ("f32", "3.4028235e38")
+        Floating(128, _, _) -> ("f128", "1.189731495357231765085759326628007e4932")
+        _ -> ("real", "1.7976931348623157e308")
+
+    s"${literal_shown(text, named)} does not fit ${declared_show(cx, ty)}, whose " +
+        s"${if negative then "lowest" else "largest"} value is $sign$largest — write " +
+        s"'$sign$name.infinity' for an infinity"
+end float_misfit
+
+// The `double` a literal is carried as at `ty`: the one nearest its text, unless rounding that on to
+// a narrower type gives another value than rounding the text does, which it can where the `double`
+// lies half way between two of the type's. The type's own nearest value is carried there.
+private literal_bits(text: string, ty: Type) -> long
+    val bits = double_bits(text)
+
+    if is_hex_float_text(text) then return bits
+
+    narrow_of_text(text, ty) match
+        Some(nearest) ->
+            val wide = real_of_bits(bits)
+            val rounded = ty match
+                Floating(16, brain, _) -> half_of_double(wide, brain)
+                _ -> real(f32(wide))
+
+            if rounded == nearest then bits else signed_bits(nearest.bits())
+        None -> bits
+end literal_bits
 
 // The fixed-point type a literal's suffix names, where it names one -- `0.6i32q31`.
 private fixed_suffixed(cx: &Analyzer, span: Span, suffix: string) -> Option[Type]
