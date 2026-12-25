@@ -1,0 +1,487 @@
+module sysl.signal
+@requires(posix)
+@tests
+
+import sysl.process.{InChild, InParent, Status, exit_now, fork, pid, pipe}
+import sysl.signal.sys as ssys
+import sysl.sync.{Atomic, spin_hint}
+import sysl.threads.{ScopeSlot, scope_in}
+import sysl.time.{millis, sleep}
+
+// `finish`: a watch or a listener ended with an answer. What is held to account here is every single
+// arrival, so the action put back has to be one a test can see act: an earlier handler, which counts.
+// Every test runs in a process of its own, so a disposition one leaves is gone before the next begins.
+
+// ## The earlier handler
+
+private var sgf_acted: Atomic[usize] = Atomic(0)
+
+// It only adds to an atomic, which a signal may interrupt anything to do.
+@export("sgf_earlier_handler")
+private sgf_earlier(sig: int) -> unit
+    _ = sgf_acted.add(1)
+
+private extern "signal" sgf_install(sig: int, to: *extern(int) -> unit) -> *extern(int) -> unit
+
+// The same call, its answer read as the three-argument handler `sigaction` takes with `SA_SIGINFO`.
+private extern "signal" sgf_replaced(sig: int, to: *extern(int) -> unit) -> *extern(int, *u8, *u8) -> unit
+
+private extern "write" sgf_write(fd: int, from: *const u8, len: usize) -> isize
+private extern "read" sgf_read(fd: int, into: *u8, len: usize) -> isize
+private extern "dup" sgf_dup(fd: int) -> int
+private extern "close" sgf_close(fd: int) -> int
+
+// ## The answer
+
+@test("sgf finish answers whether the signal came since the last take, and the restored action has the next")
+sgf_finish_answers()
+    sgf_install(USR1, &sgf_earlier)
+
+    val quiet = watch(USR1).unwrap()
+
+    assert(!quiet.finish(), "an ending with no arrival reported one")
+
+    val taken = watch(USR1).unwrap()
+
+    raise(USR1).unwrap()
+    assert(taken.take(), "the arrival was not taken")
+    assert(!taken.finish(), "an arrival already taken was reported again")
+
+    val w = watch(USR1).unwrap()
+
+    raise(USR1).unwrap()
+    raise(USR1).unwrap()
+    assert_eq(sgf_acted.load(), 0)
+    assert(w.finish(), "an arrival nobody had taken was not reported")
+    assert_eq(sgf_acted.load(), 0)
+
+    raise(USR1).unwrap()
+    assert_eq(sgf_acted.load(), 1)
+    assert(!w.take() && !w.finish(), "a finished watch reported an arrival")
+    assert_eq(w.signal(), USR1)
+end sgf_finish_answers
+
+@test("sgf a listener's finish answers as a watch's does, and closes its descriptor")
+sgf_listener_finish_answers()
+    sgf_install(USR1, &sgf_earlier)
+
+    val quiet = listen(USR1).unwrap()
+
+    assert(!quiet.finish(), "an ending with no arrival reported one")
+
+    val taken = listen(USR1).unwrap()
+
+    raise(USR1).unwrap()
+    assert(taken.take(), "the arrival was not taken")
+    assert(!taken.finish(), "an arrival already taken was reported again")
+
+    val l = listen(USR1).unwrap()
+    val fd = l.fd()
+
+    raise(USR1).unwrap()
+    send(i64(pid()), USR1).unwrap()
+    assert(l.finish(), "an arrival nobody had taken was not reported")
+    assert_eq(sgf_dup(fd), -1)
+    assert_eq(l.fd(), -1)
+    assert_eq(sgf_acted.load(), 0)
+
+    raise(USR1).unwrap()
+    assert_eq(sgf_acted.load(), 1)
+    assert(!l.take() && !l.finish(), "a finished listener reported an arrival")
+end sgf_listener_finish_answers
+
+@test("sgf an arrival between the last take and a plain drop reaches neither the program nor the restored action")
+sgf_drop_says_nothing()
+    sgf_install(USR1, &sgf_earlier)
+
+    var w: Option[&Watch] = Some(watch(USR1).unwrap())
+
+    assert(!w.unwrap().take())
+    raise(USR1).unwrap()
+    w = None
+
+    assert_eq(sgf_acted.load(), 0)
+    raise(USR1).unwrap()
+    assert_eq(sgf_acted.load(), 1)
+
+// ## Dropped afterwards, and beside others
+
+@test("sgf dropping a finished watch or listener gives nothing up twice")
+sgf_drop_after_finish()
+    sgf_install(USR1, &sgf_earlier)
+
+    val keep = watch(USR1).unwrap()
+    var w: Option[&Watch] = Some(watch(USR1).unwrap())
+    var l: Option[&Listener] = Some(listen(USR1).unwrap())
+    val fd = l.unwrap().fd()
+
+    assert(!w.unwrap().finish() && !l.unwrap().finish())
+
+    // The listener's number, given to another file before the listener is dropped.
+    val (r, into) = pipe().unwrap()
+    val again = if r.fd().unwrap() == fd then fd else sgf_dup(r.fd().unwrap())
+
+    w = None
+    l = None
+
+    // Had either been given up twice, `keep` would hold no handler in and this would be acted on.
+    raise(USR1).unwrap()
+    assert_eq(sgf_acted.load(), 0)
+    assert(keep.take(), "the watch still alive did not see it")
+    assert(into.fd().is_ok())
+    assert_eq(again, fd)
+    assert_eq(sgf_close(again), 0)
+end sgf_drop_after_finish
+
+@test("sgf finishing one of several leaves the handler in, and each answers for itself")
+sgf_finish_beside_others()
+    sgf_install(USR2, &sgf_earlier)
+
+    val a = watch(USR2).unwrap()
+    val b = watch(USR2).unwrap()
+    val l = listen(USR2).unwrap()
+    val m = listen(USR2).unwrap()
+
+    raise(USR2).unwrap()
+    assert(b.take() && m.take())
+
+    assert(a.finish(), "the first watch lost its arrival")
+    assert(!b.finish(), "an arrival already taken was reported again")
+    assert(l.finish(), "the first listener lost its arrival")
+
+    raise(USR2).unwrap()
+    assert_eq(sgf_acted.load(), 0)
+    assert(m.finish(), "the last listener did not see what came after the others ended")
+
+    raise(USR2).unwrap()
+    assert_eq(sgf_acted.load(), 1)
+end sgf_finish_beside_others
+
+// ## An arrival reported before its handler ran
+//
+// kqueue's filter hears a signal as it is sent, so a take can report one whose handler has yet to run. A
+// signal blocked in every thread is that moment held open.
+
+// Each `sigset_t` below is a `[16]u64`: room for any platform's.
+private extern "sigemptyset" sgf_empty(set: *u64) -> int
+private extern "sigaddset" sgf_add(set: *u64, sig: int) -> int
+private extern "pthread_sigmask" sgf_mask(how: int, set: *const u64, old: *u64) -> int
+
+#if bsd
+private const SGF_BLOCK: int = 1
+private const SGF_UNBLOCK: int = 2
+#else
+private const SGF_BLOCK: int = 0
+private const SGF_UNBLOCK: int = 1
+#endif
+
+// `sig` blocked or unblocked in the calling thread.
+private sgf_masked(how: int, sig: int)
+    var set: [16]u64 = [0; 16]
+    var old: [16]u64 = [0; 16]
+
+    assert_eq(sgf_empty(&set[0]), 0)
+    assert_eq(sgf_add(&set[0], sig), 0)
+    assert_eq(sgf_mask(how, &set[0], &old[0]), 0)
+
+@test("sgf an arrival taken before its handler ran is not reported again by finish, and the next one is")
+sgf_taken_before_its_handler()
+    sgf_install(USR1, &sgf_earlier)
+
+    for more in [false, true]
+        val l = listen(USR1).unwrap()
+
+        sgf_masked(SGF_BLOCK, USR1)
+        send(i64(pid()), USR1).unwrap()
+
+        val early = l.take()
+
+        sgf_masked(SGF_UNBLOCK, USR1)
+
+        // Where the descriptor hears only a handler, this is the take that reports it.
+        val late = l.take()
+
+        assert(early != late, s"the arrival was taken $early while blocked and $late after")
+
+        if more then raise(USR1).unwrap()
+
+        assert_eq(l.finish(), more)
+    end for
+
+    assert_eq(sgf_acted.load(), 0)
+end sgf_taken_before_its_handler
+
+private struct SgfSlow
+    ours: *extern(int, *u8, *u8) -> unit
+    began: Atomic[int]
+
+// The handler of an arrival already sent, begun a while later on a thread of its own.
+private sgf_slow_handler(s: *SgfSlow) -> unit
+    sleep(millis(20))
+    s.began.store(1)
+    s.ours(USR1, null, null)
+
+// Were the action put back while a reported arrival still had its handler to run, that arrival would get
+// the action as well. The signal itself stays blocked in this thread, and the other runs its handler.
+@test("sgf a listener that has reported an arrival waits for its handler to run before the action is put back")
+sgf_reported_is_waited_for()
+    sgf_install(USR1, &sgf_earlier)
+    sgf_masked(SGF_BLOCK, USR1)
+
+    val l = listen(USR1).unwrap()
+    var slow = SgfSlow(sgf_counting_handler(USR1), Atomic(0))
+    val ps = &slow
+    var slots: [1]ScopeSlot = [ScopeSlot.new(); 1]
+    var again = false
+    var waited = false
+
+    scope_in(slots[..], (s) ->
+        send(i64(pid()), USR1).unwrap()
+        s.start(&sgf_slow_handler, ps)
+
+        while !l.take() do spin_hint()
+
+        again = l.finish()
+        waited = ps.began.load() == 1)
+
+    assert(waited, "the action was put back before the reported arrival's handler had run")
+    assert(!again, "an arrival already taken was reported again")
+    assert_eq(sgf_acted.load(), 0)
+end sgf_reported_is_waited_for
+
+// ## A handler that begins only after the watch has ended
+//
+// The system can hand an arrival to the handler and the thread not reach its first instruction until
+// `finish` has answered. Calling the handler then, by the address `signal` answers, is that moment.
+
+private var sgf_late_calls: Atomic[usize] = Atomic(0)
+private var sgf_ours: Option[*extern(int, *u8, *u8) -> unit] = None
+
+// The counting handler's address, with the disposition left to the earlier handler. A watch is alive.
+private sgf_counting_handler(sig: int) -> *extern(int, *u8, *u8) -> unit = sgf_replaced(sig, &sgf_earlier)
+
+@test("sgf a handler that begins after finish has answered gives the signal to the action put back, once")
+sgf_late_goes_to_the_earlier_handler()
+    sgf_install(USR1, &sgf_earlier)
+
+    val w = watch(USR1).unwrap()
+    val ours = sgf_counting_handler(USR1)
+
+    ours(USR1, null, null)
+    assert_eq(sgf_acted.load(), 0)
+    assert(w.finish(), "an arrival counted before the ending was not reported")
+
+    ours(USR1, null, null)
+    assert_eq(sgf_acted.load(), 1)
+
+    // A watch begun since is one that can report it.
+    val next = watch(USR1).unwrap()
+
+    ours(USR1, null, null)
+    assert_eq(sgf_acted.load(), 1)
+    assert(next.finish(), "the new watch did not see the late arrival")
+
+    // An ignore is an action too, and it does nothing.
+    ignore(USR1).unwrap()
+    ours(USR1, null, null)
+    assert_eq(sgf_acted.load(), 1)
+end sgf_late_goes_to_the_earlier_handler
+
+@test("sgf a handler that begins after finish has answered lets a default action end the program")
+sgf_late_goes_to_the_default()
+    fork().unwrap() match
+        InChild ->
+            val w = watch(USR1).unwrap()
+            val ours = sgf_counting_handler(USR1)
+
+            val quiet = !w.finish()
+
+            restore_default(USR1).unwrap()
+
+            if quiet then ours(USR1, null, null)
+
+            exit_now(3)
+        InParent(child) -> assert_eq(child.wait().unwrap(), Status.Signalled(USR1))
+end sgf_late_goes_to_the_default
+
+// An earlier handler that calls the one it finds in `sgf_ours`, as a chaining one does.
+@export("sgf_chaining_handler")
+private sgf_chaining(sig: int) -> unit
+    _ = sgf_late_calls.add(1)
+
+    sgf_ours match
+        Some(ours) -> ours(sig, null, null)
+        None -> ()
+end sgf_chaining
+
+@test("sgf an earlier handler that itself calls the counting one does not go round for ever")
+sgf_chained_handler_ends()
+    sgf_install(USR1, &sgf_chaining)
+
+    val w = watch(USR1).unwrap()
+
+    sgf_ours = Some(sgf_counting_handler(USR1))
+    assert(!w.finish())
+
+    raise(USR1).unwrap()
+
+    val calls = sgf_late_calls.load()
+
+    assert(calls >= 1 && calls <= 2, s"$calls calls")
+end sgf_chained_handler_ends
+
+// ## Every arrival accounted for
+//
+// One signal a round, sent at about the moment of the ending. Each must be reported by `finish`
+// or acted on by the earlier handler: one that is neither was lost, and one that is both was had twice.
+
+private struct SgfTally
+    reported: int
+    acted: int
+    lost: int
+    twice: int
+
+// A watch or a listener of USR1.
+private struct SgfHeld
+    w: Option[&Watch]
+    l: Option[&Listener]
+
+    finish(self) -> bool = self.w match
+        Some(w) -> w.finish()
+        None -> self.l.unwrap().finish()
+
+private sgf_hold(listening: bool) -> SgfHeld =
+    if listening then SgfHeld(None, Some(listen(USR1).unwrap())) else SgfHeld(Some(watch(USR1).unwrap()), None)
+
+private sgf_spin(n: int)
+    for _ in 0..<n do spin_hint()
+
+// Waits for the round's one arrival, wherever it went: counted by the handler, or acted on.
+private sgf_landed(counted: i64, acted: usize)
+    for i in 0..<1010000
+        if ssys.arrivals(USR1) != counted || sgf_acted.load() != acted then return
+
+        if i < 1000000 then spin_hint() else sleep(millis(1))
+
+    assert(false, "the signal sent never arrived at all")
+
+// Runs `rounds` of them. `fire` starts the sender on its one signal, which it holds back for as many spins
+// as it is told. How long to wait is steered by the last round's fate -- later after a signal the restored
+// action had, sooner after one that was reported -- so that the ending and the arrival stay on top of each
+// other however fast the machine, or busy.
+private sgf_rounds(listening: bool, rounds: int, step: int, fire: &Fn(int, int) -> unit) -> SgfTally
+    var t = SgfTally(0, 0, 0, 0)
+    var wait = 0
+
+    for r in 0..<rounds
+        val held = sgf_hold(listening)
+        val counted = ssys.arrivals(USR1)
+        val acted = sgf_acted.load()
+
+        fire(r, if wait < 0 then -wait else 0)
+        sgf_spin(wait)
+
+        val said = held.finish()
+
+        sgf_landed(counted, acted)
+
+        val did = sgf_acted.load() != acted
+
+        wait += (if did then step else -step) + r % 7
+
+        if said then t.reported += 1
+        if did then t.acted += 1
+        if said && did then t.twice += 1
+        if !said && !did then t.lost += 1
+    end for
+
+    t
+end sgf_rounds
+
+private sgf_check(t: SgfTally, rounds: int)
+    val all = s"${t.reported} reported, ${t.acted} acted on, ${t.lost} lost, ${t.twice} had twice"
+
+    assert(t.lost == 0 && t.twice == 0, all)
+    assert_eq(t.reported + t.acted, rounds)
+    assert_eq(sgf_acted.load(), usize(t.acted))
+
+    // Both sides of the ending were reached, or the rounds prove nothing.
+    assert(t.reported > 0 && t.acted > 0, all)
+
+private struct SgfSender
+    go: Atomic[int]
+    hold: Atomic[int]
+    stop: Atomic[int]
+
+// Sends USR1 to this process each time `go` moves, after `hold` spins, until `stop`.
+private sgf_sender(s: *SgfSender) -> unit
+    var at = 0
+
+    loop
+        while s.go.load() == at
+            if s.stop.load() != 0 then return
+
+            spin_hint()
+
+        at += 1
+        sgf_spin(s.hold.load())
+        _ = ssys.send(i64(pid()), USR1)
+    end loop
+end sgf_sender
+
+private sgf_from_a_thread(listening: bool)
+    sgf_install(USR1, &sgf_earlier)
+
+    var shared = SgfSender(Atomic(0), Atomic(0), Atomic(0))
+    val ps = &shared
+    var slots: [1]ScopeSlot = [ScopeSlot.new(); 1]
+    var t = SgfTally(0, 0, 0, 0)
+
+    scope_in(slots[..], (s) ->
+        s.start(&sgf_sender, ps)
+        t = sgf_rounds(listening, 10000, 20, (r, hold) ->
+            ps.hold.store(hold)
+            ps.go.store(r + 1))
+        ps.stop.store(1))
+
+    sgf_check(t, 10000)
+end sgf_from_a_thread
+
+@test("sgf every signal another thread sends around a watch's finish is reported or acted on, never neither or both")
+sgf_watch_under_fire_from_a_thread() = sgf_from_a_thread(false)
+
+@test("sgf every signal another thread sends around a listener's finish is reported or acted on, never neither or both")
+sgf_listener_under_fire_from_a_thread() = sgf_from_a_thread(true)
+
+private sgf_from_a_process(listening: bool)
+    sgf_install(USR1, &sgf_earlier)
+
+    val parent = i64(pid())
+    val (r, w) = pipe().unwrap()
+
+    fork().unwrap() match
+        InChild ->
+            var b = 0u8
+
+            _ = sgf_close(w.fd().unwrap())
+
+            while sgf_read(r.fd().unwrap(), &b, 1) == 1 do _ = ssys.send(parent, USR1)
+
+            exit_now(0)
+        InParent(child) ->
+            val out = w.fd().unwrap()
+            val t = sgf_rounds(listening, 10000, 100, (_, _) ->
+                var b = 1u8
+
+                assert_eq(sgf_write(out, &b, 1), 1))
+
+            child.kill(KILL).unwrap()
+            _ = child.wait().unwrap()
+            sgf_check(t, 10000)
+end sgf_from_a_process
+
+@test("sgf every signal another process sends around a watch's finish is reported or acted on, never neither or both")
+sgf_watch_under_fire_from_a_process() = sgf_from_a_process(false)
+
+@test("sgf every signal another process sends around a listener's finish is reported or acted on, never neither or both")
+sgf_listener_under_fire_from_a_process() = sgf_from_a_process(true)

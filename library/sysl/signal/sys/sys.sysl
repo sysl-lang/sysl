@@ -24,7 +24,7 @@ module sysl.signal.sys
 // counted reference that might reach zero, or take a lock the interrupted code holds -- which rules
 // out nearly every sysl body. So no sysl body is ever installed: the supplier's handler adds one to a
 // per-signal count with a lock-free atomic, and `arrivals` reads that count back. On a hosted target
-// the handler is four lines of C beside `sysl.signal.hosted`; on a kernel it is whatever its runtime
+// the handler is a little C beside `sysl.signal.hosted`; on a kernel it is whatever its runtime
 // already runs when a signal is delivered.
 //
 // ## The shape of a hook
@@ -71,6 +71,11 @@ private[sysl] extern "sysl_sig_arrivals" arrivals(sig: int) -> i64
 
 /** Sets what happens to `sig`, `how` being one of the `set_` constants, answering zero or the
  * failure's code negated.
+ *
+ * **Once `set_restored` has answered, `arrivals(sig)` stays as it is until the next `watch`**, and that
+ * is what the last watch of a signal reads as it ends. An arrival the system had handed to the
+ * supplier's handler is either in that count or, where the handler begins only afterwards, given the
+ * action now in force; a handler that merely counted it would leave it seen by nobody.
  */
 @needs(os)
 private[sysl] extern "sysl_sig_disposition" disposition(sig: int, how: int) -> int
@@ -92,7 +97,7 @@ private[sysl] extern "sysl_sig_raise" raise(sig: int) -> int
 // ## A signal as a descriptor
 //
 // `sysl.signal.listen` asks for a descriptor a readiness poller can watch, readable once `sig` has
-// arrived and until a take empties it. Three hooks; `sysl.signal` calls each with its own lock held,
+// arrived and until a take empties it. Four hooks; `sysl.signal` calls each with its own lock held,
 // and has already put `sig` in the counting handler (`watch`) where the disposition must not be left
 // to end the program.
 
@@ -117,3 +122,13 @@ private[sysl] extern "sysl_sig_listen_take" listen_take(fd: int, sig: int, seen:
 /** Closes `fd` and undoes what `listen` did for it, answering zero or the failure's code negated. */
 @needs(os)
 private[sysl] extern "sysl_sig_listen_close" listen_close(fd: int, sig: int) -> int
+
+/** Closes `fd` as `listen_close` does, answering what a last `listen_take` of it would: one where `sig`
+ * arrived since the last take, zero where it did not, or the failure's code negated.
+ *
+ * `sysl.signal` has already put the disposition back where this was the signal's last watch, so the
+ * answer is about the arrivals the counting handler took and never one the restored action acted on;
+ * an arrival the handler has counted is in it even where the handler is still running on another thread.
+ */
+@needs(os)
+private[sysl] extern "sysl_sig_listen_finish" listen_finish(fd: int, sig: int, seen: *i64) -> i64
