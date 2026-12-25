@@ -5560,8 +5560,78 @@ private frame_bind_expr(ft: &FrameTrack, e: TExpr)
         TCall(name, args, _, _) -> frame_bind_call(ft, name, args)
         TCallPtr(callee, args, _, _) -> frame_bind_ptr_call(ft, callee, args)
         TVCall(recv, slot, args, _, _) -> frame_bind_vcall(ft, recv, slot, args)
-        _ -> if ft.probe then probe_bind_patterns(ft, e) else bind_elements(ft, e)
+        _ ->
+            if ft.probe
+                probe_bind_patterns(ft, e)
+            else
+                bind_elements(ft, e)
+                rule_bind_patterns(ft, e)
+            end if
 end frame_bind_expr
+
+// **A name a pattern binds holds what the value it was taken out of held**, as a `val` given that value
+// does: `Some(&x) match Some(q) -> …` leaves `&x` in `q`. The forms are a `match`'s arms, an `is` test,
+// and a loop over an array in place, whose elements are part of its value.
+private rule_bind_patterns(ft: &FrameTrack, e: TExpr)
+    *e.kind match
+        TMatch(scrutinee, arms, _) ->
+            for arm in arms
+                for p in arm.patterns
+                    rule_bind_pattern(ft, p, scrutinee, false)
+        TIf(cond, _, _, _) -> rule_bind_terms(ft, cond)
+        TWhile(cond, _, _, _) -> rule_bind_terms(ft, cond)
+        TForEach(name, ty, seq, _, _, _) ->
+            if is_array_type(texpr_type(seq)) && may_hold_pointer(ft.cx, ty) then frame_bind(ft, name, seq)
+        _ -> ()
+end rule_bind_patterns
+
+private rule_bind_terms(ft: &FrameTrack, cond: Buf[TCondTerm])
+    for term in cond
+        term match
+            TCondIs(subject, patterns, _) ->
+                for p in patterns
+                    rule_bind_pattern(ft, p, subject, false)
+            _ -> ()
+
+// Binds the names of a pattern matched against `subject`. **A value built where it is matched is taken
+// apart with the pattern**, so in `(a, &x) match (p, q) -> …` only `q` holds `&x`, and a variant that was
+// not built binds nothing. A part of any other value holds whatever the whole does, as a field of one
+// does -- but the failure of a call's answer, only what a failure of it is made of (`failure_core`,
+// `failing`). A name whose type can hold no address holds none, and one below a shape matched through a
+// reference sits in the object the reference leads to, not in the value matched.
+private rule_bind_pattern(ft: &FrameTrack, p: TPattern, subject: TExpr, failing: bool)
+    p match
+        TBindPattern(n, ty) -> rule_bind_name(ft, n, ty, subject, failing)
+        TAtPattern(n, inner) ->
+            rule_bind_name(ft, n, tpattern_type(p), subject, failing)
+            rule_bind_pattern(ft, *inner, subject, failing)
+        TVariantPattern(_, v, args) -> *subject.kind match
+            TEnumNew(_, made, parts) ->
+                if made.name == v.name && parts.len() == args.len()
+                    for i in 0..<args.len()
+                        rule_bind_pattern(ft, args[i], parts[i], false)
+                end if
+            _ ->
+                for a in args
+                    rule_bind_pattern(ft, a, subject, failing || v.name == "Err")
+        TStructPattern(_, args) -> *subject.kind match
+            TStructNew(_, parts) ->
+                if parts.len() == args.len()
+                    for i in 0..<args.len()
+                        rule_bind_pattern(ft, args[i], parts[i], false)
+                end if
+            _ ->
+                for a in args
+                    rule_bind_pattern(ft, a, subject, failing)
+        _ -> ()
+end rule_bind_pattern
+
+private rule_bind_name(ft: &FrameTrack, name: string, ty: Type, subject: TExpr, failing: bool)
+    if !may_hold_pointer(ft.cx, ty) then return
+    if failing && failure_core(ft, subject).is_none() then return
+
+    frame_bind(ft, name, subject)
+end rule_bind_name
 
 // What a loop hands out of a buffer holding this frame's storage, or out of a view of one, is what the
 // buffer holds.

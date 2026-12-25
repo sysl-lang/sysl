@@ -1158,6 +1158,11 @@ list filtered into a new buffer and stored back in its field, an element pushed 
 read from. Whoever reaches the object reached the value before. An element put in *another* buffer of the
 object has left, since that buffer may be shared with something that lasts longer.
 
+**A name a pattern binds holds what the value held**: in `Some(&x) match Some(q) -> kept.push(q)`, `q` is
+the address of `x` and may not be kept, as after `val q = &x`. So it is in an `is` test, in nested,
+alternative and `@` patterns, and in a loop over an array. A value built where it is matched is taken apart
+with the pattern: in `(a, &x) match (p, q) -> …` only `q` is the address of `x`.
+
 A pointer the callee **read out of** what it was handed — `q.first()` answering `self.head` — is
 somebody else's address, and is the caller's to keep.
 
