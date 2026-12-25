@@ -327,7 +327,7 @@ private call_read(cx: &Analyzer, span: Span, callee: Expr, args: Buf[Expr],
             // which is then the context every value it carries is read against.
             applied_variant(cx, receiver, member) match
                 VsFound(en, v) -> return variant_call(cx, span, en, v, args)
-                VsSaid -> return bad_expr(span)
+                VsSaid(_) -> return bad_expr(span)
                 VsNone -> ()
 
             val qualified = qualified_variant(cx, receiver, member)
@@ -341,7 +341,7 @@ private call_read(cx: &Analyzer, span: Span, callee: Expr, args: Buf[Expr],
             // what the values say.
             qualified_variant_solved(cx, span, named_at, receiver, member, args, expected) match
                 VsFound(en, v) -> return variant_call(cx, span, en, v, args)
-                VsSaid -> return bad_expr(span)
+                VsSaid(_) -> return bad_expr(span)
                 VsNone -> ()
 
             // **A TYPE reached through the module it belongs to**, which is the other half of the
@@ -363,7 +363,7 @@ private call_read(cx: &Analyzer, span: Span, callee: Expr, args: Buf[Expr],
             // the variant where the expected type names its enum, the type everywhere else.
             module_variant_solved(cx, span, named_at, receiver, member, args, expected, a_type) match
                 VsFound(en, v) -> return variant_call(cx, span, en, v, args)
-                VsSaid -> return bad_expr(span)
+                VsSaid(_) -> return bad_expr(span)
                 VsNone -> ()
 
             if a_type then return named_call(cx, span, callee, dotted.unwrap(), args, expected)
@@ -1015,7 +1015,7 @@ private named_call(cx: &Analyzer, span: Span, callee: Expr, name: string, args: 
         // `Interval(0, -1, 0)` beside an `Interval` that carries two values -- and that one is meant.
         variant_solved(cx, span, Span(span.start, span.start + name.bytes.len), name, args) match
             VsFound(en, v) -> return variant_call(cx, span, en, v, args)
-            VsSaid -> return bad_expr(span)
+            VsSaid(_) -> return bad_expr(span)
             VsNone -> ()
 
         val clash = ambiguous_variant(cx, span, name, expected)
@@ -3019,10 +3019,11 @@ end refused_field
 // Nothing for an enum that takes no type parameters, which leaves the ordinary lookup to answer:
 // there the registered instantiation is the only one there could be.
 // What working out a generic variant's instantiation came to: the variant at the arguments its values
-// settled, a refusal already said, or nothing -- the name is left to the ordinary lookup.
+// settled, a refusal already said, with the type parameters the values left open where that is what it
+// is about, or nothing -- the name is left to the ordinary lookup.
 private enum VariantSolve
     VsFound(en: Type, v: EnumVariant)
-    VsSaid
+    VsSaid(open: Buf[string])
     VsNone
 
 private variant_solved(cx: &Analyzer, span: Span, named_at: Span, name: string,
@@ -3126,7 +3127,7 @@ private payload_fit(cx: &Analyzer, span: Span, named_at: Span, key: string, name
             val _ = variant_call(cx, span, en, v, args)
 
             if refused_since(cx, tried) then PfMisfits else PfFits
-        VsSaid -> if settled_fields_fit(cx, decl.scope, ed, vd, args) then PfFits else PfMisfits
+        VsSaid(open) -> open_fields_fit(cx, decl.scope, ed, vd, args, open)
         VsNone -> PfOpen
 
     discard_trial(cx, tried)
@@ -3137,12 +3138,32 @@ private payload_fit(cx: &Analyzer, span: Span, named_at: Span, key: string, name
     fit
 end payload_fit
 
-// Whether the values given to the fields whose types name none of the enum's parameters are ones
-// those fields take.
-private settled_fields_fit(cx: &Analyzer, home: Scope, ed: EnumDecl, vd: EnumVariantDecl,
-                           args: Buf[Expr]) -> bool
+// The names of the type parameters a solve found nothing for.
+private names_left_open(tparams: Buf[string], targs: Buf[Type]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for i in 0..<targs.len()
+        if targs[i] == Unknown then out.push(tparams[i])
+
+    out
+end names_left_open
+
+// How the values of a construction that left the parameters `open` unsettled fit its fields. **A value
+// whose type is known and which still left its field's parameter open is of another shape than the
+// field's type** (a `1` given to a `[]T`); one that takes its type from its position (`null`, `None`)
+// has none to judge by.
+private open_fields_fit(cx: &Analyzer, home: Scope, ed: EnumDecl, vd: EnumVariantDecl, args: Buf[Expr],
+                        open: Buf[string]) -> PayloadFit
+    var fit: PayloadFit = PfFits
+
     for item in placed_values(vd.fields, args)
         val typ = vd.fields[usize(item.0)].typ
+
+        if ref_mentions(typ, open)
+            if !mentions_unknown(texpr_type(sandboxed_read(cx, item.1, None))) then return PfMisfits
+
+            fit = PfOpen
+        end if
 
         if ref_mentions(typ, ed.tparams) then continue
 
@@ -3153,11 +3174,11 @@ private settled_fields_fit(cx: &Analyzer, home: Scope, ed: EnumDecl, vd: EnumVar
 
         discard_trial(cx, tried)
 
-        if refused then return false
+        if refused then return PfMisfits
     end for
 
-    true
-end settled_fields_fit
+    fit
+end open_fields_fit
 
 // Whether these values could fill a variant's fields by their count and their names: each fills a
 // field, and every field left out declares a default.
@@ -3255,7 +3276,7 @@ private variant_instance(cx: &Analyzer, span: Span, named_at: Span, key: string,
             if cx.merging > 0 then cx.partials.push((span, key, targs))
 
             voice_unsolved_variant(cx, named_at, ed, vd.name, field_refs, given, prov, i)
-            return VsSaid
+            return VsSaid(names_left_open(ed.tparams, targs))
         end if
 
     reinstantiate_at(cx.an, cx.scope, named_at, key, targs) match
@@ -3350,7 +3371,7 @@ private module_variant_solved(cx: &Analyzer, span: Span, named_at: Span, receive
 
     if homes.len() > 1
         module_variant_ambiguous(cx, named_at, homes, member)
-        return VsSaid
+        return VsSaid(buf())
     end if
 
     val key = Some(homes[0])
@@ -3420,7 +3441,7 @@ private applied_variant(cx: &Analyzer, receiver: Expr, member: string) -> Varian
 
             // A type argument that names nothing has said so already.
             for t in targs
-                if mentions_unknown(t) then return VsSaid
+                if mentions_unknown(t) then return VsSaid(buf())
 
             reinstantiate_at(cx.an, cx.scope, anchor_of(receiver), key.unwrap(), targs) match
                 Enum(d) -> d.variant(member) match
