@@ -5785,7 +5785,7 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
     if !probe
         val points = TWalk(false, e -> note_point_expr(ft, e), w -> note_point_store(ft, w.place, w.value), s -> s match
             TVarDecl(n, ty, init, _) ->
-                if may_hold_pointer(cx, ty) then ft.binds.push((n, init, false)) else ft.flat.push(n)
+                if may_hold_pointer(cx, ty) then note_value(ft, n, "", init) else ft.flat.push(n)
             _ -> ())
 
         walk_block_stmts(f.body, with_effects(cx.drops, true, points))
@@ -7366,15 +7366,36 @@ private frame_read_locs(ft: &FrameTrack, name: string, j: usize, arg: TExpr) -> 
     if ft.probe || !asks_through(ft.cx, texpr_type(arg)) then return out
 
     val closed = frame_closed(ft, arg)
-
+    val held = own_storage(ft, arg)
     val own = made_type(ft.org, arg)
 
     for r in read_cores_along(ft, arg)
         for item in read_path_of(ft.cx, name, j, r.0, with_own(r.2, own)).locs
-            if !(closed && put_back(item.loc, j)) then out.push((name, item, r.1))
+            if !(closed && put_back(item.loc, j)) && !(held && moved_within(item.loc, j) && is_point(ft, r.1))
+                out.push((name, item, r.1))
 
     out
 end frame_read_locs
+
+// Whether an address held here is one `points` follows from field to field, which not every one is: a view,
+// or what a buffer holds, is known only by the local that holds it.
+private is_point(ft: &FrameTrack, core: string) -> bool
+    for p in ft.points
+        if p.2 == core then return true
+
+    false
+end is_point
+
+// Whether an argument is the address of one of this frame's own locals, or of a field of one, itself or as
+// an object made from it.
+private own_storage(ft: &FrameTrack, arg: TExpr) -> bool = *made_from(ft.org, arg).kind match
+    TAddrOf(place, _) -> local_root(ft.refs, place).is_some()
+    _ -> false
+
+// Whether a callee puts what it read into a field of the argument's own pointee. Where that is this frame's
+// storage the value has not left it, and the field holds it from then on (`call_points`). A buffer's slots
+// may be shared with a buffer that lasts longer.
+private moved_within(loc: string, j: usize) -> bool = loc.index_of(SlotsMark).is_none() && in_pointee(loc, int(j))
 
 private frame_vread_locs(ft: &FrameTrack, recv: TExpr, slot: int, k: usize, arg: TExpr) -> Buf[(string, KeptAt, string)]
     var out: Buf[(string, KeptAt, string)] = buf()
@@ -7385,13 +7406,15 @@ private frame_vread_locs(ft: &FrameTrack, recv: TExpr, slot: int, k: usize, arg:
 
     val own = made_type(ft.org, recv)
     val said = made_type(ft.org, arg)
+    val held = own_storage(ft, arg)
 
     for r in read_cores_along(ft, arg)
         for item in vcall_reads(ft.cx, recv, slot, k)
             if !(closed && put_back(item.1.loc, k)) then out.push((item.0, item.1, r.1))
 
         for item in bodies_reads(ft.cx, recv, slot, own, k, r.0, with_own(r.2, said))
-            if !(closed && put_back(item.1.loc, k)) then out.push((item.0, item.1, r.1))
+            if !(closed && put_back(item.1.loc, k)) && !(held && moved_within(item.1.loc, k) && is_point(ft, r.1))
+                out.push((item.0, item.1, r.1))
     end for
 
     out
@@ -7920,11 +7943,26 @@ private note_point_store(ft: &FrameTrack, place: TExpr, v: TExpr)
 
     local_root(ft.refs, place) match
         Some(n) ->
-            val field = local_path(ft.refs, place)
-
-            if field == "" then ft.binds.push((n, v, false)) else ft.field_binds.push((n, field, v))
+            note_value(ft, n, local_path(ft.refs, place), v)
         None -> ft.stores.push((place, v))
 end note_point_store
+
+// A value a local is given, whole or in one field: a struct built in place is given field by field.
+private note_value(ft: &FrameTrack, n: string, field: string, v: TExpr)
+    *v.kind match
+        TStructNew(_, args) ->
+            val ty = texpr_type(v)
+
+            if !is_environment(ty)
+                for i in 0..<args.len()
+                    note_value(ft, n, field_join(field, field_step("", ty, int(i))), args[i])
+
+                return
+            end if
+        _ -> ()
+
+    if field == "" then ft.binds.push((n, v, false)) else ft.field_binds.push((n, field, v))
+end note_value
 
 // The field of its local's own storage a place is (`local_root`): `.peer`, `.inner.bus`, `.cells[]`
 // (any element alike), or `""` for the local whole.
