@@ -1184,8 +1184,14 @@ private release_written(a: &Analysis, cx: &Abandoning, place: TExpr, held: strin
     release_at(a, cx, texpr_type(place), place.span, held)
 end release_written
 
-// One expression and everything under it.
-private scan(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
+// One expression and everything under it. An operator does not pass through `scan_form`, whose frame
+// holds the locals of every arm, since a chain of them is walked one level per operator.
+private scan(a: &Analysis, cx: &Abandoning, e: TExpr, held: string) = *e.kind match
+    TBinary(_, _, _, _) | TUnary(_, _, _) | TLogical(_, _, _) -> scan_kids(a, cx, e, held)
+    _ -> scan_form(a, cx, e, held)
+
+@noinline
+private scan_form(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
     *e.kind match
         TIf(cond, then_block, else_block, _) ->
             val h = scan_terms(a, cx, cond, held)
@@ -1297,7 +1303,7 @@ private scan(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
             scan(a, cx, pred, held)
         TCheckedLoop(_, _, loop_expr) -> scan(a, cx, loop_expr, held)
         _ -> scan_kids(a, cx, e, held)
-end scan
+end scan_form
 
 // A node with no block under it: its operands in the order they run, then the node itself, with what
 // the earlier operands left behind.
@@ -1309,6 +1315,13 @@ private scan_kids(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
         scan(a, cx, k, h)
         h = with_temp(cx, h, k)
 
+    scan_node(a, cx, e, ks, held, h)
+end scan_kids
+
+// The node itself, its operands walked: `held` as it was before them, `h` as they left it. Apart from
+// `scan_kids`, whose frame every level of a nested expression pays.
+@noinline
+private scan_node(a: &Analysis, cx: &Abandoning, e: TExpr, ks: Buf[TExpr], held: string, h: string)
     check_node(a, cx, e, h)
     release_operands(a, cx, e, ks, held)
 
@@ -1320,7 +1333,7 @@ private scan_kids(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
             leave_to(a, cx, 0, None, failed, failed, true)
             scan_clauses(a, cx, cx.ensures, if cx.entered != "" then cx.entered else failed)
         _ -> ()
-end scan_kids
+end scan_node
 
 // Whether a value of `t` is let go of by running a destructor on the value itself, so taking it out of
 // where it lies makes whoever took it its owner.
