@@ -2,7 +2,8 @@ module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
 
-// **How a generated header names an integer wider than any the target's C has.**
+// **How a generated header names an integer C cannot say where it stands**: one wider than any the
+// target's C has, and one a `@packed` struct holds in fewer bytes than C would.
 //
 // clang takes a `_BitInt` of at most 128 bits on AArch64, 32-bit Arm and WebAssembly (`cabi.sysl`'s
 // `c_bitint_limit`), so a header there cannot say `_BitInt(256)` even behind a pointer. Such an integer
@@ -14,9 +15,15 @@ import sysl.buf.{Buf, buf}
 //     variable, the `typedef` of an exported `type`. `SYSL_ALIGNED(16) uint8_t b[32]` has the size and
 //     the boundary sysl gives the integer, so every field after it is where sysl put it.
 //
-// Both are written as types `c_header.sysl` already spells -- a type with a C name of its own, which is
-// what a measured `c type` is -- so the declarator walk is the same one everywhere. A target whose C has
-// every width gets its types back untouched.
+// **A field of a `@packed` struct is its bytes on every target wherever C's integer is a different
+// size.** sysl holds an integer there in exactly its declared width, three bytes for a `u24`, where
+// `unsigned _BitInt(24)` takes four in a packed struct as anywhere else -- so the field is
+// `/* u24 */ uint8_t b[3]`, and `cabi.sysl` classifies it as those bytes where the struct crosses by
+// value (`c_field_type`). Outside a packed struct, and as an element of an array inside one, the two
+// sizes are the same and the integer keeps its name.
+//
+// All of these are written as types `c_header.sysl` already spells -- a type with a C name of its own,
+// which is what a measured `c type` is -- so the declarator walk is the same one everywhere.
 
 private struct WideHeader
     layout: TargetLayout
@@ -29,8 +36,6 @@ end WideHeader
 
 // The exported functions with every such integer spelled as above.
 wide_header_exports(target: Target, funcs: Buf[TFunc]) -> Buf[TFunc]
-    if c_bitint_limit(target).is_none() then return funcs
-
     var structs: Buf[(Type, Type)] = buf()
     val w = WideHeader(layout_for(target), target, &structs)
     var out: Buf[TFunc] = buf()
@@ -49,8 +54,6 @@ end wide_header_exports
 
 // The exported variables, the same way.
 wide_header_storage(target: Target, vals: Buf[TVal]) -> Buf[TVal]
-    if c_bitint_limit(target).is_none() then return vals
-
     var structs: Buf[(Type, Type)] = buf()
     val w = WideHeader(layout_for(target), target, &structs)
     var out: Buf[TVal] = buf()
@@ -119,7 +122,7 @@ end wide_bytes
 
 // A type C calls `name`. It is a `new` type, so that nothing which sees through a plain second name
 // takes the spelling off again.
-private c_named(name: string, base: Type) -> Type =
+c_named(name: string, base: Type) -> Type =
     constrained_exported(name, base, true, None, None, false, None, None, false, Some(CSpelling(name, buf())))
 
 // A struct whose fields are spelled for the header. One the header lays out in no fields -- opaque, a
@@ -144,10 +147,12 @@ private wide_struct(w: WideHeader, t: Type, d: &StructType) -> Type
 end wide_struct
 
 // A field of a `@packed` struct, which sits on no boundary. The integer itself is held in the bytes the
-// layout holds it in there, fewer than its room for a width such as 200, so an exported name for it,
-// whose `typedef` has the whole room, does not serve.
+// layout holds it in there, fewer than its room for a width such as 24 or 200, so an exported name for
+// it, whose `typedef` has the whole room, does not serve.
 private wide_packed(w: WideHeader, d: &StructType, t: Type) -> Type
-    if is_wide_int(w, t) then return wide_bytes(w, t, w.layout.stored_size(d, t), false)
+    val held = w.layout.stored_size(d, t)
+
+    if is_wide_int(w, t) || held != w.layout.size(t) then return wide_bytes(w, t, held, false)
 
     wide_packed_elements(w, t)
 end wide_packed

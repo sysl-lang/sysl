@@ -350,10 +350,7 @@ c_header_render(funcs: Buf[TFunc], name: string, vals: Buf[TVal] = buf(),
     if reaches_never(exports) then out.push(noreturn_macro())
     if per_thread_storage(storage) then out.push(thread_local_macro())
 
-    // The aggregates the prototypes below name, defined before anything uses one. They come in
-    // dependency order -- a struct with a struct in it after what it holds -- because C needs a
-    // complete type to lay a member out, and there is nothing here to forward-declare around: a
-    // by-value member is the case a forward declaration does not serve.
+    // The aggregates the prototypes below name, defined before anything uses one.
     val said = header_declarations(aggregates, storage, exports, defines.is_empty())
 
     // An integer held as its bytes names the alignment macro with no attribute on any struct.
@@ -373,15 +370,31 @@ private int128_macro() -> string =
     "#if !defined(__SIZEOF_INT128__) && !defined(__int128)\n#define __int128 _BitInt(128)\n#endif\n\n"
 
 // What a header declares: the aggregates, the exported storage and a prototype for each function.
+//
+// **Every struct and union is named first**, `typedef struct S S;` each, so that a pointer to one may
+// stand anywhere below, in its own definition included. The definitions follow, a struct after what it
+// holds, because C needs a complete type to lay a member out (`definition_order`).
 private header_declarations(aggregates: Buf[Type], storage: Buf[TVal], exports: Buf[TFunc],
                             no_defines: bool) -> string
     var out = str_builder()
+    var named = ""
 
     for item in aggregates
-        val written = c_aggregate_definition(item)
+        named += c_forward_declaration(item)
 
-        // An anonymous member is written inside the type that holds it, and nowhere of its own.
+    if named != "" then out.push(s"$named\n")
+
+    var done: Buf[Type] = buf()
+
+    for item in definition_order(aggregates)
+        val written = c_aggregate_definition(item, done)
+
+        // An anonymous member is written inside the type that holds it, and nowhere of its own; an
+        // incomplete type has said all it says in its name.
         if !written.is_empty() then out.push(s"$written\n")
+
+        if !incomplete(item) then done.push(item)
+    end for
 
     if exports.is_empty() && storage.is_empty() && no_defines
         // A header with nothing in it is worth writing rather than refusing: a build that exported
@@ -392,17 +405,240 @@ private header_declarations(aggregates: Buf[Type], storage: Buf[TVal], exports: 
         // The objects first, as a C header writes its `extern` variables above the functions that
         // use them.
         for item in storage
-            out.push(s"${c_storage_declaration(item)};\n")
+            out.push(s"${c_storage_declaration(item with { ty = c_ready(item.ty, done) })};\n")
 
         if !storage.is_empty() && !exports.is_empty() then out.push("\n")
 
         for item in exports
-            out.push(s"${c_prototype(item)};\n")
+            out.push(s"${c_prototype(ready_signature(item, done))};\n")
 
         out.push("\n")
 
     out.finish()
 end header_declarations
+
+// Whether the header gives `t` no definition: an opaque struct, and one with C bitfields.
+private incomplete(t: Type) -> bool = t match
+    Struct(d) -> d.opaque || !d.c_bits.is_empty()
+    _ -> false
+
+// -- the order the definitions come in ---------------------------------------------------------------
+
+// How much of a type C must have read where another names it.
+private enum CNeed
+    // Its size: a field, an element of an array that is a field.
+    CnWhole
+
+    // Its size, though nothing of it is laid out: C has no array of an incomplete type, so not even a
+    // pointer to one.
+    CnElement
+
+    // Its name alone: behind a pointer, in a function's signature.
+    CnName
+end CNeed
+
+// The aggregates by their place in the header's list: what each must follow (`wholes`), and what it is
+// better following (`names`), beside which are placed and which are being placed.
+private struct DefinitionOrder
+    wholes: Buf[Buf[usize]]
+    names: Buf[Buf[usize]]
+    typedefs: Buf[bool]
+    state: *Buf[Placing]
+    order: *Buf[usize]
+end DefinitionOrder
+
+private enum Placing
+    PcWaiting
+    PcStarted
+    PcPlaced
+
+// **The aggregates in an order C reads.** A struct follows every struct it holds by value, which no
+// program can make a circle of. It follows too, where it can, an exported `type` it names and a struct
+// it points at an array of; a circle there leaves one of the two first, and `c_ready` spells what is not
+// declared yet in what is. Where an exported `type` is on the circle -- a callback handed an array of the
+// struct that holds it -- the `type` goes first, so that the struct's field keeps the name its author
+// chose. A list already in such an order is answered as it came.
+private definition_order(aggregates: Buf[Type]) -> Buf[Type]
+    var wholes: Buf[Buf[usize]] = buf()
+    var names: Buf[Buf[usize]] = buf()
+    var typedefs: Buf[bool] = buf()
+    var state: Buf[Placing] = buf()
+    var order: Buf[usize] = buf()
+
+    for item in aggregates
+        var held: Buf[Type] = buf()
+        var named: Buf[Type] = buf()
+
+        item match
+            Constrained(d) -> c_needs(d.base, CnName, &held, &named)
+            Struct(d) ->
+                if !incomplete(item)
+                    for field in d.stored()
+                        c_needs(field.1, CnWhole, &held, &named)
+            _ -> ()
+
+        wholes.push(places_in(aggregates, held))
+        names.push(places_in(aggregates, named))
+        typedefs.push(typedefd(item))
+        state.push(PcWaiting)
+    end for
+
+    val o = DefinitionOrder(wholes, names, typedefs, &state, &order)
+
+    for i in 0..<aggregates.len()
+        place_definition(o, i)
+
+    var out: Buf[Type] = buf()
+
+    for i in order
+        out.push(aggregates[i])
+
+    out
+end definition_order
+
+private place_definition(o: DefinitionOrder, i: usize)
+    if o.state[i] != PcWaiting then return
+
+    o.state[i] = PcStarted
+
+    for n in o.names[i]
+        var held: Buf[usize] = buf()
+        var reached: Buf[usize] = buf()
+
+        if o.state[n] != PcWaiting || holds_started(o, n, &held) then continue
+        if o.typedefs[i] && leads_to(o, n, i, &reached) then continue
+
+        place_definition(o, n)
+    end for
+
+    for n in o.wholes[i]
+        place_definition(o, n)
+
+    o.state[i] = PcPlaced
+    o.order.push(i)
+end place_definition
+
+// Whether placing `i` would wait for a definition already begun, which holds `i` or is before it.
+private holds_started(o: DefinitionOrder, i: usize, seen: *Buf[usize]) -> bool
+    if o.state[i] == PcStarted then return true
+
+    for s in seen
+        if s == i then return false
+
+    seen.push(i)
+
+    for n in o.wholes[i]
+        if holds_started(o, n, seen) then return true
+
+    false
+end holds_started
+
+// Whether what `from` needs, by value or by name, comes round to `to`.
+private leads_to(o: DefinitionOrder, from: usize, to: usize, seen: *Buf[usize]) -> bool
+    if from == to then return true
+
+    for s in seen
+        if s == from then return false
+
+    seen.push(from)
+
+    for n in o.wholes[from]
+        if leads_to(o, n, to, seen) then return true
+
+    for n in o.names[from]
+        if leads_to(o, n, to, seen) then return true
+
+    false
+end leads_to
+
+// What a type written in a definition needs of the header's other aggregates.
+private c_needs(t: Type, need: CNeed, held: *Buf[Type], named: *Buf[Type])
+    t match
+        Constrained(d) -> if d.cname.is_some() then named.push(t) else c_needs(d.base, need, held, named)
+        Volatile(inner) -> c_needs(*inner, need, held, named)
+        _ ->
+            val r = header_surface(t)
+
+            r match
+                Struct(_) ->
+                    need match
+                        CnWhole -> held.push(r)
+                        CnElement -> named.push(r)
+                        CnName -> ()
+                Array(_, elem, _) -> c_needs(*elem, if need == CnName then CnElement else need, held, named)
+                Ptr(inner, _, _) -> c_needs(*inner, CnName, held, named)
+                CFn(params, ret, _) ->
+                    for p in params
+                        c_needs(p, CnName, held, named)
+
+                    c_needs(*ret, CnName, held, named)
+                _ -> ()
+end c_needs
+
+private places_in(aggregates: Buf[Type], ts: Buf[Type]) -> Buf[usize]
+    var out: Buf[usize] = buf()
+
+    for t in ts
+        for i in 0..<aggregates.len()
+            if type_eq(aggregates[i], t) then out.push(i)
+
+    out
+end places_in
+
+// **A type spelled in what the header has already declared**, `done` being the definitions above it. An
+// exported `type` not among them is what it stands for. A pointer to an array of a struct C has not read
+// whole -- one that is being defined, or an opaque one -- is a pointer to the first element, which is the
+// same address, with the sysl type in a comment: C refuses an array of an incomplete type even there.
+private c_ready(t: Type, done: Buf[Type]) -> Type = t match
+    Constrained(d) ->
+        if d.cname.is_some() && !holds_type(done, t) then c_ready(d.base, done)
+        else if d.cname.is_some() || d.c_spelling.is_some() then t
+        else
+            Constrained(ConstrainedType(d.name, c_ready(d.base, done), d.derived, d.lo, d.hi, d.exclusive_hi,
+                                        d.pred_fn, d.cname, d.wrapping, d.generic, d.targs, d.c_spelling))
+    Volatile(inner) -> Volatile(c_ready(*inner, done))
+    Ptr(inner, ro, nn) -> unread_element(*inner, false, done) match
+        Some(elem) -> Ptr(c_named(s"${c_spell(elem)} /* ${type_show(*inner)} */", Unit), ro, nn)
+        None -> Ptr(c_ready(*inner, done), ro, nn)
+    Array(n, elem, term) -> Array(n, c_ready(*elem, done), term)
+    CFn(ps, r, keeps) ->
+        var params: Buf[Type] = buf()
+
+        for p in ps
+            params.push(c_ready(p, done))
+
+        CFn(params, c_ready(*r, done), keeps)
+    Enum(_) -> if option_of_nonnull_pointer(t) then c_ready(header_surface(t), done) else t
+    _ -> t
+end c_ready
+
+private ready_signature(f: TFunc, done: Buf[Type]) -> TFunc
+    var params: Buf[(string, Type)] = buf()
+
+    for p in f.params
+        params.push((p.0, c_ready(p.1, done)))
+
+    f with { params = params, ret_ty = c_ready(f.ret_ty, done) }
+end ready_signature
+
+// The struct at the bottom of an array type where C has not read its definition.
+private unread_element(t: Type, in_array: bool, done: Buf[Type]) -> Option[Type]
+    if typedefd(t) then return None
+
+    val r = underlying(t)
+
+    r match
+        Array(_, elem, _) -> unread_element(*elem, true, done)
+        Struct(_) -> if in_array && !holds_type(done, r) then Some(r) else None
+        _ -> None
+end unread_element
+
+private holds_type(xs: Buf[Type], t: Type) -> bool
+    for x in xs
+        if type_eq(x, t) then return true
+
+    false
+end holds_type
 
 // The headers the `c type`s a header spells were measured through, in the order met, each once and
 // none of the three every header includes.
@@ -653,15 +889,31 @@ c_prototype(f: TFunc) -> string
     s"$no_return${c_declare(f.ret_ty, s"${symbol_of(f)}($params)")}"
 end c_prototype
 
-// One aggregate, as C declares it -- a `typedef` of an anonymous struct, so that the name is usable
-// without the `struct` keyword and reads the way a C API's own handles do.
+// A struct or union's name, as a tag and as a `typedef` of the same spelling, so that it is usable
+// without the `struct` keyword, reads the way a C API's own handles do, and may be pointed at before its
+// definition.
 //
-// **An `opaque` struct is declared incomplete** -- `typedef struct h h;`, a tag with no body -- which
-// is exactly C's `struct foo;`: the C caller may hold a `*h` and never see inside. **An exported
-// `type` declares its name over what it stands for**, which is the declarator walk with the new name
-// where a variable's would go: `typedef int32_t (*on_event)(int32_t);`.
+// **An `opaque` struct is declared incomplete** -- `typedef struct h h;` and no body anywhere -- which is
+// exactly C's `struct foo;`: the C caller may hold a `*h` and never see inside. So is a struct with C
+// bitfields, whose own declaration is not written in this release: C reaches one through a pointer, and
+// cannot get its layout wrong.
+private c_forward_declaration(t: Type) -> string = t match
+    Struct(d) ->
+        if is_anonymous_type(d) then return ""
+
+        val keyword = if d.union_layout then "union" else "struct"
+        val note =
+            if d.opaque || d.c_bits.is_empty() then ""
+            else s"/* ${c_name(t)} has C bitfields, whose declaration is not written in this release */\n"
+
+        s"${note}typedef $keyword ${c_name(t)} ${c_name(t)};\n"
+    _ -> ""
+
+// One aggregate's definition, its types spelled in what `done` has declared. **An exported `type` declares
+// its name over what it stands for**, which is the declarator walk with the new name where a variable's
+// would go: `typedef int32_t (*on_event)(int32_t);`.
 //
-// **A struct's layout attributes are written into its `typedef`**, since a header that left them off
+// **A struct's layout attributes are written into its definition**, since a header that left them off
 // declares a type C lays out differently from sysl: a `@packed` struct of a `u8` and a `u32` is five
 // bytes in sysl and eight in the C that included the header, and every field after the first is read
 // from the wrong place. `@align(n)` goes between `struct` and the brace and `@packed` beside it, through
@@ -670,25 +922,17 @@ end c_prototype
 // **A bitfield struct is written as the one integer it is**, never as a C bitfield struct, whose
 // allocation unit is the C compiler's own choice; a comment above the integer says which bits each
 // field is. **`@byte_order` has no C spelling**: the layout is the same, the bytes of each integer are
-// not the machine's order, and a comment above the `typedef` says so where C will read it.
-private c_aggregate_definition(t: Type) -> string = t match
-    Constrained(d) -> s"typedef ${c_declare(d.base, c_name(t))};\n"
+// not the machine's order, and a comment above the struct says so where C will read it.
+private c_aggregate_definition(t: Type, done: Buf[Type]) -> string = t match
+    Constrained(d) -> s"typedef ${c_declare(c_ready(d.base, done), c_name(t))};\n"
     Struct(d) ->
-        if d.opaque then return s"typedef struct ${c_name(t)} ${c_name(t)};\n"
-        if is_anonymous_type(d) then return ""
-
-        // C's own declaration of a struct with C bitfields is not written in this release, so the
-        // header gives it as an incomplete type: C reaches one through a pointer, and cannot get its
-        // layout wrong.
-        if !d.c_bits.is_empty() then
-            return s"/* ${c_name(t)} has C bitfields, whose declaration is not written in this release */\n" +
-                   s"typedef struct ${c_name(t)} ${c_name(t)};\n"
+        if incomplete(t) || is_anonymous_type(d) then return ""
 
         var fields = ""
 
         bitfield_ranges(d) match
             Some(ranges) -> fields = bitfield_container(ranges)
-            None -> fields = c_fields(d, "\t")
+            None -> fields = c_fields(d, "\t", done)
 
         var attrs = ""
 
@@ -701,14 +945,14 @@ private c_aggregate_definition(t: Type) -> string = t match
         // A union is the same declaration with the other keyword: its fields all start at its first
         // byte in C exactly as in sysl, and `packed`/`aligned` mean the same on one.
         val keyword = if d.union_layout then "union" else "struct"
-        val body = s"${msvc_refusal(d, c_name(t))}${byte_order_note(d)}typedef $keyword$attrs {\n$fields} ${c_name(t)};\n"
+        val body = s"${msvc_refusal(d, c_name(t))}${byte_order_note(d)}$keyword$attrs ${c_name(t)} {\n$fields};\n"
 
         if d.packed then s"SYSL_PACK_PUSH\n${body}SYSL_PACK_POP\n" else body
     _ -> ""
 
 // A struct's or union's members, one per line. **An anonymous member is written as C11 writes it**, a
 // `union { … };` or `struct { … };` with no name, so the C reader names its fields as the sysl one does.
-private c_fields(d: &StructType, indent: string) -> string
+private c_fields(d: &StructType, indent: string, done: Buf[Type]) -> string
     var out = ""
     val stored = d.stored()
 
@@ -718,13 +962,17 @@ private c_fields(d: &StructType, indent: string) -> string
                 Struct(inner) ->
                     val keyword = if inner.union_layout then "union" else "struct"
 
-                    out += s"$indent$keyword {\n${c_fields(inner, indent + "\t")}$indent};\n"
+                    out += s"$indent$keyword {\n${c_fields(inner, indent + "\t", done)}$indent};\n"
                 _ -> ()
         else
-            out += s"$indent${c_declare(item.1, item.0)};\n"
+            out += s"$indent${c_declare(c_ready(item.1, done), c_field_name(item.0))};\n"
 
     out
 end c_fields
+
+// A field's name in C: its own, and `_0`, `_1` for a tuple's parts, which sysl numbers.
+private c_field_name(name: string) -> string =
+    if !name.is_empty() && name.bytes[0] >= u8('0') && name.bytes[0] <= u8('9') then s"_$name" else name
 
 // **MSVC's layout keeps an aligned member's alignment inside a packed struct**, where clang and gcc
 // pack it to one byte as sysl does -- so a `@packed` struct holding an `@align(n)` one has no

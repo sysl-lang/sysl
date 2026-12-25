@@ -674,16 +674,27 @@ private c_struct_misaligned(l: TargetLayout, d: &StructType, at: int) -> bool
     val fields = d.stored()
 
     for field in fields
-        val f = field.1
+        val f = c_field_type(d, field.1)
 
         if d.union_layout then off = at
         elif !d.packed then off = int(round_up(usize(off), l.align(f)))
         if off % int(l.align(f)) != 0 || c_misaligned(l, f, off) then bad = true
 
-        off += int(l.stored_size(d, f))
+        off += int(l.size(f))
 
     bad
 end c_struct_misaligned
+
+// **A stored field as C's declaration of the struct has it.** An integer a `@packed` struct holds in
+// fewer bytes than its own room -- a `u24` in three, where `unsigned _BitInt(24)` takes four even in a
+// packed C struct -- is a `uint8_t` array there, which is what a generated header writes for it
+// (`header_wide_int.sysl`) and what a C struct sysl's matches must hold. So a convention is asked about
+// that many bytes, which sit on any boundary, and not about an integer.
+private c_field_type(d: &StructType, t: Type) -> Type
+    val held = field_held_bytes(d, t)
+
+    if held > 0 then Array(held, byte_type(), buf()) else t
+end c_field_type
 
 private c_bits_misaligned(l: TargetLayout, d: &StructType, at: int) -> bool
     val c = c_bitfield_layout(l, d)
@@ -1007,9 +1018,10 @@ private c_walk(l: TargetLayout, t: Type, at: usize, acc: *Buf[(usize, Type)], vi
                 val fields = d.stored()
 
                 for field in fields
-                    val f = field.1
+                    val f = c_field_type(d, field.1)
 
-                    off = round_up(off, l.align(f))
+                    if !d.packed then off = round_up(off, l.align(f))
+
                     c_walk(l, f, off, acc, view)
                     off += l.size(f)
 
@@ -1108,11 +1120,13 @@ private c_bit_reach(l: TargetLayout, t: Type, at: int, acc: *Buf[(int, int)])
             var off: usize = 0
 
             for field in d.stored()
-                if !d.union_layout then off = round_up(off, l.align(field.1))
+                val f = c_field_type(d, field.1)
 
-                c_bit_reach(l, field.1, at + int(off) * 8, acc)
+                if !d.union_layout && !d.packed then off = round_up(off, l.align(f))
 
-                if !d.union_layout then off += l.size(field.1)
+                c_bit_reach(l, f, at + int(off) * 8, acc)
+
+                if !d.union_layout then off += l.size(f)
         Array(n, elem, _) ->
             for i in 0..<n
                 c_bit_reach(l, *elem, at + int(usize(i) * l.size(*elem)) * 8, acc)
@@ -1142,7 +1156,7 @@ private c_zero_blocks(l: TargetLayout, t: Type, seen: *int) -> bool
             var zeros = 0
 
             for i in 0..<d.fields.len()
-                val f = d.fields[i].1
+                val f = c_field_type(d, d.fields[i].1)
 
                 d.c_bit(i) match
                     Some(b) ->

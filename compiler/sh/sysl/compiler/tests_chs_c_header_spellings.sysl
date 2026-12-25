@@ -4,7 +4,7 @@ module sh.sysl.compiler
 import sysl.buf.{Buf, buf}
 import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
 import sysl.process.capture
-import sysl.text.Search
+import sysl.text.{join, Search}
 
 // **The spellings a generated header gives what a C API needs to say** (`reference/ffi.md § What the
 // compiler hands the C project`): `const T *` for a `*const T`, `void *` for a `*unit`, `size_t` and
@@ -362,8 +362,9 @@ private chs_pin_lib() -> string =
     "@export(\"pin_sum\")\nsum(n: i32, ...) -> i64 = 0\n\n" +
     "@export(\"pin_unit\")\nnothing() = ()\n"
 
-// The header the compiler before these spellings wrote for `chs_pin_lib`, byte for byte.
-@test("a header naming none of the new spellings is byte for byte what it was")
+// The whole header for `chs_pin_lib`: what is written once, the names of the structs, their definitions
+// and the declarations, in that order.
+@test("a whole header is pinned byte for byte")
 chs_unchanged_header_pinned()
     if !chs_ready() then return
 
@@ -378,8 +379,8 @@ chs_unchanged_header_pinned()
               "#define SYSL_NORETURN _Noreturn\n" +
               "#else\n#define SYSL_NORETURN\n#endif\n#endif\n\n" +
               "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n" +
-              "typedef struct {\n\tint32_t x;\n\tdouble y;\n} pin_point;\n\n" +
-              "typedef struct pin_handle pin_handle;\n\n" +
+              "typedef struct pin_point pin_point;\ntypedef struct pin_handle pin_handle;\n\n" +
+              "struct pin_point {\n\tint32_t x;\n\tdouble y;\n};\n\n" +
               "typedef bool (*pin_cb)(int32_t, uint8_t *);\n\n" +
               "extern uint8_t * const pin_banner;\nextern uint32_t pin_count;\n\n" +
               "pin_handle * pin_make(pin_point p, pin_handle * h, pin_cb cb, uint8_t * raw, int16_t * * pp, " +
@@ -686,7 +687,7 @@ chs_wide_storage()
     val h = chs_header(chs_wide_lib(), ["--target", "aarch64-macos"])
 
     chs_has(h, "typedef /* u256 */ SYSL_ALIGNED(16) uint8_t seed[32];")
-    chs_has(h, "\tuint8_t a;\n\t/* u256 */ SYSL_ALIGNED(16) uint8_t b[32];\n} mylib_Inner;")
+    chs_has(h, "struct mylib_Inner {\n\tuint8_t a;\n\t/* u256 */ SYSL_ALIGNED(16) uint8_t b[32];\n};")
     chs_has(h, "\t/* u256 */ SYSL_ALIGNED(16) uint8_t u[3][32];\n\tseed v;\n\tseed * w;\n")
     chs_has(h, "extern /* u256 */ SYSL_ALIGNED(16) uint8_t w_var[32];")
     chs_has(h, "\t/* u256 */ uint8_t b[32];\n")
@@ -761,3 +762,413 @@ chs_wide_runs()
     remove_dir_all(root).unwrap_or(())
     assert_eq(ran.text, "44 1 7 1 0 9 200 5\n")
 end chs_wide_runs
+
+// -- what C lays out, beside sysl's own numbers -----------------------------------------------------------
+//
+// The header is read by clang as C and as C++ for each machine below, and every size, boundary and offset
+// in it is held to the one sysl measured, exported beside the struct as a constant.
+
+private val ChsLaidTriples: []const (string, Cpu, string) = [
+    ("aarch64-macos", Aarch64, "arm64-apple-macosx"),
+    ("thumb-freestanding", Thumb, "thumbv8m.main-none-eabihf"),
+    ("wasm32-freestanding", Wasm32, "wasm32-unknown-unknown"),
+    ("x86_64-linux", X86_64, "x86_64-unknown-linux-gnu"),
+]
+
+// `lib`'s header on each of those machines, with `c` compiled against it in both languages.
+private chs_laid_out(lib: string, c: string)
+    val backends = clang_backends(cbl_oracle())
+    val both = "#ifdef __cplusplus\n#define _Static_assert static_assert\n#define _Alignof alignof\n#endif\n" + c
+
+    for (name, cpu, triple) in ChsLaidTriples
+        if !cbl_has(backends, cpu_backend(cpu)) then continue
+
+        val h = chs_header(lib, ["--target", name])
+
+        for language in ["c", "c++"]
+            val said = chs_wide_clang(triple, language, h, both)
+
+            assert(said.is_none(), s"$name, $language: ${said.unwrap_or("")}\n$h")
+    end for
+end chs_laid_out
+
+// Every width the layout rules tell apart: whole bytes whose integer takes more room than they do (24, 40,
+// 48, 56, 72, 96, 120, 136, 200), ones whose does not (16, 32, 64, 128, 256), and, outside a packed
+// struct, ones that are no whole number of bytes. 8 to 64 bits are held in the integer LLVM gives them.
+private val ChsPackedWidths: []const int = [16, 24, 32, 40, 48, 56, 64, 72, 96, 120, 128, 136, 192, 200, 256]
+private val ChsPlainWidths: []const int = [7, 12, 17, 24, 33, 40, 48, 56, 65, 72, 96, 100, 120, 127, 136, 200]
+
+// One struct of `fields` with its size, its boundary and each named field's offset exported, and the C
+// that holds the header to them.
+private chs_measured(head: string, name: string, args: string, cname: string, fields: string, offsets: []const string,
+                     lib: *Buf[string], c: *Buf[string])
+    lib.push(s"$head $name\n$fields\n")
+    lib.push(s"@export(\"SZ_$cname\") const Sz$cname: usize = sizeof($name$args)\n")
+    lib.push(s"@export(\"AL_$cname\") const Al$cname: usize = alignof($name$args)\n")
+    lib.push(s"@export(\"use_$cname\") use_$cname(p: *$name$args) = ()\n")
+    c.push(s"_Static_assert(sizeof(mylib_$cname) == SZ_$cname, \"$cname\");\n")
+    c.push(s"_Static_assert(_Alignof(mylib_$cname) == AL_$cname, \"$cname's boundary\");\n")
+
+    for f in offsets
+        lib.push(s"@export(\"OF_${cname}_$f\") const Of${cname}_$f: usize = offsetof($name$args, $f)\n")
+        c.push(s"_Static_assert(offsetof(mylib_$cname, $f) == OF_${cname}_$f, \"$cname.$f\");\n")
+end chs_measured
+
+@test("an integer of any width in a '@packed' struct takes sysl's bytes in C, on every machine and in C++ too")
+chs_packed_widths()
+    if !chs_ready() then return
+
+    var lib: Buf[string] = buf()
+    var c: Buf[string] = buf()
+
+    for n in ChsPackedWidths
+        chs_measured("@packed\nstruct", s"P$n", "", s"P$n", s"    a: u8\n    b: u$n\n    c: i$n\n    d: u8\n",
+                     ["b", "c", "d"], &lib, &c)
+
+    chs_laid_out(join(lib.view(), "\n"), join(c.view(), ""))
+end chs_packed_widths
+
+@test("in an ordinary struct, union or array an integer of any width is C's, and takes the same bytes")
+chs_plain_widths()
+    if !chs_ready() then return
+
+    var lib: Buf[string] = buf()
+    var c: Buf[string] = buf()
+
+    for n in ChsPlainWidths
+        chs_measured("struct", s"S$n", "", s"S$n", s"    a: u8\n    b: u$n\n    c: u8\n    d: [3]i$n\n    e: u8\n",
+                     ["b", "c", "d", "e"], &lib, &c)
+
+        // A union holds whole bytes only.
+        if n % 8 == 0 then chs_measured("union", s"U$n", "", s"U$n", s"    a: u8\n    b: u$n\n", [], &lib, &c)
+    end for
+
+    chs_laid_out(join(lib.view(), "\n"), join(c.view(), ""))
+end chs_plain_widths
+
+// What a packed struct holds besides an integer: an ordinary struct, a packed one, an array of integers,
+// whose elements step by their whole room, an array of structs, a union, an anonymous member, a tuple, an
+// exported name, a simple enum and a fixed-point number of an odd width, and a generic struct's parameter.
+private chs_nested_lib(lib: *Buf[string], c: *Buf[string])
+    lib.push("@export(\"id24\")\ntype Id = u24\n")
+    lib.push("enum Kind: u24\n    A\n    B\n")
+    chs_measured("struct", "In", "", "In", "    a: u8\n    b: u24\n", ["b"], lib, c)
+    chs_measured("@packed\nstruct", "Pin", "", "Pin", "    a: u8\n    b: u40\n", ["b"], lib, c)
+    chs_measured("union", "Un", "", "Un", "    a: u8\n    b: u24\n", [], lib, c)
+    chs_measured("@packed\nunion", "Pun", "", "Pun", "    a: u8\n    b: u24\n    c: [5]u8\n", [], lib, c)
+    chs_measured("@packed\nstruct", "Holds", "", "Holds",
+                 "    a: u8\n    b: In\n    c: Pin\n    d: [3]u24\n    e: [2]In\n    f: Un\n    g: Pun\n" +
+                 "    h: (u8, u24)\n    i: Id\n    j: Kind\n    k: i24q20\n    l: [2]Pin\n    m: *u24\n    n: u8\n",
+                 ["b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n"], lib, c)
+    chs_measured("struct", "Outer", "", "Outer", "    a: u8\n    b: Pin\n    c: Holds\n    d: [2]Pin\n    e: Id\n    f: u8\n",
+                 ["b", "c", "d", "e", "f"], lib, c)
+    chs_measured("@packed\n@align(8)\nstruct", "Al", "", "Al", "    a: u8\n    b: u24\n    c: u8\n", ["b", "c"], lib, c)
+    chs_measured("@packed\nstruct", "Anon", "", "Anon",
+                 "    a: u8\n    union\n        w: u24\n        b: u8\n    c: u24\n    d: u8\n", ["w", "c", "d"], lib, c)
+    lib.push("@packed\nstruct Box[T]\n    a: u8\n    b: T\n    c: u8\n")
+    lib.push("@export(\"SZ_BOX\") const SzBox: usize = sizeof(Box[u24])\n")
+    lib.push("@export(\"OF_BOX_C\") const OfBoxC: usize = offsetof(Box[u24], c)\n")
+    lib.push("@export(\"use_box\") use_box(p: *Box[u24]) = ()\n")
+    c.push("_Static_assert(sizeof(mylib_Box_u24) == SZ_BOX && offsetof(mylib_Box_u24, c) == OF_BOX_C, \"Box\");\n")
+end chs_nested_lib
+
+@test("what a '@packed' struct holds is laid out by C as sysl lays it out: structs, arrays, unions, names, enums")
+chs_packed_nested()
+    if !chs_ready() then return
+
+    var lib: Buf[string] = buf()
+    var c: Buf[string] = buf()
+
+    chs_nested_lib(&lib, &c)
+    chs_laid_out(join(lib.view(), "\n"), join(c.view(), ""))
+end chs_packed_nested
+
+@test("a '@packed' field held in fewer bytes than C's integer is those bytes, with its sysl type beside it")
+chs_packed_spelling()
+    if !chs_ready() then return
+
+    var lib: Buf[string] = buf()
+    var c: Buf[string] = buf()
+
+    chs_nested_lib(&lib, &c)
+
+    for (name, _, _) in ChsLaidTriples
+        val h = chs_header(join(lib.view(), "\n"), ["--target", name])
+
+        chs_has(h, "struct mylib_In {\n\tuint8_t a;\n\tunsigned _BitInt(24) b;\n};\n")
+        chs_has(h, "struct SYSL_PACKED mylib_Pin {\n\tuint8_t a;\n\t/* u40 */ uint8_t b[5];\n};\n")
+        chs_has(h, "union SYSL_PACKED mylib_Pun {\n\tuint8_t a;\n\tunsigned _BitInt(24) b;\n")
+        chs_has(h, "\tunsigned _BitInt(24) d[3];\n")
+        chs_has(h, "*/ uint8_t i[3];\n")
+        chs_has(h, "\t/* i24q20 */ uint8_t k[3];\n")
+        chs_has(h, "\tunsigned _BitInt(24) * m;\n")
+        chs_has(h, "struct SYSL_PACKED mylib_Box_u24 {\n\tuint8_t a;\n\t/* u24 */ uint8_t b[3];\n\tuint8_t c;\n};\n")
+    end for
+end chs_packed_spelling
+
+// -- a struct named before it is defined ------------------------------------------------------------------
+//
+// The cells: a struct pointing at itself, at an array of itself, at a pointer to itself, and naming itself
+// in a callback's signature; two pointing at each other, one of them holding the other; a struct first met in a function
+// pointer's signature, taken by value there; a generic instance; a union; an exported pointer, and an
+// exported callback, a struct both holds and appears in; an opaque struct in an array behind a pointer.
+private chs_circle_lib() -> string = raw"""
+    struct Node
+        x: i32
+        next: *Node
+        prev: *const Node
+        kids: *[4]Node
+        rows: *[2][3]Node
+        list: **Node
+        each: [2]*Node
+        visit: *extern(*Node, *[4]Node) -> *Node
+        end_: u8
+    end Node
+
+    struct Ping
+        n: u8
+        pong: *Pong
+        many: *[3]Pong
+
+    struct Pong
+        ping: Ping
+        back: *Ping
+        n: u8
+
+    @export("on_event")
+    type OnEvent = *extern(*Widget, i32) -> bool
+
+    @export("widget_ref")
+    type WidgetRef = *Widget
+
+    @export("on_all")
+    type OnAll = *extern(*[4]Widget) -> unit
+
+    struct Widget
+        id: i32
+        cb: OnEvent
+        all: OnAll
+        parent: WidgetRef
+        last: u8
+
+    struct Link[T]
+        value: T
+        next: *Link[T]
+
+    union Tree
+        leaf: i32
+        pair: [2]*Tree
+
+    struct Hidden
+        n: i32
+        next: *Hidden
+
+    opaque struct Handle
+        n: i64
+
+    @export("Table") struct Table
+        rows: *[8]Handle
+        n: u8
+
+    @export("SZ_NODE") const SzNode: usize = sizeof(Node)
+    @export("OF_NODE_END") const OfNodeEnd: usize = offsetof(Node, end_)
+    @export("SZ_PING") const SzPing: usize = sizeof(Ping)
+    @export("SZ_PONG") const SzPong: usize = sizeof(Pong)
+    @export("OF_PONG_N") const OfPongN: usize = offsetof(Pong, n)
+    @export("SZ_WIDGET") const SzWidget: usize = sizeof(Widget)
+    @export("OF_WIDGET_LAST") const OfWidgetLast: usize = offsetof(Widget, last)
+    @export("SZ_LINK") const SzLink: usize = sizeof(Link[u24])
+    @export("SZ_TREE") const SzTree: usize = sizeof(Tree)
+    @export("SZ_HIDDEN") const SzHidden: usize = sizeof(Hidden)
+    @export("SZ_TABLE") const SzTable: usize = sizeof(Table)
+
+    @export("a_ping") a_ping(p: *Ping) = ()
+    @export("b_node") b_node(n: *Node, all: *[4]Node) -> *Node = n
+    @export("c_widget") c_widget(w: *Widget) = ()
+    @export("d_link") d_link(l: *Link[u24]) = ()
+    @export("e_tree") e_tree(t: *Tree) = ()
+    @export("f_hidden") f_hidden(f: *extern(Hidden) -> *Hidden) = ()
+    @export("g_table") g_table(t: *Table, rows: *[8]Handle) = ()
+    @export("h_head") var h_head: *Node = null
+    """
+
+private chs_circle_c() -> string = """
+    _Static_assert(sizeof(mylib_Node) == SZ_NODE && offsetof(mylib_Node, end_) == OF_NODE_END, "Node");
+    _Static_assert(sizeof(mylib_Ping) == SZ_PING, "Ping");
+    _Static_assert(sizeof(mylib_Pong) == SZ_PONG && offsetof(mylib_Pong, n) == OF_PONG_N, "Pong");
+    _Static_assert(sizeof(mylib_Widget) == SZ_WIDGET && offsetof(mylib_Widget, last) == OF_WIDGET_LAST, "Widget");
+    _Static_assert(sizeof(mylib_Link_u24) == SZ_LINK, "Link");
+    _Static_assert(sizeof(mylib_Tree) == SZ_TREE, "Tree");
+    _Static_assert(sizeof(mylib_Hidden) == SZ_HIDDEN, "Hidden");
+    _Static_assert(sizeof(Table) == SZ_TABLE, "Table");
+    void use(mylib_Node *n, mylib_Pong *p, mylib_Widget *w, mylib_Link_u24 *l, mylib_Tree *t, Table *tab);
+    void use(mylib_Node *n, mylib_Pong *p, mylib_Widget *w, mylib_Link_u24 *l, mylib_Tree *t, Table *tab) {
+        mylib_Node four[4];
+        struct mylib_Node *tagged = n->next;
+        four[0] = n->visit(tagged, four)->kids[1];
+        n->each[1] = n->list[0];
+        p->ping.pong = p->ping.many;
+        p->back = &p->ping;
+        w->parent->cb(w, w->id);
+        w->all(w);
+        l->next->next = l;
+        t->pair[0]->pair[1] = t;
+        h_head = b_node(n, four);
+        g_table(tab, tab->rows);
+    }
+    """
+
+@test("a struct reached from its own definition, by itself or through another, compiles in C and C++ with sysl's layout")
+chs_circles_compile()
+    if !chs_ready() then return
+
+    chs_laid_out(chs_circle_lib(), chs_circle_c())
+end chs_circles_compile
+
+@test("every struct is named before any is defined, a callback before the struct holding it, and a held struct before its holder")
+chs_circles_text()
+    if !chs_ready() then return
+
+    val h = chs_header(chs_circle_lib())
+
+    chs_has(h, "typedef struct mylib_Node mylib_Node;\n")
+    chs_has(h, "typedef struct mylib_Link_u24 mylib_Link_u24;\n")
+    chs_has(h, "typedef union mylib_Tree mylib_Tree;\n")
+    chs_has(h, "typedef struct mylib_Handle mylib_Handle;\n")
+    chs_has(h, "\tint32_t x;\n\tmylib_Node * next;\n\tconst mylib_Node * prev;\n")
+    chs_has(h, "\tmylib_Node /* [4]mylib.Node */ * kids;\n")
+    chs_has(h, "\tmylib_Node * (*visit)(mylib_Node *, mylib_Node /* [4]mylib.Node */ *);\n")
+    chs_has(h, "mylib_Node * b_node(mylib_Node * n, mylib_Node all[4]);")
+    chs_has(h, "\ton_event cb;\n\ton_all all;\n\twidget_ref parent;\n")
+    chs_has(h, "typedef void (*on_all)(mylib_Widget /* [4]mylib.Widget */ *);\n")
+    assert(!h.contains("struct mylib_Handle {"), h)
+
+    val at = (what: string) -> h.index_of(what).unwrap_or(h.bytes.len + 1)
+
+    assert(at("typedef union mylib_Tree mylib_Tree;") < at("struct mylib_Ping {"), h)
+    assert(at("struct mylib_Ping {") < at("struct mylib_Pong {"), h)
+    assert(at("(*on_event)(") < at("struct mylib_Widget {"), h)
+end chs_circles_text
+
+// -- tuples ---------------------------------------------------------------------------------------------------
+
+private chs_tuple_lib() -> string = raw"""
+    struct Holds
+        a: u8
+        t: (u8, i32)
+        n: (u8, (u16, *u8), [3]u24)
+        p: *(i32, *Holds)
+        z: u8
+    end Holds
+
+    @export("SZ_HOLDS") const SzHolds: usize = sizeof(Holds)
+    @export("OF_N") const OfN: usize = offsetof(Holds, n)
+    @export("OF_P") const OfP: usize = offsetof(Holds, p)
+    @export("OF_Z") const OfZ: usize = offsetof(Holds, z)
+    @export("SZ_PAIR") const SzPair: usize = sizeof((u8, i32))
+    @export("SZ_DEEP") const SzDeep: usize = sizeof((u8, (u16, *u8), [3]u24))
+
+    @export("t_holds") t_holds(h: *Holds) = ()
+    @export("t_pair") t_pair(p: *(u8, i32)) -> *const (u8, i32) = p
+    @export("t_deep") t_deep(p: *((u8, i32), (i32, u8))) = ()
+    """
+
+@test("a tuple's parts are '_0', '_1' in C, nested, held in a struct and behind a pointer")
+chs_tuples()
+    if !chs_ready() then return
+
+    val h = chs_header(chs_tuple_lib())
+
+    chs_has(h, "{\n\tuint8_t _0;\n\tint32_t _1;\n};\n")
+    assert(!h.contains(" 0;") && !h.contains(" 1;"), h)
+
+    chs_laid_out(chs_tuple_lib(), """
+        _Static_assert(sizeof(mylib_Holds) == SZ_HOLDS && offsetof(mylib_Holds, n) == OF_N, "Holds");
+        _Static_assert(offsetof(mylib_Holds, p) == OF_P && offsetof(mylib_Holds, z) == OF_Z, "Holds");
+        _Static_assert(sizeof(((mylib_Holds *)0)->t) == SZ_PAIR, "the pair");
+        _Static_assert(sizeof(((mylib_Holds *)0)->n) == SZ_DEEP, "the nested one");
+        int use(mylib_Holds *h);
+        int use(mylib_Holds *h) {
+            h->n._1._0 = 3;
+            h->p->_1 = h;
+            t_holds(h);
+            return t_pair(&h->t)->_1 + h->t._0 + (int)h->n._2[2];
+        }
+        """)
+end chs_tuples
+
+// The three across the boundary: C fills each shape through the header and sysl reads it, and back. The
+// packed struct goes by value too, where its size and the class of its fields decide the registers.
+@test("C and sysl read one another's packed fields, linked structs and tuples through the header")
+chs_shapes_run()
+    if !chs_ready() then return
+
+    val lib = raw"""
+        @packed
+        struct Pack
+            a: u8
+            b: u24
+            c: i40
+
+        struct Node
+            x: i32
+            next: *Node
+
+        @export("s_flip")
+        flip(p: Pack) -> Pack = Pack(p.a + 1, p.b * 2, -p.c)
+
+        @export("s_bump")
+        bump(p: *Pack) -> u32
+            p.b += 1
+            p.c -= 1
+            u32(p.b) + p.a
+
+        @export("s_sum")
+        sum(n: *Node) -> i32
+            var total = 0
+            var at = n
+
+            while at != null
+                total += at.x
+                at = at.next
+
+            total
+
+        @export("s_swap")
+        swap(p: *(u8, i32), q: *(i32, u8)) = *q = (p.1 + 1, p.0 + 1)
+        """
+    val root = chs_project(lib)
+    val built = chs_cli(["sysl", "build-c", root, "-o", s"$root/lib.a", "--header", s"$root/probe.h"])
+
+    assert_eq(built.0, 0, built.1)
+    write_text(s"$root/main.c", """
+        #include <stdio.h>
+        #include "probe.h"
+        static int u24(const uint8_t *b) { return b[0] | b[1] << 8 | b[2] << 16; }
+        int main(void) {
+            mylib_Pack p = {7, {1, 2, 3}, {5, 0, 0, 0, 0}};
+            mylib_Pack q = s_flip(p);
+            mylib_Node b = {40, 0}, a = {2, &b};
+            printf("%d %d %d %d ", (int)sizeof p, q.a, u24(q.b), q.c[0]);
+            printf("%u ", s_bump(&p));
+            printf("%d %d ", u24(p.b), p.c[0]);
+            printf("%d ", s_sum(&a));
+            struct { uint8_t _0; int32_t _1; } t = {4, 50};
+            struct { int32_t _0; uint8_t _1; } u;
+            s_swap((void *)&t, (void *)&u);
+            printf("%d %d\\n", u._0, u._1);
+            return 0;
+        }
+        """).unwrap()
+
+    val cc = find_clang(host_target(), None).unwrap()
+    val linked = capture(cc, ["-std=c11", "-Wall", "-Werror", s"-I$root", s"$root/main.c", s"$root/lib.a",
+                              "-o", s"$root/main"], "", [], true).unwrap()
+
+    assert(linked.status.ok(), linked.text + linked.err.unwrap_or(""))
+
+    val ran = capture(s"$root/main", [], "", [], true).unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(ran.text, "9 8 394242 251 197129 197122 4 42 51 5\n")
+end chs_shapes_run

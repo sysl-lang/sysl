@@ -474,7 +474,9 @@ struct handed over behind a `*T`.
 one on that machine. The widths `stdint.h` names cross as its types and 128 bits as `__int128`; where a
 32-bit machine has no `__int128`, as `_BitInt(128)`. The same holds of one inside a struct: the struct
 is laid out as C lays it out, so `*S` over a C struct reads the fields C wrote. A generated header spells
-each of them the same way.
+each of them the same way. A `@packed` struct is the exception: it holds a `u24` in three bytes, where
+`_BitInt(24)` is four even in a packed C struct, so [the header writes the bytes](#a-structs-layout-in-the-header)
+and the struct crosses by value as C passes them.
 
 | | clang's widest `_BitInt` | an integer past 64 bits sits on |
 |---|---|---|
@@ -828,8 +830,8 @@ println(got.f[0], got.f[1])
 3 4
 ```
 
-The header `build-c` writes declares a union as `typedef union`, and an exported signature may hold
-one. `@packed` and `@align(n)` are written into the `typedef` as they are for a struct:
+The header `build-c` writes declares a union as a C `union`, and an exported signature may hold
+one. `@packed` and `@align(n)` are written into its definition as they are for a struct:
 
 ```sysl build=c
 module mylib
@@ -844,10 +846,12 @@ flip(k: Key) -> Key = Key(bytes = [k.bytes[3], k.bytes[2], k.bytes[1], k.bytes[0
 ```
 
 ```c
-typedef union {
+typedef union mylib_key mylib_key;
+
+union mylib_key {
 	uint32_t code;
 	uint8_t bytes[4];
-} mylib_key;
+};
 
 mylib_key mylib_flip(mylib_key k);
 ```
@@ -2191,13 +2195,21 @@ A sysl caller is unaffected by either name, exactly as it is by a function's sym
 writing `Vec2` and `add`. What the two attributes decide is what the header says:
 
 ```c
-typedef struct {
+typedef struct mylib_vec2 mylib_vec2;
+
+struct mylib_vec2 {
 	int32_t x;
 	int32_t y;
-} mylib_vec2;
+};
 
 mylib_vec2 mylib_add_vec(mylib_vec2 a, mylib_vec2 b);
 ```
+
+The header names every struct and union this way before it defines any, so a struct may point to itself, or
+two to each other: a `next: *Node` in `Node` is `mylib_Node * next;`. The definitions follow, a struct after
+those it holds. C has no array of a struct it has not finished reading, so a `*[4]Node` in `Node` is a
+pointer to the first element, `mylib_Node /* [4]mylib.Node */ * kids;`. A tuple's parts, which sysl numbers,
+are `_0`, `_1` and so on.
 
 Written bare, `@export` gives the `typedef` the **declared** name — `Vec2` — which is the reading it
 already has on a function. It composes with [`@packed` and `@align(n)`](/reference/attributes/),
@@ -2290,16 +2302,19 @@ println(sizeof(WireHdr), alignof(WireHdr), offsetof(WireHdr, len), sizeof(Slot),
 ```
 
 ```c
+typedef struct wire_hdr wire_hdr;
+typedef struct slot slot;
+
 SYSL_PACK_PUSH
-typedef struct SYSL_PACKED {
+struct SYSL_PACKED wire_hdr {
 	uint8_t tag;
 	uint32_t len;
-} wire_hdr;
+};
 SYSL_PACK_POP
 
-typedef struct SYSL_ALIGNED(16) {
+struct SYSL_ALIGNED(16) slot {
 	uint8_t x;
-} slot;
+};
 ```
 
 The three macros are defined once at the top of a header that needs them: clang and gcc get
@@ -2307,8 +2322,13 @@ The three macros are defined once at the top of a header that needs them: clang 
 `#pragma pack(push, 1)` / `pop` around the definition and `__declspec(align(n))`. A struct holding one
 of these as a field, or an array of them, needs nothing more — its layout follows from the member's.
 
-Four cases need a word each:
+Six cases need a word each:
 
+- **An integer a `@packed` struct holds in fewer bytes than C would is written as those bytes.** sysl
+  packs a `u24` into three bytes; C's `unsigned _BitInt(24)` takes four in a packed struct as anywhere
+  else. So `b: u24` is `/* u24 */ uint8_t b[3];`, in the machine's byte order, and every field after it is
+  where sysl put it. An element of an array takes its whole room in both, so `[2]u24` stays
+  `unsigned _BitInt(24) b[2]`, and so does the integer in a struct that is not packed.
 - **A bitfield struct is the one integer it is stored as**, a `uint8_t` array where that width has no
   C name, under a comment per field saying which bits it holds (`/* b: bits 3..7 */`). It is never a
   C bitfield struct, whose allocation unit is the C compiler's choice. A struct whose fields are
@@ -2316,7 +2336,7 @@ Four cases need a word each:
   ([attributes](/reference/attributes/)); this release writes it into the header as an incomplete
   type, reached through a pointer.
 - **`@byte_order` has no C spelling.** The layout is the same, but each integer's bytes are in the
-  declared order rather than the machine's, so the header says so in a comment above the `typedef`
+  declared order rather than the machine's, so the header says so in a comment above the struct
   and the C side swaps a field where the orders differ.
 - **A `@packed` struct holding a field of an `@align(n)` type has no MSVC declaration.** clang and gcc
   pack that field to one byte, as sysl does; MSVC's layout — clang-cl's included — keeps its
@@ -2325,7 +2345,7 @@ Four cases need a word each:
 - **On Windows x64, the header declares no empty struct C could store.** A field that occupies
   nothing is left out of its struct's declaration, so a struct holding an empty struct is laid out
   alike on both sides (`a: i32, e: Empty, b: i32` is `{ int32_t a; int32_t b; }`). But the empty
-  struct's own `typedef struct { } Empty;` is four bytes to Microsoft's C and none to sysl, so C
+  struct's own `struct Empty { };` is four bytes to Microsoft's C and none to sysl, so C
   storing one writes over whatever sysl placed after it. Built for `x86_64-windows`, an export taking
   or answering a pointer that reaches an empty struct — directly, through a field, through a function
   pointer's parameter, or to an array or union made only of empty structs — and exported storage
@@ -2338,7 +2358,7 @@ Four cases need a word each:
   An empty struct by value in an exported signature still crosses in its C slot, a private export is
   declared in no header, and every other target's C gives an empty struct no bytes either.
 - **An `@align(n)` struct with no fields is declared only where C gives it sysl's size.** The header
-  writes it as `typedef struct SYSL_ALIGNED(n) { } Pad;` and keeps it as a field, since sysl gives it
+  writes it as `struct SYSL_ALIGNED(n) Pad { };` and keeps it as a field, since sysl gives it
   `n` bytes — but clang's and gcc's C give that declaration none, and Microsoft's four at `@align(2)`.
   So on every target where the sizes differ (all but Windows x64, and that one at `@align(2)`), an
   export taking or answering a pointer that reaches one — directly, through a field, through a
