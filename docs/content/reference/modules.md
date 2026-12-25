@@ -414,7 +414,10 @@ a `const`, a module-level `val`, an `extern` variable and an enum variant are di
 declaration, and a bare name may be any of them — a program's own answers before an import's, and an
 import's before the library's, whichever kind each one is. The library declares a `stdout()`; a
 program that declares storage of that name reaches its own, and the library's is still there under
-the path that names it.
+the path that names it. A call is no exception: a `val` holding a closure, declared by the file's
+module or imported by name, is what a call of its name goes through, whatever function, type or
+variant a wildcard offers beside it. Where the nearer declaration is one that cannot be called, the
+call is refused, and never handed to one further out.
 
 ```sysl
 val stdout: int = 7
@@ -487,7 +490,8 @@ would be a type error somewhere else naming two types of one spelling. The impor
 naming both declarations. The spelling counted is the one the file could write bare: its own
 file-private declarations and the module's public ones, but not a sibling file's file-private one,
 which this file cannot see. An enum variant is not counted, since the type expected of a bare variant
-already says whose it is. A wildcard claims nothing, so it still yields to the module, as above.
+already says whose it is; a struct imported under the name of a module's own variant is what a call
+constructs wherever that enum is not expected. A wildcard claims nothing, so it still yields to the module, as above.
 
 ```sysl
 import sysl.math.max
@@ -535,14 +539,18 @@ reported to avoid.
 **What the two wildcards offer need not be the same kind of declaration.** A function in one module
 and an `extern` in another are two offers of the name, as two functions are, wherever it is called,
 addressed or handed over as a callable; and a call is offered a type too, whose constructor it would
-reach. Neither the order of the imports nor the types of the arguments picks one, so an import added
+reach, and a variant that carries something, which it would construct. So a struct `Leaf` in one
+module and a variant `Leaf(n: int)` in another make `Leaf(3)` ambiguous, unless the expected type is
+the variant's enum. Neither the order of the imports nor the types of the arguments picks one, so an import added
 to a file never changes which function its calls reach. A package that has both a module of raw C
 declarations and a module of functions over them, some under the same names, is used by importing
 one of the two whole, and writing the other's module in front of its names or importing them one by
 one.
 
 A use is offered only what it could mean. In a type's place only a type can stand, so `x: Point` is
-not ambiguous beside another wildcard's function `Point`; a call asks for a function before it asks
+not ambiguous beside another wildcard's function `Point`; a pattern is read against the type of the
+value it matches, so `Leaf(n)` is that type's; a variant that carries nothing cannot be called, so it
+is no rival to a struct in a call, nor the struct to it in a read; a call asks for a function before it asks
 for storage to call through, and a bare read asks for storage, so a function in one module and a
 `val` in another each answer the use that is theirs.
 

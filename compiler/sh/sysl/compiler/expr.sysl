@@ -1098,24 +1098,24 @@ private outranked(cx: &Analyzer, from: &Table[ValueDecl], name: string) -> bool
 end outranked
 
 // How near the nearest declaration of a function or enum variant is by this spelling: the module's
-// own is `OwnModuleRank`, a name imported by name is 1 (a block's, nearer), a wildcard's is 2 or more,
-// as `import_rank` says. An `extern` is a function here: the module's own outranks a library `val`
+// own is `OwnModuleRank`, and a name imported by name the rank `import_rank` gives it, so that a
+// block's wildcard is nearer than the file's selector. One only a wildcard offers is no answer here:
+// a read asks for storage, and one of each at a level is one answer to it. An `extern` is a function here: the module's own outranks a library `val`
 // of the spelling (`&f` over an intrinsic beside the standard module's `f`).
 private callable_rank(cx: &Analyzer, name: string) -> int
     if own_variant_name(cx, name) || own_function_name(cx, name) ||
        cx.an.tables.externs.has(module_qualify(cx.scope.module_name, name)) then return OwnModuleRank
 
-    var best = NoAnswer
+    val variant_at = if !imported_variant(cx, name) then NoAnswer
+                     else import_rank(cx.an, cx.scope, name, k -> enum_of_variant(cx.an, k).is_some())
+    val code_at = if cx.scope.imports.name_key(name).is_none() then NoAnswer
+                  else import_rank(cx.an, cx.scope, name, k -> names_code(cx.an, k))
 
-    if imported_variant(cx, name) then best = 1
+    // Odd is a name imported by name.
+    val variant_named = if variant_at < NoAnswer && variant_at % 2 == 1 then variant_at else NoAnswer
+    val code_named = if code_at < NoAnswer && code_at % 2 == 1 then code_at else NoAnswer
 
-    if function_bound_by_name(cx, name) && best > 1 then best = 1
-
-    val bound = cx.scope.imports.name_key(name)
-
-    if bound.is_some() && cx.an.tables.externs.has(bound.unwrap()) && best > 1 then best = 1
-
-    best
+    if variant_named < code_named then variant_named else code_named
 end callable_rank
 
 // **Whether a function or storage of this spelling is nearer than every enum variant a bare call of
@@ -1156,15 +1156,13 @@ end variant_outranked
 // nothing where the module itself declares the name, a selector binds it, or one side is nearer.
 // The caller lets a position asking for the variant's enum settle it first, and refuses the rest
 // naming both wildcards.
-wildcard_kind_tie(cx: &Analyzer, name: string) -> Buf[string]
+//
+// **A name that is `called` is offered a type too**, whose constructor the call would reach
+// (`variant_type_tie`).
+wildcard_kind_tie(cx: &Analyzer, name: string, called: bool = false) -> Buf[string]
     var out: Buf[string] = buf()
 
-    if !may_name_variant(cx, name) then return out
-
-    val own = module_qualify(cx.scope.module_name, name)
-
-    if declares(cx.an, own) || declares(cx.an, file_private_key(cx.an, cx.scope.src.name, own)) then
-        return out
+    if !may_name_variant(cx, name) || declared_here(cx, name) then return out
 
     val is_variant: &Fn(string) -> bool = k -> enum_of_variant(cx.an, k).is_some()
     val is_other: &Fn(string) -> bool = k ->
@@ -1173,6 +1171,8 @@ wildcard_kind_tie(cx: &Analyzer, name: string) -> Buf[string]
 
     val variant_at = import_rank(cx.an, cx.scope, name, is_variant)
     val other_at = import_rank(cx.an, cx.scope, name, is_other)
+
+    if called && variant_at < other_at then return variant_type_tie(cx, name, variant_at)
 
     // Equal and even: both are wildcard offers of one level, neither a selector's.
     if variant_at >= NoAnswer || variant_at != other_at || variant_at % 2 != 0 then return out
@@ -1189,6 +1189,47 @@ wildcard_kind_tie(cx: &Analyzer, name: string) -> Buf[string]
 
     out
 end wildcard_kind_tie
+
+// The keys offered where a call could construct a variant one wildcard offers and a type another
+// offers at the same level, `variant_at` being where the nearest variant is.
+//
+// **A variant that carries nothing is no offer to a call**, which it could never be, so the type is
+// what the call means; and one module declaring a type and a variant of the name is one offer, whose
+// type the call reaches wherever the position does not ask for the enum.
+private variant_type_tie(cx: &Analyzer, name: string, variant_at: int) -> Buf[string]
+    val carries: &Fn(string) -> bool = k -> constructs_a_variant(cx, k)
+    val is_type: &Fn(string) -> bool = k -> cx.an.tables.types.has(k)
+
+    if variant_at >= NoAnswer || variant_at % 2 != 0 ||
+       import_rank(cx.an, cx.scope, name, carries) != variant_at ||
+       import_rank(cx.an, cx.scope, name, is_type) != variant_at then return buf()
+
+    val offers = offered_by(cx.an, cx.scope, name, k -> carries(k) || is_type(k))
+    var types = 0
+    var variants = 0
+
+    for key in offers
+        if is_type(key) then types += 1
+        if carries(key) then variants += 1
+
+    if types > 0 && variants > 0 && offers.len() > 1 then offers else buf()
+end variant_type_tie
+
+// Whether a key names a variant that carries something, of an enum this file may name.
+private constructs_a_variant(cx: &Analyzer, key: string) -> bool
+    val here = module_of(key)
+    val bare = module_bare(key)
+
+    for k in enums_declaring(cx.an, bare)
+        if module_of(k) == here && reachable_key(cx.an, k, cx.scope) then
+            cx.an.tables.types.get(k).unwrap().kind match
+                EnumOf(e) ->
+                    for item in e.variants
+                        if item.name == bare && !item.fields.is_empty() then return true
+                _ -> ()
+
+    false
+end constructs_a_variant
 
 // **Two wildcards offering what one use could mean are two offers of the name, whatever kind each
 // declaration is** (`reference/modules.md § Resolution`): a function beside an `extern`, and, where
@@ -1209,8 +1250,9 @@ name_tie(cx: &Analyzer, name: string, called: bool) -> Buf[string]
     if offers.len() < 2 || declared_here(cx, name) || imported_variant(cx, name) then return buf()
 
     val variant_at = import_rank(cx.an, cx.scope, name, k -> enum_of_variant(cx.an, k).is_some())
+    val offered_at = import_rank(cx.an, cx.scope, name, offers_it)
 
-    if variant_at < import_rank(cx.an, cx.scope, name, offers_it) then buf() else offers
+    if variant_at < offered_at || best_storage_rank(cx, name) < offered_at then buf() else offers
 end name_tie
 
 // Whether the reader's own module declares the name, in a declaration the reader's file may name.
@@ -1224,21 +1266,84 @@ private declared_here(cx: &Analyzer, name: string) -> bool
     reachable_key(cx.an, own, cx.scope) || !extern_keys_in_reach(cx, own).is_empty()
 end declared_here
 
-// Whether a function or an `extern` of the spelling is nearer than the type `key` an import offers:
-// the module's own beats any import's, and an import by name a wildcard's.
-code_nearer_than_type(cx: &Analyzer, name: string, key: string) -> bool
+// **Whether module storage is nearer than everything else a call of the name could reach**
+// (`reference/modules.md § Resolution`): a `val` the module declares, or the file imports by name,
+// answers before a function, an `extern`, a type or a variant a wildcard offers, whether or not it
+// holds something callable. At one level the call asks for the others first. Nothing where the name
+// is only storage's, which every call finds without being asked.
+storage_nearest(cx: &Analyzer, name: string) -> bool
+    if last_dot_in(name).is_some() then return false
+
+    // With no block's imports, only the module's own storage and a name imported by name can be nearer
+    // than another declaration, which spares every other call the rest.
+    if cx.scope.imports.name_key(name).is_none() && cx.scope.imports.levels.is_empty() &&
+       !own_module_storage(cx, name) then return false
+
+    val storage_at = best_storage_rank(cx, name)
+
+    // One a sibling file keeps private is ranked only to be refused by name.
+    if storage_at >= NoAnswer - 1 then return false
+
+    val code_at = code_rank(cx, name)
+    val type_at = type_rank(cx, name)
+    val variant_at = variant_rank(cx, name)
+
+    if code_at == NoAnswer && type_at == NoAnswer && variant_at == NoAnswer then return false
+
+    storage_at < code_at && storage_at < type_at && storage_at < variant_at
+end storage_nearest
+
+// How near the nearest function or `extern` of the spelling is that the file may name.
+private code_rank(cx: &Analyzer, name: string) -> int
+    val own = module_qualify(cx.scope.module_name, name)
+
+    if own_function_name(cx, name) || !extern_keys_in_reach(cx, own).is_empty() then OwnModuleRank
+    else import_rank(cx.an, cx.scope, name, k -> names_code(cx.an, k))
+end code_rank
+
+// The same of a type.
+private type_rank(cx: &Analyzer, name: string) -> int
+    val own = module_qualify(cx.scope.module_name, name)
+
+    for k in [file_private_key(cx.an, cx.scope.src.name, own), own]
+        if cx.an.tables.types.has(k) && reachable_key(cx.an, k, cx.scope) then return OwnModuleRank
+
+    import_rank(cx.an, cx.scope, name, k -> cx.an.tables.types.has(k))
+end type_rank
+
+// And of an enum's variant.
+private variant_rank(cx: &Analyzer, name: string) -> int
+    if !may_name_variant(cx, name) then return NoAnswer
+
+    for key in enums_declaring(cx.an, name)
+        if module_of(key) == cx.scope.module_name && reachable_key(cx.an, key, cx.scope) then
+            return OwnModuleRank
+
+    import_rank(cx.an, cx.scope, name, k -> enum_of_variant(cx.an, k).is_some())
+end variant_rank
+
+// Whether a function, an `extern` or a variant of the spelling is nearer than the type `key` an
+// import offers: the module's own beats any import's, and an import by name a wildcard's.
+nearer_than_type(cx: &Analyzer, name: string, key: string) -> bool
     if module_of(key) == cx.scope.module_name then return false
 
     val type_at = import_rank(cx.an, cx.scope, name, k -> cx.an.tables.types.has(k))
 
     if type_at >= NoAnswer then return false
+    if code_rank(cx, name) < type_at then return true
 
-    val own = module_qualify(cx.scope.module_name, name)
+    // **A type the file imports by name is what a call of it constructs, beside a variant of the
+    // file's own module too**: such an import is allowed because a variant is no rival declaration
+    // (its enum's position asks for it), and it would mean nothing if the variant took the call. Odd
+    // is a name imported by name.
+    val variant_at = variant_rank(cx, name)
 
-    if own_function_name(cx, name) || !extern_keys_in_reach(cx, own).is_empty() then return true
+    variant_at < type_at && !(variant_at == OwnModuleRank && type_at % 2 == 1)
+end nearer_than_type
 
-    import_rank(cx.an, cx.scope, name, k -> names_code(cx.an, k)) < type_at
-end code_nearer_than_type
+// Whether a type is nearer than every function and `extern` of the spelling, which is what `name[T](x)`
+// constructs where both are there.
+type_nearer_than_code(cx: &Analyzer, name: string) -> bool = type_rank(cx, name) < code_rank(cx, name)
 
 // **Two wildcards offering one spelling in a table of storage refuse the use and name both**, as a
 // call's and a type's do, where falling through would report the name as undefined -- which the

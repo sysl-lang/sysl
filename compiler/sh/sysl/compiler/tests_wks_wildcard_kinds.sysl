@@ -203,3 +203,263 @@ wks_a_form_word()
     assert_eq(xvr_count(said, "error: 'embed' is offered by 'a.*' and 'b.*'"), 1, said)
     assert_eq(wks_ran(one, WksFn, "import a.*\nimport b.*\n\nprintln(embed(\"x\"))\n"), "5\n")
 end wks_a_form_word
+
+// -- a call, and the declaration nearest to it -------------------------------------------------------
+//
+// `WksCallable` answers -21 for -3, so no other declaration's answer looks like it.
+
+private const WksVar: string = "var mag: &Fn(int) -> int = x -> x * 7"
+private const WksExternVar: string = "extern \"optind\" var mag: int"
+private const WksVariant: string = "enum E\n    mag(x: int)\n    other"
+private const WksNullary: string = "enum E\n    mag\n    other"
+
+// Every kind a call of `mag` could reach further out.
+private wks_others() -> []const string =
+    [WksFn, WksExtern, WksGeneric, WksStruct, WksVariant, WksNullary]
+
+// The program of these files is refused once, saying `mag` holds nothing callable.
+private wks_uncallable(files: []const (string, string))
+    val said = xvr_ir(files)
+
+    assert_eq(xvr_count(said, "error: 'mag' is int and is not callable"), 1, said)
+    assert_eq(xvr_count(said, "error: "), 1, said)
+
+// A file of a module `m` that holds `own` and calls `mag`, beside everything `b` offers.
+private wks_in_module(own: string, b: string) -> []const (string, string) =
+    [("main.sysl", "import m\n\nm.go()\n"), ("b/b.sysl", s"module b\n\n$b\n"),
+     ("m/m.sysl", s"module m\n\nimport b.*\n\n$own\n\ngo()\n    println(mag(-3))\n")]
+
+@test("a callable val or var imported by name is what a call reaches, beside any kind a wildcard offers")
+wks_storage_by_name()
+    if xvr_no_library() then return
+
+    for other in wks_others()
+        for own in [WksCallable, WksVar]
+            wks_answers(own, other, "a.mag", "b.*", WksCall, "-21\n")
+
+    wks_answers("val gam: &Fn(int) -> int = x -> x * 7", WksFn, "a.{gam as mag}", "b.*", WksCall, "-21\n")
+end wks_storage_by_name
+
+@test("and so are a C function pointer and an array of callables, beside a wildcard's function")
+wks_other_storage_by_name()
+    if xvr_no_library() then return
+
+    wks_answers("h(x: int) -> int = x * 9\n\nval mag: *extern(int) -> int = &h", WksFn, "a.mag", "b.*",
+                WksCall, "-27\n")
+    wks_answers("val mag: [2]&Fn(int) -> int = [x -> x * 7, x -> x * 8]", WksGeneric, "a.mag", "b.*",
+                "println(mag[1](-3))\n", "-24\n")
+end wks_other_storage_by_name
+
+@test("a callable the file's own module declares is what a call reaches, beside any kind a wildcard offers")
+wks_own_storage()
+    if xvr_no_library() then return
+
+    for other in wks_others()
+        for own in [WksCallable, WksVar]
+            assert_eq(xvr_ran(wks_in_module(own, other)), "-21\n", other)
+
+// The entry file's `static` is storage as well.
+@test("and so is the entry file's own val, var or static, called from its body or a function")
+wks_entry_storage()
+    if xvr_no_library() then return
+
+    for other in [WksFn, WksExtern, WksStruct]
+        for own in [WksCallable, WksVar, "static " + WksCallable]
+            assert_eq(wks_ran(WksFn, other, s"import b.*\n\n$own\n\n$WksCall"), "-21\n", own + other)
+
+        assert_eq(wks_ran(WksFn, other, s"import b.*\n\nstatic $WksCallable\n\ngo() -> int = mag(-3)\n\nprintln(go())\n"),
+                  "-21\n", other)
+    end for
+end wks_entry_storage
+
+@test("a nearer declaration that holds nothing callable refuses the call, which reaches nothing further out")
+wks_nearer_and_uncallable()
+    if xvr_no_library() then return
+
+    for other in wks_others()
+        for own in [WksVal, WksConst, WksExternVar]
+            wks_uncallable(wks_files(own, other, "import a.mag\nimport b.*\n\n" + WksCall))
+            wks_uncallable(wks_in_module(own, other))
+
+@test("a block's import answers a call before the file's, by name or by wildcard")
+wks_block_storage()
+    if xvr_no_library() then return
+
+    for other in [WksFn, WksExtern, WksStruct, WksVariant]
+        for item in [("a.*", "b.*"), ("a.*", "b.mag"), ("a.mag", "b.*")]
+            val main = s"import ${item.1}\n\ngo()\n    import ${item.0}\n\n    println(mag(-3))\n\ngo()\n"
+
+            assert_eq(wks_ran(WksCallable, other, main), "-21\n", main + other)
+        end for
+
+    // The other way about, the block's function is the nearer one.
+    for file in ["a.*", "a.mag"]
+        val main = s"import $file\n\ngo()\n    import b.*\n\n    println(mag(-3))\n\ngo()\n"
+
+        assert_eq(wks_ran(WksCallable, WksFn, main), "-300\n", main)
+    end for
+end wks_block_storage
+
+@test("a block's wildcard storage is read before a function the file imports by name")
+wks_block_storage_read()
+    if xvr_no_library() then return
+
+    assert_eq(wks_ran(WksVal, WksFn, "import b.mag\n\ngo()\n    import a.*\n\n    println(mag)\n\ngo()\n"), "55\n")
+
+@test("storage imported by name settles a call two wildcards would have made ambiguous")
+wks_storage_beside_a_tie()
+    if xvr_no_library() then return
+
+    val c = ("c/c.sysl", s"module c\n\n$WksFn\n")
+
+    for other in [WksFn, WksStruct]
+        val main = "import a.mag\nimport b.*\nimport c.*\n\n" + WksCall
+        val files = wks_files(WksCallable, other, main)
+
+        assert_eq(xvr_ran([files[0], files[1], files[2], c]), "-21\n", other)
+    end for
+end wks_storage_beside_a_tie
+
+@test("the standard module's function is further out than a callable imported by name")
+wks_storage_beside_the_standard_module()
+    if xvr_no_library() then return
+
+    assert_eq(wks_ran("val cpu: &Fn(int) -> int = x -> x * 7", WksFn, "import a.cpu\n\nprintln(cpu(-3))\n"), "-21\n")
+
+@test("a generic struct imported by name is what brackets instantiate, beside a wildcard's generic function")
+wks_brackets_by_name()
+    if xvr_no_library() then return
+
+    val a = "struct mag[T]\n    x: T"
+
+    wks_answers(a, WksGeneric, "a.mag", "b.*", "println(mag[int](-3).x)\n", "-3\n")
+    wks_answers(WksGeneric, a, "a.mag", "b.*", "println(mag[int](-3))\n", "-3\n")
+    wks_refused(a, WksGeneric, "println(mag[int](-3))\n")
+end wks_brackets_by_name
+
+// -- a variant beside a type -------------------------------------------------------------------------
+
+private const WksTake: string = "take(v: E) -> int = v match\n    mag(n) -> n\n    other -> 0\n\n"
+
+@test("a call of a name one wildcard offers as a type and another as a variant with a payload is ambiguous")
+wks_variant_beside_a_type()
+    if xvr_no_library() then return
+
+    // A struct, an enum a call casts to, and a module holding a struct and a variant of the name.
+    for other in [WksStruct, "enum mag\n    one = 0\n    two = 3", WksStruct + "\n\n" + WksVariant]
+        wks_refused(WksVariant, other, "val v = mag(3)\n")
+
+    wks_refused(WksVariant, WksStruct, "println(mag(x = 3).x)\n")
+end wks_variant_beside_a_type
+
+@test("and it is so where a parameter or a binding asks for the struct, as the arguments decide nothing")
+wks_variant_beside_an_expected_struct()
+    if xvr_no_library() then return
+
+    wks_refused(WksVariant, WksStruct, "val v: b.mag = mag(3)\n")
+    wks_refused(WksVariant, WksStruct, "g(v: b.mag) -> int = v.x\n\nprintln(g(mag(3)))\n")
+
+@test("a position that asks for the variant's enum settles it for the variant")
+wks_variant_expected()
+    if xvr_no_library() then return
+
+    for body in ["println(take(mag(3)))\n", "val v: E = mag(3)\nprintln(take(v))\n",
+                 "make() -> Option[E] = Some(mag(3))\n\nprintln(take(make().unwrap()))\n"]
+        wks_answers(WksVariant, WksStruct, "a.*", "b.*", WksTake + body, "3\n")
+
+@test("a pattern is read against the value's type, the variant's or the struct's")
+wks_variant_patterns()
+    if xvr_no_library() then return
+
+    wks_answers(WksVariant, WksStruct, "a.*", "b.*", WksTake + "println(take(E.mag(4)))\n", "4\n")
+    wks_answers(WksVariant, WksStruct, "a.*", "b.*", "val v = E.mag(4)\n\nif v is mag(n) then println(n)\n", "4\n")
+
+    for arm in ["mag(n) -> n", "mag{x} -> x"]
+        wks_answers(WksVariant, WksStruct, "a.*", "b.*",
+                    s"g(v: b.mag) -> int = v match\n    $arm\n\nprintln(g(b.mag(4)))\n", "4\n")
+end wks_variant_patterns
+
+@test("a variant that carries nothing is no rival to a struct in a call, nor the struct to it in a read")
+wks_nullary_beside_a_type()
+    if xvr_no_library() then return
+
+    wks_answers(WksNullary, WksStruct, "a.*", "b.*", "println(mag(-3).x)\n", "-3\n")
+    wks_answers(WksNullary, WksStruct, "a.*", "b.*", "val v = mag\nprintln(v == E.mag)\n", "true\n")
+    wks_answers(WksVariant, WksStruct, "a.*", "b.*", "val v: Option[mag] = None\nprintln(v.is_none())\n", "true\n")
+
+@test("a struct and a variant of one module are one offer, whose struct a call reaches")
+wks_one_module_offers_both()
+    if xvr_no_library() then return
+
+    wks_answers(WksStruct + "\n\n" + WksVariant, "val far: int = 1", "a.*", "b.*", "println(mag(-3).x)\n", "-3\n")
+    wks_answers(WksStruct + "\n\n" + WksVariant, WksNullary, "a.*", "b.*", "println(mag(-3).x)\n", "-3\n")
+
+@test("a variant imported by name, or declared by the file's module, answers before a wildcard's struct")
+wks_nearer_variant()
+    if xvr_no_library() then return
+
+    wks_answers(WksVariant, WksStruct, "a.{E, mag}", "b.*", WksTake + "val v = mag(3)\nprintln(take(v))\n", "3\n")
+    assert_eq(wks_ran(WksFn, WksStruct, s"import b.*\n\n$WksVariant\n\n${WksTake}val v = mag(3)\nprintln(take(v))\n"), "3\n")
+
+    val block = "import b.*\n\ngo()\n    import a.*\n\n    val v = mag(3)\n    val w: a.E = v\n    println(w is mag(_))\n\ngo()\n"
+
+    assert_eq(wks_ran(WksVariant, WksStruct, block), "true\n")
+end wks_nearer_variant
+
+@test("and one of the file's own that carries nothing refuses the call, rather than leave it to the struct")
+wks_nearer_nullary_variant()
+    if xvr_no_library() then return
+
+    val said = xvr_ir(wks_files(WksFn, WksStruct, s"import b.*\n\n$WksNullary\n\nval v = mag(3)\n"))
+
+    assert_eq(xvr_count(said, "error: variant 'mag' carries nothing"), 1, said)
+
+@test("a struct imported by name, or declared by the file, answers before a wildcard's variant")
+wks_nearer_struct()
+    if xvr_no_library() then return
+
+    wks_answers(WksVariant, WksStruct, "a.*", "b.mag", "println(mag(-3).x)\n", "-3\n")
+    assert_eq(wks_ran(WksVariant, WksFn, s"import a.*\n\n$WksStruct\n\nprintln(mag(-3).x)\n"), "-3\n")
+end wks_nearer_struct
+
+// `squiggly` and avin's compiler both import a library struct whose name is a variant of their own.
+@test("a struct imported by name is what a call constructs beside the module's own variant, but where the enum is asked for")
+wks_named_struct_beside_own_variant()
+    if xvr_no_library() then return
+
+    for own in [WksVariant, WksNullary]
+        assert_eq(wks_ran(WksFn, WksStruct, s"import b.mag\n\n$own\n\nprintln(mag(-3).x)\n"), "-3\n", own)
+
+    assert_eq(wks_ran(WksFn, WksStruct, s"import b.mag\n\n$WksVariant\n\n${WksTake}val v: E = mag(3)\nprintln(take(v))\n"), "3\n")
+
+    val m = s"module m\n\nimport b.mag\n\ngo()\n    println(mag(-3).x)\n"
+
+    assert_eq(xvr_ran([("main.sysl", "import m\n\nm.go()\n"), ("b/b.sysl", s"module b\n\n$WksStruct\n"),
+                       ("m/m.sysl", m), ("m/n.sysl", s"module m\n\n$WksVariant\n")]), "-3\n")
+end wks_named_struct_beside_own_variant
+
+// The standard module is a wildcard every file starts with, so its variants are offers like any other.
+@test("the standard library's variants beside a wildcard's struct of their name")
+wks_library_variants()
+    if xvr_no_library() then return
+
+    for item in [("Some", "Option[int]", "None"), ("Ok", "Result[int, string]", "Err(_)"),
+                 ("Err", "Result[string, int]", "Ok(_)")]
+        val a = s"struct ${item.0}\n    x: int"
+        val body = s"take(v: ${item.1}) -> int = v match\n    ${item.0}(n) -> n\n    ${item.2} -> 0\n\n" +
+                   s"val v: ${item.1} = ${item.0}(3)\n\nprintln(take(v), take(${item.0}(4)))\n"
+
+        assert_eq(wks_ran(a, WksFn, "import a.*\n\n" + body), "3 4\n", body)
+
+        val said = xvr_ir(wks_files(a, WksFn, s"import a.*\n\nval v = ${item.0}(3)\n"))
+
+        assert_eq(xvr_count(said, s"error: '${item.0}' is offered by 'sysl.*' and 'a.*'"), 1, said)
+
+        // The file's own struct, and one imported by name, are nearer.
+        assert_eq(wks_ran(a, WksFn, s"import a.${item.0}\n\nprintln(${item.0}(5).x)\n"), "5\n")
+        assert_eq(wks_ran(WksFn, WksFn, s"$a\n\nprintln(${item.0}(5).x)\n"), "5\n")
+    end for
+
+    assert_eq(wks_ran("struct None\n    x: int", WksFn,
+                      "import a.*\n\nval v: Option[int] = None\n\nprintln(v.is_none(), None(3).x)\n"), "true 3\n")
+end wks_library_variants
