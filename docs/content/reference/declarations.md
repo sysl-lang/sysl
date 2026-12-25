@@ -1167,8 +1167,10 @@ println(next(Counter(1)))
 2
 ```
 
-A `*self` method called on the copy (`c.reset()`) is a write in the same sense, and so is a whole
-assignment (`c = Counter(0)`). A write through what the copy refers to — a `*T` or `&T` field, a
+A `*self` method that answers nothing, called on the copy (`c.reset()`), is a write in the same
+sense, and so is a whole assignment (`c = Counter(0)`). One that answers a value (`it.next()`) is a
+read, since what it did is in its answer: the call is accepted, and the caller's value has still not
+moved on. A write through what the copy refers to — a `*T` or `&T` field, a
 slice's element, a `Buf` — reaches storage the caller shares, and is never lost. So is a `*self`
 call answering a view of a value that holds no elements in place: `items.view_mut()` on a `Buf`
 parameter is a view of the caller's elements, as `items[i]` is one of them, while a view of an array
