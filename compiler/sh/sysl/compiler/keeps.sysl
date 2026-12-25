@@ -183,9 +183,14 @@ struct KeepsCx
     // answered it (`passes_object_answer`).
     passes: Map[string, bool]
 
+    // What the questions about storage a body names for itself gather (`keeps_named.sysl`).
+    named: &NamedStorage = NamedStorage()
+
     find(self, name: string) -> Option[TFunc] = self.index.get(name) match
         Some(i) -> Some(self.funcs[i])
-        None -> None
+        None -> self.named.aliased.get(name) match
+            Some(a) -> Some(a.0)
+            None -> None
 end KeepsCx
 
 // The refusals the calls are held to, gathered so that each site is told once.
@@ -299,6 +304,8 @@ private hold_keeps(a: &Analysis, cx: &KeepsCx, funcs: Buf[TFunc], vals: Buf[TVal
         refuse_promised(cx, faults, f)
         refuse_spread(cx, faults, f)
         refuse_unbounded(cx, faults, f)
+
+    refuse_jobs_let_out(cx, faults, funcs)
 
     var said: Buf[Span] = buf()
 
@@ -774,6 +781,10 @@ private val WritesQ = "*"
 // body a starter may run past its own return, and of every callee such a body hands the parameter to.
 private val EndlessQ = ";"
 
+// What a body does with what a module variable holds as it begins (`module_moves_of`): the mark, how many
+// steps through it is asked about, and the location.
+private val ModuleQ = "/"
+
 // **Put before a question of what a body answers, it asks only of the answers that are failures** --
 // what a `?` on the call hands back. `first(p: *Node) -> Result[*Node, &Error] = Ok(p)` answers `p`,
 // and none of its failures holds it (`fails_with`).
@@ -1165,7 +1176,7 @@ private answer(cx: &KeepsCx, name: string, i: usize, asked: string) -> KeptWhy
     // told, as they are around any call.
     if cx.mistaken.has(name) then return not_kept()
 
-    if q != ClearsQ && i >= f.params.len() then return not_kept()
+    if q != ClearsQ && !q.starts_with(ModuleQ) && i >= f.params.len() then return not_kept()
 
     if keeping
         val lent = scope_held(f, i)
@@ -1209,6 +1220,7 @@ private answer(cx: &KeepsCx, name: string, i: usize, asked: string) -> KeptWhy
     val walked = if q == EndlessQ then walk_kept_endless(cx, f, i)
     else if keeping then walk_kept(cx, f, i)
     else if q == ClearsQ then walk_clears(cx, f)
+    else if q.starts_with(ModuleQ) then walk_module(cx, f, q)
     else if q == BorrowQ then walk_borrow(cx, f, i)
     else if q == VesselQ then walk_vessel(cx, f, i)
     else if q == WritesQ then walk_writes(cx, f, i)
@@ -2537,7 +2549,7 @@ private track_as(cx: &KeepsCx, f: TFunc, i: usize, raw: bool, through: bool, ste
 
 private track_along(cx: &KeepsCx, f: TFunc, i: usize, raw: bool, through: bool, steps: int, path: string) -> &Track
     val org = origins_of(cx, f)
-    val t: &Track = Track(cx, func_home(cx.an, f.name), buf(), buf(), false, not_kept(), org, raw, through,
+    val t: &Track = Track(cx, func_home(cx.an, plain_name(f.name)), buf(), buf(), false, not_kept(), org, raw, through,
                           steps, buf(), buf(), false, round_handles(cx, org, f), f, false, path, "", buf(), false,
                           buf(), buf(), false, buf(), buf(), buf(), false, None)
 
@@ -2801,6 +2813,70 @@ private walk_clears(cx: &KeepsCx, f: TFunc) -> KeptWhy
 
     KeptWhy(false, "", span_zero(), locs)
 end walk_clears
+
+// **Where a body leaves what the module variable place `loc` holds as it begins**: every other location
+// that still holds it once the body returns, and `AnsweredLoc` where the body answers it. `steps` says how
+// far through the place something tracked is read, a digit for each, or `*` for any depth.
+module_moves_of(cx: &KeepsCx, name: string, steps: string, loc: string) -> Buf[KeptAt] =
+    summary(cx, name, 0, s"$ModuleQ$steps|$loc").locs
+
+// Where `module_moves_of` says a body answers what the place held.
+val AnsweredLoc = "="
+
+// The body's ways are walked with the place held from the start and nothing else tracked, so what is left
+// at a way out is what the body moved (`keeps_moved.sysl`).
+private walk_module(cx: &KeepsCx, f: TFunc, q: string) -> KeptWhy
+    val at = q.index_of("|").unwrap()
+    val seed = KeptAt(q[at + 1..<q.bytes.len], "it is moved out of module storage", span_zero(), 0)
+    val any_depth = q[1..<at] == "*"
+    var steps: Buf[int] = buf()
+
+    if !any_depth
+        for b in q.bytes[1..<at]
+            steps.push(int(b) - int(u8('0')))
+    end if
+
+    val t = track(cx, f, f.params.len(), false)
+    val moves = moves_of(cx, t.org, f.body, any_depth, p -> steps, x -> made_here(t.org, x))
+    val ans: &Answers = Answers(buf(), buf(), false)
+
+    for w in ways_answered(f)
+        ans.items.push(w)
+
+        if w.failure.is_none() then answer_leaves(w.value, ans)
+    end for
+
+    val w = flow_walk(t.org, s -> track_stmt_events(t, s), e -> module_answer_events(t, moves, ans, e),
+                      (x, p, matched) -> arm_clears(t.hs, x, p, matched))
+
+    t.moves = Some(moves)
+    w.sees = st -> moves.now = st.pending
+    flow_body(w, f.body, Some(seed))
+    t.moves = None
+
+    var out: Buf[KeptAt] = buf()
+
+    for item in w.out_pending
+        if item.loc != seed.loc then out.push(item)
+
+    KeptWhy(!out.is_empty(), "", span_zero(), out)
+end walk_module
+
+private module_answer_events(t: &Track, moves: &HeldMoves, ans: &Answers, e: TExpr) -> Buf[FlowEv]
+    var evs = track_expr_events(t, e)
+
+    for w in ans.items
+        if node_id(w.value) != node_id(e) then continue
+
+        for p in moves.now
+            if p.loc != AnsweredLoc && answers_held(moves, e, p)
+                evs.push(FlowEv(false, AnsweredLoc, p.how, p.at, p.site))
+
+        break
+    end for
+
+    evs
+end module_answer_events
 
 // What one statement does to what is tracked: the locations it overwrites at its top -- a store, or a
 // call whose callee overwrites them -- and every location it stores what is tracked at.
@@ -3153,6 +3229,8 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
 
                         if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j]))
                 end if
+
+            aliased_kept(t, evs, name, args)
         TVCall(recv, slot, args, _, _) ->
             val all = with_receiver(recv, args)
 
@@ -3197,6 +3275,38 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
                     if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j]))
         _ -> ()
 end kept_at
+
+// **What a call keeps of what is tracked only because two of its arguments name one storage**
+// (`keeps_named.sysl`): stored through one parameter, it is moved on through the other.
+private aliased_kept(t: &Track, evs: &EvBuf, name: string, args: Buf[TExpr])
+    if t.promised || !any_hands_on(t, args) then return
+
+    val alias = aliased_name(t.cx, t.org, name, args)
+
+    if alias.is_none() then return
+
+    val pairs = aliases_of(t.cx, alias.unwrap())
+
+    for j in 0..<args.len()
+        if shares_storage(pairs, j) || !hands_on(t, args[j]) then continue
+
+        for item in aliased_keeps(t.cx, name, alias.unwrap(), j)
+            val loc = track_loc(t, args, item.loc)
+
+            if !loc.starts_with("l:")
+                evs.items.push(kept_ev(loc, passed_how(callee_said(t.cx.an, name), true, item.how), args[j]))
+    end for
+end aliased_kept
+
+// Whether a call of more than one argument is handed what is tracked.
+private any_hands_on(t: &Track, args: Buf[TExpr]) -> bool
+    if args.len() < 2 then return false
+
+    for a in args
+        if hands_on(t, a) then return true
+
+    false
+end any_hands_on
 
 // **Whether a callee moves what a walk of the parameter's own pointee follows (`steps` is one) from one
 // field to another of the storage it was handed**: `k.finish()` doing `self.last = self.next`, where
@@ -5208,7 +5318,8 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
     if !probe && module_bare(f.name) == "entry file" then return buf()
 
     val org = origins_of(cx, f)
-    val ft: &FrameTrack = FrameTrack(cx, faults, func_home(cx.an, f.name), shown_name(cx.an, f.name),
+    val written = plain_name(f.name)
+    val ft: &FrameTrack = FrameTrack(cx, faults, func_home(cx.an, written), shown_name(cx.an, written),
                                      f.params, buf(), buf(), false, org, round_handles(cx, org, f), buf(),
                                      buf(), buf(), buf(), buf(), buf(), false, probe, buf(), buf(), buf(), buf(),
                                      buf(), buf(), buf(), false, None, buf())
@@ -5698,6 +5809,10 @@ private frame_clear_store(ft: &FrameTrack, evs: &EvBuf, place: TExpr, v: TExpr)
     val loc = place_loc(ft.org, place)
 
     if loc != "" && !loc.starts_with("l:") then evs.items.push(cleared_ev(loc, v.span))
+
+    val held = in_own_box(loc)
+
+    if held != "" then evs.items.push(cleared_ev(held, v.span))
 end frame_clear_store
 
 private frame_event_at(ft: &FrameTrack, evs: &EvBuf, e: TExpr)
@@ -5709,6 +5824,7 @@ private frame_event_at(ft: &FrameTrack, evs: &EvBuf, e: TExpr)
             call_at(ft, evs, e)
             closures_handed(ft, evs, name, args)
             scope_lends_at(ft, e)
+            aliased_at(ft, evs, e, name, args)
         TVCall(recv, _, args, _, _) ->
             call_at(ft, evs, e)
             closures_handed(ft, evs, "", with_receiver(recv, args))
@@ -6044,7 +6160,11 @@ private frame_stored(ft: &FrameTrack, evs: &EvBuf, place: TExpr, v: TExpr)
     val loc = place_loc(ft.org, place)
 
     if !frame_lasting(ft, loc, 0)
-        if probe_own_place(ft, place) then return
+        if probe_own_place(ft, place)
+            if !ft.probe then own_box_holds(ft, evs, place, v, loc, core.unwrap())
+
+            return
+        end if
 
         if ft.probe
             if loc.starts_with("l:") then return
@@ -6058,7 +6178,10 @@ private frame_stored(ft: &FrameTrack, evs: &EvBuf, place: TExpr, v: TExpr)
         // The rule asks the place's shape, not its location: a location names a call's answer by the
         // argument it may be made of (`pick(&s).p` is `l:s.p`), which says nothing of what else it may
         // answer.
-        if rule_own_place(ft, place) then return
+        if rule_own_place(ft, place)
+            own_box_holds(ft, evs, place, v, loc, core.unwrap())
+            return
+        end if
 
         ft.faults.items.push((ft.scope, v.span, s"${argument_said(ft, v, core.unwrap())}, and it is stored in " +
             s"'${place_written(ft.scope, place)}', which '${ft.owner}' cannot show is its own storage — store " +
@@ -6078,6 +6201,19 @@ private frame_stored(ft: &FrameTrack, evs: &EvBuf, place: TExpr, v: TExpr)
     if loc.index_of("?").is_some() then ft.faults.items.push((ft.scope, v.span, said))
     else let_go_at(ft, evs, loc, said, v)
 end frame_stored
+
+// **An address stored in an object this frame made stays the frame's until something reads it back out**
+// (`r.p = &x`, then `told = r.p` or `hand_out(r)`), so it is held at the local naming the object, which is
+// no place anything outlives the call at, and moves are followed from there (`keeps_moved.sysl`).
+private own_box_holds(ft: &FrameTrack, evs: &EvBuf, place: TExpr, v: TExpr, loc: string, core: string)
+    if !made_here(ft.org, place) then return
+
+    val held = in_own_box(loc)
+
+    if held != ""
+        let_go_at(ft, evs, held, s"${argument_said(ft, v, core)}, and '${ft.owner}' lets it out of " +
+                  s"'${place_said(ft.scope, place)}' — store the value itself, or storage that lasts", v)
+end own_box_holds
 
 // **For a probe, a closure stored anywhere but this frame's own storage outlives the frame**: through
 // a pointer a call answered (`current().sink = f`), one read out of a field or a global, a `Buf` or a
@@ -6500,6 +6636,77 @@ private call_at(ft: &FrameTrack, evs: &EvBuf, e: TExpr)
                     let_go_at(ft, evs, loc, said, arg)
         _ -> ()
 end call_at
+
+// **A call whose arguments name one storage twice** (`keeps_named.sysl`), for what the callee does only
+// then: an address of this frame's storage stored through one parameter and moved on through another, and
+// one of the callee's own let out so, which nothing in the callee shows and so is refused here.
+private aliased_at(ft: &FrameTrack, evs: &EvBuf, e: TExpr, name: string, args: Buf[TExpr])
+    if ft.probe then return
+
+    val alias = aliased_name(ft.cx, ft.org, name, args)
+
+    if alias.is_none() then return
+
+    val pairs = aliases_of(ft.cx, alias.unwrap())
+
+    for j in 0..<args.len()
+        val arg = args[j]
+
+        if shares_storage(pairs, j) || !may_hold_pointer(ft.cx, texpr_type(arg)) then continue
+
+        val core = frame_core(ft, arg)
+
+        if core.is_none() then continue
+
+        for item in aliased_keeps(ft.cx, name, alias.unwrap(), j)
+            val loc = translate_loc(ft.org, args, item.loc)
+
+            if loc.starts_with("l:") then continue
+
+            val said = s"${callee_said(ft.cx.an, name)} keeps its parameter '${param_name(ft.cx, name, j)}' " +
+                s"(${item.how}), and ${argument_said(ft, arg, core.unwrap())}"
+
+            if loc == "" || loc.index_of("?").is_some()
+                ft.faults.items.push((ft.scope, arg.span, said))
+                break
+            end if
+
+            let_go_at(ft, evs, loc, said, arg)
+    end for
+
+    val fault = aliased_fault(ft.cx, name, alias.unwrap())
+
+    if fault != ""
+        ft.faults.items.push((ft.scope, e.span, s"${callee_said(ft.cx.an, name)} is handed storage it also " +
+                              s"names another way, through which it lets go of its own: $fault"))
+end aliased_at
+
+// Why the body read with those parameters aliased is refused for an address of its own, or nothing: also
+// where it is refused as it was written, which is said there.
+private aliased_fault(cx: &KeepsCx, name: string, alias: string) -> string
+    cx.named.faults.get(alias) match
+        Some(text) -> return text
+        None -> ()
+
+    cx.named.faults.put(alias, "")
+
+    if !takes_an_address(cx, cx.find(name).unwrap()) then return ""
+
+    val read: &KeepFaults = KeepFaults(buf())
+
+    frame_walk(cx, read, cx.find(alias).unwrap(), false)
+
+    if read.items.is_empty() then return ""
+
+    val written: &KeepFaults = KeepFaults(buf())
+
+    frame_walk(cx, written, cx.find(name).unwrap(), false)
+
+    if !written.items.is_empty() then return ""
+
+    cx.named.faults.put(alias, read.items[0].2)
+    read.items[0].2
+end aliased_fault
 
 // **Where a closure is held by value whatever becomes of it** (`docs/design/closures.md` decision 9):
 // an argument a `@scoped`, `@crossing` or `@joined` annotation names -- the callee runs it in another
@@ -8199,6 +8406,128 @@ private refuse_unbounded(cx: &KeepsCx, faults: &KeepFaults, f: TFunc)
             end if
     end for
 end refuse_unbounded
+
+// **What a scope was handed at a `@scoped` parameter stays in the scope** (`reference/memory.md § Taken
+// back before it returns`): every caller is promised that it is let go before the scope ends, and is not
+// asked what the scope does with it meanwhile, so the body that hands it to storage that lasts as long as
+// the program is refused where it is written -- the member itself, or any other function handed the scope
+// that reads it back out. Read out into a local, answered, or moved within the scope, it is still the
+// scope's to finish.
+private refuse_jobs_let_out(cx: &KeepsCx, faults: &KeepFaults, funcs: Buf[TFunc])
+    val jobs = held_jobs(cx, faults, funcs)
+
+    if jobs.is_empty() then return
+
+    for f in funcs
+        if cx.mistaken.has(f.name) then continue
+
+        for i in 0..<f.params.len()
+            for job in jobs
+                if type_show(pointee_or(f.params[i].1)) == job.scope then job_let_out(cx, faults, f, i, job)
+end refuse_jobs_let_out
+
+// What a member of the type `scope` was handed at `param`, a value of the type `held`, and the field it is
+// kept at; `deep` where it sits in a buffer or a box the field holds.
+private struct HeldJob
+    scope: string
+    member: string
+    param: string
+    held: string
+    path: string
+    deep: bool
+end HeldJob
+
+private held_jobs(cx: &KeepsCx, faults: &KeepFaults, funcs: Buf[TFunc]) -> Buf[HeldJob]
+    var out: Buf[HeldJob] = buf()
+
+    for f in funcs
+        if f.marks.scoped.is_empty() || cx.mistaken.has(f.name) then continue
+
+        for i in 1..<f.params.len()
+            if scope_held(f, i).is_none() then continue
+
+            val scope = type_show(pointee_or(f.params[0].1))
+            val member = shown_name(cx.an, f.name)
+            var paths: Buf[string] = buf()
+
+            for item in walk_kept(cx, f, i).locs
+                val at = if item.loc.starts_with("p0:.") then item.loc else item.slots
+
+                if lasting_storage(item.loc) != ""
+                    faults.items.push((func_home(cx.an, f.name), item.at,
+                                       job_said(member, member, f.params[i].0, item.how)))
+                    continue
+                end if
+
+                if !at.starts_with("p0:.") then continue
+
+                val path = field_path(at[3..<at.bytes.len])
+                val deep = item.slots != "" || path.bytes.len + 3 != at.bytes.len
+
+                if holds_string(paths, path) then continue
+
+                paths.push(path)
+                out.push(HeldJob(scope, member, f.params[i].0, type_show(f.params[i].1), path, deep))
+            end for
+        end for
+    end for
+
+    out
+end held_jobs
+
+// The fields a path names, up to the first element or pointer it goes through.
+private field_path(path: string) -> string
+    for i in 0..<path.bytes.len
+        val b = path.bytes[i]
+
+        if b == u8('[') || b == u8('>') || b == u8('?') then return path[0..<i]
+
+    path
+end field_path
+
+private job_let_out(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, i: usize, job: HeldJob)
+    var found: Buf[KeptAt] = buf()
+
+    if !is_raw_pointer(f.params[i].1)
+        found.extend(keeps_of(cx, f.name, i).locs[..])
+    else
+        found.extend(read_path_of(cx, f.name, i, 1, job.path).locs[..])
+
+        // A walk of what is read at any depth follows nothing out of a buffer's slots, which the walk of
+        // the buffer itself does.
+        if job.deep then found.extend(deep_path_of(cx, f.name, i, job.path).locs[..])
+    end if
+
+    for item in found
+        if lasting_storage(item.loc) == "" || !lets_out_a(f, item.site, job.held) then continue
+
+        faults.items.push((func_home(cx.an, f.name), item.at,
+                           job_said(shown_name(cx.an, f.name), job.member, job.param, item.how)))
+        return
+    end for
+end job_let_out
+
+private job_said(who: string, member: string, param: string, how: string) -> string =
+    s"'$who' lets out what '$member' is handed at '$param', which '@scoped($param)' promises is finished with " +
+        s"before the scope ends ($how) — run it, or keep it in the scope"
+
+// Whether the value the node `site` hands on in `f` may be, or hold, a value of the type shown as `held`:
+// a name or a count kept beside the job is the scope's own.
+private lets_out_a(f: TFunc, site: usize, held: string) -> bool
+    val at: &NodeType = NodeType(None)
+
+    walk_block_stmts(f.body, expr_walk(false, e -> if node_id(e) == site then at.ty = Some(texpr_type(e))))
+
+    at.ty match
+        Some(t) ->
+            var seen: Buf[string] = buf()
+
+            type_reaches(t, held, &seen)
+        None -> true
+end lets_out_a
+
+private struct NodeType
+    ty: Option[Type]
 
 // **What storage that lasts as long as the program something kept at `loc` is in**, said for a
 // refusal, or nothing: module storage, or one of the entry file's top-level bindings, which the

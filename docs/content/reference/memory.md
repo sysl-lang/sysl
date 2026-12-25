@@ -911,6 +911,17 @@ run(&cell)
 '&n' is the address of a local of 'run', and it is stored in 'c.next', which outlives 'run'
 ```
 
+A callee need not be handed the place to move what it holds: one that copies a module variable into another
+(`shift() = told = next`) moves the pointer too. Where two arguments of a call name one storage
+(`run(&o.cell, o)`), what the callee stores through one parameter and moves on through the other is
+followed, and an address of the callee's own local let go that way is refused at the call, since nothing
+in the callee shows it. An address stored in an object the body made (`r.p = &n`) is the body's own until it
+is read back out of the object, or the object itself is kept, somewhere that outlives the call.
+
+**A scope keeps what it was lent.** A caller is promised that what it hands to a `@scoped` parameter is
+finished with before the scope ends, so a function handed the scope that stores it in module storage —
+the scope's own method or any other — is refused where it is written.
+
 **A local holding a copy of the parameter is followed along the same ways.** Written over with
 something else on every way to where it is stored, answered or its address handed over, it no longer holds the
 parameter there; written over on only some — an `if` without an `else`, a loop body that may not run,

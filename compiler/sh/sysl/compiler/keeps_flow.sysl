@@ -149,9 +149,11 @@ private expr_events_at(w: &FlowWalk, e: TExpr, st: &PathState) -> Buf[FlowEv]
     w.expr_events(e)
 end expr_events_at
 
-// Walks a function's body from its entry to every way out.
-flow_body(w: &FlowWalk, body: TBlock)
+// Walks a function's body from its entry to every way out, with what is held as it begins, if anything.
+flow_body(w: &FlowWalk, body: TBlock, held: Option[KeptAt] = None)
     val st = fresh_state()
+
+    if held.is_some() then st.pending.push(held.unwrap())
 
     flow_stmts(w, body.stmts, st, true)
 
@@ -368,7 +370,7 @@ private flow_exit(w: &FlowWalk, st: &PathState)
     end for
 
     for p in w.deferred_keeps
-        add_kept(&w.out_pending, p)
+        if !p.loc.starts_with("l:") then add_kept(&w.out_pending, p)
 
     var here: Buf[string] = buf()
 
@@ -796,6 +798,18 @@ struct Origins
     // written (`stable_name`): `val run = self.elems[a..<b]` is that storage for as long as it lives.
     inits: Map[string, TExpr]
 
+    // The parameters that name storage another one names, or a module variable, for a body read with a
+    // call's arguments in mind (`keeps_named.sysl`), each with the location it stands for.
+    aliases: Buf[(usize, string)] = buf()
+
+    // The location a parameter's pointee has before the body writes the parameter.
+    param_loc(self, j: usize) -> string
+        for a in self.aliases
+            if a.0 == j then return a.1
+
+        s"p$j:"
+    end param_loc
+
     // The context, which is alive for as long as anything asks these origins a question.
     cx(self) -> &KeepsCx = self.owner.get().unwrap()
 end Origins
@@ -811,7 +825,8 @@ origins_of(cx: &KeepsCx, f: TFunc) -> &Origins
 
     val logged = cx.reads.len()
     val cuts = cx.cuts
-    val o: &Origins = Origins(cx, f.params, buf(), map(), false, map(), map(), map(), map(), map())
+    val o: &Origins = Origins(cx, f.params, buf(), map(), false, map(), map(), map(), map(), map(),
+                              aliases_of(cx, f.name))
 
     walk_block_stmts(f.body, stmt_walk(false, s -> s match
         TRefDecl(n, _, place) -> o.refs.push((n, place))
@@ -887,7 +902,7 @@ private seed_param(o: &Origins, n: string)
     if o.locals.has(n) then return
 
     for j in 0..<o.params.len()
-        if o.params[j].0 == n then o.locals.put(n, s"p$j:")
+        if o.params[j].0 == n then o.locals.put(n, o.param_loc(j))
 end seed_param
 
 // **A local whose address leaves the body's sight points anywhere at all**: whoever holds the
@@ -1112,7 +1127,7 @@ origin_of(o: &Origins, x: TExpr) -> string
                 if item.0 == n then return if ptrish then "" else "-"
 
             for j in 0..<o.params.len()
-                if o.params[j].0 == n then return if ptrish then o.locals.get(n).unwrap_or(s"p$j:") else "-"
+                if o.params[j].0 == n then return if ptrish then o.locals.get(n).unwrap_or(o.param_loc(j)) else "-"
 
             o.locals.get(n).unwrap_or(if ptrish then "" else "-")
         TAddrOf(place, _) -> place_loc(o, place)
