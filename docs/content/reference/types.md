@@ -99,6 +99,10 @@ val big = 4294967295
 the literal 4294967295 does not fit int
 ```
 
+The same holds where the literal would settle a type argument: `Some(4294967295)` is refused at the
+literal unless the position asks for an `Option[long]`, and so is any generic call, struct or variant
+given it.
+
 **Beside an operand of an integer type, an integer literal takes that type**, fitting or not, as in
 Rust: `b + 200` over a `u8` is a `u8` sum (which `+%` wraps), and `b + 300`, `b < 300` and `b + -1` are
 refused at the literal, whatever the sum is for. `int(b) + 300` is the `int` sum. Two operands that
