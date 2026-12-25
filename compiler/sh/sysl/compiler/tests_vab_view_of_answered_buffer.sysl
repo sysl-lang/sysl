@@ -10,9 +10,9 @@ import sysl.process.capture
 // `reads_held_buffer`, `held_buffer_core`). Beside each is a near miss: a buffer of numbers, one the call
 // filled from module storage, an element kept no longer than the frame.
 //
-// A buffer a call through a trait's object or a function pointer answered is not followed: the call
-// names no body, so what is read out of it is judged as somebody else's. The programs that keep an
-// address that way are written here as ignored tests.
+// A buffer a call through a trait's object answered is followed into every body the call may land in: those
+// of the object's own type where the caller knows it, and every implementation's where it does not. One a
+// function pointer or a closure answered is not followed, since its type names no body.
 
 // -- the harness ----------------------------------------------------------------------------------
 
@@ -333,9 +333,7 @@ private const vab_source: string = raw"""
 
     """
 
-// TODO: un-ignore when what a call through a trait's object answers is followed, which is an item of its
-// own: every implementation answers for the call, and most answer with nothing of the object.
-@test(ignore: "a buffer a call through an object answered is not followed to what the object holds")
+@test("a buffer a call through an object answered is followed to what the object holds")
 vab_object_answers()
     vab_keeps(vab_source + raw"""
         impl Source for Has
@@ -349,8 +347,7 @@ vab_object_answers_other()
             give(*self) -> Buf[*int] = one(&spare)
         """, 1)
 
-// TODO: un-ignore with `vab_object_answers`.
-@test(ignore: "a buffer one implementation of several answers around its object is not followed")
+@test("a buffer one implementation of several answers around its object is followed")
 vab_object_one_of_two()
     vab_keeps(vab_source + raw"""
         struct Plain
@@ -369,8 +366,7 @@ vab_object_one_of_two()
         end plain
         """)
 
-// TODO: un-ignore with `vab_object_answers`.
-@test(ignore: "a buffer a boxed object answered is not followed to what the box holds")
+@test("a buffer a boxed object answered is followed to what the box holds")
 vab_boxed_object()
     vab_keeps(raw"""
         trait Source
@@ -391,8 +387,7 @@ vab_boxed_object()
         keep(p: *int) = drain(Has(p))
         """)
 
-// TODO: un-ignore with `vab_object_answers`.
-@test(ignore: "a buffer a call through an object answered is not followed to an argument it answers with")
+@test("a buffer a call through an object answered is followed to an argument it answers with")
 vab_object_argument()
     vab_keeps(raw"""
         trait Source
@@ -534,9 +529,8 @@ vab_object_in_the_frame()
         """, 2)
 
 // The canvas the caller wraps goes into the view its overlays hold, and `render` keeps the view.
-//
-// TODO: un-ignore with `vab_object_answers`: the wrapper's address is left in the real canvas's covers.
-@test(ignore: "a view holding the canvas it was raised on, answered through an object and kept, is not refused")
+// So the wrapper's address would be left in the real canvas's covers.
+@test("a view holding the canvas it was raised on, answered through an object and kept, is refused")
 vab_object_holds_the_canvas()
     if xvr_no_library() then return
 
@@ -1088,11 +1082,206 @@ vab_away_from_the_object()
         end keep
         """)
 
-// -- what is not followed yet ----------------------------------------------------------------------
+// -- which body, and which field -------------------------------------------------------------------
 
-// TODO: un-ignore when a walk of anything read at any depth tells a buffer refilled in place from one
-// whose elements are moved somewhere else.
-@test(ignore: "an implementation keeping an element of a buffer its object holds is not refused")
+private const vab_two: string = raw"""
+    trait Pair
+        turn(*self)
+        put(*self) -> Buf[*int]
+
+    struct Two
+        a: *int
+        b: *int
+
+    impl Pair for Two
+        turn(*self) = self.b = self.a
+        put(*self) -> Buf[*int] = one(self.b)
+
+    over(s: *Pair) -> Buf[*int] = s.put()
+
+    further(s: *Pair) -> Buf[*int] = over(s)
+
+    drain(s: *Pair) = stash.push(s.put()[0])
+
+    """
+
+@test("only the bodies of the object's own type answer for it where the caller knows the type")
+vab_object_type()
+    val source = raw"""
+        trait Source
+            give(*self) -> Buf[*int]
+
+        struct Has
+            p: *int
+
+        impl Source for Has
+            give(*self) -> Buf[*int] = one(&spare)
+
+        struct Leaks
+            p: *int
+
+        impl Source for Leaks
+            give(*self) -> Buf[*int] = one(self.p)
+
+        drain(s: *Source)
+            val v = s.give().view()
+
+            stash.push(v[0])
+        end drain
+
+        other()
+            var l = Leaks(&spare)
+            var h = Has(&spare)
+
+            drain(&l)
+            drain(&h)
+        end other
+
+        """
+
+    vab_accepts(source + raw"""
+        keep(p: *int)
+            var h = Has(p)
+
+            drain(&h)
+            other()
+        end keep
+        """, 3)
+    vab_keeps(source + raw"""
+        keep(p: *int)
+            var h = Leaks(p)
+
+            drain(&h)
+            other()
+        end keep
+        """)
+end vab_object_type
+
+@test("a function that only hands on what an object answered it is followed into the object's bodies")
+vab_object_passed_on()
+    vab_keeps(vab_two + raw"""
+        keep(p: *int)
+            var t = Two(&spare, p)
+            val s: *Pair = &t
+
+            stash.push(further(s)[0])
+        end keep
+        """)
+    vab_accepts(vab_two + raw"""
+        keep(p: *int)
+            var t = Two(p, &spare)
+            val s: *Pair = &t
+
+            stash.push(further(s)[0])
+        end keep
+        """, 1)
+    vab_frame_refused(vab_two + raw"""
+        f()
+            var x = 41
+            var t = Two(&spare, &x)
+
+            stash.push(over(&t)[0])
+        end f
+        """)
+end vab_object_passed_on
+
+@test("a field holding a parameter is told from the others, until something moves it")
+vab_fields_apart()
+    vab_accepts(vab_two + raw"""
+        keep(p: *int)
+            var t = Two(p, &spare)
+
+            drain(&t)
+        end keep
+        """, 1)
+    vab_keeps(vab_two + raw"""
+        keep(p: *int)
+            var t = Two(p, &spare)
+            val s: *Pair = &t
+
+            s.turn()
+            drain(&t)
+        end keep
+        """)
+    vab_keeps(vab_two + raw"""
+        keep(p: *int)
+            var t = Two(&spare, &spare)
+
+            t.b = p
+            drain(&t)
+        end keep
+        """)
+    vab_keeps(vab_two + raw"""
+        keep(p: *int)
+            var t = Two(&spare, p)
+            var u = t
+
+            drain(&u)
+        end keep
+        """)
+end vab_fields_apart
+
+@test("a field moved through another holder of the struct's address is held whole")
+vab_fields_reached_apart()
+    vab_keeps(vab_two + raw"""
+        struct Hold
+            at: *Two
+
+        swap(h: *Hold) = h.at.b = h.at.a
+
+        keep(p: *int)
+            var t = Two(p, &spare)
+            var h = Hold(&t)
+
+            swap(&h)
+            drain(&t)
+        end keep
+        """)
+    vab_keeps(vab_two + raw"""
+        run(g: &Fn() -> unit) = g()
+
+        keep(p: *int)
+            var t = Two(p, &spare)
+            val q = &t
+
+            run(() -> q.b = q.a)
+            drain(&t)
+        end keep
+        """)
+end vab_fields_reached_apart
+
+@test("a frame's own object is told apart field by field as a parameter's is")
+vab_frame_fields_apart()
+    vab_frame_accepts(vab_two + raw"""
+        f()
+            var x = 41
+            var t = Two(&x, &spare)
+
+            drain(&t)
+        end f
+        """, 1)
+    vab_frame_refused(vab_two + raw"""
+        f()
+            var x = 41
+            var t = Two(&x, &spare)
+            val s: *Pair = &t
+
+            s.turn()
+            drain(&t)
+        end f
+        """)
+    vab_frame_refused(vab_two + raw"""
+        f()
+            var x = 41
+            var t = Two(&x, &spare)
+
+            t.b = &x
+            drain(&t)
+        end f
+        """)
+end vab_frame_fields_apart
+
+@test("an implementation keeping an element of a buffer its object holds is refused where it is called")
 vab_implementation_keeps_an_element()
     vab_frame_refused(raw"""
         trait Leaker
