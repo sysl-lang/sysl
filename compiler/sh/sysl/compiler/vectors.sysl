@@ -463,8 +463,8 @@ private vector_mul_add(cx: &Analyzer, span: Span, v: Type, elem: Type, lane: Typ
     var b = mul_add_operand(cx, args[0], v, elem)
     var c = mul_add_operand(cx, args[1], v, elem)
 
-    if !is_vector(repr(texpr_type(b))) then b = TExpr(span, TSplat(b, computed(v)))
-    if !is_vector(repr(texpr_type(c))) then c = TExpr(span, TSplat(c, computed(v)))
+    b = beside_receiver(b, v, span)
+    c = beside_receiver(c, v, span)
 
     for x in [b, c]
         if !type_eq(computed(texpr_type(x)), computed(v)) then
@@ -493,6 +493,15 @@ private mul_add_operand(cx: &Analyzer, arg: Expr, v: Type, elem: Type) -> TExpr
 
     if is_vector(repr(texpr_type(t))) then t else type_expr(cx, arg, Some(repr(elem)))
 end mul_add_operand
+
+// A scalar operand of a method on a vector of type `v`, in every lane where it is one of them. Any other
+// is left as it is, for the method to refuse: an `int` is no lane of a `<4>f32`.
+private beside_receiver(t: TExpr, v: Type, span: Span) -> TExpr
+    val at = computed(v)
+    val fits = type_eq(repr(texpr_type(t)), element(at).unwrap_or(Unknown))
+
+    if fits then TExpr(span, TSplat(t, at)) else t
+end beside_receiver
 
 // `a.maximum(b)` and `a.minimum(b)` -- IEEE 754-2019's maximum and minimum in every lane, one
 // `llvm.maximum` or `llvm.minimum` over the register (AArch64's `fmax`/`fmin`); `a.maximum()` and
@@ -526,7 +535,7 @@ private vector_maximum(cx: &Analyzer, span: Span, v: Type, elem: Type, lane: Typ
 
     var b = mul_add_operand(cx, args[0], v, elem)
 
-    if !is_vector(repr(texpr_type(b))) then b = TExpr(span, TSplat(b, computed(v)))
+    b = beside_receiver(b, v, span)
 
     if !type_eq(computed(texpr_type(b)), computed(v)) then
         return cx.err(span, s"'$name' compares vectors of one type, and the receiver is ${type_show(v)} " +

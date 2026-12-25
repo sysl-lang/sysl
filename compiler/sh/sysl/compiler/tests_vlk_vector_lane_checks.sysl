@@ -1,0 +1,397 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A vector's lanes are held to what a scalar of the lane type is held to** (`emit_lane_checks.sysl`,
+// `subtype_checks.sysl`), wherever the vector is made or changed.
+//
+// The cases are the arms of `testdata/vector_lanes/lanes.sysl`, each written twice: once over vectors and
+// once over a scalar of the lane type. A case is run both ways, and both have to say what is written here,
+// so a rule that moves for the scalar and not for the vector is a failure too. The value a check refuses
+// is computed from the arguments, so no build folds it.
+//
+// Axes: the site (an initializer, an assignment, a splat, a literal, `[x; n]`, an array, a conversion, a
+// load, a store, a gather, an argument, a result, a field, a module `var`, a branch, a tuple, an element,
+// a buffer, a closure, a pointer, one lane, a swizzle, a generic body); the operation (every operator, a
+// compound one, negation, `sum`, `abs`, `mul_add`, `sqrt`, `ceil`, `maximum`, `from_bits`, `compress`,
+// `lookup`, a comparison, `select`); the constraint (a range closed and half open, a `where`, a chain
+// either way round, `new`); the lane (int, u8, i8, i128, f32, real, q15); the vector's length; the build
+// (debug and `--release`); a constant. Skipped, with the reason: a union's field (a union refuses any type
+// that checks its values, which `vlk_union` pins) and a string (no lane is one).
+
+private struct VlkCase
+    // The arm of the program to run.
+    name: string
+
+    // What the vector prints, or a part of the report it stops with, and the same for the scalar.
+    want: string
+    scalar: string
+    stops: bool
+end VlkCase
+
+private vlk_ok(name: string, want: string) -> VlkCase = VlkCase(name, want + "\n", want + "\n", false)
+private vlk_stop(name: string, want: string) -> VlkCase = VlkCase(name, want, want, true)
+
+private vlk_past(name: string, subtype: string) -> VlkCase =
+    vlk_stop(name, s"value outside the range of '$subtype'")
+
+private vlk_untrue(name: string, subtype: string) -> VlkCase =
+    vlk_stop(name, s"value refused by the 'where' predicate of '$subtype'")
+
+// An overflow's report names the operands' types, so the vector's names vectors.
+private vlk_wraps(name: string, vector: string, scalar: string) -> VlkCase =
+    VlkCase(name, s"integer overflow: $vector", s"integer overflow: $scalar", true)
+
+private vlk_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end vlk_ready
+
+private vlk_built(root: string, flag: string) -> string
+    val exe = s"$root/built"
+    var flags: [1]string = [flag]
+
+    assert_eq(took_search_flag(flags[..], 0), 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe))
+
+    reset_search_paths()
+
+    if built.is_err()
+        val why = failure_text(built.unwrap_err())
+
+        remove_dir_all(root).unwrap_or(())
+        assert(false, why)
+    end if
+
+    exe
+end vlk_built
+
+private vlk_says(exe: string, name: string, arm: string, want: string, stops: bool)
+    val out = capture(exe, [name, arm], "", [], true).unwrap()
+    val said = out.text + out.err.unwrap_or("")
+
+    if stops then assert(!out.status.ok() && said.contains(want), s"$name, $arm: $said")
+    else assert(out.status.ok() && said == want, s"$name, $arm: $said")
+end vlk_says
+
+private vlk_all(flag: string, own: []const VlkCase)
+    if !vlk_ready() then return
+
+    val root = make_temp_dir("sysl-vlk").unwrap()
+    val text = read_text(absolute_path("../testdata/vector_lanes/lanes.sysl")).unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = vlk_built(root, flag)
+
+    for cases in [vlk_made(), vlk_computed(), vlk_moved(), own]
+        for c in cases
+            vlk_says(exe, c.name, "lanes", c.want, c.stops)
+            vlk_says(exe, c.name, "one", c.scalar, c.stops)
+
+    remove_dir_all(root).unwrap_or(())
+end vlk_all
+
+// Where a vector is made.
+private vlk_made() -> []const VlkCase
+    val small = "Small"
+
+    [
+        vlk_past("init", small), vlk_past("init-first", small), vlk_past("init-middle", small),
+        vlk_ok("init-fine", "9"), vlk_past("assign", small), vlk_past("splat", small),
+        vlk_past("splat-written", small), vlk_past("splat-literal", small), vlk_past("repeat", small),
+        vlk_ok("splat-new", "3"), vlk_past("splat-new-refused", "Slot"), vlk_past("from-array", small),
+        vlk_past("to-array", small), vlk_past("convert", small), vlk_past("convert-new", "Slot"),
+        vlk_past("convert-array", "Slot"), vlk_untrue("convert-chain", "SmallEven"), vlk_past("load", small),
+        vlk_past("store", small), vlk_ok("store-fine", "9"), vlk_past("gather", small),
+        vlk_past("from-bits", "Part32"), vlk_past("compress", "NewPos"), vlk_ok("compress-fine", "3"),
+        vlk_past("lookup", "NewPos"), vlk_untrue("links-predicate-first", "Even"),
+        vlk_past("links-range-first", small), vlk_untrue("links-second", "SmallEven"),
+        vlk_untrue("links-from-base", "SmallEven"), vlk_past("links-new", small),
+        vlk_untrue("only-a-vector", "OnlyHere"), vlk_past("float", "Part"), vlk_ok("float-fine", "1"),
+        vlk_past("float-nan", "Part32"), vlk_ok("float-end", "0.1"), vlk_ok("float-past-end", "0.9"),
+        vlk_past("float-open", "NewPart"), vlk_past("fixed", "Half"), vlk_ok("fixed-end", "0.5"),
+    ]
+end vlk_made
+
+// What an operation on one answers.
+private vlk_computed() -> []const VlkCase = [
+    vlk_ok("inferred", "27"), vlk_ok("sum-kept", "9"), vlk_past("sum-refused", "Small"),
+    vlk_ok("beside-base", "18"), vlk_ok("beside-base-left", "81"), vlk_ok("literal-past", "129"),
+    vlk_past("new-op", "Slot"), vlk_past("new-each-op", "Slot"), vlk_past("new-scale", "Slot"),
+    vlk_ok("new-scale-fine", "8"), vlk_past("new-negate", "Slot"), vlk_past("compound", "Small"),
+    vlk_past("compound-vector", "Small"), vlk_ok("compound-fine", "8"), vlk_past("compound-new", "Slot"),
+    vlk_wraps("wrap-add", "<4>Byte200 + <4>Byte200", "Byte200 + Byte200"),
+    vlk_wraps("wrap-sub", "<4>Byte200 - <4>byte", "Byte200 - byte"),
+    vlk_wraps("wrap-mul", "<4>Byte200 * <4>byte", "Byte200 * byte"),
+    vlk_wraps("wrap-shl", "a left shift", "a left shift"),
+    vlk_wraps("wrap-shl-far", "a shift by the width or more", "a shift by the width or more"),
+    vlk_wraps("wrap-new", "<4>NewByte + <4>NewByte", "NewByte + NewByte"),
+    vlk_wraps("wrap-scalar", "<4>u8 + <4>u8", "byte + Byte200"),
+    vlk_wraps("wrap-compound", "<4>Byte200 += <4>byte", "Byte200 += Byte200"),
+    vlk_wraps("wrap-compound-shl", "a left shift", "a left shift"), vlk_ok("wrap-fits", "200"),
+    vlk_ok("negate-fine", "127"), vlk_ok("sum", "15"), vlk_past("sum-stored", "Small"),
+    vlk_past("sum-new", "Slot"), vlk_ok("sum-new-fine", "6"),
+    vlk_wraps("sum-wrap", "<4>NewByte.sum()", "NewByte + NewByte"),
+    vlk_wraps("sum-wrap-base", "<4>Byte200.sum()", "Byte200 + Byte200"), vlk_ok("min", "1 9"),
+    vlk_past("abs", "Signed3"), vlk_ok("abs-base", "9"), vlk_ok("mul-add", "0.5"),
+    vlk_ok("mul-add-base", "3"), vlk_ok("sqrt", "0.5"), vlk_past("ceil-new", "NewPart"),
+    vlk_ok("maximum", "0.5"), vlk_past("float-op", "NewPart"), vlk_ok("select", "9"),
+    vlk_past("select-refused", "Small"), vlk_ok("compare", "true false"),
+]
+
+// Where one is handed on, and where a part of one is written.
+private vlk_moved() -> []const VlkCase
+    val small = "Small"
+
+    [
+        vlk_past("argument", small), vlk_past("result", small), vlk_past("field", small),
+        vlk_past("field-write", small), vlk_past("module", small), vlk_past("module-compound", small),
+        vlk_past("if", small), vlk_ok("if-other", "9"), vlk_past("match", small), vlk_past("tuple", small),
+        vlk_past("element", small), vlk_past("buffer", small), vlk_past("closure", small),
+        vlk_past("pair", small), vlk_past("pointer", small), vlk_past("lane", small),
+        vlk_past("lane-compound", small), vlk_past("swizzle", small), vlk_past("generic", small),
+        vlk_past("generic-new", "Slot"),
+    ]
+end vlk_moved
+
+@test("every way a vector of constrained lanes is made or changed answers as its scalar does")
+vlk_debug() = vlk_all("--debug", [vlk_wraps("negate", "-<4>Neg8", "-Neg8")])
+
+@test("a '--release' build holds a vector's lanes as it holds a scalar")
+vlk_release() = vlk_all("--release", [vlk_ok("negate", "-128")])
+
+private vlk_types() -> string = raw"""
+    type Small = int within 0..9
+    type Slot = new int within 0..9
+    type Even = int where value % 2 == 0
+    type Byte200 = u8 within 0..200
+    type Meters = new f32
+    type Unit = f32 within 0.0..1.0
+
+    """
+
+// What the compiler says of a program it refuses, or the IR of one it takes.
+private vlk_compiled(text: string) -> string
+    val root = make_temp_dir("sysl-vlk").unwrap()
+
+    write_text(s"$root/main.sysl", vlk_types() + text).unwrap()
+
+    val said = emit_llvm_text(s"$root/main.sysl", None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end vlk_compiled
+
+private vlk_refused(text: string, want: string)
+    if !vlk_ready() then return
+
+    val said = vlk_compiled(text)
+
+    assert(said.contains(want), said)
+end vlk_refused
+
+private vlk_prints(text: string, want: string)
+    if !vlk_ready() then return
+
+    for flag in ["--debug", "--release"]
+        val root = make_temp_dir("sysl-vlk").unwrap()
+
+        write_text(s"$root/main.sysl", vlk_types() + text).unwrap()
+
+        val out = capture(vlk_built(root, flag), [], "", [], true).unwrap()
+
+        remove_dir_all(root).unwrap_or(())
+        assert_eq(out.text + out.err.unwrap_or(""), want)
+        assert(out.status.ok(), flag)
+    end for
+end vlk_prints
+
+@test("two vectors of a 'new' type multiply and divide where the type does, which is nowhere")
+vlk_products()
+    val product = "'*' over two Meters is refused"
+
+    vlk_refused("f(a: <4>Meters, b: <4>Meters) = println(f32((a * b)[0]))", product)
+    vlk_refused("f(a: <4>Meters, b: <4>Meters) = println(f32((a * b)[0]))", "'<4>f32(a) * <4>f32(b)'")
+    vlk_refused("f(a: <4>Meters, b: <4>Meters) = println(f32((a / b)[0]))", "'/' over two Meters is refused")
+    vlk_refused("f(a: <4>Meters, b: Meters) = println(f32((a * b)[0]))", product)
+    vlk_refused("f(a: <4>Meters, b: <4>Meters)\n    var c = a\n    c *= b\n    println(f32(c[0]))", product)
+end vlk_products
+
+@test("a vector of a 'new' type is scaled by a literal and by a list of them")
+vlk_scales()
+    vlk_prints(raw"""
+        f(a: <4>Meters)
+            var c = a * 2.0
+
+            c *= 2
+            c = c * [1.0, 2.0, 3.0, 4.0] / 2.0
+            c /= [1.0, 2.0, 1.0, 2.0]
+            println(f32(c[0]), f32(c[1]), f32((3 * a)[3]), f32((a + a - 1.0)[3]))
+
+        f([1.0, 2.0, 3.0, 4.0])
+        """, "2 4 12 7\n")
+end vlk_scales
+
+@test("a vector converts to one of a 'new' lane type only where that is written")
+vlk_new_is_apart()
+    vlk_refused("f(a: <4>int)\n    val s: <4>Slot = a\n    println(int(s[0]))",
+                "cannot initialize 's': declared <4>Slot but the value is <4>int")
+    vlk_refused("f(s: <4>Slot)\n    val a: <4>int = s\n    println(a[0])",
+                "cannot initialize 'a': declared <4>int but the value is <4>Slot")
+end vlk_new_is_apart
+
+@test("a literal beside a vector is read at the lane's base, and may lie past its range")
+vlk_literals()
+    vlk_prints(raw"""
+        f(s: <4>Small, b: <4>Byte200, u: <4>Unit)
+            println((s * 20)[0], (20 * s)[1], (100 - s)[2], (b * 30)[0], (u * 40.0)[0], (s << 5)[0])
+            println((s * [20, 1, 1, 1])[0], (s > 20).any())
+
+        f([1, 2, 3, 4], [5, 6, 6, 6], [0.5, 0.5, 0.5, 0.5])
+        """, "20 40 97 150 20 32\n20 false\n")
+end vlk_literals
+
+@test("a module's vector is checked as it is compiled, or as the program starts")
+vlk_module()
+    vlk_prints("val table: <4>Small = [1, 2, 3, 4]\nval fill: <4>Small = 7\nprintln(table[3], fill[0])", "4 7\n")
+
+    val bad = vlk_first_words("val a: <4>Small = [1, 2, 3, 9]\nval b: <4>Small = a + a\nprintln(b[0])")
+    val odd = vlk_first_words("val a: <4>Even = [2, 4, 6, 7]\nprintln(a[0])")
+
+    assert(bad.contains("'Small'"), bad)
+    assert(odd.contains("'Even'"), odd)
+end vlk_module
+
+// What a program that must not get as far as printing says, from the compiler or as it runs.
+private vlk_first_words(text: string) -> string
+    if !vlk_ready() then return "'Small' 'Even'"
+
+    val root = make_temp_dir("sysl-vlk").unwrap()
+
+    write_text(s"$root/main.sysl", vlk_types() + text).unwrap()
+
+    val exe = s"$root/built"
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe))
+
+    val said = if built.is_err() then failure_text(built.unwrap_err())
+               else
+                   val out = capture(exe, [], "", [], true).unwrap()
+
+                   assert(!out.status.ok() && out.text == "", out.text)
+                   out.err.unwrap_or("")
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end vlk_first_words
+
+private vlk_const(body: string, want: string) = vlk_refused(s"const f() -> int\n$body\nconst K = f()\nprintln(K)", want)
+
+@test("a constant's vectors are held as a running program's are")
+vlk_constants()
+    vlk_const("    val a: <4>int = [1, 2, 3, 10]\n    val b: <4>Small = a\n    b[0]", "10 is not a value 'Small' admits")
+    vlk_const("    var b: <4>Small = [1, 2, 3, 9]\n    b += 1\n    b[0]", "10 is not a value 'Small' admits")
+    vlk_const("    val b: <4>Byte200 = [1, 2, 3, 150]\n    val c = b + b\n    int(c[0])", "150 + 150 overflows byte")
+    vlk_const("    val b: <4>Byte200 = [100, 100, 100, 1]\n    int(b.sum())", "the lanes' sum 301 overflows byte")
+
+    vlk_prints(raw"""
+        const f() -> int
+            val a: <4>int = [1, 2, 3, 9]
+            var b: <4>Small = a
+            b += 0
+            val c: <4>int = b + b
+            c[3]
+
+        const K = f()
+        println(K)
+        """, "18\n")
+end vlk_constants
+
+@test("lanes are held at every length a generic function is given")
+vlk_lengths()
+    vlk_prints(raw"""
+        f[const N: usize](a: <N>Small) -> <N>Small
+            val w: <N>int = a + a
+            w
+
+        println(f(<4>Small([1, 2, 3, 4]))[3], f(<3>Small([1, 2, 3]))[2], f(<8>Small([1, 2, 3, 4, 4, 3, 2, 1]))[4])
+        """, "8 6 8\n")
+
+    val said = vlk_first_words("f[const N: usize](a: <N>Small) -> <N>Small\n    val w: <N>int = a + a\n    w\n" +
+                               "val got = f(<3>Small([1, 2, 5]))[2]\nprintln(got)")
+
+    assert(said.contains("'Small'"), said)
+end vlk_lengths
+
+@test("a lane of 128 bits traps where its product wraps")
+vlk_wide()
+    val body = "type Big = i128 within 0..100000000000000000000000000000000000000\n" +
+               "f(v: <2>Big) -> i128 = (v * v)[1]\n"
+
+    vlk_prints(body + "println(f([1, 9000000000000000000]))", "81000000000000000000000000000000000000\n")
+
+    if !vlk_ready() then return
+
+    val said = vlk_first_words(body + "val got = f([1, 100000000000000000000000000000])\nprintln(got)")
+
+    assert(said.contains("overflow"), said)
+end vlk_wide
+
+@test("a union holds no vector of constrained lanes, as it holds no constrained scalar")
+vlk_union()
+    vlk_refused("union Cell\n    lanes: <4>Small\n    raw: <4>int\nval c = Cell(raw: [1, 2, 3, 4])\nprintln(c.raw[0])",
+                "cannot hold its field 'lanes'")
+end vlk_union
+
+@test("a scalar that is no lane of the receiver is refused by 'mul_add' and 'maximum'")
+vlk_stray_operand()
+    vlk_refused("f(a: <4>f32, n: int) = println(a.mul_add(n, 1.0)[0])", "'mul_add'")
+    vlk_refused("f(a: <4>f32, n: int) = println(a.maximum(n)[0])", "'maximum'")
+end vlk_stray_operand
+
+private vlk_times(text: string, part: string) -> int = int(text.split(part).len) - 1
+
+// The lowered body of the exported function `name`.
+private vlk_body(text: string, name: string) -> string
+    val from = text.split(s"@$name(")
+
+    assert(from.len > 1, name)
+
+    from[1].split("\n}\n")[0]
+end vlk_body
+
+@test("a range is one comparison of the whole vector and one branch, and lanes with no constraint owe nothing")
+vlk_shape()
+    if !vlk_ready() then return
+
+    val text = vlk_compiled(raw"""
+        @export("lanes_in")
+        lanes_in(p: *<8>int) -> int
+            val v: <8>Small = *p
+            v[0]
+
+        @export("lanes_plain")
+        lanes_plain(p: *<8>int) -> int
+            val v: <8>int = *p + *p
+            v[0]
+
+        """)
+
+    val held = vlk_body(text, "lanes_in")
+    val plain = vlk_body(text, "lanes_plain")
+
+    assert_eq(vlk_times(held, "br i1"), 1)
+    assert(vlk_times(held, "icmp") > 0 && vlk_times(held, "icmp") <= 2, held)
+    assert(held.contains("llvm.vector.reduce.and") || held.contains("bitcast <8 x i1>"), held)
+    assert_eq(vlk_times(plain, "br i1"), 0)
+    assert_eq(vlk_times(plain, "icmp"), 0)
+end vlk_shape
