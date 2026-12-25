@@ -6,7 +6,7 @@ import sysl.fs.{is_file, make_temp_dir, remove_dir_all, write_text}
 import sysl.math.bigint.{cmp, from_int, parse as big_parse, pow as big_pow, negate}
 import sysl.process.{capture, Status}
 import sysl.testing.skip
-import sysl.text.split
+import sysl.text.{Search, split}
 
 // **An integer wider than 128 bits converted to or from a float** (`emit_wide_float.sysl`). LLVM hands
 // those conversions to a library routine nobody provides, so they are computed inline: an integer
@@ -406,22 +406,25 @@ end wrc_other_formats
 
 private val WrcNm: string = "/opt/homebrew/opt/llvm/bin/llvm-nm"
 
-// Every conversion an `@export` of a Thumb archive can make between a wide integer and a float.
+// Every conversion an `@export` of a Thumb archive can make between a wide integer and a float. C has no
+// integer past 128 bits there, so each one goes through a pointer.
 private val WrcThumb: string = raw"""
     @export("i_real")
-    i_real(a: i256) -> real = real(a)
+    i_real(a: *i256) -> real = real(*a)
 
     @export("u_f32")
-    u_f32(a: u1000) -> f32 = f32(a)
+    u_f32(a: *u1000) -> f32 = f32(*a)
 
     @export("real_i")
-    real_i(x: real) -> i200 = i200(x)
+    real_i(x: real, to: *i200)
+        *to = i200(x)
 
     @export("f32_u")
-    f32_u(x: f32) -> u512 = u512(x)
+    f32_u(x: f32, to: *u512)
+        *to = u512(x)
 
     @export("f16_i")
-    f16_i(a: i256) -> f16 = f16(a)
+    f16_i(a: *i256) -> f16 = f16(*a)
     """
 
 @test("on a freestanding Thumb target a wide conversion calls no library routine")
@@ -447,14 +450,20 @@ wrc_thumb_freestanding()
 
         val listing = built match
             Err(why) -> failure_text(why)
-            Ok(_) -> capture(WrcNm, ["-u", archive]).map((o) -> o.text).unwrap_or("llvm-nm could not be run")
+            Ok(_) -> capture(WrcNm, [archive]).map((o) -> o.text).unwrap_or("llvm-nm could not be run")
 
         remove_dir_all(root).unwrap_or(())
         assert(built.is_ok(), s"-O$level: $listing")
 
+        // The conversions are in the archive, so an archive without them does not pass for one that calls
+        // nothing.
+        for name in ["i_real", "u_f32", "real_i", "f32_u", "f16_i"]
+            assert(listing.contains(s" T $name\n"), s"-O$level defines no $name:\n$listing")
+
         for line in split(listing, "\n")
             val n = line.trim()
 
-            assert(n == "" || n.ends_with(":") || n == "U memcpy" || n == "U memset", s"-O$level leaves $n undefined")
+            if n.starts_with("U ") || n.starts_with("w ")
+                assert(n == "U memcpy" || n == "U memset", s"-O$level leaves $n undefined")
     end for
 end wrc_thumb_freestanding

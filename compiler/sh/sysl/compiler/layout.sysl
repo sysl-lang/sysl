@@ -6,13 +6,15 @@ import sysl.container.{Map, map}
 // How much room a value takes, and on what boundary it sits.
 //
 // **It is a model of what the backend will do, kept beside the types rather than inside them.** A
-// size depends on the target -- an address is four bytes or eight -- so it is asked of a `Layout`
-// made for one machine, and two of them can be asked side by side, which is what makes a
-// cross-compilation testable without one.
+// size depends on the target -- an address is four bytes or eight, and a `u128` sits on eight bytes on
+// a 32-bit Arm and on sixteen on WebAssembly -- so it is asked of a `TargetLayout` made for one machine,
+// never worked out from the width of its word, and two of them can be asked side by side, which is what
+// makes a cross-compilation testable without one.
 //
-// **The rules are LLVM's and are mirrored rather than reasoned about.** An odd integer width costs
-// what LLVM makes it cost: `u12` is two bytes aligned to two, `u96` is sixteen aligned to sixteen.
-// A struct pads every field onto its own alignment and then pads its end onto the widest of them, so
+// **The rules are LLVM's and are mirrored rather than reasoned about**, but for an integer of more than
+// 64 bits, which sits where the target's C compiler puts it (`int_boundary`). An odd integer width takes
+// its bytes rounded up onto its boundary: `u12` is two bytes aligned to two everywhere, `u96` sixteen
+// bytes aligned to eight or to sixteen. A struct pads every field onto its own alignment and then pads its end onto the widest of them, so
 // that an array of it steps by its size.
 
 // **An `Option` of a thin reference has a null niche**: it is the address alone, one word, and `None`
@@ -243,6 +245,9 @@ struct TargetLayout
     // Where an integer of more than 64 bits sits (`int_boundary`).
     wide_ints: WideInts
 
+    // The boundary a vector of sixteen bytes sits on (`vector_shape`).
+    quad_vector_align: usize
+
     pointer_bytes(self) -> usize = self.word_bits / 8
 
     // A pointer that carries a table beside it.
@@ -266,13 +271,31 @@ struct TargetLayout
         Slice(_, _) -> self.pointer_bytes() * 3
         Str -> self.pointer_bytes() * 3
         Array(n, elem, _) -> usize(n) * self.size(*elem)
-        Vector(n, elem, _) -> self.vector_size(n, *elem)
+        Vector(n, elem, _) -> self.vector_shape(n * self.lane_bits(*elem)).0
         Struct(d) -> if d.base == TaskBase then self.pointer_bytes() else self.struct_layout(d).0
         Enum(d) -> self.enum_size_of(d)
         _ -> 0
 
-    private vector_size(self, n: int, elem: Type) -> usize =
-        if underlying(elem) == Bool then usize(n + 7) / 8 else usize(n) * self.size(elem)
+    // The bits a lane takes in its vector, where lanes lie end to end with nothing between them: a `u12`'s
+    // twelve and a `bool`'s one, which are not what either takes in an array.
+    private lane_bits(self, elem: Type) -> int = underlying(elem) match
+        Bool -> 1
+        Integer(bits, _, _, _) -> bits
+        Fixed(bits, _, _) -> bits
+        _ -> int(self.size(elem)) * 8
+
+    // The room and the boundary of a vector of `bits` bits, which are LLVM's: both the power of two that
+    // holds its lanes, so a `<3>f32` takes sixteen bytes in an array and a struct as it does in C. Sixteen
+    // bytes sit where the target's data layout says (`quad_vector_align`).
+    vector_shape(self, bits: int) -> (usize, usize)
+        val bytes = usize(bits + 7) / 8
+        var room: usize = 1
+
+        while room < bytes
+            room *= 2
+
+        (room, if bits == 128 then self.quad_vector_align else room)
+    end vector_shape
 
     private enum_size_of(self, d: &EnumType) -> usize =
         if d.simple then self.size(d.underlying) else self.enum_size(d)
@@ -338,7 +361,7 @@ struct TargetLayout
         Slice(_, _) -> self.pointer_bytes()
         Str -> self.pointer_bytes()
         Array(_, elem, _) -> self.align(*elem)
-        Vector(n, elem, _) -> highest_one_bit(max_usize(self.vector_size(n, *elem) * 2 - 1, 1))
+        Vector(n, elem, _) -> self.vector_shape(n * self.lane_bits(*elem)).1
         Struct(d) -> if d.base == TaskBase then self.pointer_bytes() else self.struct_layout(d).1
         Enum(d) -> self.enum_align_of(d)
         _ -> 1
@@ -612,7 +635,11 @@ struct TargetLayout
                     None -> ()
             None -> ()
 
-        var answer = false
+        // The payload region is an integer as wide as the payload's boundary (`payload_area`), and no
+        // target puts an integer on more than sixteen bytes, or a 32-bit Arm on more than eight: a payload
+        // that needs more, a `<4>f64` or there an `f128`, has its gap written out as for a raised struct.
+        val unit = self.payload_align(d)
+        var answer = unit > 8 && self.int_boundary(int(unit) * 8) < unit
 
         for item in d.variants
             if self.variant_holds_raised(item) then answer = true
@@ -659,13 +686,13 @@ end TargetLayout
 // records it measures are still being filled in.
 layout_for(t: Target) -> TargetLayout =
     TargetLayout(t.pointer_bits(), None, t.little_endian(), bitfield_rule_of(t.os, t.cpu), struct_int_align_cap(t.cpu),
-                 wide_ints_of(t.cpu))
+                 wide_ints_of(t.cpu), quad_vector_boundary(t.cpu))
 
 // The layout a target measures with over a finished program, remembering every struct and enum it
 // has measured.
 memo_layout_for(t: Target) -> TargetLayout =
     TargetLayout(t.pointer_bits(), Some(layout_memo()), t.little_endian(), bitfield_rule_of(t.os, t.cpu),
-                 struct_int_align_cap(t.cpu), wide_ints_of(t.cpu))
+                 struct_int_align_cap(t.cpu), wide_ints_of(t.cpu), quad_vector_boundary(t.cpu))
 
 // The next power of two at or above an integer's byte count, capped at sixteen: its boundary up to 64
 // bits, and past them only the widest any target gives (`TargetLayout.int_boundary` has the target's).
@@ -685,15 +712,3 @@ int_alloc(bits: int) -> usize = round_up(usize(bits + 7) / 8, int_align(bits))
 round_up(n: usize, to: usize) -> usize = (n + to - 1) / to * to
 
 private max_usize(a: usize, b: usize) -> usize = if a > b then a else b
-
-// The highest power of two at or below `n`.
-private highest_one_bit(n: usize) -> usize
-    if n == 0 then return 0
-
-    var bit: usize = 1
-
-    while bit <= n / 2
-        bit *= 2
-
-    bit
-end highest_one_bit

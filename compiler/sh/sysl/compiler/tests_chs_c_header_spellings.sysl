@@ -446,3 +446,35 @@ chs_integers_of_any_width()
         _BitInt(24) (*f)(_BitInt(24)) = fraction;
         """)
 end chs_integers_of_any_width
+
+// A 32-bit machine's C has no `__int128`, and calls the same integer `_BitInt(128)`.
+@test("a header naming a 128-bit integer compiles where C has no __int128, on Arm and RISC-V, and says nothing of it where none is named")
+chs_no_int128()
+    if !chs_ready() then return
+
+    val cc = cbl_oracle()
+    val backends = clang_backends(cc)
+    val dir = make_temp_dir("sysl-chs-").unwrap()
+    val header = chs_header("""
+        struct Wide
+            a: u8
+            w: u128
+        end Wide
+
+        @export("whole") whole(a: u128, p: *Wide) -> i128 = 1
+        """)
+
+    write_text(s"$dir/use.c", header + "unsigned _BitInt(128) w;\n_BitInt(128) use(mylib_Wide *p) { return whole(w, p); }\n" +
+                              "_Static_assert(sizeof(mylib_Wide) == 24, \"the struct\");\n").unwrap()
+
+    for (cpu, triple) in [(Thumb, "thumbv8m.main-none-eabihf"), (Riscv32, "riscv32-unknown-elf")]
+        if !cbl_has(backends, cpu_backend(cpu)) then continue
+
+        val got = capture(cc, [s"--target=$triple", "-ffreestanding", "-fsyntax-only", s"$dir/use.c"], "", [], true).unwrap()
+
+        assert(got.status.ok(), s"$triple: ${got.text}\n$header")
+    end for
+
+    remove_dir_all(dir).unwrap_or(())
+    assert(!chs_header("@export(\"half\") half(a: u24) -> i12 = 1\n").contains("int128"))
+end chs_no_int128

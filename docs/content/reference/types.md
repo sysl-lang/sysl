@@ -350,8 +350,10 @@ division, and is infinity.
 ### Storage is not `N / 8`
 
 An integer's alignment rounds up to the smallest width the target names, and its stride rounds up to
-that alignment. A `u12` occupies **two** bytes aligned to two; a `u96` occupies sixteen aligned to
-sixteen. This is LLVM's rule.
+that alignment. A `u12` occupies **two** bytes aligned to two. Past 64 bits the alignment is the one the
+machine's C compiler gives the same integer, eight bytes or sixteen
+([which machine has which](/reference/ffi/#what-crosses-the-boundary)): a `u96` occupies sixteen bytes
+aligned to eight on x86-64 and to sixteen on AArch64.
 
 ### Where the width stops
 
