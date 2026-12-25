@@ -257,6 +257,86 @@ dlp_array_still_one_type()
     dlp_refused("f(s: bool) -> int\n    [1, \"a\", (if s then return 2 else return 0)]\n\nmain()\n    println(f(true))\n",
                 "an array literal needs one element type, got int and string", "2:5")
 
+// `body` as the body of a function answering an `int`, called.
+private dlp_body(body: string) -> string = s"f(s: bool) -> int\n    $body\n\nmain()\n    println(f(true))\n"
+
+private val dlp_leaves: string = "(if s then return 2 else return 0)"
+
+private val dlp_int_and_string: string = "an array literal needs one element type, got int and string"
+
+@test("two element types are refused wherever the diverging element stands, as a tail and as a val")
+dlp_mixed_positions()
+    val x = dlp_leaves
+
+    dlp_refused(dlp_body(s"[$x, 1, \"a\"]"), dlp_int_and_string, "2:5")
+    dlp_refused(dlp_body(s"[1, $x, \"a\"]"), dlp_int_and_string, "2:5")
+    dlp_refused(dlp_body(s"[\"a\", 1, $x]"), "an array literal needs one element type, got string and int", "2:5")
+    dlp_refused(dlp_body(s"val a = [$x, 1, \"a\"]\n    3"), dlp_int_and_string, "2:13")
+    dlp_refused(dlp_body(s"val a = [1, $x, \"a\"]\n    3"), dlp_int_and_string, "2:13")
+    dlp_refused(dlp_body(s"val a = [1, \"a\", $x]\n    3"), dlp_int_and_string, "2:13")
+end dlp_mixed_positions
+
+@test("two element types beside a diverging one are refused inside a tuple, an array and a fill")
+dlp_mixed_nested()
+    val x = dlp_leaves
+
+    dlp_refused(dlp_body(s"([1, \"a\", $x], 2)"), dlp_int_and_string, "2:6")
+    dlp_refused(dlp_body(s"[[1, \"a\", $x], [2, 3, 4]]"), dlp_int_and_string, "2:6")
+    dlp_refused(dlp_body(s"[[1, \"a\"], [2, $x]]"), dlp_int_and_string, "2:6")
+    dlp_refused(dlp_body(s"[[1, \"a\", $x]; 3]"), dlp_int_and_string, "2:6")
+    dlp_refused(dlp_body(s"[[1, 2], [\"a\", \"b\"], $x]"),
+                "an array literal needs one element type, got [2]int and [2]string", "2:5")
+    dlp_refused(dlp_body(s"[(1, 2), (\"a\", 3), $x]"),
+                "an array literal needs one element type, got (int, int) and (string, int)", "2:5")
+end dlp_mixed_nested
+
+@test("two element types beside a diverging one are refused where an element type is asked for")
+dlp_mixed_expected()
+    val x = dlp_leaves
+
+    dlp_refused(dlp_body(s"val a: [3]string = [1, \"a\", $x]\n    3"), dlp_int_and_string, "2:24")
+    dlp_refused(dlp_body(s"val a: [3]string = [$x, 1, \"a\"]\n    3"), dlp_int_and_string, "2:24")
+    dlp_refused(dlp_body(s"val a: [3]int = [1, $x, \"a\"]\n    3"), dlp_int_and_string, "2:21")
+    dlp_refused(dlp_body(s"val a: []const string = [1, \"a\", $x]\n    3"), dlp_int_and_string, "2:29")
+    dlp_refused("take(a: [3]string) -> int = 1\n\n" + dlp_body(s"take([1, \"a\", $x])"),
+                dlp_int_and_string, "4:10")
+end dlp_mixed_expected
+
+@test("matching elements beside a diverging one are accepted nested, filled, settled and boxed")
+dlp_matching()
+    dlp_prints(raw"""
+        struct C
+            n: int
+
+        take(a: [3]string) -> int = 1
+
+        nested(s: bool) -> int
+            [[1, 2], [3, (if s then return 2 else return 0)]]
+
+        in_tuple(s: bool) -> int
+            ([1, 2, (if s then return 3 else return 0)], "a")
+
+        filled(s: bool) -> int
+            [[1, 2, (if s then return 4 else return 0)]; 3]
+
+        settled(s: bool) -> int
+            val b = 5000000000
+            [1, b, (if s then return 5 else return 0)]
+
+        variants(s: bool) -> int
+            [None, Some(1), (if s then return 6 else return 0)]
+
+        boxed(s: bool) -> int
+            val r: &C = C(1)
+            [C(4), (if s then return 7 else return 0), r]
+
+        asked(s: bool) -> int = take(["a", (if s then return 8 else return 0), "b"])
+
+        main()
+            println(nested(true), in_tuple(true), filled(true), settled(true))
+            println(variants(true), boxed(true), asked(true))
+        """, "2 3 4 5\n6 7 8\n")
+
 // -- nesting --------------------------------------------------------------------------------------
 
 @test("a diverging part inside a tuple inside an array ends both, after the earlier element is made")
