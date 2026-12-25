@@ -1311,12 +1311,16 @@ one C programs live by — **a pointer handed to a call is borrowed for the call
   written**: an `impl` method keeping what its trait's declaration does not name, a closure keeping its
   parameter, a function whose address is taken keeping one. The declaration of an `extern` is trusted:
   a C function holding a pointer past the call without saying so is a wrong declaration.
-- **There is no whole-program answer**: no table of the bodies a call through an object or a pointer
-  may land in is consulted, since which one it lands in is decided when the program runs.
-- **What is read out of a buffer such a call answered is not followed.** `drain(s: *Source)` storing an
-  element of `s.give()` is taken to keep nothing of `s`, so an implementation whose `give` answers a
-  buffer built around an address its object holds has to answer for that address itself: it must outlive
-  whatever keeps the elements.
+- **What a call through an object reads out of the object is asked of the bodies it may land in**, by a
+  program's own build, which sees them all, the standard library's among them. `drain(s: *Source)`
+  storing an element of `s.give()` keeps what `give` puts in that buffer, so handing it an object whose
+  `give` answers `one(self.p)` is refused where `.p` holds a local's address. Where the caller made the
+  object, or it is given to one local, only its own type's methods are asked, and only of the field the
+  address sits in; anywhere else, every type the program turns into that trait's object. A library's
+  own build cannot see them all and asks none.
+- **What is read out of a buffer a closure or a function pointer answered is not followed**: its type
+  names no body, so the function called has to answer for the addresses in it, which must outlive whatever
+  keeps the elements.
 
 ```sysl
 @answers(s)

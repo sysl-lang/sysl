@@ -431,6 +431,53 @@ landing(cx: &KeepsCx, recv: TExpr, slot: int) -> Buf[string]
     out
 end landing
 
+// **The bodies the same call may land in where the object's own type is known** (`made_from`): the tables of
+// that type alone. A name that is no table's type narrows nothing.
+landing_as(cx: &KeepsCx, recv: TExpr, slot: int, own: string) -> Buf[string]
+    val tr = erased_trait(texpr_type(recv))
+
+    if own == "" || tr.is_none() || slot < 0 then return landing(cx, recv, slot)
+
+    var out: Buf[string] = buf()
+
+    for vt in trait_tables(cx.tables, tr.unwrap())
+        if type_show(vt.for_type) == own && usize(slot) < vt.slots.len()
+            val target = vt.slots[usize(slot)].target
+
+            if !holds_string(out, target) then out.push(target)
+    end for
+
+    if out.is_empty() then landing(cx, recv, slot) else out
+end landing_as
+
+// **The pointer an object was made from**, where the body says so: the operand of the conversion, written
+// where the object is used or given to the one local that names it. Any other expression is itself.
+made_from(o: &Origins, e: TExpr) -> TExpr = *e.kind match
+    TErase(v, _, _) -> made_from(o, v)
+    TLoad(n, ty) ->
+        if erased_trait(ty).is_none() || stable_name(o, n) == "" then return e
+
+        o.inits.get(n) match
+            Some(init) -> *init.kind match
+                TErase(v, _, _) -> made_from(o, v)
+                _ -> e
+            None -> e
+    _ -> e
+
+// The type an object is of, by name, where the pointer it was made from says it; `""` where it does not.
+made_type(o: &Origins, e: TExpr) -> string
+    if erased_trait(texpr_type(e)).is_none() then return ""
+
+    val v = made_from(o, e)
+
+    if erased_trait(texpr_type(v)).is_some() then return ""
+
+    texpr_type(v) match
+        Ptr(inner, _, _) -> type_show(*inner)
+        Ref(inner, _, _) -> type_show(*inner)
+        _ -> ""
+end made_type
+
 // **Whether the value of `e` may be what `p` holds**: read out of the place itself, out of a local given
 // it, answered by a call that reads it, or built around any of those.
 private carried(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
