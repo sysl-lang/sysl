@@ -136,34 +136,73 @@ private settable(sig: int) -> bool = sig >= 1 && sig <= highest && sig != KILL &
  * **Dropping the last watch of a signal puts back what was there before the first** -- the default,
  * an ignore a parent left, or a handler C code installed. It is a counted reference so that the drop
  * happens once, where the last holder lets go of it.
+ *
+ * **A drop says nothing of an arrival no `take` saw.** The handler counted that signal, so the action
+ * put back never sees it either: a `TERM` that lands between a program's last `take` and the drop
+ * neither is reported nor ends the program. `finish` is the ending that answers for it.
  */
 struct Watch
     private sig: int
     private seen: i64
+    private finished: bool
 
     /** The signal this watch counts. */
     signal(self) -> int = self.sig
 
-    /** Whether the signal has arrived since the last `take`, marking it seen. */
+    /** Whether the signal has arrived since the last `take`, marking it seen. After `finish`, `false`. */
     take(*self) -> bool
+        if self.finished then return false
+
         val now = ssys.arrivals(self.sig)
 
         if now < 0 || now == self.seen then return false
 
         self.seen = now
         true
+    end take
+
+    /** Ends the watch now, answering whether the signal arrived since the last `take`.
+     *
+     *     if w.finish() then stop_in_good_order()
+     *
+     * **No arrival falls between the answer and the ending.** Where this is the signal's last watch or
+     * listener, the counting handler is taken out first and the count read after, so each arrival has
+     * one of two fates: it was counted, and is in this answer, or it gets the action that was put back
+     * -- which for a `TERM` at its default ends the program. Where another watch or listener of the
+     * signal is alive the handler stays, and an arrival too late for this answer is one that other sees.
+     *
+     * Dropping the watch afterwards does nothing more, and `take` and a second `finish` answer `false`.
+     */
+    finish(*self) -> bool
+        if self.finished then return false
+
+        self.finished = true
+
+        val now = released(self.sig)
+
+        now >= 0 && now != self.seen
+    end finish
 end Watch
 
 impl Drop for Watch
-    drop(self) = released(self.sig)
+    drop(self) = if !self.finished then _ = released(self.sig)
 
-private released(sig: int)
-    guard.lock()
+// One watch or listener of `sig` fewer, with the lock held: the last one puts back what was there.
+private let_go(sig: int)
     watchers[sig] -= 1
 
-    if watchers[sig] == 0 then ssys.disposition(sig, ssys.set_restored)
+    if watchers[sig] == 0 then _ = ssys.disposition(sig, ssys.set_restored)
+
+// Gives up a watch of `sig`, answering the arrivals counted by then. They are read before the lock is let
+// go, so none belongs to a watch another thread begins next.
+private released(sig: int) -> i64
+    guard.lock()
+    let_go(sig)
+
+    val counted = ssys.arrivals(sig)
 
     guard.unlock()
+    counted
 end released
 
 /** Starts counting `sig` for this program, answering the `Watch` to ask about it.
@@ -190,7 +229,7 @@ watch(sig: int) -> Result[&Watch, IoError]
 
     guard.unlock()
 
-    if e != 0 then Err(from_status(e)) else Ok(Watch(sig, seen))
+    if e != 0 then Err(from_status(e)) else Ok(Watch(sig, seen, false))
 end watch
 
 /** A signal as a descriptor, from `listen`: readable once the signal has arrived, so a readiness
@@ -207,7 +246,8 @@ end watch
  * It owns what a `Watch` owns: the counting handler stays in for as long as it lives, so a listened
  * `TERM` no longer ends the program, `ignore` and `restore_default` answer `EBUSY`, and dropping the
  * last watch or listener of a signal puts back what was there before the first. Dropping it also
- * closes the descriptor.
+ * closes the descriptor. An arrival no `take` saw is lost in the drop, as a `Watch`'s is; `finish` is
+ * the ending that answers for it.
  */
 struct Listener
     private sig: int
@@ -218,24 +258,63 @@ struct Listener
     signal(self) -> int = self.sig
 
     /** The descriptor to watch for `Readable`: lent, not given -- the listener closes it when it is
-     * dropped.
+     * finished or dropped. After `finish`, -1.
      */
     fd(self) -> int = self.desc
 
-    /** Whether the signal has arrived since the last `take`, emptying the descriptor. */
+    /** Whether the signal has arrived since the last `take`, emptying the descriptor. After `finish`,
+     * `false`.
+     */
     take(*self) -> bool
+        if self.desc < 0 then return false
+
         guard.lock()
         val n = ssys.listen_take(self.desc, self.sig, &self.seen[0])
         guard.unlock()
         n > 0
+    end take
+
+    /** Ends the listener now and closes its descriptor, answering whether the signal arrived since the
+     * last `take`: `Watch.finish`, with the same promise. **An arrival is in this answer or gets the
+     * action that was put back**, never neither and never both, and one that has already made the
+     * descriptor readable is in the answer.
+     *
+     * The one exception is a signal the program has itself blocked in every thread. On a BSD the
+     * descriptor turns readable for it all the same, so it is reported here -- and it stays pending, so
+     * the restored action acts on it too, once it is unblocked.
+     *
+     * Dropping the listener afterwards does nothing more: nothing is closed or put back twice, and `take`
+     * and a second `finish` answer `false`.
+     */
+    finish(*self) -> bool
+        if self.desc < 0 then return false
+
+        val fd = self.desc
+
+        self.desc = -1
+        guard.lock()
+
+        // What the descriptor already shows, then, with the disposition back, what came until that moment.
+        val shown = ssys.listen_take(fd, self.sig, &self.seen[0])
+
+        let_go(self.sig)
+
+        val last = ssys.listen_finish(fd, self.sig, &self.seen[0])
+
+        guard.unlock()
+        shown > 0 || last > 0
+    end finish
 end Listener
 
 impl Drop for Listener
     drop(self)
+        if self.desc < 0 then return
+
         guard.lock()
         _ = ssys.listen_close(self.desc, self.sig)
+        let_go(self.sig)
         guard.unlock()
-        released(self.sig)
+    end drop
 
 /** Starts listening for `sig`, answering a `Listener` whose descriptor turns readable when it arrives
  * -- what lets a program asleep in `Poller.wait` hear a `TERM` at once rather than at its next timeout.

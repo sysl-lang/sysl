@@ -1,6 +1,6 @@
 ---
 title: The signal module
-summary: "`sysl.signal` — signals as flags: `watch` and `Watch.take`, `listen` for a descriptor a poller wakes on, `ignore` and `restore_default`, `send` and `raise`, the target's own numbers, and why no sysl code ever runs inside a handler."
+summary: "`sysl.signal` — signals as flags: `watch` and `Watch.take`, `finish` to end a watch with an answer, `listen` for a descriptor a poller wakes on, `ignore` and `restore_default`, `send` and `raise`, the target's own numbers, and why no sysl code ever runs inside a handler."
 weight: 75
 ---
 
@@ -40,8 +40,8 @@ whatever the program was doing — halfway through a `Buf.push`, inside the allo
 buffered writer can deadlock or corrupt the very thing it interrupted. That rules out nearly every
 sysl body, and a rule a reader has to remember for one kind of function is a rule that gets broken.
 
-So the handler `watch` installs is the **target's**: on a POSIX host, four lines of C beside the
-library whose one act is to add one to a per-signal count with a lock-free atomic. The program reads
+So the handler `watch` installs is the **target's**: on a POSIX host, a little C beside the library
+whose one act is to add one to a per-signal count with a lock-free atomic. The program reads
 the count where it chooses, which is ordinary code at an ordinary moment. It is the shape of Rust's
 `signal-hook` flag and of Go's `os/signal` without the channel, and it is the one shape that is safe
 everywhere a signal can land.
@@ -96,6 +96,54 @@ A `Watch` is a counted reference, and **dropping the last one for a signal puts 
 there before the first** — the default, an ignore a parent left, a handler some C code installed. A
 program that watches `INT` for the length of one long job and lets the watch go afterwards is back to
 a Ctrl-C that ends it.
+
+## Ending a watch with an answer
+
+A signal can arrive after a program's last `take` and before it lets the watch go. The handler has
+counted it, so the action put back never sees it, and nobody asks the count again: **a drop loses such
+an arrival**. For a resize that is nothing; for a `TERM` it is a request to stop that no one heard.
+
+**`finish` ends the watch and answers whether the signal arrived since the last `take`.** It takes the
+handler out first and reads the count after, so there is no moment between the two:
+
+```sysl
+import sysl.signal.{USR1, ignore, raise, watch}
+
+ignore(USR1).unwrap()
+
+val w = watch(USR1).unwrap()
+
+println(w.take())
+
+raise(USR1).unwrap()
+
+println(w.finish())
+
+raise(USR1).unwrap()
+
+println(w.take())
+```
+
+```output
+false
+true
+false
+```
+
+The first `raise` is in the answer. The second came after the ending and got the action that was put
+back, here an ignore; for a `TERM` at its default it would have ended the program.
+
+- **Each arrival has exactly one of those two fates** when the watch is the signal's last, whichever
+  thread the signal lands on and whoever sent it. That holds for one that lands during the call.
+- **With another `Watch` or `Listener` of the signal alive** the handler stays in. The answer is this
+  watch's own, and an arrival too late for it is one the other sees.
+- **It ends the watch there and then**, whoever else holds a reference to it. A later drop does nothing
+  more, and `take` and a second `finish` answer `false`.
+
+A program about to exit, or one that no longer minds the signal, just drops the watch. One that goes on
+to do something else writes `if w.finish() then …` where it would have written a last `take`. A drop does
+not send an unseen signal again: a program that lets go of a watch on its way out of a clean stop would
+be ended by the very signal it is stopping for.
 
 ## Waking a poller
 
@@ -157,6 +205,10 @@ What a `Listener` promises:
   while a listener lives; and **dropping the last watch or listener of a signal puts back what was
   there before the first**. A `Watch` of the same signal sees every arrival too, and two listeners each
   wake and each take it.
+- **`finish` ends it with an answer**, [as a watch's does](#ending-a-watch-with-an-answer), and closes the
+  descriptor. An arrival that has made the descriptor readable is in the answer. The one case where an
+  arrival is had twice is a signal the program has itself blocked in every thread: on kqueue the
+  descriptor reports it while it is still pending, and the action put back gets it once it is unblocked.
 - **On kqueue** (macOS and the BSDs) the descriptor is a kqueue of its own holding the signal's
   `EVFILT_SIGNAL`, which hears a signal sent to the process — by another program, by `send`, by the
   terminal — beside the handler, without changing the disposition. `raise` sends to the calling thread,
@@ -256,19 +308,22 @@ println(watch(0).unwrap_err().code())
 
 ## The hooks underneath
 
-Everything above reaches the machine through `sysl.signal.sys` and through nothing else: eight
+Everything above reaches the machine through `sysl.signal.sys` and through nothing else: nine
 `extern`s — `sysl_sig_watch` (put a signal in the counting handler, keeping what it replaced),
 `sysl_sig_arrivals` (the count so far), `sysl_sig_disposition` (default, ignored, or what `watch`
-replaced), `sysl_sig_send`, `sysl_sig_raise`, and the listener's three: `sysl_sig_listen` (a
+replaced), `sysl_sig_send`, `sysl_sig_raise`, and the listener's four: `sysl_sig_listen` (a
 descriptor that turns readable on an arrival), `sysl_sig_listen_take` (empty it, and say whether
-anything came) and `sysl_sig_listen_close`. They keep the contract of every `*.sys` module: zero
-or more is success, a negative answer is an `IoError` code negated, and `UNSUPPORTED` is a target that
-cannot make the call at all.
+anything came), `sysl_sig_listen_close`, and `sysl_sig_listen_finish` (a last take and the close in one).
+Only a program that calls `Listener.finish` reaches the last of them. They keep the contract of every
+`*.sys` module: zero or more is success, a negative answer is an `IoError` code negated, and
+`UNSUPPORTED` is a target that cannot make the call at all.
 
 On a hosted POSIX target the library answers them over `sigaction`, `kill` and `raise`, under `weak`
 exports ([a module may supply another module's extern](/reference/ffi/)). **A kernel answers them
 with its own calls**, and its runtime's handler counts exactly as the library's does — the sysl side
-never learns which:
+never learns which. What `finish` promises rests on one thing such a handler owes: once
+`sysl_sig_disposition` has put a signal's action back, the count stays as it is until the next
+`sysl_sig_watch`, and a handler that begins only then gives the signal that action instead:
 
 ```sysl
 @export("sysl_sig_arrivals")
