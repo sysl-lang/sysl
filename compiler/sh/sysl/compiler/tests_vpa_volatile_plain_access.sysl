@@ -201,6 +201,10 @@ private val vpa_fixture: string = raw"""
         b.half = b.half + 1.0
     end narrow
 
+    @export("scaled")
+    scaled(p: *volatile f32)
+        *p = *p + 1.1
+
     @export("bank")
     bank(b: *Block) -> u32
         b.bank[3] = b.bank[2]
@@ -292,6 +296,7 @@ private vpa_expected() -> Buf[(string, string)]
     out.push(("pair", "ldr\tx"))
     out.push(("pair_set", "str\tx"))
     out.push(("narrow", "strh\tw"))
+    out.push(("scaled", "str\tw"))
     out.push(("bank", "str\tw"))
     out.push(("ticks", "str\tx"))
     out.push(("reg", "strb\tw"))
@@ -341,12 +346,13 @@ private vpa_build_c(root: string, args: []const string)
     assert_eq(code, Fine, join(lines.view(), "\n"))
 end vpa_build_c
 
-// The disassembly of `file`; a non-empty `mattr` names the features an object that records none (one
-// compiled from LTO bitcode) was built for.
+// The disassembly of `file`, each relocation a line of its own under the instruction it belongs to; a
+// non-empty `mattr` names the features an object that records none (one compiled from LTO bitcode) was
+// built for.
 private vpa_disassemble(file: string, mattr: string = "") -> string
     var argv: Buf[string] = buf()
 
-    for a in ["-d", "--no-show-raw-insn", "--no-leading-addr"]
+    for a in ["-d", "-r", "--no-show-raw-insn", "--no-leading-addr"]
         argv.push(a)
 
     if mattr != "" then argv.push(s"--mattr=$mattr")
@@ -433,11 +439,30 @@ private vpa_define(ir: string, symbol: string) -> string
     out
 end vpa_define
 
-// Every memory access in `body` is one plain `ldr`/`str` (or its `b`/`h` form) of a general register
-// from a bare register address: no writeback, no offset folded in, no pair, no floating-point register.
-private vpa_plain(body: string, symbol: string, context: string)
+// Whether an `op` of `operands`, with `next` the line under it, reads a floating-point constant the code
+// generator placed in read-only memory: `b.half + 1.0` may take its `1.0` that way, as `ldr h1, [x8]`.
+// Such a load is of ordinary memory and no access the program wrote. **Only the relocation tells it from
+// a volatile load through a floating-point register**, which is the very thing refused here: a constant's
+// names the constant pool, and an access through a pointer has none.
+private vpa_is_constant(op: string, operands: string, next: string) -> bool
+    val parts = split(next, "\t")
+
+    if op != "ldr" || operands.starts_with("w") || operands.starts_with("x") || parts.len < 4 then return false
+
+    val elf = parts[2].starts_with("R_AARCH64_LDST") && parts[3].starts_with(".rodata")
+    val mach = parts[2] == "ARM64_RELOC_PAGEOFF12" && parts[3].starts_with("lCPI")
+
+    elf || mach
+end vpa_is_constant
+
+// The memory accesses of an AArch64 `body`, a line each, in order: neither the frame's own spills and
+// return address nor the loads of the code generator's constants, which are not the fixture's.
+private vpa_accesses(body: string) -> Buf[string]
     val lines = split(body, "\n")
-    var accesses = 0
+    var out: Buf[string] = buf()
+
+    // Mach-O code at -O0 that calls anything names its frame from `x29`, below where that points.
+    val framed = body.contains("\tadd\tx29, sp, ")
 
     for i in 0..<lines.len
         val parts = split(lines[i], "\t")
@@ -445,24 +470,40 @@ private vpa_plain(body: string, symbol: string, context: string)
         if parts.len < 3 then continue
 
         val op = parts[1]
-
         val operands = parts[2]
+        val spill = operands.contains("[sp") || framed && operands.contains("[x29, #-")
 
-        // The frame's own spills and the return address are not the fixture's accesses.
-        if !op.starts_with("ld") && !op.starts_with("st") || operands.contains("[sp") then continue
+        if !op.starts_with("ld") && !op.starts_with("st") || spill then continue
 
-        accesses += 1
+        val next = if i + 1 < lines.len then lines[i + 1] else ""
 
-        val at = operands.index_of(", [")
-        val plain = (op == "ldr" || op == "ldrb" || op == "ldrh" || op == "str" || op == "strb" || op == "strh") &&
-            (operands.starts_with("w") || operands.starts_with("x")) && at.is_some() &&
-            operands.ends_with("]") && !operands.contains("#") && !operands.contains("!") &&
-            split(operands, ",").len == 2
+        if !vpa_is_constant(op, operands, next) then out.push(lines[i])
 
-        assert(plain, s"$context: '$symbol' makes the access '${lines[i]}', not one plain ldr/str from a " +
-               s"register address:\n$body")
+    out
+end vpa_accesses
 
-    assert(accesses > 0, s"$context: '$symbol' makes no access at all:\n$body")
+// Whether a disassembled line is one plain `ldr`/`str` (or its `b`/`h` form) of a general register from
+// a bare register address: no writeback, no offset folded in, no pair, no floating-point register.
+private vpa_is_plain(line: string) -> bool
+    val parts = split(line, "\t")
+    val op = parts[1]
+    val operands = parts[2]
+
+    (op == "ldr" || op == "ldrb" || op == "ldrh" || op == "str" || op == "strb" || op == "strh") &&
+        (operands.starts_with("w") || operands.starts_with("x")) && operands.contains(", [") &&
+        operands.ends_with("]") && !operands.contains("#") && !operands.contains("!") &&
+        split(operands, ",").len == 2
+end vpa_is_plain
+
+// Every memory access in `body` is a plain one.
+private vpa_plain(body: string, symbol: string, context: string)
+    val accesses = vpa_accesses(body)
+
+    for line in accesses.view()
+        assert(vpa_is_plain(line), s"$context: '$symbol' makes the access '$line', not one plain ldr/str " +
+               s"from a register address:\n$body")
+
+    assert(accesses.len() > 0, s"$context: '$symbol' makes no access at all:\n$body")
 end vpa_plain
 
 // Every function of the fixture in `dis`, each holding its instruction and every access plain.
@@ -485,6 +526,51 @@ vpa_freestanding_o0()
     vpa_code("aarch64-freestanding", "0") match
         Some(dis) -> vpa_all_plain(dis, "aarch64-freestanding -O0")
         None -> ()
+
+@test("on aarch64-macos at -O0 (Mach-O) every volatile access is one plain ldr or str")
+vpa_macos_o0()
+    vpa_code("aarch64-macos", "0") match
+        Some(dis) -> vpa_all_plain(dis, "aarch64-macos -O0")
+        None -> ()
+
+@test("at -O0 a float's arithmetic beside a volatile leaves each read and write its own one access")
+vpa_float_counts_o0()
+    for machine in ["aarch64-freestanding", "aarch64-macos"]
+        vpa_code(machine, "0") match
+            Some(dis) ->
+                // A bool, a u12, a pointer and a half, each read and written; then an f32 likewise.
+                val narrow = vpa_body(dis, "narrow", false)
+                val scaled = vpa_body(dis, "scaled", false)
+
+                assert_eq(vpa_accesses(narrow).len(), 8, s"$machine:\n$narrow")
+                assert_eq(vpa_accesses(scaled).len(), 2, s"$machine:\n$scaled")
+            None -> return
+end vpa_float_counts_o0
+
+@test("a load through a floating-point register is a constant's only where its relocation says so")
+vpa_constant_is_told_by_relocation()
+    val load = "\tldr\th1, [x8]\n"
+    val pool = "\t\tR_AARCH64_LDST16_ABS_LO12_NC\t.rodata.cst2+0x2\n"
+
+    assert_eq(vpa_accesses(load + pool).len(), 0)
+    assert_eq(vpa_accesses("\tldr\td1, [x8]\n\t\tARM64_RELOC_PAGEOFF12\tlCPI3_0\n").len(), 0)
+
+    // Through a pointer, at the end of a body or not; from module storage; and a constant's own
+    // relocation does not excuse the access after it, a store, or a general register.
+    for body in [load, load + "\tfcvt\ts0, h0\n", load + "\t\tR_AARCH64_LDST16_ABS_LO12_NC\ttick\n",
+                 load + "\t\tARM64_RELOC_PAGEOFF12\t_tick\n", load + pool + load,
+                 "\tstr\th1, [x8]\n" + pool]
+        val got = vpa_accesses(body)
+
+        assert_eq(got.len(), 1, body)
+        assert(!vpa_is_plain(got[0]), body)
+
+    assert_eq(vpa_accesses("\tldr\tw1, [x8]\n" + pool).len(), 1)
+
+    // `x29` is the frame only where the function made it so.
+    assert_eq(vpa_accesses("\tadd\tx29, sp, #0x40\n\tstur\tx0, [x29, #-0x8]\n").len(), 0)
+    assert_eq(vpa_accesses("\tstur\tx0, [x29, #-0x8]\n").len(), 1)
+end vpa_constant_is_told_by_relocation
 
 @test("on aarch64-freestanding at -O2 every volatile access is one plain ldr or str")
 vpa_freestanding_o2()
