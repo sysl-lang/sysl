@@ -340,6 +340,45 @@ println(split(3), split(4), split(5), split(7))
 30 4 51 72
 ```
 
+**A part one alternative leaves open is what another says there, at any depth.** This one rule covers
+the elements of an array literal, the branches of an `if`, the arms of a `match`, a loop's `break`
+values and its `else`, and a body's last line and its `return`s. It reaches inside a tuple, an
+array, a variant and a generic struct, so `Some(Ok(1))` beside `Some(Err("x"))` is an
+`Option[Result[int, string]]`. An empty `[]` beside an array literal with elements makes both of them
+views, since an array's length is part of its type and the two have none in common:
+
+```sysl
+check(n: int) =
+    if n < 0 then return Some(Err("negative"))
+    if n == 0 then return None
+
+    Some(Ok(n))
+
+digits(some: bool)
+    val xs = if some then [1, 2] else []
+
+    println(xs.len)
+
+for r in [Some(Err("first")), Some(Ok(2)), None]
+    println(r)
+
+println(check(-1), check(0), check(5))
+digits(true)
+digits(false)
+```
+
+```output
+Some(Err(first))
+Some(Ok(2))
+None
+Some(Err(negative)) None Some(Ok(5))
+2
+0
+```
+
+Only a bare literal adapts. A part of a branch with a type of its own is not widened to meet another,
+so `if c then (n, None) else (w, Some(1))` is refused over an `int` `n` and a `long` `w`.
+
 A part that cannot take the sibling's type keeps its own, and the branches are refused as
 disagreeing:
 

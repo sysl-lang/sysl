@@ -1,0 +1,505 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// The type alternatives come to where each of them knows only a part of it.
+//
+// **Alternatives share one type, and a part of it that one leaves open is what another says there.**
+// The elements of an array literal, the branches of an `if`, the arms of a `match`, a loop's `break`
+// values with its `else` and a body's last line with its `return`s are all read by this one rule, at
+// whatever depth the part stands: `(r, 0)` beside `(r, 5000000000)`, `Some(Ok(1))` beside
+// `Some(Err("x"))`, `[]` beside `[1, 2]`.
+//
+// Each alternative is taken for its shape: the constructions written in it, with what each leaf inside
+// them is on its own. Shapes of one construction meet part by part.
+//
+// **Only a bare literal adapts.** A leaf with a type of its own is never widened, so two of those that
+// differ meet at nothing but a box (`box_meet.sysl`), and alternatives that meet nowhere are refused
+// as they would be without this: it is asked only of a form already refused, and what it finds is
+// believed only where the form then reads at it.
+enum Shape
+    // Nothing is known, a value that does not finish, and parts that contradict one another.
+    ShOpen
+    ShStops
+    ShClash
+    // A type known whole; `soft` where it is only what a bare literal falls back to.
+    ShType(ty: Type, soft: bool)
+    // A tuple (under no key), or a generic struct or enum, by what each of its arguments is.
+    ShMade(key: string, args: Buf[Shape])
+    // An array literal of so many elements, and a view.
+    ShRow(count: usize, elem: &Shape)
+    ShView(read_only: bool, elem: &Shape)
+end Shape
+
+// A form that has been read again, with the type it settled at or nothing where it settled at none,
+// and how many bindings had taken a type from their use when it was: one more of those may change
+// the answer.
+struct FormMet
+    form: Expr
+    fixed: usize
+    ty: Option[Type]
+
+// What an `if` or a `match` that was refused read each branch at in the end, by its first branch.
+//
+// **A refused form reads its branches more than once** -- alone, for what each knows, and at what the
+// others settled -- and so does the form around it, so without this the readings would double with
+// every level of nesting. The one that is said is found once, and a later reading makes only that.
+struct RefusedForm
+    body: Buf[Stmt]
+    scrut: Type
+    fixed: usize
+    wants: Buf[Option[Type]]
+    else_first: bool
+end RefusedForm
+
+// What an earlier reading of a refused form came to, while the outermost form around it is read.
+// **Nothing is known of a form in a `for const` body**, read once a copy at types that may differ.
+known_refused(cx: &Analyzer, body: Buf[Stmt], scrut: Type) -> Option[RefusedForm]
+    if cx.in_const_for || body.is_empty() then return None
+
+    for f in cx.refused_forms
+        if f.body[0].kind === body[0].kind && f.fixed == cx.var_fix_log.len() && type_eq(f.scrut, scrut) then
+            return Some(f)
+
+    None
+end known_refused
+
+keep_refused(cx: &Analyzer, body: Buf[Stmt], scrut: Type, wants: Buf[Option[Type]], else_first: bool)
+    if cx.box_open == 0 || cx.in_const_for || body.is_empty() then return
+
+    cx.refused_forms.push(RefusedForm(body, scrut, cx.var_fix_log.len(), wants, else_first))
+end keep_refused
+
+// What the last resort already said of a form: the outer answer is whether it was asked.
+known_met(cx: &Analyzer, e: Expr) -> Option[Option[Type]]
+    var i = cx.forms_met.len()
+
+    while i > 0
+        i -= 1
+
+        val f = cx.forms_met[i]
+
+        if f.form.kind === e.kind && f.fixed == cx.var_fix_log.len() then return Some(f.ty)
+
+    None
+end known_met
+
+// The type the alternatives of a refused form meet at, shape by shape. The form is marked as asked
+// first, since learning the shapes reads it once more.
+form_met(cx: &Analyzer, e: Expr) -> Option[Type]
+    val at = cx.forms_met.len()
+    val fixed = cx.var_fix_log.len()
+
+    cx.forms_met.push(FormMet(e, fixed, None))
+
+    val tried = begin_trial(cx)
+    val ty = whole_shape(cx, shape_among(cx, e))
+
+    discard_trial(cx, tried)
+    cx.forms_met.truncate(at)
+    ty
+end form_met
+
+keep_met(cx: &Analyzer, e: Expr, ty: Option[Type]) =
+    if !cx.in_const_for then cx.forms_met.push(FormMet(e, cx.var_fix_log.len(), ty))
+
+// The type a body's last line and its `return`s come to, `read` being a reading of the body.
+body_met(cx: &Analyzer, rest: Buf[Stmt], early: Buf[EarlyValue], read: () -> TBlock) -> Option[Type]
+    var leaves: Buf[Expr] = buf()
+
+    leaf_values(&leaves, rest)
+
+    for e in early
+        value_leaves(&leaves, e.value)
+
+    val tried = begin_trial(cx)
+    val ty = whole_shape(cx, shapes_read(cx, leaves, () -> read().ty))
+
+    discard_trial(cx, tried)
+    ty
+end body_met
+
+// The shape the alternatives of `e` have between them.
+private shape_among(cx: &Analyzer, e: Expr) -> Shape
+    *e.kind match
+        ArrayLit(xs) -> return shapes_meet(cx, shapes_of(cx, xs))
+        _ -> ()
+
+    var leaves: Buf[Expr] = buf()
+
+    value_leaves(&leaves, e)
+    shapes_read(cx, leaves, () -> texpr_type(sandboxed_read(cx, e, None)))
+end shape_among
+
+// The shape the values at `leaves` have between them, each noted by `read` in the scope it stands in.
+private shapes_read(cx: &Analyzer, leaves: Buf[Expr], read: () -> Type) -> Shape
+    cx.shaping += 1
+    read()
+    cx.shaping -= 1
+
+    var all: Buf[Shape] = buf()
+
+    for leaf in through_loops(cx, leaves)
+        all.push(noted_shape(cx, leaf))
+
+    if cx.shaping == 0
+        cx.shapes.clear()
+
+        if cx.merging == 0 then cx.loop_leaves.clear()
+    end if
+
+    shapes_meet(cx, all)
+end shapes_read
+
+// Notes the shape of an alternative where it stands, while shapes are being learnt. A form with
+// alternatives of its own has each of them noted instead.
+note_shape(cx: &Analyzer, e: Expr)
+    if cx.shaping == 0 || has_alternatives(e) then return
+
+    val shape = shape_of(cx, e)
+
+    cx.shapes.push((e, shape))
+end note_shape
+
+private noted_shape(cx: &Analyzer, e: Expr) -> Shape
+    var i = cx.shapes.len()
+
+    while i > 0
+        i -= 1
+
+        if cx.shapes[i].0.kind === e.kind then return cx.shapes[i].1
+
+    ShOpen
+end noted_shape
+
+private has_alternatives(e: Expr) -> bool = *e.kind match
+    IfExpr(_, _, _, _) -> true
+    MatchExpr(_, _) -> true
+    _ -> is_loop(e)
+
+private shapes_of(cx: &Analyzer, es: Buf[Expr]) -> Buf[Shape]
+    var out: Buf[Shape] = buf()
+
+    for e in es
+        out.push(shape_of(cx, e))
+
+    out
+end shapes_of
+
+private shape_of(cx: &Analyzer, e: Expr) -> Shape = *e.kind match
+    Tuple(parts) -> ShMade("", shapes_of(cx, parts))
+    ArrayLit(xs) -> ShRow(xs.len(), shapes_meet(cx, shapes_of(cx, xs)))
+    _ -> made_shape(cx, e).unwrap_or_else(() -> leaf_shape(cx, e))
+
+// What a value that is no construction is on its own; alternatives that are refused alone may still
+// know a part each.
+private leaf_shape(cx: &Analyzer, e: Expr) -> Shape
+    val t = sandboxed_read(cx, e, None)
+    val ty = texpr_type(t)
+
+    if diverges(cx, t) then return ShStops
+    if mentions_unknown(ty) then return if has_alternatives(e) then shape_among(cx, e) else ShOpen
+
+    ShType(ty, literal_valued(cx, e) || char_valued(cx, e))
+end leaf_shape
+
+// The shape of a variant or a struct of a generic declaration written out, its type arguments solved
+// from the shapes of the values it is built of.
+private made_shape(cx: &Analyzer, e: Expr) -> Option[Shape]
+    val (head, args, called) = *e.kind match
+        Call(f, xs) -> (f, xs, true)
+        _ -> (e, no_exprs(), false)
+    val (key, member) = made_name(cx, head)?
+    val decl = cx.an.tables.types.get(key)?
+    var refs: Buf[TypeRef] = buf()
+    var values: Buf[Expr] = buf()
+    var tparams: Buf[string] = buf()
+
+    decl.kind match
+        EnumOf(ed) ->
+            val vd = variant_decl_named(ed, member)?
+
+            if args.len() > vd.fields.len() then return None
+
+            tparams = ed.tparams
+
+            for i in 0..<args.len()
+                refs.push(vd.fields[i].typ)
+                values.push(args[i])
+        StructOf(sd) ->
+            if !called || member != "" then return None
+
+            tparams = sd.tparams
+
+            for item in field_args(sd, args)
+                if item.0 < 0 then return None
+
+                refs.push(sd.fields[usize(item.0)].typ)
+                values.push(item.1)
+        _ -> return None
+
+    if tparams.is_empty() then return None
+
+    var columns: Buf[Buf[Shape]] = buf()
+
+    for _ in tparams
+        columns.push(buf())
+
+    for i in 0..<refs.len()
+        if ref_mentions(refs[i], tparams) then
+            solve_shape(cx, decl.scope, refs[i], shape_of(cx, values[i]), tparams, columns)
+
+    var solved: Buf[Shape] = buf()
+
+    for column in columns
+        solved.push(shapes_meet(cx, column))
+
+    Some(ShMade(key, solved))
+end made_shape
+
+private no_exprs() -> Buf[Expr] = buf()
+
+// The declaration a construction's head names, and the variant where it names one.
+private made_name(cx: &Analyzer, head: Expr) -> Option[(string, string)] = *head.kind match
+    Ident(name) ->
+        if cx.lookup(name).is_some() then return None
+
+        val homes = variant_homes(cx, name)
+
+        if homes.len() == 1 then return Some((homes[0], name))
+
+        lookup_type_key(cx.an, cx.scope, name).map(key -> (key, ""))
+    Field(receiver, member, _) ->
+        val written = written_type_name(cx, receiver)?
+
+        lookup_type_key(cx.an, cx.scope, written).map(key -> (key, member))
+    _ -> None
+
+// Files what `s`, standing where the declaration wrote `r`, says of each type parameter.
+private solve_shape(cx: &Analyzer, home: Scope, r: TypeRef, s: Shape, tparams: Buf[string],
+                    columns: Buf[Buf[Shape]])
+    *r.kind match
+        NamedType(name, args) ->
+            if args.is_empty()
+                for j in 0..<tparams.len()
+                    if tparams[j] == name
+                        columns[j].push(s)
+                        return
+                    end if
+            end if
+
+            s match
+                ShMade(key, parts) ->
+                    if parts.len() == args.len() && lookup_type_key(cx.an, home, name) == Some(key) then
+                        for i in 0..<args.len()
+                            solve_shape(cx, home, args[i], parts[i], tparams, columns)
+
+                    return
+                _ -> ()
+        TupleType(refs, _) -> s match
+            ShMade(key, parts) ->
+                if key == "" && parts.len() == refs.len() then
+                    for i in 0..<refs.len()
+                        solve_shape(cx, home, refs[i], parts[i], tparams, columns)
+
+                return
+            _ -> ()
+        RefType(inner, _, _) -> s match
+            ShMade(_, _) ->
+                solve_shape(cx, home, inner, s, tparams, columns)
+                return
+            _ -> ()
+        ArrayType(_, elem, _) -> s match
+            ShRow(_, x) ->
+                solve_shape(cx, home, elem, *x, tparams, columns)
+                return
+            ShView(_, x) ->
+                solve_shape(cx, home, elem, *x, tparams, columns)
+                return
+            _ -> ()
+        _ -> ()
+
+    s match
+        ShType(ty, soft) ->
+            var found: Buf[Binding] = buf()
+
+            unify(cx.an, home, r, ty, tparams, &found)
+
+            for b in found
+                for j in 0..<tparams.len()
+                    if tparams[j] == b.name then columns[j].push(ShType(b.ty, soft))
+        _ -> ()
+end solve_shape
+
+// -- the meeting ---------------------------------------------------------------------------------
+
+private shapes_meet(cx: &Analyzer, all: Buf[Shape]) -> Shape
+    var said: Buf[Shape] = buf()
+    var open = all.is_empty()
+    var rows = false
+    var made = false
+
+    for s in all
+        s match
+            ShClash -> return ShClash
+            ShOpen -> open = true
+            ShStops -> ()
+            ShType(_, _) -> said.push(s)
+            ShMade(_, _) ->
+                made = true
+                said.push(s)
+            _ ->
+                rows = true
+                said.push(s)
+
+    if said.is_empty() then return if open then ShOpen else ShStops
+    if rows then return rows_meet(cx, said)
+    if made then return made_meet(cx, said)
+
+    types_meet(cx, said)
+end shapes_meet
+
+// Types known whole. The ones that are a value's own decide, and what bare literals fall back to does
+// only where there are no others: the widest of the numbers they are.
+private types_meet(cx: &Analyzer, all: Buf[Shape]) -> Shape
+    var firm: Buf[Type] = buf()
+    var soft: Buf[Type] = buf()
+
+    for s in all
+        s match
+            ShType(ty, literal) -> if literal then soft.push(ty) else firm.push(ty)
+            _ -> ()
+
+    if firm.is_empty()
+        for candidate in soft
+            if soft.all(ty -> type_eq(ty, candidate) || implicitly_widens(ty, candidate)) then
+                return ShType(candidate, true)
+
+        return ShClash
+    end if
+
+    if firm.all(ty -> type_eq(const_view(ty), const_view(firm[0]))) then
+        return ShType(if firm.all(ty -> type_eq(ty, firm[0])) then firm[0] else const_view(firm[0]), false)
+
+    boxes_met(cx, firm) match
+        Some(ty) -> ShType(ty, false)
+        None -> ShClash
+end types_meet
+
+// Constructions of one declaration, and types that are instances of it, argument by argument.
+private made_meet(cx: &Analyzer, all: Buf[Shape]) -> Shape
+    var key = ""
+    var columns: Buf[Buf[Shape]] = buf()
+
+    for s in all
+        s match
+            ShMade(k, args) ->
+                if columns.is_empty()
+                    key = k
+
+                    for _ in args
+                        columns.push(buf())
+                end if
+            _ -> ()
+
+    for s in all
+        val args = s match
+            ShMade(k, xs) -> if k == key then xs else return ShClash
+            ShType(ty, _) -> instance_args(ty, key) match
+                Some(xs) -> xs
+                None -> return ShClash
+            _ -> return ShClash
+
+        if args.len() != columns.len() then return ShClash
+
+        for j in 0..<args.len()
+            columns[j].push(args[j])
+    end for
+
+    var out: Buf[Shape] = buf()
+
+    for column in columns
+        shapes_meet(cx, column) match
+            ShClash -> return ShClash
+            s -> out.push(s)
+
+    ShMade(key, out)
+end made_meet
+
+private instance_args(ty: Type, key: string) -> Option[Buf[Shape]] = ty match
+    Struct(d) -> if (if key == "" then is_tuple(d) else d.base == key) then Some(own_shapes(d.targs)) else None
+    Enum(d) -> if key != "" && d.base == key then Some(own_shapes(d.targs)) else None
+    _ -> None
+
+private own_shapes(tys: Buf[Type]) -> Buf[Shape]
+    var out: Buf[Shape] = buf()
+
+    for ty in tys
+        out.push(ShType(ty, false))
+
+    out
+end own_shapes
+
+// Array literals, beside views and arrays. **An empty literal is an array of no length anyone wrote**,
+// so beside a literal that has elements the two are views of them, as `[]` beside a view is one.
+private rows_meet(cx: &Analyzer, all: Buf[Shape]) -> Shape
+    var elems: Buf[Shape] = buf()
+    var counts: Buf[usize] = buf()
+    var empty = false
+    var views = false
+    var stored = false
+    var read_only = false
+
+    for s in all
+        s match
+            ShRow(n, elem) ->
+                if n == 0 then empty = true
+                else
+                    counts.push(n)
+                    elems.push(*elem)
+            ShView(ro, elem) ->
+                views = true
+                read_only = read_only || ro
+                elems.push(*elem)
+            ShType(Slice(elem, ro), _) ->
+                views = true
+                read_only = read_only || ro
+                elems.push(ShType(*elem, false))
+            ShType(Array(n, elem, term), _) ->
+                if !term.is_empty() then return ShClash
+
+                stored = true
+                counts.push(usize(n))
+                elems.push(ShType(*elem, false))
+            _ -> return ShClash
+
+    if elems.is_empty() then return ShRow(0, ShOpen)
+
+    val elem = shapes_meet(cx, elems)
+
+    if elem is ShClash then return ShClash
+
+    if empty || views then return if stored then ShClash else ShView(read_only, elem)
+    if !counts.all(n -> n == counts[0]) then return ShClash
+
+    ShRow(counts[0], elem)
+end rows_meet
+
+// The type a shape is, where every part of it is known.
+private whole_shape(cx: &Analyzer, s: Shape) -> Option[Type] = s match
+    ShType(ty, _) -> if ty == Unit || ty == Never then None else Some(ty)
+    ShRow(n, elem) -> if n == 0 then None else whole_shape(cx, *elem).map(ty -> Array(int(n), ty, buf()))
+    ShView(read_only, elem) -> whole_shape(cx, *elem).map(ty -> Slice(ty, read_only))
+    ShMade(key, args) ->
+        var targs: Buf[Type] = buf()
+
+        for a in args
+            targs.push(whole_shape(cx, a)?)
+
+        if key == "" then return Some(Struct(registered_tuple(cx.an, targs)))
+
+        val ty = reinstantiate_at(cx.an, cx.scope, span_zero(), key, targs)
+
+        if ty == Unknown then None else Some(ty)
+    _ -> None

@@ -38,6 +38,8 @@ met_at_box(cx: &Analyzer, e: Expr, read: Option[Type] -> TExpr) -> TExpr
 
     if cx.box_open == 0
         cx.box_found.clear()
+        cx.forms_met.clear()
+        cx.refused_forms.clear()
         cx.box_unmet = None
     end if
 
@@ -61,12 +63,62 @@ private met_reading(cx: &Analyzer, e: Expr, read: Option[Type] -> TExpr) -> TExp
         discard_trial(cx, direct)
     end if
 
+    // Nor is what its alternatives' shapes came to.
+    val shaped = known_met(cx, e)
+    val shape = shaped.and_then(found -> found)
+
+    if shape.is_some()
+        val direct = begin_trial(cx)
+        val t = offering(cx, shape, () -> read(shape))
+
+        if !refused_since(cx, direct)
+            keep_trial(cx)
+            return t
+        end if
+
+        discard_trial(cx, direct)
+    end if
+
     cx.box_miss = None
 
     val tried = begin_trial(cx)
     val first = read(None)
     val miss = cx.box_miss
     val want = miss.and_then(tys -> box_meet(cx, tys))
+
+    // Alternatives that meet at no box may still each know a part of one type (`shapes.sysl`).
+    val met = if want.is_none() && shaped.is_none() && refused_since(cx, tried) then form_met(cx, e)
+              else None
+
+    if met.is_some()
+        val said = complaints_since(cx, tried)
+
+        discard_trial(cx, tried)
+
+        val again = begin_trial(cx)
+        val t = offering(cx, met, () -> read(met))
+
+        if only_some_of(complaints_since(cx, again), said)
+            keep_trial(cx)
+            keep_met(cx, e, met)
+            return t
+        end if
+
+        // Read as it was written once more, for the complaint that reading makes.
+        discard_trial(cx, again)
+        keep_met(cx, e, None)
+        cx.box_miss = None
+
+        val refused = read(None)
+
+        forget_box(cx, e)
+
+        if cx.box_miss.is_some() then cx.box_unmet = Some((e, cx.box_miss.unwrap()))
+
+        return refused
+    end if
+
+    if want.is_none() && shaped.is_none() && refused_since(cx, tried) then keep_met(cx, e, None)
 
     if want.is_none() || (known.is_some() && settled.is_none())
         keep_trial(cx)
