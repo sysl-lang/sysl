@@ -262,13 +262,15 @@ until it arrives again. Arrivals between two `take`s are one `true`.
 It owns what a `Watch` owns: the counting handler stays in for as long as it lives, so a listened
 `TERM` no longer ends the program, `ignore` and `restore_default` answer `EBUSY`, and dropping the
 last watch or listener of a signal puts back what was there before the first. Dropping it also
-closes the descriptor.
+closes the descriptor. An arrival no `take` saw is lost in the drop, as a `Watch`'s is; `finish` is
+the ending that answers for it.
 
 | Member | Signature | Description |
 |---|---|---|
 | `signal` | `signal(self) -> int` | The signal this listener hears. |
-| `fd` | `fd(self) -> int` | The descriptor to watch for `Readable`: lent, not given -- the listener closes it when it is dropped. |
+| `fd` | `fd(self) -> int` | The descriptor to watch for `Readable`: lent, not given -- the listener closes it when it is finished or dropped. |
 | `take` | `take(*self) -> bool` | Whether the signal has arrived since the last `take`, emptying the descriptor. |
+| `finish` | `finish(*self) -> bool` | Ends the listener now and closes its descriptor, answering whether the signal arrived since the last `take`: `Watch.finish`, with the same promise. |
 
 ### `Watch`
 
@@ -276,6 +278,7 @@ closes the descriptor.
 struct Watch
     private sig: int
     private seen: i64
+    private finished: bool
 ```
 
 A signal being counted for this program, from `watch`.
@@ -292,10 +295,15 @@ never lost, only left for the next one, since what is compared is a count that o
 an ignore a parent left, or a handler C code installed. It is a counted reference so that the drop
 happens once, where the last holder lets go of it.
 
+**A drop says nothing of an arrival no `take` saw.** The handler counted that signal, so the action
+put back never sees it either: a `TERM` that lands between a program's last `take` and the drop
+neither is reported nor ends the program. `finish` is the ending that answers for it.
+
 | Member | Signature | Description |
 |---|---|---|
 | `signal` | `signal(self) -> int` | The signal this watch counts. |
 | `take` | `take(*self) -> bool` | Whether the signal has arrived since the last `take`, marking it seen. |
+| `finish` | `finish(*self) -> bool` | Ends the watch now, answering whether the signal arrived since the last `take`. |
 
 ## Implementations
 

@@ -4,6 +4,7 @@ module sh.sysl.compiler
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
 import sysl.fs.{walk, read_text, metadata}
+import sysl.path.parent
 import sysl.text.Search
 
 // The whole-tree proof for the declaration pass: not a claim about one construct, but that the
@@ -18,7 +19,9 @@ import sysl.text.Search
 // stage's; what is done here is reading the files that are already on the machine, which is enough
 // for every name in all the trees to have a declaration to reach.
 
-// Every `.sysl` file under a directory, parsed, added to a list of units.
+// Every `.sysl` file under a directory, parsed, added to a list of units. A project inside another, a
+// directory below the root with a manifest of its own (a package's tools), is a program or package by
+// itself, so it is no part of this one.
 private gather(into: *Buf[Program], root: string) -> usize
     var files: usize = 0
 
@@ -26,7 +29,7 @@ private gather(into: *Buf[Program], root: string) -> usize
         item match
             Err(_) -> ()
             Ok(entry) ->
-                if is_corpus_source(entry.path)
+                if is_corpus_source(entry.path) && !in_nested_project(entry.path, root)
                     read_text(entry.path) match
                         Err(_) -> ()
                         Ok(text) ->
@@ -38,6 +41,18 @@ private gather(into: *Buf[Program], root: string) -> usize
 
     files
 end gather
+
+private in_nested_project(file: string, root: string) -> bool
+    var dir = file
+
+    loop
+        parent(dir) match
+            Some(up) -> dir = up
+            None -> return false
+
+        if dir.len <= root.len then return false
+        if present(s"$dir/sysl.hocon") then return true
+end in_nested_project
 
 private is_corpus_source(path: string) -> bool = path.ends_with(".sysl") || path.ends_with(".lsysl")
 

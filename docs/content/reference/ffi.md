@@ -484,6 +484,10 @@ each of them the same way.
 | WebAssembly | 128 bits | 8 bytes below 128 bits, 16 from there |
 | AArch64 | 128 bits | 16 bytes |
 
+On x86-64, C code that uses integers wider than 128 bits needs clang 19 or newer. clang 18, Ubuntu 24.04's
+`clang`, gives them the wrong size in arrays and on the stack, in C alone as well, so C built with it
+disagrees with sysl about them. Narrower integers are unaffected.
+
 An integer wider than C has on the machine being built for is refused wherever a C signature names it: an
 `extern`, an `@export`, a `*extern` type, a variadic tail, or a struct crossing by value.
 
