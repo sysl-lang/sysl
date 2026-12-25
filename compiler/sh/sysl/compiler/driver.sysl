@@ -2459,6 +2459,9 @@ private started(exe: string, args: Buf[string], staging: Option[string]) -> Resu
 
     env.push(Var(run_parent_variable(), s"${pid()}"))
 
+    for v in readers_temp_vars()
+        env.push(v)
+
     val state = run_child(exe, args.view(), "", env.view()) match
         Err(_) ->
             discard_staging(staging)
@@ -2627,6 +2630,10 @@ struct TestBuild
     // How many `@tests` files `--file` left out of the build (`test_selection.sysl`); zero is the
     // whole tree, which answers any `--file` and is kept under the whole tree's key.
     dropped_files: usize
+
+    // Set where a name `--file` gave has no test (`untested_files`): nothing was analyzed, and the rest
+    // of this build is empty.
+    untested: Option[Untested] = None
 end TestBuild
 
 // `sysl test [--target <name>] <path>` -- the same program lowered as a **test build**.
@@ -2640,9 +2647,13 @@ end TestBuild
 //
 // **`within` is what `--file` named**: the `@tests` files nothing named and nothing kept needs are
 // left out before the analysis (`narrowed_test_units`), and their tests listed to be counted only.
+//
+// **`asked` is every name `--file` gave this suite** (`within` may be one shard's part of them), and a
+// name with no test ends the build here, over the parsed files (`TestBuild.untested`).
 test_build_of(path: string, named_target: Option[string],
               level: string = DefaultOptimization,
-              within: Buf[string] = buf(), compact: bool = true) -> Result[TestBuild, Failure]
+              within: Buf[string] = buf(), compact: bool = true,
+              asked: Buf[string] = buf()) -> Result[TestBuild, Failure]
     val t = test_target_of(path, named_target)?
 
     headers_refused(path)?
@@ -2653,6 +2664,26 @@ test_build_of(path: string, named_target: Option[string],
     val program = packaged_compilation_of(path, t)?
 
     phase_done("parse program")
+
+    if !asked.is_empty()
+        var others: Buf[string] = buf()
+        var programs: Buf[string] = buf()
+
+        // A binary's suite is its own file's tests; the refused programs are the package's.
+        if chosen_binary_for(path).is_none() && is_directory(path)
+            programs = refused_files(path)
+
+            binaries_of(path) match
+                Ok(found) ->
+                    for b in found
+                        others.push(b.file)
+                Err(_) -> ()
+        end if
+
+        val untested = untested_files(program.units, programs, others, asked)
+
+        if untested.is_some() then return Ok(unbuilt_tests(t, false, untested))
+    end if
 
     val narrowed = narrowed_test_units(program.units, within)
     val built = test_build_from(program with { units = narrowed.units }, false, level, path, true, compact)?
@@ -2689,11 +2720,21 @@ end test_build_restored
 // The same for a tree that **is** the standard module (`sysl test <root> --std`), which is how the
 // library's own tests are run: there is no library beside it and no artifact to link, because the
 // bodies the tests call are the ones being compiled.
-std_test_build_of(path: string, named_target: Option[string]) -> Result[TestBuild, Failure]
+std_test_build_of(path: string, named_target: Option[string],
+                  asked: Buf[string] = buf()) -> Result[TestBuild, Failure]
     val t = test_target_of(path, named_target)?
+    val program = std_compilation_of(path, t)?
+    val untested = untested_files(program.units, buf(), buf(), asked)
 
-    Ok(test_build_from(std_compilation_of(path, t)?, true, DefaultOptimization)?)
+    if untested.is_some() then return Ok(unbuilt_tests(t, true, untested))
+
+    Ok(test_build_from(program, true, DefaultOptimization)?)
 end std_test_build_of
+
+// The test build that was not made: the answer is in `untested`.
+private unbuilt_tests(t: Target, standalone: bool, untested: Option[Untested]) -> TestBuild =
+    TestBuild(Emitted("", buf(), buf(), buf(), buf(), buf(), buf(), buf()), buf(), t, standalone, 0,
+              untested)
 
 // One program from a package's `tests/refused/`, compiled exactly as the package's test build is --
 // the same target, features and optimization, the package's own modules and dependencies in scope --

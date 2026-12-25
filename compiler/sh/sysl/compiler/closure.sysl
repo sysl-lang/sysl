@@ -1773,6 +1773,7 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
     inner.body = fname
     inner.owner = nested_owner(cx)
     inner.var_fix_log = cx.var_fix_log
+    inner.body_results = cx.body_results
 
     // `@unchecked` is lexical: a closure written inside the block is inside it (`unchecked.sysl`).
     inner.unchecked = cx.unchecked
@@ -1879,7 +1880,23 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
     if shape.is_none() && given.is_none() && needs_result_first(cx, body)
         shape = Some(VariantSeed(span, "", no_bindings(), buf()))
 
-    if shape.is_some()
+    // An earlier reading of the body around this one may have settled this one's result already.
+    val terms = if shape.is_some() then Some(closure_terms(cx, body, ptypes, st, captured)) else None
+    val known = if terms.is_some() then known_closure(cx, terms.unwrap()) else None
+
+    if known.is_some()
+        val was = known.unwrap()
+
+        for f in was.faults
+            inner.fault(f.0, f.1)
+
+        result = was.result
+        inner.try_shape = was.try_shape
+        inner.variant_seed = was.variant_seed
+        inner.open_try = false
+        inner.try_seen = buf()
+        inner.early_values = buf()
+    else if shape.is_some()
         inner.open_result = "closure"
         inner.try_shape = shape
         inner.open_try = false
@@ -1888,6 +1905,7 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
         inner.merging += 1
 
         val seeded = inner.variant_seed
+        val loops = cx.an.results.loops_met
         val opened = begin_trial(inner)
         var first = closure_block(inner, rest, None)
 
@@ -1907,6 +1925,7 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
         else
             var refused = refused_since(inner, opened)
             var early = inner.early_values.copy()
+            val faults: Buf[(Span, string)] = buf()
 
             discard_trial(inner, opened)
 
@@ -1982,17 +2001,26 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
             // What the callable yields is the one thing the trial knew, so a body yielding something
             // else is told that, as a closure given its whole result is.
             else
-                inner.fault(span, s"this closure should yield ${module_show(shape.unwrap().key)}, " +
-                            s"but its body yields ${type_show(yields)}")
+                faults.push((span, s"this closure should yield ${module_show(shape.unwrap().key)}, " +
+                                   s"but its body yields ${type_show(yields)}"))
                 still_open = true
 
             if clash.is_some()
                 val (at, was, now) = clash.unwrap()
 
-                inner.fault(at, s"'?' propagates a ${type_show(now)} error where an earlier '?' in this " +
-                            s"closure propagates ${type_show(was)}, and nothing here says which the " +
-                            s"closure returns — write the type where the closure is stored or passed, " +
-                            s"as in 'val f: &Fn(…) -> Result[…] = …', and each '?' converts into it")
+                faults.push((at, s"'?' propagates a ${type_show(now)} error where an earlier '?' in this " +
+                                 s"closure propagates ${type_show(was)}, and nothing here says which the " +
+                                 s"closure returns — write the type where the closure is stored or passed, " +
+                                 s"as in 'val f: &Fn(…) -> Result[…] = …', and each '?' converts into it"))
+            end if
+
+            if !still_open then inner.try_shape = None
+
+            keep_closure(cx, terms.unwrap(),
+                         ClosureSettled(result, still_open, faults, inner.try_shape, inner.variant_seed), loops)
+
+            for f in faults
+                inner.fault(f.0, f.1)
         end if
 
         inner.open_try = false
@@ -2002,7 +2030,13 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
 
     inner.open_result = if result.is_none() then "closure" else ""
 
+    val told = cx.an.complaints()
+
+    inner.early_values = buf()
+
     val block = if read.is_some() then read.unwrap() else closure_block(inner, rest, result)
+
+    if result.is_none() then forget_spoiled_values(inner, told, rest, body_yields(block), inner.early_values)
 
     inner.try_shape = None
 

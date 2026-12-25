@@ -1798,6 +1798,10 @@ end scoped_at
 bounded_at(f: TFunc, i: usize) -> bool =
     i < f.params.len() && !f.marks.bounded.is_empty() && holds_string(f.marks.bounded, f.params[i].0)
 
+// Whether `f` names the parameter at a position in a `@scoped` or a `@bounded` promise.
+private promises_to_finish(f: TFunc, i: usize) -> bool =
+    i < f.params.len() && (holds_string(f.marks.scoped, f.params[i].0) || bounded_at(f, i))
+
 // A `&sync` call, which another domain may run: what a `@bounded` one is handed is held by value.
 private shared_call(t: Type) -> bool = t match
     Ref(_, sync, _) -> sync
@@ -2498,6 +2502,10 @@ struct Track
     // (`note_made`): what it captured is asked as of then, wherever it is handed over.
     made: Buf[(usize, Buf[string])]
 
+    // What the body reads back of what it stored outside itself (`keeps_moved.sysl`), while its ways are
+    // walked.
+    moves: Option[&HeldMoves]
+
     holds(self, name: string) -> bool = holds_string(self.held, name)
 
     // Whether a local holds what is tracked at the piece being asked.
@@ -2520,7 +2528,7 @@ private track_along(cx: &KeepsCx, f: TFunc, i: usize, raw: bool, through: bool, 
     val org = origins_of(cx, f)
     val t: &Track = Track(cx, func_home(cx.an, f.name), buf(), buf(), false, not_kept(), org, raw, through,
                           steps, buf(), buf(), false, round_handles(cx, org, f), f, false, path, "", buf(), false,
-                          buf(), buf(), false, buf(), buf())
+                          buf(), buf(), false, buf(), buf(), None)
 
     if i < f.params.len()
         t.held.push(f.params[i].0)
@@ -2692,10 +2700,21 @@ private walk_track(t: &Track, i: usize, endless: bool = false) -> KeptWhy
     // `b = &spare`, then `f1(&b)` -- so each piece is asked with the copies its way has overwritten.
     t.copies = copy_locals(t)
 
-    if !t.copies.is_empty() then w.sees = st -> t.gone = copies_gone(st.cleared)
+    val copied = !t.copies.is_empty()
+    val moves = moves_of(t.cx, t.org, f.body, t.through, p -> buf(), x -> false)
+
+    // A body that promised to let go of what this parameter runs (`@scoped`, `@bounded`) keeps it where it
+    // likes until then, and moves it as it likes.
+    if !t.promised && !promises_to_finish(f, i) then t.moves = Some(moves)
+
+    w.sees = st ->
+        moves.now = st.pending
+
+        if copied then t.gone = copies_gone(st.cleared)
 
     flow_body(w, f.body)
     t.gone = buf()
+    t.moves = None
 
     val pending = if t.steps > 0 || t.deep then read_back_locs(t, w.out_pending) else w.out_pending
     var first: Option[KeptAt] = None
@@ -2795,6 +2814,9 @@ private track_stmt_events(t: &Track, s: TStmt) -> Buf[FlowEv]
 
     walk_stmt(s, with_effects(t.cx.drops, false, TWalk(false, e -> kept_at(t, evs, e),
                                                        w -> stored(t, evs, w.place, w.value), x -> ())))
+
+    if t.moves is Some(m) then moved_events(m, v -> walk_stmt(s, with_effects(t.cx.drops, false, v)), evs)
+
     t.hs.at = ""
     evs.items
 end track_stmt_events
@@ -2809,6 +2831,9 @@ private track_expr_events(t: &Track, e: TExpr) -> Buf[FlowEv]
     top_clears(t, evs, e)
     walk_texpr(e, with_effects(t.cx.drops, false, TWalk(false, x -> kept_at(t, evs, x),
                                                         w -> stored(t, evs, w.place, w.value), s -> ())))
+
+    if t.moves is Some(m) then moved_events(m, v -> walk_texpr(e, with_effects(t.cx.drops, false, v)), evs)
+
     t.hs.at = ""
     evs.items
 end track_expr_events
@@ -4789,6 +4814,11 @@ struct FrameTrack
     // array is no pointer, so `inits` does not hold it.
     decls: Buf[(string, TExpr)]
 
+    // What the frame reads back of what it stored outside itself (`keeps_moved.sysl`), while its ways are
+    // walked, and each value it let go, by its node.
+    moves: Option[&HeldMoves]
+    let_go: Buf[(usize, TExpr)]
+
     // What a local holds. **A probe joins everything it was bound to**, since each closure a local
     // may hold is decided on its own; the rule's own walk names the first thing, as its refusal does.
     core_of(self, name: string) -> Option[string]
@@ -4904,7 +4934,7 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
     val ft: &FrameTrack = FrameTrack(cx, faults, func_home(cx.an, f.name), shown_name(cx.an, f.name),
                                      f.params, buf(), buf(), false, org, round_handles(cx, org, f), buf(),
                                      buf(), buf(), buf(), buf(), buf(), false, probe, buf(), buf(), buf(), buf(),
-                                     buf())
+                                     buf(), None, buf())
 
     walk_block_stmts(f.body, stmt_walk(false, s -> s match
         TRefDecl(n, _, place) -> ft.refs.push((n, place))
@@ -4943,10 +4973,22 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
     val w = flow_walk(ft.org, s -> frame_stmt_events(ft, s), e -> frame_expr_events(ft, e),
                       (x, p, matched) -> arm_clears(ft.hs, x, p, matched))
 
+    val moves = moves_of(cx, org, f.body, false, p -> let_go_steps(ft, p), x -> frame_own_place(ft, x))
+
+    ft.moves = Some(moves)
+    w.sees = st -> moves.now = st.pending
     flow_body(w, f.body)
+    ft.moves = None
+
+    // An address held at several places at once was let go once.
+    var said: Buf[KeptAt] = buf()
 
     for item in w.out_pending
+        if said_once(said, item) then continue
+
+        said.push(item)
         ft.faults.items.push((ft.scope, item.at, item.how))
+    end for
 
     // **Only an answer that can hold an address hands one back**: a body whose last expression is a
     // call answering a pointer, in a function that answers nothing, throws the pointer away. An
@@ -4964,6 +5006,45 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
 
     w.taken_back
 end frame_walk
+
+private said_once(said: Buf[KeptAt], k: KeptAt) -> bool
+    for x in said
+        if x.how == k.how && same_site(x, k) then return true
+
+    false
+end said_once
+
+// Whether a store at a place stays in storage this frame made, as `frame_stored` judges a store of an
+// address.
+private frame_own_place(ft: &FrameTrack, place: TExpr) -> bool
+    val loc = place_loc(ft.org, place)
+
+    if loc.starts_with("l:") || frame_lasting(ft, loc, 0) then return false
+
+    probe_own_place(ft, place) || (!ft.probe && rule_own_place(ft, place))
+end frame_own_place
+
+// How many steps through what `k` holds an address of this frame's storage is read: `h.at = &n`, where
+// `n` holds `&x`, lets go of `&n`, and of `&x` one step further in.
+private let_go_steps(ft: &FrameTrack, k: KeptAt) -> Buf[int]
+    var out: Buf[int] = buf()
+
+    for item in ft.let_go
+        if item.0 == k.site
+            for r in read_cores(ft, item.1)
+                out.push(r.0)
+
+            break
+        end if
+
+    out
+end let_go_steps
+
+// An address of this frame's storage, stored or handed over by `v`, held at `loc`.
+private let_go_at(ft: &FrameTrack, evs: &EvBuf, loc: string, said: string, v: TExpr)
+    ft.let_go.push((node_id(v), v))
+    evs.items.push(kept_ev(loc, said, v))
+end let_go_at
 
 // **A `become` leaves the frame before its callee runs**, so every closure handed to the callee is one
 // something reaches after the frame, whatever the callee does with it.
@@ -5275,6 +5356,9 @@ private frame_stmt_events(ft: &FrameTrack, s: TStmt) -> Buf[FlowEv]
 
     walk_stmt(s, with_effects(ft.cx.drops, true, TWalk(false, e -> frame_event_at(ft, evs, e),
                                                        w -> frame_stored(ft, evs, w.place, w.value), x -> ())))
+
+    if ft.moves is Some(m) then moved_events(m, v -> walk_stmt(s, with_effects(ft.cx.drops, true, v)), evs)
+
     ft.hs.at = ""
     evs.items
 end frame_stmt_events
@@ -5287,6 +5371,9 @@ private frame_expr_events(ft: &FrameTrack, e: TExpr) -> Buf[FlowEv]
     frame_top_clears(ft, evs, e)
     walk_texpr(e, with_effects(ft.cx.drops, true, TWalk(false, x -> frame_event_at(ft, evs, x),
                                                         w -> frame_stored(ft, evs, w.place, w.value), s -> ())))
+
+    if ft.moves is Some(m) then moved_events(m, v -> walk_texpr(e, with_effects(ft.cx.drops, true, v)), evs)
+
     ft.hs.at = ""
     evs.items
 end frame_expr_events
@@ -5689,7 +5776,7 @@ private frame_stored(ft: &FrameTrack, evs: &EvBuf, place: TExpr, v: TExpr)
     end if
 
     if loc.index_of("?").is_some() then ft.faults.items.push((ft.scope, v.span, said))
-    else evs.items.push(kept_ev(loc, said, v))
+    else let_go_at(ft, evs, loc, said, v)
 end frame_stored
 
 // **For a probe, a closure stored anywhere but this frame's own storage outlives the frame**: through
@@ -5980,7 +6067,7 @@ private call_at(ft: &FrameTrack, evs: &EvBuf, e: TExpr)
                     // and as what it writes -- and one call starts one thread.
                     if loc.starts_with("j:") && said_already(evs, loc, arg) then continue
 
-                    evs.items.push(kept_ev(loc, said, arg))
+                    let_go_at(ft, evs, loc, said, arg)
         TVCall(recv, slot, args, _, _) ->
             val all = with_receiver(recv, args)
 
@@ -6050,7 +6137,7 @@ private call_at(ft: &FrameTrack, evs: &EvBuf, e: TExpr)
                         break
                     end if
 
-                    evs.items.push(kept_ev(loc, said, arg))
+                    let_go_at(ft, evs, loc, said, arg)
         TCallPtr(callee, args, _, _) ->
             for j in 0..<args.len()
                 val arg = args[j]
@@ -6102,7 +6189,7 @@ private call_at(ft: &FrameTrack, evs: &EvBuf, e: TExpr)
                         break
                     end if
 
-                    evs.items.push(kept_ev(loc, said, arg))
+                    let_go_at(ft, evs, loc, said, arg)
         _ -> ()
 end call_at
 

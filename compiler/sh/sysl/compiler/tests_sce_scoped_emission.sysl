@@ -318,6 +318,212 @@ sce_threads_read_a_view()
         println(b.len())
         """, "5050\n100\n")
 
+// **What a scope holds it may move as it likes until its call returns**: a second call on the scope, which
+// reads the slots the first one filled, lets nothing it was lent out (`keeps_moved.sysl`). The scopes
+// below hold what they run in two named fields, in a buffer they move it out of, and for one call.
+@test("a scope of two fields runs two children on threads, started straight and by a helper")
+sce_scope_of_two_fields()
+    sce_prints(raw"""
+        import sysl.threads.{Thread, spawn}
+
+        struct Job
+            f: Option[&sync Fn() -> unit]
+
+        run_job(j: *Job) -> unit = j.f.unwrap()()
+
+        struct Scope
+            first: Job
+            second: Job
+            one: Option[Thread]
+            two: Option[Thread]
+
+            @scoped(f)
+            spawn(*self, f: &sync Fn() -> unit)
+                if self.one.is_none()
+                    self.first = Job(Some(f))
+                    self.one = Some(spawn(&run_job, &self.first).unwrap())
+                else
+                    self.second = Job(Some(f))
+                    self.two = Some(spawn(&run_job, &self.second).unwrap())
+                end if
+            end spawn
+
+            finish(*self)
+                if self.one is Some(t) then t.join()
+                if self.two is Some(t) then t.join()
+        end Scope
+
+        scoped_run[R](body: *Scope -> R) -> R
+            var s = Scope(Job(None), Job(None), None, None)
+            val r = body(&s)
+
+            s.finish()
+            r
+        end scoped_run
+
+        start(s: *Scope, p: *int, n: int) = s.spawn(() -> *p = n)
+
+        totals() -> int
+            var sums: [2]int = [0, 0]
+            val p = &sums[0]
+            val q = &sums[1]
+
+            scoped_run((s) ->
+                s.spawn(() -> *p = 5)
+                s.spawn(() -> *q = 6)
+                0)
+
+            sums[0] * 10 + sums[1]
+        end totals
+
+        helped() -> int
+            var a = 0
+            var b = 0
+            val p = &a
+            val q = &b
+
+            scoped_run((s) ->
+                start(s, p, 7)
+                start(s, q, 8)
+                0)
+
+            a * 10 + b
+        end helped
+
+        println(totals())
+        println(helped())
+        """, "56\n78\n")
+
+@test("a scope that moves its jobs from one buffer to another between children lends as before, nested too")
+sce_scope_moves_its_jobs()
+    sce_prints(raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct Scope
+            jobs: Buf[&sync Fn() -> unit]
+            done: Buf[&sync Fn() -> unit]
+
+            @scoped(f)
+            spawn(*self, f: &sync Fn() -> unit)
+                self.jobs.push(f)
+
+            run_some(*self)
+                for j in self.jobs
+                    j()
+                    self.done.push(j)
+
+                self.jobs = buf()
+            end run_some
+        end Scope
+
+        struct Runner
+            n: int
+
+            scope[R](self, body: *Scope -> R) -> R
+                var s = Scope(buf(), buf())
+                val r = body(&s)
+
+                s.run_some()
+                r
+            end scope
+        end Runner
+
+        totals() -> int
+            var a = 0
+            var b = 0
+            val p = &a
+            val q = &b
+
+            Runner(0).scope((s) ->
+                s.spawn(() -> *p = 3)
+                s.run_some()
+                s.spawn(() -> *q = 4)
+                0)
+
+            a * 10 + b
+        end totals
+
+        nested() -> int
+            var a = 0
+            var b = 0
+            val p = &a
+            val q = &b
+
+            Runner(0).scope((s) ->
+                s.spawn(() -> *p = 1)
+                Runner(0).scope((t) ->
+                    t.spawn(() -> *q = 2)
+                    t.spawn(() -> *q += 3)
+                    0)
+                s.spawn(() -> *p += 1)
+                0)
+
+            a * 10 + b
+        end nested
+
+        println(totals())
+        println(nested())
+        """, "34\n25\n")
+
+@test("a '@bounded' member that moves its job between fields, and the library's scope, lend as before")
+sce_bounded_and_library_scope()
+    sce_prints(raw"""
+        import sysl.threads.scope
+
+        struct Pool
+            held: Option[&sync Fn(int) -> unit]
+            last: Option[&sync Fn(int) -> unit]
+
+            rotate(*self)
+                self.last = self.held
+
+            @bounded(job)
+            each(*self, job: &sync Fn(int) -> unit)
+                self.held = Some(job)
+                self.rotate()
+                self.last.unwrap()(1)
+                self.held = None
+                self.last = None
+            end each
+        end Pool
+
+        pooled(on: *Pool) -> int
+            var a = 0
+            var b = 0
+            val p = &a
+            val q = &b
+
+            on.each((i) -> *p += i)
+            on.each((i) -> *q += i + 1)
+            a * 10 + b
+        end pooled
+
+        library() -> int
+            var sums: [2]int = [0, 0]
+            val p = &sums[0]
+            val q = &sums[1]
+
+            scope((s) ->
+                val one = s.spawn(() -> *p = 5)
+
+                one.join()
+                s.spawn(() -> *q = 6)
+                s.spawn(() ->
+                    scope((t) ->
+                        t.spawn(() -> ())
+                        t.spawn(() -> ())
+                        ()))
+                ())
+
+            sums[0] * 10 + sums[1]
+        end library
+
+        var pool = Pool(None, None)
+
+        println(pooled(&pool))
+        println(library())
+        """, "12\n56\n")
+
 // -- what is still refused ------------------------------------------------------------------------
 
 @test("the same view captured for a plain '&sync Fn' parameter is refused")

@@ -454,6 +454,47 @@ lnd_extern_refused()
              "'p', a '*byte' it may write through while they read it. Declare the parameter a '*const' " +
              "pointer or a '[]const' view, or hand C a copy")
 
+// The pointer may lead into the middle of any object, so its own type names none of them.
+private lnd_c_wrapper() -> string = raw"""
+    import sysl.threads.scope
+
+    extern "frexp" c_frexp(x: f64, e: *i32) -> f64
+
+    struct Rec
+        n: int
+        m: i32
+
+    @noinline
+    part(p: *i32)
+        c_frexp(8.0, p)
+
+    val r: &Rec = Rec(1, 2)
+
+    """
+
+// TODO: un-ignore when a foreign call's write through a pointer to a number is filed as one that may
+// land in any object (`lend_check.sysl`'s `foreign_into`), as an `asm` block's is.
+@test(ignore: "a wrapper that hands C the address of a lent object's number is not refused")
+lnd_extern_wrapped_refused()
+    lnd_refused(lnd_c_wrapper() + "scope((s) -> s.spawn(() -> part(&r.m)).join())\n",
+                "this 'part' writes through 'r.m', which reaches what 'r' does, and 'r' is lent to the threads of this scope")
+    lnd_refused(lnd_c_wrapper() + raw"""
+        println(scope((s) ->
+            val j = s.spawn(() -> r.n)
+            part(&r.m)
+            j.join()))
+        """, "this 'part' writes through 'r.m', which this scope lends to the thread spawned")
+end lnd_extern_wrapped_refused
+
+@test("lnd_ a number of the child's own handed to C through the same wrapper is written")
+lnd_extern_wrapped_accepted()
+    lnd_prints(lnd_c_wrapper() + raw"""
+        println(scope((s) -> s.spawn(() ->
+            var e: i32 = 0
+            part(&e)
+            r.n + e).join()))
+        """, "5\n")
+
 @test("lnd_ a lent value handed to C through a '*const' pointer is read")
 lnd_extern_const_accepted()
     lnd_prints(raw"""

@@ -1,0 +1,546 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{Search, cstring}
+
+// **An `asm` block that says nothing of memory may write it, as one that says `clobbers "memory"`
+// may** (`ast_stmts.sysl`'s `asm_may_write`; `reference/inline-assembly.md § What the block
+// destroys`). A count left off a value read out of storage is safe only while nothing cuts the storage's
+// own count of it, and a block that swaps two references does cut it: the object the walk reads
+// moves into a cell that is then let go of, and is freed under the reader.
+//
+// The axes: which check leaves the count off (a local read out of a field, `plus0_locals.sysl`; an
+// argument lent out of one, `borrowing.sysl`'s summary), where the block is (in the reader, in a
+// function it calls, in one two calls down), what is read (a `&T`, a `string`, a `Buf`'s element), and
+// the claim (none, `clobbers "memory"`, `preserves memory`, `avoids memory`). A block that swaps
+// may only truthfully make the first two claims, so those programs run, at both ends of the optimizer
+// and under AddressSanitizer, and the last two are asked with an instruction that touches nothing
+// whether the count is left off.
+
+private extern "setenv" amc_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" amc_c_unsetenv(name: *u8) -> int
+
+private amc_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end amc_ready
+
+private struct AmcRun
+    ok: bool
+    out: string
+    err: string
+    hooks: usize
+
+private amc_run(text: string, level: string, asan: bool) -> AmcRun
+    val root = make_temp_dir("sysl-amc").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    if asan then amc_c_setenv(name.ptr, flags.ptr, 1) else force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    if asan then amc_c_unsetenv(name.ptr) else force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return AmcRun(false, failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> AmcRun(false, "could not be started", "", 0)
+        Ok(o) -> AmcRun(o.status.ok(), o.text, o.err.unwrap_or(""), hooks)
+end amc_run
+
+// Printed exactly `expected` at both ends of the optimizer, giving back all it allocated, and again
+// under AddressSanitizer with the instrumentation in the binary.
+private amc_prints(text: string, expected: string)
+    if !amc_ready() then return
+
+    for level in ["0", "2"]
+        val run = amc_run(text, level, false)
+
+        assert(run.ok, s"-O$level: ${run.out}${run.err}")
+        assert_eq(run.out, expected, s"-O$level")
+        assert(alloc_count_reported(run.err) == 0, s"-O$level: ${run.err}")
+
+    val asan = amc_run(text, "0", true)
+
+    assert(asan.hooks > 0, "the AddressSanitizer build carries no instrumentation")
+    assert(asan.ok, s"asan: ${asan.out}${asan.err}")
+    assert_eq(asan.out, expected)
+end amc_prints
+
+// -- the programs ---------------------------------------------------------------------------------
+
+private amc_head() -> string = """
+    struct Item
+        v: int
+        w: int
+
+    struct Cell
+        item: &Item
+        name: string
+
+    struct Hold
+        c: &Cell
+
+    @noinline
+    item(v: int) -> &Item = Item(v, v)
+
+    @noinline
+    cell(v: int) -> &Cell = Cell(item(v), s"a name long enough to be on the heap: $v")
+
+    // Lets go of the cell the block swapped into, and fills what that freed.
+    @noinline
+    let_go(h: &Hold) -> int
+        h.c = cell(99)
+        val x = item(55)
+        val y = item(56)
+        val z = cell(57)
+        x.v + y.v + z.item.v - 57
+
+    """
+
+// A block that swaps the `n` bytes at `p` and `q`, eight at a time, with a line of `claim` where there
+// is one. The three are its caller's variables, which it moves along.
+private amc_swap(claim: string) -> string
+    val said = if claim == "" then "" else s"            $claim\n"
+
+    "    asm\n" +
+        "        [aarch64]\n" +
+        "            \"1:\"\n" +
+        "            \"ldr x9, [{p}]\"\n" +
+        "            \"ldr x10, [{q}]\"\n" +
+        "            \"str x10, [{p}], #8\"\n" +
+        "            \"str x9, [{q}], #8\"\n" +
+        "            \"sub {n}, {n}, #8\"\n" +
+        "            \"cbnz {n}, 1b\"\n" +
+        "            inout p : reg\n" +
+        "            inout q : reg\n" +
+        "            inout n : reg\n" +
+        "            clobbers \"x9\", \"x10\"\n" + said +
+        "        [x86_64]\n" +
+        "            \"1:\"\n" +
+        "            \"movq ({p}), %rax\"\n" +
+        "            \"xchgq %rax, ({q})\"\n" +
+        "            \"movq %rax, ({p})\"\n" +
+        "            \"addq $8, {p}\"\n" +
+        "            \"addq $8, {q}\"\n" +
+        "            \"subq $8, {n}\"\n" +
+        "            \"jnz 1b\"\n" +
+        "            inout p : reg\n" +
+        "            inout q : reg\n" +
+        "            inout n : reg\n" +
+        "            clobbers \"rax\"\n" + said +
+        "        [riscv64, riscv32, thumb, craft, wasm32] unavailable \"swapped on the hosts\"\n"
+end amc_swap
+
+// `place` of the cell a walk reads and of the one that is let go of, swapped.
+private amc_swapped(place: string, ty: string, claim: string) -> string =
+    s"    var p = &a.$place\n    var q = &h.c.$place\n    var n: usize = sizeof($ty)\n" + amc_swap(claim)
+
+private amc_exchange(ty: string, claim: string) -> string =
+    s"@noinline\nexchange(x: *$ty, y: *$ty)\n    var p = x\n    var q = y\n" +
+        s"    var n: usize = sizeof($ty)\n" + amc_swap(claim) + "\n" +
+        s"@noinline\nthrough(x: *$ty, y: *$ty)\n    exchange(x, y)\n\n"
+
+private amc_main() -> string = """
+    run()
+        val a: &Cell = cell(1)
+        val h: &Hold = Hold(cell(2))
+        println(walk(a, h), a.item.v, h.c.item.v)
+
+    run()
+    """
+
+// The claims a block that writes may truthfully make.
+private amc_writes() -> [2]string = ["", "clobbers \"memory\""]
+
+// -- a local that holds no count ------------------------------------------------------------------
+
+private amc_local(block: string, before: string = "") -> string =
+    amc_head() + before + "@noinline\nwalk(a: &Cell, h: &Hold) -> int\n    val cur = a.item\n" + block +
+        "    val z = let_go(h)\n    cur.v * 1000 + z\n\n" + amc_main()
+
+@test("a local read out of a field a block swaps is counted, whether or not the block names memory")
+amc_local_inline()
+    for claim in amc_writes()
+        amc_prints(amc_local(amc_swapped("item", "&Item", claim)), "1111 2 99\n")
+
+@test("and where the block is in a function the reader calls, and in one that function calls")
+amc_local_callee()
+    for claim in amc_writes()
+        for f in ["exchange", "through"]
+            amc_prints(amc_local(s"    $f(&a.item, &h.c.item)\n", amc_exchange("&Item", claim)), "1111 2 99\n")
+
+private amc_string(block: string, before: string = "") -> string =
+    amc_head() + before + "@noinline\nwalk(a: &Cell, h: &Hold) -> string\n    val cur = a.name\n" + block +
+        "    val z = let_go(h)\n    s\"$cur|$z\"\n\n" + amc_main()
+
+@test("a string read out of a field a block swaps is counted, inline and in a callee")
+amc_local_string()
+    val want = "a name long enough to be on the heap: 1|111 1 99\n"
+
+    for claim in amc_writes()
+        amc_prints(amc_string(amc_swapped("name", "string", claim)), want)
+        amc_prints(amc_string("    exchange(&a.name, &h.c.name)\n", amc_exchange("string", claim)), want)
+
+@test("an element read out of a buffer whose slot a block swaps is counted")
+amc_local_element()
+    for claim in amc_writes()
+        val text = "import sysl.buf.{Buf, buf}\n\n" + amc_head() + amc_exchange("&Item", claim) + """
+            struct Row
+                items: Buf[&Item]
+
+            @noinline
+            walk(r: &Row, h: &Hold) -> int
+                val cur = r.items[1]
+                exchange(&r.items[1], &h.c.item)
+                val z = let_go(h)
+                cur.v * 1000 + z
+
+            run()
+                val r: &Row = Row(buf())
+                val h: &Hold = Hold(cell(2))
+                r.items.push(item(7))
+                r.items.push(item(1))
+                println(walk(r, h), r.items[1].v, h.c.item.v)
+
+            run()
+            """
+
+        amc_prints(text, "1111 2 99\n")
+    end for
+end amc_local_element
+
+// -- an argument lent without a count -------------------------------------------------------------
+
+private amc_lent(block: string, before: string = "") -> string =
+    amc_head() + before + "@noinline\nread(x: &Item, a: &Cell, h: &Hold) -> int\n" + block +
+        "    val z = let_go(h)\n    x.v * 1000 + z\n\n" +
+        "@noinline\nwalk(a: &Cell, h: &Hold) -> int = read(a.item, a, h)\n\n" + amc_main()
+
+@test("an argument read out of a field its callee's block swaps is counted")
+amc_lent_inline()
+    for claim in amc_writes()
+        amc_prints(amc_lent(amc_swapped("item", "&Item", claim)), "1111 2 99\n")
+
+@test("and where the block is one call and two calls below the callee")
+amc_lent_callee()
+    for claim in amc_writes()
+        for f in ["exchange", "through"]
+            amc_prints(amc_lent(s"    $f(&a.item, &h.c.item)\n", amc_exchange("&Item", claim)), "1111 2 99\n")
+
+// -- what the claims are for ----------------------------------------------------------------------
+
+private amc_ir(text: string) -> string
+    val root = make_temp_dir("sysl-amc").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None, "0") match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end amc_ir
+
+// How many times `name`'s body takes a count.
+private amc_retains(text: string, name: string) -> usize
+    var inside = false
+    var found = false
+    var n: usize = 0
+    val out = amc_ir(text)
+
+    for line in lines_of(out)
+        if line.starts_with("define ") && line.contains(s"@$name$$$$sysl")
+            inside = true
+            found = true
+        elif line == "}"
+            inside = false
+        elif inside && line.contains("call void @arc.retain")
+            n += 1
+        end if
+
+    assert(found, s"no definition of '$name' in:\n$out")
+    n
+end amc_retains
+
+// A block of an instruction that touches nothing, with `claim`.
+private amc_quiet(claim: string) -> string
+    val said = if claim == "" then "" else s"            $claim\n"
+
+    "    asm\n        [aarch64, x86_64, thumb, riscv64, riscv32]\n            \"nop\"\n" + said +
+        "        [craft, wasm32] unavailable \"not this test's business\"\n"
+end amc_quiet
+
+// The same in a function of its own, `quiet`.
+private amc_quiet_callee(claim: string) -> string = "@noinline\nquiet()\n" + amc_quiet(claim) + "\n"
+
+// Every claim beside whether a block making it may write memory.
+private amc_claims() -> [4](string, bool) =
+    [("", true), ("clobbers \"memory\"", true), ("preserves memory", false), ("avoids memory", false)]
+
+@test("a local read across a block takes a count exactly where the block may write memory")
+amc_local_claims()
+    if !amc_ready() then return
+
+    // What the walk takes for its own parameters is not the block's doing, so each is measured beside
+    // a block that says it leaves memory as it was.
+    val inline = amc_retains(amc_local(amc_quiet("preserves memory")), "walk")
+    val called = amc_retains(amc_local("    quiet()\n", amc_quiet_callee("preserves memory")), "walk")
+
+    for c in amc_claims()
+        val more = if c.1 then 1usize else 0usize
+
+        assert_eq(amc_retains(amc_local(amc_quiet(c.0)), "walk"), inline + more, s"inline, '${c.0}'")
+        assert_eq(amc_retains(amc_local("    quiet()\n", amc_quiet_callee(c.0)), "walk"), called + more,
+                  s"a callee, '${c.0}'")
+end amc_local_claims
+
+@test("an argument lent to a function with a block takes a count exactly where the block may write memory")
+amc_lent_claims()
+    if !amc_ready() then return
+
+    val none = amc_retains(amc_lent(""), "walk")
+
+    for c in amc_claims()
+        val n = if c.1 then none + 1 else none
+        val callee = amc_quiet_callee(c.0)
+
+        assert_eq(amc_retains(amc_lent(amc_quiet(c.0)), "walk"), n, s"inline, '${c.0}'")
+        assert_eq(amc_retains(amc_lent("    quiet()\n", callee), "walk"), n, s"a callee, '${c.0}'")
+end amc_lent_claims
+
+// -- what is lent to a scope's threads ------------------------------------------------------------
+
+// `b` lent to one child of a scope: `child` runs in it, `body` in the scope beside it.
+private amc_scope(child: string, body: string, before: string = "") -> string = """
+    import sysl.threads.scope
+
+    struct Box
+        n: i64
+        m: int
+
+    """ + before + "\nval b: &Box = Box(1, 2)\nval r = scope((s) ->\n    val j = s.spawn(() ->\n" + child +
+    "        b.m)\n" + body + "    j.join())\nprintln(r, b.n)\n"
+
+// The program is refused saying `part`, or, where `part` is empty, prints `2 1`.
+private amc_lends(text: string, part: string)
+    val run = amc_run(text, "0", false)
+
+    if part == "" then assert_eq(run.out, "2 1\n", text)
+    else assert(!run.ok && run.out.contains(part), s"$text\n${run.out}")
+
+// `amc_quiet`'s block, `pad` further in.
+private amc_quiet_at(claim: string, pad: string) -> string
+    var out = ""
+
+    for line in lines_of(amc_quiet(claim))
+        if line != "" then out += s"$pad$line\n"
+
+    out
+end amc_quiet_at
+
+// A block that names memory is refused wherever the scope runs it; one that says it writes none is run,
+// and so is one that says nothing and is handed nothing (`lend_check.sysl`'s `asm_writes`).
+@test("a block that clobbers memory is refused in a child, in the scope's body and in what either calls")
+amc_scope_claims()
+    if !amc_ready() then return
+
+    for c in amc_claims()
+        val refused = c.0 == "clobbers \"memory\""
+        val direct = if refused then "this 'asm' block says 'clobbers \"memory\"'" else ""
+        val called = if refused then "'quiet' may run code the compiler cannot see into" else ""
+        val callee = "@noinline\nquiet()\n" + amc_quiet(c.0)
+
+        amc_lends(amc_scope(amc_quiet_at(c.0, "    "), ""), direct)
+        amc_lends(amc_scope("", amc_quiet(c.0)), direct)
+        amc_lends(amc_scope("        quiet()\n", "", callee), called)
+        amc_lends(amc_scope("", "    quiet()\n", callee), called)
+    end for
+end amc_scope_claims
+
+@test("a block before the scope and one after it are not the scope's")
+amc_scope_outside()
+    if !amc_ready() then return
+
+    val block = "@noinline\nquiet()\n" + amc_quiet("clobbers \"memory\"") + "\nquiet()\n"
+
+    amc_lends(amc_scope("", "", block) + "quiet()\n", "")
+end amc_scope_outside
+
+// The library's own blocks write only what they are handed, or nothing, and claim neither: the pause
+// of a spin is a compiler barrier, and `black_box` is one by design, handed a pointer it only reads.
+@test("a scope that lends may wait at a barrier, spin on a lock, multiply big integers and hide a value")
+amc_scope_library()
+    if !amc_ready() then return
+
+    amc_lends("import sysl.threads.barrier\n" +
+              amc_scope("        gate.wait()\n", "    gate.wait()\n", "val gate = barrier(2)\n"), "")
+    amc_lends("import sysl.sync.SpinLock\n" +
+              amc_scope("        l.with(() -> ())\n", "", "var held = SpinLock(0)\nval l = &held\n"), "")
+    amc_lends("import sysl.math.bigint.from_int\n" +
+              amc_scope("        val x = from_int(5) * from_int(7) + from_int(1)\n", ""), "")
+    amc_lends("import sysl.hint.black_box\n" + amc_scope("        val x = black_box(b.m)\n", ""), "")
+end amc_scope_library
+
+// A block of no instruction with one operand and, where there is one, a claim, `pad` in.
+private amc_takes(operand: string, claim: string, pad: string) -> string
+    val said = if claim == "" then "" else s"$pad        $claim\n"
+
+    s"${pad}asm\n$pad    [aarch64, x86_64, thumb, riscv64, riscv32, craft, wasm32]\n" +
+        s"$pad        \"\"\n$pad        $operand\n" + said
+end amc_takes
+
+// Each line of `setup`, `pad` in.
+private amc_lines(setup: string, pad: string) -> string
+    var out = ""
+
+    for line in lines_of(setup)
+        if line != "" then out += s"$pad$line\n"
+
+    out
+end amc_lines
+
+private amc_child(setup: string, operand: string, claim: string = "", after: string = "") -> string =
+    amc_scope(amc_lines(setup, "        ") + amc_takes(operand, claim, "        ") + amc_lines(after, "        "), "",
+              "struct Holder\n    at: *i64\n")
+
+private amc_through(name: string) -> string =
+    s"this 'asm' block may write through '$name', which reaches what 'b' does, and 'b' is lent to the threads of " +
+        "this scope, which may be reading it at the same moment. Say 'preserves memory' or 'avoids memory' if " +
+        "that is true of the instructions, hand the block a '*const' pointer if they only read through it, or " +
+        "run the block after the scope returns"
+
+@test("a block that makes no claim is refused where a writable pointer it is handed reaches what is lent")
+amc_operand_refused()
+    if !amc_ready() then return
+
+    val at_p = amc_through("p")
+
+    amc_lends(amc_child("val p = &b.n\n", "in p : reg"), at_p)
+    amc_lends(amc_child("val p: *Box = &*b\n", "in p : reg"), at_p)
+    amc_lends(amc_child("var p = &b.n\n", "inout p : reg"), at_p)
+    amc_lends(amc_child("val p = &b.n\nvar x: i64 = 0\nvar q = &x\n", "inout p -> q : reg"), at_p)
+
+    // A pointer the block can load from where the one it was handed leads.
+    amc_lends(amc_child("var q = &b.n\nval p = &q\n", "in p : reg"), at_p)
+    amc_lends(amc_child("var h = Holder(&b.n)\nval p = &h\n", "in p : reg"), at_p)
+
+    // One that leads to a count.
+    amc_lends(amc_child("var h = b\nval p = &h\n", "in p : reg"),
+              "this 'asm' block is handed 'p', a writable pointer to a '&Box', so it may change what 'b' reaches, " +
+              "and 'b' is lent to the threads of this scope")
+end amc_operand_refused
+
+@test("a block handed a number, a '*const' pointer or the child's own storage is accepted")
+amc_operand_accepted()
+    if !amc_ready() then return
+
+    amc_lends(amc_child("val p = b.n\n", "in p : reg"), "")
+    amc_lends(amc_child("val p = usize(&b.n)\n", "in p : reg"), "")
+    amc_lends(amc_child("val p: *const i64 = &b.n\n", "in p : reg"), "")
+    amc_lends(amc_child("var x: i64 = 0\nval p = &x\n", "in p : reg"), "")
+    amc_lends(amc_child("var x: i64 = 0\nvar p = &x\n", "inout p : reg"), "")
+    amc_lends(amc_child("val c: &Box = Box(3, 4)\nval p = &c.n\n", "in p : reg"), "")
+    amc_lends(amc_child("var x: i64 = 0\nvar q = &x\n", "out q : reg"), "")
+end amc_operand_accepted
+
+// What a block leaves in a pointer may be the address of anything, as a foreign function's answer may.
+@test("a write through a pointer a block left is refused where something is lent")
+amc_operand_left()
+    if !amc_ready() then return
+
+    for operand in ["out q : reg", "inout q : reg"]
+        amc_lends(amc_child("var x: i64 = 0\nvar q = &x\n", operand, "", "*q = 1\n"),
+                  "and 'b' is lent to the threads of this scope")
+
+    // Handed on to another block, it is what that one may write.
+    amc_lends(amc_child("var x: i64 = 0\nvar q = &x\n", "inout q : reg", "",
+                        "val p = q\n" + amc_takes("in p : reg", "", "")), amc_through("p"))
+end amc_operand_left
+
+@test("a block handed what is lent is judged by its claim in a child, in the scope's body and in what either calls")
+amc_handed_places()
+    if !amc_ready() then return
+
+    for c in amc_claims()
+        val direct = if !c.1 then "" elif c.0 == "" then "may write through 'p'" else "says 'clobbers \"memory\"'"
+        val called = if !c.1 then "" elif c.0 == "" then "writes through 'b.n'" else "may run code the compiler cannot"
+        val calls = "@noinline\ntakes(p: *i64)\n" + amc_takes("in p : reg", c.0, "    ") +
+            "\n@noinline\nthrough(p: *i64)\n    takes(p)\n"
+
+        amc_lends(amc_scope("        val p = &b.n\n" + amc_takes("in p : reg", c.0, "        "), ""), direct)
+        amc_lends(amc_scope("", "    val p = &b.n\n" + amc_takes("in p : reg", c.0, "    ")),
+                  if c.0 == "" then "or run the block before the scope or after it returns" else direct)
+
+        for f in ["takes", "through"]
+            amc_lends(amc_scope(s"        $f(&b.n)\n", "", calls), called)
+            amc_lends(amc_scope("", s"    $f(&b.n)\n", calls), called)
+
+            // The child's own.
+            amc_lends(amc_scope(s"        var x: i64 = 0\n        $f(&x)\n", "", calls),
+                      if c.0.starts_with("clobbers") then called else "")
+        end for
+    end for
+end amc_handed_places
+
+@test("a scope that lends may send on a channel, hide what it lends and multiply a big integer it lends")
+amc_scope_library_lent()
+    if !amc_ready() then return
+
+    amc_lends("import sysl.threads.channel\n" +
+              amc_scope("        c.send(1)\n", "    c.receive()\n",
+                        "var slots: [4]int = [0; 4]\nvar ch = channel(slots[..])\nval c = &ch\n"), "")
+    amc_lends("import sysl.hint.black_box\n" + amc_scope("        val x = black_box(b).m\n", ""), "")
+    amc_lends("import sysl.math.bigint.from_int\n" +
+              amc_scope("        val x = g * g + g - from_int(3)\n        assert(x > g)\n", "",
+                        "val g = from_int(123456789) * from_int(987654321)\n"), "")
+end amc_scope_library_lent
+
+@test("a block that stores what it is handed is refused through the function that holds it")
+amc_scope_handed()
+    if !amc_ready() then return
+
+    val poke = """
+        @noinline
+        poke(p: *i64)
+            val v: i64 = 7
+            asm
+                [aarch64]
+                    "str {v}, [{p}]"
+                    in p : reg
+                    in v : reg
+                [x86_64]
+                    "movq {v}, ({p})"
+                    in p : reg
+                    in v : reg
+                [riscv64, riscv32, thumb, craft, wasm32] unavailable "written on the hosts"
+        """
+
+    amc_lends(amc_scope("        poke(&b.n)\n", "", poke), "'b' is lent to the threads of this scope")
+end amc_scope_handed

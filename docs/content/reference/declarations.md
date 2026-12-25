@@ -2425,7 +2425,9 @@ println(box(3), box(2, 2), box(2, fill = "#"))
 An assignment written `=` yields nothing, so it is never an argument, and `name = value` there is
 always the named argument. A store whose value is passed on is written
 [`:=`](/reference/expressions/#assignment), which reads as no parameter's name: `f(n := 1)` stores to
-`n` and passes what it stored.
+`n` and passes what it stored. A named argument may follow a block on the block's last line,
+`big, once = true)`; [where a block opens inside brackets](/reference/lexical/#except-where-a-block-opens-inside-them)
+says how that line is told from an assignment to two places.
 
 A default is read at **the type its parameter declares**, so a value that says nothing about its own
 type needs no annotation beside it: written where an `Option[int]` is wanted, `None` is that
@@ -3354,6 +3356,41 @@ option — which a binding may now say, without inventing a sysl name per C symb
 extern "strlen" size(s: *u8) -> usize
 extern "strnlen" size(s: *u8, cap: usize) -> usize
 ```
+
+**Which one a call means is decided as it is for functions** ([Overloading](#overloading)): the same
+tie-breaks, for a literal given by position or by name, inside an array or a tuple, or in a branch,
+and the same refusal where two fit equally. The order the declarations are written in decides
+nothing:
+
+```sysl
+extern "labs" mag(x: long) -> long
+extern "abs" mag(x: int) -> int
+
+val far: long = -40
+
+println(mag(-3), mag(far))
+```
+
+```output
+3 40
+```
+
+```sysl
+extern "htonl" swap(x: u32) -> u32
+extern "bswap64" swap(x: u64) -> u64
+
+println(swap(3))
+```
+
+```error
+'swap' is ambiguous here — 2 of its declarations take these arguments:
+    swap(x: u32)
+    swap(x: u64)
+Annotate an argument, or name the type a literal is meant at
+```
+
+A variadic one is chosen by its named parameters, since the tail names none. An address is of the
+declaration whose parameters are the ones the wanted `*extern` type states.
 
 **Two naming the *same* symbol are refused.** That is one C function claimed at two signatures, and
 the symbol is what gets emitted — both calls would reach the same code with different arguments, and

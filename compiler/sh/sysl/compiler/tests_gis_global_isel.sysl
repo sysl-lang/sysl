@@ -1,0 +1,491 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{cstring, join, split, Search}
+
+// Every object of a program places the pieces of a struct passed by value alike, whichever clang made
+// it and at whatever level (`toolchain.sysl`'s `selector_flags`). At `-O0` on AArch64 clang picks
+// between two instruction selectors function by function, and on Darwin they disagree about a small
+// field that lands on the stack: a caller left to one and a callee to the other read different bytes,
+// and the program printed a wrong number or faulted, while `-O2` printed the right one.
+//
+// The axes of the run tests: the small field's width (1, 8, 16 bits, and pieces of a nested struct and
+// an array); where the small fields are among those on the stack (first, middle, last); what the
+// struct is handed to (a method, a closure, a trait object, the helpers that copy and drop a counted
+// value, a container's own functions); the level; one build and objects of two levels; link-time
+// optimization. **Each caller matches on a `Result`**, which reads thread-local storage, the thing
+// Apple's clang leaves to the other selector. **A large parameter only read goes by pointer**, so each
+// struct is handed over in a way that passes the value: indirectly, or to a callee that keeps it.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private extern "setenv" gis_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" gis_c_unsetenv(name: *u8) -> int
+
+private gis_set(name: string, value: string)
+    val n = cstring(name)
+    val v = cstring(value)
+
+    gis_c_setenv(n.ptr, v.ptr, 1)
+
+private gis_unset(name: string)
+    val n = cstring(name)
+
+    gis_c_unsetenv(n.ptr)
+
+private gis_ready() -> bool = std_root().is_ok() && clang_available()
+
+private gis_run(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-gis").unwrap()
+    val exe = s"$root/built"
+
+    write_text(s"$root/main.sysl", text).unwrap()
+    force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    force_alloc_counting(false)
+
+    val said = built match
+        Err(why) -> failure_text(why)
+        Ok(_) -> gis_said(exe)
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end gis_run
+
+// What a program printed on both streams, with its status where that is not zero.
+private gis_said(exe: string) -> string = capture(exe, [], "", [], true) match
+    Err(_) -> "the program that was built could not be run"
+    Ok(out) ->
+        val said = out.text + out.err.unwrap_or("")
+
+        if out.status.ok() then said else s"$said(status ${shell_status(out.status)})"
+
+private gis_prints(text: string, want: string)
+    if !gis_ready() then return
+
+    for level in ["0", "1", "2"]
+        assert_eq(s"-O$level: ${gis_run(text, level)}", s"-O$level: $want")
+
+// -- a struct's small fields, by width and by place -----------------------------------------------
+
+private const GisReported: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    private struct F
+        a: Buf[usize]
+        b: Buf[string]
+        c: Buf[usize]
+        d: Buf[bool]
+        e: Buf[bool]
+        m: usize
+        w: usize
+        p: bool
+        q: bool
+        r: bool
+        s: bool
+        x: Buf[bool]
+        y: Buf[bool]
+
+    private scan(n: usize) -> Result[F, string]
+        if n == 0 then return Err("none")
+        var o = F(buf(), buf(), buf(), buf(), buf(), 0, n, true, false, true, true, buf(), buf())
+        for i in 0..<n
+            o.b.push("x")
+            o.x.push(true)
+            o.y.push(false)
+        Ok(o)
+
+    private reads(lines: Buf[string], n: usize) -> bool
+        scan(n) match
+            Err(_) -> false
+            Ok(g) ->
+                for i in 0..<lines.len()
+                    if lines[i] == g.b[i] then return false
+                true
+
+    main()
+        var xs: Buf[string] = buf()
+        xs.push("a")
+        xs.push("b" + "c")
+        println(s"${reads(xs, 4)} ${reads(xs, 0)}")
+    """
+
+@test("the reported program: a counted struct with four bools on the stack, copied and dropped by value")
+gis_reported() = gis_prints(GisReported, "true false\n")
+
+// A program handing one struct of `fields`, eight words ahead of them, to a closure that answers `shown`.
+private gis_shape(fields: string, values: string, shown: string) -> string
+    var words = ""
+
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"]
+        words = words + s"    $name: usize\n"
+
+    s"private struct S\n$words$fields\n" +
+        "private made(n: usize) -> Result[usize, string] = if n == 0 then Err(\"none\") else Ok(n)\n\n" +
+        s"private shown(s: S) -> string = $shown\n\n" +
+        "private told(n: usize) -> string\n" +
+        "    val k = made(n) match\n        Err(_) -> return \"none\"\n        Ok(v) -> v\n\n" +
+        "    val f: &Fn(S) -> string = (s) -> shown(s)\n\n" +
+        s"    f(S(1, 2, 3, 4, 5, 6, 7, 8, $values))\n\n" +
+        "main() = println(told(3))\n"
+end gis_shape
+
+@test("8-bit fields, signed and not, ahead of two words")
+gis_bytes() =
+    gis_prints(gis_shape("    p: u8\n    q: i8\n    r: u8\n    x: usize\n    y: usize\n",
+                         "200, -2, 4, k, k + 1", "s\"${s.h} ${s.p} ${s.q} ${s.r} ${s.x} ${s.y}\""),
+               "8 200 -2 4 3 4\n")
+
+@test("16-bit fields, signed and not, ahead of two words")
+gis_shorts() =
+    gis_prints(gis_shape("    p: u16\n    q: i16\n    r: u16\n    x: usize\n    y: usize\n",
+                         "60000, -2, 4, k, k + 1", "s\"${s.h} ${s.p} ${s.q} ${s.r} ${s.x} ${s.y}\""),
+               "8 60000 -2 4 3 4\n")
+
+// Three, because one or two of them and the padding after come to a word under either selector.
+@test("1-bit fields first on the stack, and nothing but words after them")
+gis_first() =
+    gis_prints(gis_shape("    p: bool\n    q: bool\n    r: bool\n    x: usize\n    y: usize\n",
+                         "true, false, true, k, k + 1", "s\"${s.h} ${s.p} ${s.q} ${s.r} ${s.x} ${s.y}\""),
+               "8 true false true 3 4\n")
+
+@test("small fields of three widths in the middle, a word on each side")
+gis_middle() =
+    gis_prints(gis_shape("    x: usize\n    p: bool\n    q: u8\n    r: i16\n    y: usize\n",
+                         "k, true, 5, -6, k + 1", "s\"${s.h} ${s.x} ${s.p} ${s.q} ${s.r} ${s.y}\""),
+               "8 3 true 5 -6 4\n")
+
+@test("small fields last, so only they can be misread")
+gis_last() =
+    gis_prints(gis_shape("    x: usize\n    y: usize\n    p: bool\n    q: u8\n    r: bool\n    s: i16\n",
+                         "k, k + 1, true, 5, false, -6", "s\"${s.x} ${s.y} ${s.p} ${s.q} ${s.r} ${s.s}\""),
+               "3 4 true 5 false -6\n")
+
+@test("small pieces of a nested tuple and of an array")
+gis_nested() =
+    gis_prints(gis_shape("    p: (u8, bool)\n    q: [3]u8\n    r: (i16, (bool, u8))\n    x: usize\n",
+                         "(6, true), [1, 2, 3], (-7, (true, 9)), k",
+                         "s\"${s.p.0} ${s.p.1} ${s.q[0]} ${s.q[2]} ${s.r.0} ${(s.r.1).0} ${(s.r.1).1} ${s.x}\""),
+               "6 true 1 3 -7 true 9 3\n")
+
+// -- what the struct is handed to -----------------------------------------------------------------
+
+private const GisCounted: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    private struct Noisy
+        name: string
+
+    impl Drop for Noisy
+        drop(*self)
+            println(s"drop ${self.name}")
+
+    private struct Counted
+        a: Buf[usize]
+        b: Buf[string]
+        c: Buf[usize]
+        d: Buf[bool]
+        e: Buf[bool]
+        m: usize
+        w: usize
+        p: bool
+        q: u8
+        r: i16
+        x: Buf[string]
+        held: &Noisy
+
+    private scan(n: usize, name: string) -> Result[Counted, string]
+        if n == 0 then return Err("none")
+
+        var o = Counted(buf(), buf(), buf(), buf(), buf(), 0, n, true, 7, -9, buf(), Noisy(name))
+
+        for i in 0..<n
+            o.b.push("b")
+            o.x.push(s"x$i")
+
+        Ok(o)
+    """
+
+private gis_counted(rest: string) -> string = s"$GisCounted\n$rest"
+
+@test("a method that keeps the counted struct it is given")
+gis_method() = gis_prints(gis_counted(raw"""
+    private struct Keeper
+        kept: Option[Counted]
+
+        keep(*self, c: Counted)
+            self.kept = Some(c)
+
+        shown(self) -> string = self.kept match
+            None -> "nothing"
+            Some(c) -> s"${c.x[1]} ${c.p} ${c.q} ${c.r} ${c.held.name}"
+
+    private told(n: usize) -> string
+        var k = Keeper(None)
+
+        scan(n, "method") match
+            Err(_) -> return "none"
+            Ok(c) -> k.keep(c)
+
+        k.shown()
+
+    main() = println(told(3))
+    """), "drop method\nx1 true 7 -9 method\n")
+
+@test("a closure")
+gis_closure() = gis_prints(gis_counted(raw"""
+    private through(f: &Fn(Counted) -> usize, n: usize) -> usize = scan(n, "closure") match
+        Err(_) -> 0
+        Ok(c) -> f(c)
+
+    main()
+        val add = 5
+
+        println(through((c) -> c.x.len() + usize(c.q) + add, 3))
+    """), "drop closure\n15\n")
+
+@test("a trait object's method")
+gis_object() = gis_prints(gis_counted(raw"""
+    private trait Sized
+        total(self, by: Counted) -> usize
+
+    private struct Twice
+        k: usize
+
+    impl Sized for Twice
+        total(self, by: Counted) -> usize = self.k * by.x.len() + usize(by.q)
+
+    private object(t: &Sized, n: usize) -> usize = scan(n, "object") match
+        Err(_) -> 0
+        Ok(c) -> t.total(c)
+
+    main() = println(object(Twice(4), 3))
+    """), "drop object\n19\n")
+
+@test("the helpers that copy and drop a counted struct, and a buffer of them that grows")
+gis_copies() = gis_prints(gis_counted(raw"""
+    private copied(n: usize) -> string = scan(n, "copied") match
+        Err(_) -> "none"
+        Ok(g) ->
+            var kept: Buf[Counted] = buf()
+
+            for _ in 0..<9
+                kept.push(g)
+
+            val last = kept[8]
+
+            s"${last.x[1]} ${last.q} ${last.r} ${last.held.name} ${kept[0].x.len()}"
+
+    main() = println(copied(2))
+    """), "drop copied\nx1 7 -9 copied 2\n")
+
+// -- objects made at two levels -------------------------------------------------------------------
+
+// The program's text cut into units, alternate ones compiled at `-O0` and `-O2`, as a program linked
+// with a library somebody built at another level is. The standard module's archive is at a level of its own.
+private gis_mixed(text: string, even: string, odd: string) -> string
+    val t = host_target()
+    val root = make_temp_dir("sysl-gis-mixed").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+
+    assert_eq(run_cli(["sysl", "emit-llvm", root], (line) -> sink.push(line)), 0)
+
+    val cc = find_clang(t, None).unwrap()
+    val ir = join(lines.view(), "\n") + "\n"
+    val parts = split_module(ir, 6).unwrap()
+    var args: Buf[string] = buf()
+
+    assert(parts.len() >= 2, s"${parts.len()} units")
+
+    for i in 0..<parts.len()
+        val obj = s"$root/part$i.o"
+
+        compile_object(cc, parts[i], obj, t, if i % 2 == 0 then even else odd).unwrap()
+        args.push(obj)
+
+    args.push(std_artifact(t, odd).unwrap().archive)
+    args.push("-o")
+    args.push(s"$root/built")
+
+    val linked = capture(cc, args.view(), "", [], true).unwrap()
+    val said = if linked.status.ok() then gis_said(s"$root/built") else linked.err.unwrap_or("the link failed")
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end gis_mixed
+
+@test("objects compiled at -O0 and at -O2 in one program, with the standard module at -O2")
+gis_two_levels()
+    if !gis_ready() || host_target().os != MacOS then return
+
+    assert_eq(gis_mixed(GisReported, "0", "2"), "true false\n")
+    assert_eq(gis_mixed(GisReported, "2", "0"), "true false\n")
+
+@test("at -O0 under --lto thin and full, where the linker generates the code")
+gis_lto()
+    if !gis_ready() then return
+
+    for mode in ["thin", "full"]
+        settle_lto(Some(mode))
+
+        val said = gis_run(GisReported, "0")
+        val line = last_link_command()
+
+        reset_pipeline()
+        assert_eq(s"$mode: $said", s"$mode: true false\n")
+
+        if host_target().os == MacOS && host_target().cpu == Aarch64
+            assert(line.contains(" -fno-global-isel -Wl,-mllvm,-global-isel=0 "), line)
+end gis_lto
+
+// -- the command lines ----------------------------------------------------------------------------
+
+private gis_count(items: Buf[string], what: string) -> int
+    var n = 0
+
+    for item in items
+        if item == what then n += 1
+
+    n
+
+@test("every AArch64 target is told, at every level, and no other processor is")
+gis_command_lines()
+    var told = 0
+
+    for t in all_targets()
+        val want = if t.cpu == Aarch64 then 1 else 0
+
+        if !t.builds_with_clang() then continue
+
+        for level in ["0", "1", "2", "3", "s", "z"]
+            assert_eq(gis_count(ir_object_args(t, level, false), "-fno-global-isel"), want)
+            assert_eq(gis_count(link_command("clang", "p.ll", buf(), "p", t, level, buf(), no_probe()),
+                                "-fno-global-isel"), want)
+
+        told += want
+
+    assert_eq(told, 4)
+    assert_eq(selector_flags(target_named("x86_64-linux").unwrap(), true).len(), 0)
+    assert_eq(selector_flags(target_named("thumb-freestanding").unwrap(), true).len(), 0)
+end gis_command_lines
+
+@test("the linker is told where it generates the code and clang does not tell it: a Darwin link under --lto")
+gis_linker_lines()
+    val mac = target_named("aarch64-macos").unwrap()
+    val linux = target_named("aarch64-linux").unwrap()
+    val linker = "-Wl,-mllvm,-global-isel=0"
+
+    assert_eq(gis_count(selector_flags(mac, true), linker), 0)
+
+    settle_lto(Some("thin"))
+
+    val on_mac = gis_count(selector_flags(mac, true), linker)
+    val compiling = gis_count(selector_flags(mac), linker)
+    val on_linux = gis_count(selector_flags(linux, true), linker)
+
+    reset_pipeline()
+    assert_eq(on_mac, 1)
+    assert_eq(compiling, 0)
+    assert_eq(on_linux, 0)
+end gis_linker_lines
+
+@test("it comes after SYSL_EXTRA_CFLAGS, so a build that asks for the other selector does not get it")
+gis_after_the_extra_flags()
+    val t = target_named("aarch64-macos").unwrap()
+
+    gis_set("SYSL_EXTRA_CFLAGS", "-fglobal-isel")
+
+    val lines = [join(ir_object_args(t, "0", false).view(), " "),
+                 join(link_command("clang", "p.ll", buf(), "p", t, "0", buf(), no_probe()).view(), " ")]
+
+    gis_unset("SYSL_EXTRA_CFLAGS")
+
+    for line in lines
+        assert(line.index_of("-fglobal-isel").unwrap() < line.index_of("-fno-global-isel").unwrap(), line)
+end gis_after_the_extra_flags
+
+// A clang that writes down each command line it is given and then runs the real one.
+private gis_recorder(root: string) -> string
+    val real = find_clang(host_target(), None).unwrap()
+    val at = s"$root/clang"
+
+    write_text(at, "#!/bin/sh\necho \"$*\" >> '" + root + "/lines'\nexec '" + real + "' \"$@\"\n").unwrap()
+    capture("/bin/chmod", ["+x", at], "", [], true).unwrap()
+    at
+end gis_recorder
+
+// Every recorded line that hands clang LLVM text to compile, apart from the questions sysl asks a clang
+// about itself, whose code nobody runs; and every line that compiles C.
+private gis_recorded(root: string) -> (Buf[string], Buf[string])
+    val lines = split(read_text(s"$root/lines").unwrap(), "\n")
+    var ir: Buf[string] = buf()
+    var c: Buf[string] = buf()
+
+    for i in 0..<lines.len
+        if lines[i].contains("probe.") || lines[i].contains("-###") then continue
+
+        if lines[i].contains(".ll ") || lines[i].ends_with(".ll") then ir.push(lines[i])
+        else if lines[i].contains(".c -o") then c.push(lines[i])
+
+    (ir, c)
+end gis_recorded
+
+// One command run to success, the levers it pulled put back.
+private gis_cli(args: []const string)
+    var says: Buf[string] = buf()
+    val sink = &says
+    val code = run_cli(args, (line) -> sink.push(line))
+
+    reset_pipeline()
+    assert(code == 0, s"${args[1]}: ${join(says.view(), "\n")}")
+end gis_cli
+
+@test("every clang a build, a report, an archive and a shared library start on LLVM text is told, and none compiling C is")
+gis_every_command()
+    if !gis_ready() || host_target().cpu != Aarch64 then return
+
+    val root = make_temp_dir("sysl-gis-cc").unwrap()
+    val cc = gis_recorder(root)
+    val at = s"$root/p"
+    val lib = s"$root/q"
+
+    make_dir_all(at).unwrap()
+    make_dir_all(s"$lib/q").unwrap()
+    write_text(s"$at/main.sysl", "extern c_twice(n: int) -> int\n\n@stack(4096)\nplain(n: int) -> int = n + 1\n\n" +
+               "main() = println(plain(c_twice(3)))\n").unwrap()
+    write_text(s"$at/sysl.hocon", "package {\n  name = \"p\"\n}\n").unwrap()
+    write_text(s"$lib/sysl.hocon", "package {\n  name = \"q\"\n}\n").unwrap()
+    write_text(s"$at/twice.c", "int c_twice(int n) { return 2 * n; }\n").unwrap()
+    write_text(s"$lib/q/q.sysl", "module q\n\n@export(\"gis_inc\")\ninc(n: int) -> int = n + 1\n").unwrap()
+
+    gis_cli(["sysl", "build", "--cc", cc, "-O0", at, "-o", s"$root/one"])
+    gis_cli(["sysl", "build", "--cc", cc, "-O2", "--lto", "thin", at, "-o", s"$root/two"])
+    gis_cli(["sysl", "stack", "--cc", cc, at])
+    gis_cli(["sysl", "build-c", "--cc", cc, "-O0", lib, "-o", s"$root/libq.a"])
+    gis_cli(["sysl", "build-c", "--cc", cc, "-O0", "--shared", lib, "-o", s"$root/libq.dylib"])
+
+    gis_set("SYSL_CODEGEN_UNITS", "3")
+    gis_cli(["sysl", "build", "--cc", cc, "-O0", "--no-std-lib", at, "-o", s"$root/three"])
+    gis_unset("SYSL_CODEGEN_UNITS")
+
+    val seen = gis_recorded(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert(seen.0.len() >= 8, s"${seen.0.len()} lines compile LLVM text")
+    assert(!seen.1.is_empty(), "no line compiles C")
+
+    for line in seen.0
+        assert(line.contains("-fno-global-isel"), line)
+
+    for line in seen.1
+        assert(!line.contains("global-isel"), line)
+end gis_every_command

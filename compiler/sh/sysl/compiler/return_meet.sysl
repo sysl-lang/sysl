@@ -61,6 +61,63 @@ settled_by_returns(cx: &Analyzer, opened: Trial, rest: Buf[Stmt], last: Type,
     returns_meet(early)
 end settled_by_returns
 
+// **A body one of whose values was lost to a mistake says nothing of the others' types.** The lost
+// value might have settled them, so `return None` beside a `Some(gone)` is not told that it has no
+// type: every complaint since the `said`th at a value of the body that only wants for a type is taken
+// back. `last` is what the last line came to and `early` what each `return` did.
+//
+// It is done only where some other mistake was told, so a body refused is never left with nothing said.
+forget_spoiled_values(cx: &Analyzer, said: usize, rest: Buf[Stmt], last: Type, early: Buf[EarlyValue])
+    if early.is_empty() || !cx.an.unsettled_since(said) then return
+
+    var tail: Buf[Expr] = buf()
+
+    leaf_values(&tail, rest)
+
+    var lost = mentions_unknown(last) && !wants_type(cx, said, tail)
+    val all = tail.copy()
+
+    for e in early
+        var leaves: Buf[Expr] = buf()
+
+        value_leaves(&leaves, e.value)
+
+        if mentions_unknown(e.ty) && !wants_type(cx, said, leaves) then lost = true
+
+        for leaf in leaves
+            all.push(leaf)
+    end for
+
+    if !lost || !other_mistake(cx, said) then return
+
+    val file = cx.scope.src.name
+
+    cx.an.drop_complaints(said, d -> d.src.name == file && wanting_at(d, all))
+end forget_spoiled_values
+
+// Whether one of the values is itself refused for having no type.
+private wants_type(cx: &Analyzer, said: usize, leaves: Buf[Expr]) -> bool
+    for i in said..<cx.an.found.len()
+        val d = cx.an.found[i]
+
+        if d.src.name == cx.scope.src.name && wanting_at(d, leaves) then return true
+
+    false
+end wants_type
+
+// Whether a complaint says that one of the values has no type of its own.
+private wanting_at(d: Placed, leaves: Buf[Expr]) -> bool =
+    d.diag.message.starts_with(UNSETTLED_TARG) &&
+        leaves.any(leaf -> d.diag.span == leaf.span || d.diag.span == anchor_of(leaf))
+
+// Whether something other than a type argument nothing settled was complained of.
+private other_mistake(cx: &Analyzer, said: usize) -> bool
+    for i in said..<cx.an.found.len()
+        if !cx.an.found[i].diag.message.starts_with(UNSETTLED_TARG) then return true
+
+    false
+end other_mistake
+
 private says_type(ty: Type) -> bool = ty != Never && ty != Unit && !mentions_unknown(ty)
 
 // The type the `return`s that have one come to between them. A literal gives way to a value that

@@ -1389,7 +1389,9 @@ a, _ += 1, 2
 `:=` yields the value it stored; a multiple one would have to yield several, which could only be a
 tuple — a product value built for a form whose purpose is to change several places at once. So it
 does not nest, does not appear in a condition, and has no `:=` spelling. A binding takes the same
-list: `val a, b = 1, 2`.
+list: `val a, b = 1, 2`. As the last line of a block inside a call's parentheses, `a, b = f()` is the
+block's value and a named argument, and the assignment is written `(a, b) = f()`
+([Except where a block opens inside them](/reference/lexical/#except-where-a-block-opens-inside-them)).
 
 A multiple assignment accepts fewer places than a single `=` does: it refuses a place that is really
 a **call**, of which there are two kinds — an element reached through a user type's `Index`, where `b[i] = v` calls
@@ -3230,11 +3232,15 @@ nearest of three boundaries: a parenthesized group, an argument, or a statement.
 apply(f: int -> int, x: int) -> int = f(x)
 
 println(apply(_ + 1, 41), apply(_ * 2, 21))
+println(apply(x = 20, f = _ + 1))
 ```
 
 ```output
 42 42
+21
 ```
+
+An argument written with its name is an argument like any other, so `f = _ + 1` is `f = x -> x + 1`.
 
 A group is the way to place the boundary when the other two fall in the wrong place. It also limits
 the closure: **the closure closes at the group, so anything outside the group applies to the closure

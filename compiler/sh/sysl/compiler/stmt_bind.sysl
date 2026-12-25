@@ -27,8 +27,10 @@ private spread_was_tried(places: usize, values: Buf[Expr], single: bool = false)
 // hidden binding is an ordinary local.
 //
 // None where the right side is a list rather than one carrier, which is every other case.
-private spread(cx: &Analyzer, places: usize, values: Buf[Expr],
-               subject: string, single: bool = false) -> Option[(TStmt, Buf[TExpr])]
+//
+// `beside` ends the refusal of a value that is no carrier, where the form has more to say of one.
+private spread(cx: &Analyzer, places: usize, values: Buf[Expr], subject: string,
+               single: bool = false, beside: string = "") -> Option[(TStmt, Buf[TExpr])]
     if !spread_was_tried(places, values, single) then return None
 
     val one_value = values[0]
@@ -39,7 +41,7 @@ private spread(cx: &Analyzer, places: usize, values: Buf[Expr],
             // Only a tuple is taken apart: a struct of the reader's own has fields with names, and
             // a comma form names places rather than fields.
             if !is_tuple(d)
-                not_something_to_take_apart(cx, one_value.span, subject, texpr_type(tv))
+                not_something_to_take_apart(cx, one_value.span, subject, texpr_type(tv), beside)
                 return None
             end if
 
@@ -59,12 +61,35 @@ private spread(cx: &Analyzer, places: usize, values: Buf[Expr],
             Some((TVarDecl(name, texpr_type(tv), tv, None), read))
 
         other ->
-            not_something_to_take_apart(cx, one_value.span, subject, other)
+            not_something_to_take_apart(cx, one_value.span, subject, other, beside)
             None
 
-private not_something_to_take_apart(cx: &Analyzer, span: Span, subject: string, t: Type)
+private not_something_to_take_apart(cx: &Analyzer, span: Span, subject: string, t: Type, beside: string)
     cx.fault(span, s"$subject, and one ${type_show(t)} is not something to take apart — only a " +
-             "tuple is")
+             s"tuple is$beside")
+
+// What a refused `a, b = v` adds where a line break is all that keeps `b = v` from being an argument
+// of the call its block stands in: the line is the block's last, and the next one goes on with the
+// call's `)` or `,`.
+private argument_phrase(cx: &Analyzer, span: Span, targets: Buf[Expr]) -> string
+    val name = *targets[targets.len() - 1].kind match
+        Ident(n) -> n
+        _ -> return ""
+
+    val text = cx.scope.src.bytes
+    var i = span.end
+    var broken = false
+
+    while i < text.len && (text[i] == u8(' ') || text[i] == u8('\n') || text[i] == u8('\r') || text[i] == u8('\t'))
+        if text[i] == u8('\n') then broken = true
+
+        i += 1
+
+    if !broken || i == text.len || (text[i] != u8(')') && text[i] != u8(',')) then return ""
+
+    s". To pass '$name' to the call this block is an argument of, start a new line at '$name = …', " +
+    s"after the ','"
+end argument_phrase
 
 // A carrier with the wrong number of parts, complained about in its own terms: a call that yields
 // several things has *results*, and the type nobody wrote is not worth naming back at the reader.
@@ -98,7 +123,7 @@ multi_assign(cx: &Analyzer, span: Span, op: string, targets: Buf[Expr],
 
     val taken = spread(cx, targets.len(), values,
                        s"this assignment has ${quantity(targets.len(), "place")} on the left",
-                       one_tuple)
+                       one_tuple, if op == "=" then argument_phrase(cx, span, targets) else "")
 
     if !spread_was_tried(targets.len(), values, one_tuple) && targets.len() != values.len() then
         cx.fault(span, s"this assignment has ${quantity(targets.len(), "place")} on the left and " +

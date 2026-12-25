@@ -3660,7 +3660,7 @@ among_overloads(cx: &Analyzer, span: Span, written: string, keys: Buf[string], a
     var plausible: Buf[string] = buf()
 
     for i in 0..<keys.len()
-        val d = cx.an.tables.funcs.get(keys[i]).unwrap().decl
+        val d = called_declaration(cx, keys[i]).decl
         val takes = d.params.len() + d.marks.const_slots.len()
 
         if args.len() <= takes || (d.variadic && args.len() >= takes)
@@ -3678,6 +3678,19 @@ among_overloads(cx: &Analyzer, span: Span, written: string, keys: Buf[string], a
     read_beside_refused(cx, cx.err(span, s"no '${qualified_callee(keys[0], written)}' takes these " +
                                    s"arguments — the declarations of that name are:\n${signature_list(cx, keys)}"), args)
 end among_overloads
+
+// The declaration a call's candidate is, sysl function or `extern`. Every question that decides
+// between candidates reads it here, so the two kinds of overload set are decided by one rule. No set
+// mixes them: a function and an `extern` of one name are refused where the second is declared.
+private called_declaration(cx: &Analyzer, key: string) -> Func
+    val f = cx.an.tables.funcs.get(key)
+
+    if f.is_some() then return f.unwrap()
+
+    val home = cx.an.tables.extern_scopes.get(key).unwrap()
+
+    Func(extern_as_function(cx.an.tables.externs.get(key).unwrap(), home.span), home.span, home.scope)
+end called_declaration
 
 // Whether every one of `count` candidates was refused, each first saying the same thing at the same
 // place **inside one of the arguments** -- a complaint at the call itself (a count no declaration
@@ -3765,7 +3778,7 @@ private types_beside(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]]
     var out: Buf[Buf[Type]] = buf()
 
     for k in 0..<fitting.len()
-        val f = cx.an.tables.funcs.get(fitting[k]).unwrap()
+        val f = called_declaration(cx, fitting[k])
         val params = written_params(f.decl)
         val types = written_types(cx, f, params, fitted[k])
         var row: Buf[Type] = buf()
@@ -3831,7 +3844,7 @@ private narrowed(cx: &Analyzer, fitting: Buf[string], beside: Buf[Buf[Type]], va
     var generic: Buf[bool] = buf()
 
     for i in 0..<fitting.len()
-        val d = cx.an.tables.funcs.get(fitting[i]).unwrap().decl
+        val d = called_declaration(cx, fitting[i]).decl
 
         declared.push(d.params.len() + d.marks.const_slots.len())
         generic.push(!d.tparams.is_empty())
@@ -4321,9 +4334,7 @@ private position_tie(cx: &Analyzer, fitting: Buf[string], beside: Buf[Buf[Type]]
     var types: Buf[Buf[Type]] = buf()
 
     for i in 0..<fitting.len()
-        val f = cx.an.tables.funcs.get(fitting[i])
-
-        if f.is_some() && f.unwrap().decl.tparams.is_empty()
+        if called_declaration(cx, fitting[i]).decl.tparams.is_empty()
             spelled.push(fitting[i])
             types.push(beside[i])
 
@@ -4386,7 +4397,7 @@ private fitted_signature(cx: &Analyzer, key: string, trial: TExpr) -> Buf[Type]
             None -> ()
         _ -> ()
 
-    val f = cx.an.tables.funcs.get(key).unwrap()
+    val f = called_declaration(cx, key)
 
     for param in f.decl.params
         out.push(param_type(cx, f, param))
@@ -4443,7 +4454,7 @@ private signature_list(cx: &Analyzer, keys: Buf[string]) -> string
     var out = ""
 
     for i in 0..<keys.len()
-        val f = cx.an.tables.funcs.get(keys[i]).unwrap()
+        val f = called_declaration(cx, keys[i])
         // The declaration as the reader wrote it, `const` parameters back where they stood.
         val written = written_params(f.decl)
         var params = ""
@@ -4925,14 +4936,18 @@ extern_key(cx: &Analyzer, written: string) -> Option[string]
 
     if bound.is_some() && cx.an.tables.externs.has(bound.unwrap()) then return bound
 
-    var found: Option[string] = None
+    // A wildcard offers what the reader may name; one it may not is held back, so that a name nothing
+    // else answers is told it is private.
+    var hidden: Option[string] = None
 
-    for i in 0..<im.wildcards.len()
-        val key = module_qualify(im.wildcards[i], written)
+    for item in im.wildcards
+        val key = module_qualify(item, written)
 
-        if found.is_none() && cx.an.tables.externs.has(key) then found = Some(key)
+        if !cx.an.tables.externs.has(key) then continue
+        if !extern_keys_in_reach(cx, key).is_empty() then return Some(key)
+        if hidden.is_none() then hidden = Some(key)
 
-    found
+    hidden
 end extern_key
 
 // The `extern` declarations of one name that this file may call, in the order they were written.
@@ -4952,69 +4967,42 @@ end extern_keys_in_reach
 
 // A call of an `extern` by name, where the name may be several C functions.
 //
-// **Two `extern`s of one name are an overload set, read the way a function's is**: each declaration
-// is tried against the arguments with everything the trial built thrown away, the first that fits is
-// the one meant, and where none does the refusal is the roster -- unless exactly one could have
-// taken this many arguments, whose own complaint says more than a list would.
+// **Two `extern`s of one name are an overload set, and which one a call means is decided as it is for
+// functions** (`among_overloads`): every declaration is tried, the order they were written in decides
+// nothing, and a call several fit equally is ambiguous.
 private extern_named_call(cx: &Analyzer, span: Span, written: string, base: string,
                           args: Buf[Expr]) -> TExpr
-    if extern_overloads(cx.an, base).len() < 2 then return extern_call(cx, span, written, base, args)
+    val rivals = extern_offers(cx, written, base)
+
+    if rivals.len() > 1 then return cx.err(span, ambiguous_offer(written, rivals))
+
+    if extern_overloads(cx.an, base).len() < 2 then return extern_call(cx, span, written, base, args, true)
 
     val keys = extern_keys_in_reach(cx, base)
 
     if keys.is_empty() then return cx.err(span, out_of_reach(cx.an, base))
-    if keys.len() == 1 then return extern_call(cx, span, written, keys[0], args)
+    if keys.len() == 1 then return extern_call(cx, span, written, keys[0], args, true)
 
-    var first_said: Buf[Placed] = buf()
-
-    for i in 0..<keys.len()
-        val tried = begin_trial(cx)
-        val trial = extern_call(cx, span, written, keys[i], args)
-        val said = refused_since(cx, tried)
-
-        if said then first_said.push(cx.an.found[tried.said])
-
-        discard_trial(cx, tried)
-
-        if !said then return extern_call(cx, span, written, keys[i], args)
-
-    var plausible: Buf[string] = buf()
-
-    for i in 0..<keys.len()
-        val d = cx.an.tables.externs.get(keys[i]).unwrap()
-
-        if args.len() <= d.params.len() || (d.variadic && args.len() >= d.params.len())
-            plausible.push(keys[i])
-
-    if plausible.len() == 1 then return extern_call(cx, span, written, plausible[0], args)
-
-    if same_refusal(first_said, keys.len(), args) then return extern_call(cx, span, written, keys[0], args)
-
-    var roster = ""
-
-    for i in 0..<keys.len()
-        val d = cx.an.tables.externs.get(keys[i]).unwrap()
-        val scope = extern_scope(cx, keys[i])
-        var params = ""
-
-        for j in 0..<d.params.len()
-            val p = d.params[j]
-            val takes = signature_type(cx.an, d.needs, scope, p.typ, no_bindings())
-
-            if j > 0 then params = params + ", "
-
-            params = params + s"${p.name}: ${type_show(takes)}"
-
-        roster = roster + s"\n    ${qualified_callee(keys[i], d.name)}($params)"
-
-    cx.err(span, s"no '${qualified_callee(keys[0], written)}' takes these arguments — the " +
-           s"declarations of that name are:$roster")
+    among_overloads(cx, span, written, keys, args,
+                    (key, report) -> extern_call(cx, span, written, key, args, report))
 end extern_named_call
 
+// The wildcards that offer an `extern` of this spelling, where a wildcard is what answered with
+// `base`: two of them make the bare name ambiguous (`reference/modules.md § Resolution`), and the use
+// is refused rather than given the first.
+extern_offers(cx: &Analyzer, written: string, base: string) -> Buf[string]
+    if base == module_qualify(cx.scope.module_name, written) then return buf()
+
+    val offers = offered_by(cx.an, cx.scope, written, k -> cx.an.tables.externs.has(k))
+
+    if holds_string(offers, base) then offers else buf()
+end extern_offers
+
 // An `extern` is declared rather than defined, so its parameters are read off the declaration and
-// its arguments are checked against them exactly as a function's are.
-private extern_call(cx: &Analyzer, span: Span, written: string, key: string,
-                    args: Buf[Expr]) -> TExpr
+// its arguments are checked against them exactly as a function's are. `report` is off where the
+// declaration is one of several being tried.
+private extern_call(cx: &Analyzer, span: Span, written: string, key: string, args: Buf[Expr],
+                    report: bool) -> TExpr
     // **An `extern` is held to its modifier like anything else.** The linker resolves the symbol and
     // the rule is about the sysl name in front of it, which is the reader's business either way.
     if !reachable_key(cx.an, key, cx.scope) && !refused_at_import(cx.scope, written, key) then
@@ -5026,7 +5014,7 @@ private extern_call(cx: &Analyzer, span: Span, written: string, key: string,
 
     // **An `extern`'s parameter names are sysl's to choose**, so a call may name them and leave a
     // defaulted one out exactly as it may at a function.
-    val bound = bind_params(cx, span, s"function '$written'", d.params, d.variadic, args, true)
+    val bound = bind_params(cx, span, s"function '$written'", d.params, d.variadic, args, report)
 
     if bound.is_none() then return bad_expr(span)
 

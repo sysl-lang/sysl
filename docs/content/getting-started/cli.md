@@ -596,6 +596,16 @@ the same way.
 in one invocation, each test once (naming a file twice, or by two spellings, does not run it twice).
 A name that reaches no file holding a test is refused, naming it, even when the others match.
 
+That refusal comes as soon as the files are parsed, before anything is analyzed or built, and says
+why of the name:
+
+```text
+no test matches in file 'helpers'
+'helpers' declares no test
+```
+
+A test that a `#if` removes for the target being built is not one the file declares.
+
 **`--filter` may be repeated too, and the filters are OR'd**: `sysl test . --filter clamp --filter
 lerp` runs every test whose name or module contains either text, each test once however many filters
 match it. A filter that matches nothing beside one that does is not a mistake — the header's count
@@ -711,11 +721,17 @@ the runner stops — interrupted, killed, or its terminal closed — the test en
 it started, so a stopped run leaves nothing running.
 
 **A stopped run says what it was doing.** The report is written as the run goes, at most twice a
-second, so a log followed from outside is never more than half a second behind. On `SIGTERM` or
-`SIGINT` the runner writes what it still holds, then `interrupted by SIGTERM after 12.3s` and an
-`in flight:` list — the file, the test and how long it had been running, or the project and
-`compiling` where the stop came during the build — kills the test processes, and exits non-zero
-(143 for `SIGTERM`, 130 for `SIGINT`) within a few milliseconds.
+second, so a log followed from outside is never more than half a second behind. On `SIGTERM`,
+`SIGINT` or `SIGHUP` the runner writes what it still holds, then `interrupted by SIGTERM after 12.3s`
+and an `in flight:` list — the file, the test and how long it had been running, or the project and
+`compiling` where the stop came during the build — kills the test processes, removes the run's
+[temporary files](#temporary-files), and exits non-zero (143 for `SIGTERM`, 130 for `SIGINT`, 129 for
+`SIGHUP`), in well under a second unless the tests left thousands of files, and in about two at most.
+
+**A test's `TMPDIR` is a directory of the run's own, removed when the run ends.** What a test makes with
+[`temp_dir` or `temp_file`](/library/fs/) and does not remove — because it failed, or trapped, or was
+stopped — goes then, so a suite leaves nothing in the system's temporary directory. A file you want to
+look at after the run is written somewhere else.
 
 **The exit status is 0 if and only if every test that ran passed.** A tree with no tests, and a
 filter that matched none of the tests present, both exit 0. Neither is a failure, and the report
@@ -744,6 +760,11 @@ What is printed is a current LLVM's text: **an older clang is handed that text i
 the form that clang was actually handed. A program with a function marked
 [`@stack(n)`](/reference/attributes/#stack--a-bound-on-the-stack-a-call-needs) is the one exception: that
 bound is checked against the frames clang lays out, so it needs clang here as every build does.
+
+**A clang you run on this text yourself needs `-fno-global-isel` on AArch64**, which every build here
+passes. Without it, clang at `-O0` uses two instruction selectors in one file, and on macOS they
+disagree about where the small fields of a struct passed by value go, so a call can hand its callee
+the wrong values.
 
 ### `stack`
 
@@ -1841,7 +1862,7 @@ sysl: 1 source file(s) under hello.sysl
 sysl:   read hello.sysl
 sysl: standard module linked from ~/Library/Caches/sysl/<version>+…/std.syslib
 sysl: allocator: malloc / free (the C default)
-sysl: link: clang --target=arm64-apple-macosx -Wno-override-module -O1 -Wl,-dead_strip hello.ll ~/Library/Caches/sysl/<version>+…/std.syslib -o hello
+sysl: link: clang --target=arm64-apple-macosx -Wno-override-module -O1 -fno-global-isel -Wl,-dead_strip hello.ll ~/Library/Caches/sysl/<version>+…/std.syslib -o hello
 wrote hello
 ```
 
@@ -1859,8 +1880,9 @@ lines. `--verbose` reports what the build did, not how long it took; for phase t
 compile a large program as several clangs at once, and `test` also runs one process per test and,
 for a very large suite, builds several shards at once. Each of those pools is sized by the processor
 count. `--max-mem <size>` also holds each to what fits the budget: a child starts only where the
-ones already running, plus it, fit at the pool's estimate of one child, in what is left of the budget
-once the command's own memory is taken out of it. So a pool runs as many at
+ones already running, plus it, fit in what is left of the budget once the command's own memory is taken
+out of it. Each one running is counted at the most it has been seen to hold, or at what it is expected to
+hold where that is more, and the new one at the pool's estimate. So a pool runs as many at
 once as the fewer of the processors and the budget allow. At least one always runs, so a budget
 smaller than any child makes the run slower, never stuck. The size is a whole number with a binary
 unit — `K`, `M`, `G` or `T`, in either case:
@@ -1871,10 +1893,21 @@ sysl build . --max-mem=512M
 ```
 
 Anything else, `0G` included, is refused before the command starts. The estimate of one child begins at a
-deliberately high figure — 2 GiB for a clang, 1 GiB for a test, 6 GiB for a shard's build — until
-the first child has ended, then becomes the mean of the peaks of the children that have ended, so it
-comes down to what the run really uses. A clang's or test's peak is the most of its resident memory
-seen while it ran; a process it starts in turn is counted on its own, not in its parent's figure.
+deliberately high figure — 2 GiB for a clang, 1 GiB for a test, 6 GiB for a shard's build — and
+then follows the peaks of the children that have ended, their mean plus their usual distance from it, so
+it comes down to what the run really uses.
+
+**A test is judged by how long it has run and how far it has grown.** Most tests of a
+suite end in milliseconds and hold next to nothing, and the few that compile a program or start a server
+run for seconds. So a test still running is counted at what the tests that ran as long as it has, or grew
+as large, came to, or at 1 GiB where none has yet, and one about to start at 1 GiB too, or just under half
+the budget where that is less. A run of small tests therefore never makes room for a dozen large ones to start together.
+
+**A child's peak counts the processes it started, and theirs in turn**, for a clang as for a test: a test that
+runs a compiler or a server is charged what the whole tree of them held at once. It is sampled while the
+test runs, so the budget is a target and not a wall: children that grow together after they were let in
+can pass it until one ends, and nothing more starts until they are back under it. One child always runs,
+and a single child larger than the budget is not stopped.
 
 **Each test process and each shard's build is handed its share of the budget**, as
 `MARSHAL_MEM_BYTES` in its environment: the budget, less the command's own memory, divided among the
@@ -2131,6 +2164,23 @@ Every command refuses `--std-lib` with the same message, before reading its own 
 ```
 sysl: error: --std-lib names a '.syslib', and a '.syslib' is this compiler's cache, which nobody names — to compile against another standard module, set SYSL_LIB to the root its source is in
 ```
+
+## Temporary files
+
+**Everything a run of `sysl` puts in the temporary directory is in one directory of its own**,
+`sysl-<user id>/s-…` under `$TMPDIR`, and so is whatever the clang and the linker it starts put there.
+It is removed when the run ends: finished, refused, or stopped by `SIGINT`, `SIGTERM` or `SIGHUP`. A
+stopped `build` or `run` ends the compiles it has out, removes the directory, and then ends as the signal
+would have ended it.
+
+**A run that was killed outright, or that crashed, cannot remove its own, and the next `sysl` command
+does.** Each run holds a lock on a file in its directory, which the system lets go of when the run ends
+however it ended, so a directory in use is never taken for one that was left behind. Runs may go on side
+by side.
+
+The tests of a `sysl test` have a `TMPDIR` of their own, `t…` beside the others, which is removed in the
+same ways. Its name is short because the path of a Unix socket has to fit in about a hundred bytes. A
+program started by `sysl run` has the `TMPDIR` you had; what it leaves there is its own.
 
 ## Exit statuses
 

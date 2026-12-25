@@ -2,7 +2,8 @@ module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
 import sysl.env.get as env_var
-import sysl.process.{pid, resident_bytes, Var}
+import sysl.process.{children, pid, resident_bytes, Var}
+import sysl.time.{micros, monotonic, whole_micros, Duration}
 
 // **How many children may be out at once, by memory as well as by processors.** A build starts a
 // clang for each codegen unit, `sysl test` a process for each test and a child for each shard of a
@@ -27,21 +28,35 @@ import sysl.process.{pid, resident_bytes, Var}
 // `MARSHAL_MEM_BYTES` (`mem_share`), so a test's own compiles and a shard's own clangs are held to
 // that share and not to the whole budget again.
 //
-// ==The estimate== of one child is a conservative constant per pool until a child has ended, then the
-// running mean of the peaks seen, so the first children start as if each were that large and the
-// estimate comes down to what the run really costs as they end. A clang's or a test's peak is
-// the most of its resident set seen while it was polled (`resident_bytes`); a shard child's is the
-// kernel's own `ru_maxrss` from its reaping, which counts the largest process it reaped itself. A
-// grandchild -- a clang a test starts -- is its own process and is not in its parent's resident set.
+// ==The estimate== of one child begins at a conservative constant per pool and becomes the running mean
+// of the peaks seen plus their spread (`MemGate.estimate`), so the first children start as if each
+// were that large and the estimate comes down to what the run really costs as they end. A test is taken
+// at its age instead: small tests end in milliseconds, so one still out after a second is expected to
+// hold what the others that ran a second did (`TestAges`), one that has grown past a size what the others
+// that grew past it did (`TestSizes`), and one just started what the constant says.
+//
+// ==A child already out is charged what it has been seen to hold==, where that is more than the
+// estimate, so a few large children hold the next one back while they run, whatever the small ones
+// before them taught.
+//
+// ==A child's peak is its whole process tree's== (`mem_tree_sampled`): a clang a test
+// starts is a process of its own, outside its parent's resident set, and a test that compiles a program
+// holds most of its memory there. The tree is added up as the children are polled, at a rate held to
+// a small part of one processor (`mem_sampling`), and the kernel's `ru_maxrss` from the reaping, which
+// is the largest single process of the tree, stands in for a child too quick to be sampled. A clang's
+// peak is its tree's too: the `clang` a unit is given to is a driver that may start the compiler proper as
+// a process of its own, and the driver by itself holds next to nothing. `ru_maxrss` is not asked there,
+// since Linux starts a child's at what its parent held, which for a build is the whole analysis.
 // Nothing is sampled where there is no budget, so a run without one costs exactly what it did.
 
 const MaxMemFlag: string = "--max-mem"
 const MarshalMemVariable: string = "MARSHAL_MEM_BYTES"
 
 // The seeds. A clang of a unit at the split threshold holds a gigabyte or more (`codegen_units.sysl`),
-// so two is the safe side of it. A test process of this compiler's own suite compiles a program in
-// itself and stays well under one. A shard child analyzes a share of a suite whose whole analysis left
-// 11.5 GB behind (`heap_memory.sysl`), so six -- half of that -- is what one shard is assumed to hold.
+// so two is the safe side of it. Most test processes of this compiler's own suite compile a program and
+// stay under one, the clang they start included. A shard child analyzes a share of a suite whose whole
+// analysis left 11.5 GB behind (`heap_memory.sysl`), so six -- half of that -- is what one shard is
+// assumed to hold.
 const ClangSeedBytes: u64 = 2147483648
 const TestSeedBytes: u64 = 1073741824
 const ShardSeedBytes: u64 = 6442450944
@@ -57,43 +72,117 @@ enum MemPool
     Shards
 end MemPool
 
-// One pool's estimate: the seed counted as one sample, plus every peak seen. `said` is whether
-// `--verbose` has been told this pool is being held back.
+// How many of the tests that ran for some length end before the seed has no say on what one that long
+// holds. The first of them to end are the quickest, and often the smallest: one is no evidence of what
+// the next will hold. A pool of clangs or of shards is a few children of one kind, so there the first to
+// end speaks for the rest.
+const TestSettle: u64 = 8
+
+// How many of the latest peaks the estimate chiefly rests on.
+private const PeakWindow: u64 = 8
+
+// How slowly the spread of the peaks comes down: it widens at the window's pace and narrows at a
+// quarter of it, so a run of small tests between large ones does not teach that the large are over.
+private const SpreadFade: u64 = 32
+
+// One pool's estimate: the running mean of the peaks seen and their usual distance from it, over
+// about the last `PeakWindow` of them. `settle` is how many peaks take the seed's say away, and `said`
+// whether `--verbose` has been told this pool is being held back.
 struct MemGate
     seed: u64
-    total: u64
-    seen: u64
-    said: bool
+    settle: u64
+    mean: u64 = 0
+    spread: u64 = 0
+    seen: u64 = 0
+    said: bool = false
 
-    // One child's expected peak: the seed until a peak has been seen, then the mean of the peaks seen.
-    // The seed is not one of the samples: a pool of four shards would otherwise carry it as a quarter
-    // of its estimate to the end, holding every shard after the first to a size none of them was.
-    estimate(self) -> u64 = if self.seen == 0 then self.seed else self.total / self.seen
+    // One child's expected peak: the mean of the peaks seen and their spread, so children of mixed sizes
+    // are taken at the large side of the mean -- and never under what is left of the seed, which
+    // shrinks to nothing as the first `settle` children end. The seed is not one of the samples: a pool
+    // of four shards would otherwise carry it as a quarter of its estimate to the end, holding every
+    // shard after the first to a size none of them was.
+    estimate(self) -> u64
+        val learned = self.mean + self.spread
 
-    // A child that ended, at its peak. A peak of zero was never measured and teaches nothing.
+        if self.seen >= self.settle then return learned
+
+        val floor = self.seed / self.settle * (self.settle - self.seen)
+
+        if learned > floor then learned else floor
+    end estimate
+
+    // A child that ended, at its peak. A peak of zero was never measured and teaches nothing. The first
+    // peaks count alike, and past the window each new one takes a fixed part, so a run whose tests
+    // grow is followed and not averaged with its beginning.
     observe(*self, peak: u64)
         if peak == 0 then return
 
-        self.total += peak
         self.seen += 1
 
-    // How many children may be out at once: `most` (the processor cap), held to what `budget` fits at
-    // `each` apiece once the `held` this process holds itself is taken out, and never under one. No
-    // budget is no hold.
-    room(self, most: usize, budget: u64, each: u64, held: u64 = 0) -> usize
+        if self.seen == 1
+            self.mean = peak
+            return
+
+        val part = if self.seen < PeakWindow then self.seen else PeakWindow
+        val away = if peak > self.mean then peak - self.mean else self.mean - peak
+
+        self.mean = if peak > self.mean then self.mean + away / part else self.mean - away / part
+        self.spread = if away > self.spread then self.spread + (away - self.spread) / part
+                      else self.spread - (self.spread - away) / SpreadFade
+    end observe
+
+    // How many children may be out at once: `most` (the processor cap), held to what `budget` fits once
+    // the `held` this process holds itself is taken out, and never under one. `out` is what each child
+    // already out is charged, and the rest of the budget is filled at `each` apiece. No budget is no hold.
+    room(self, most: usize, budget: u64, each: u64, held: u64 = 0, out: []const u64 = []) -> usize
         if budget == 0 || each == 0 then return most
 
-        val fits = mem_left(budget, held) / each
+        var left = mem_left(budget, held)
+
+        for charge in out
+            left = mem_left(left, charge)
+
+        val fits = u64(out.len) + left / each
         val n = if fits < 1 then 1 else fits
 
         if n < u64(most) then usize(n) else most
+    end room
 end MemGate
 
-private new_gate(seed: u64) -> MemGate = MemGate(seed, 0, 0, false)
+private var mg_clangs = MemGate(ClangSeedBytes, 1)
+private var mg_tests = MemGate(TestSeedBytes, 1)
+private var mg_shards = MemGate(ShardSeedBytes, 1)
 
-private var mg_clangs = new_gate(ClangSeedBytes)
-private var mg_tests = new_gate(TestSeedBytes)
-private var mg_shards = new_gate(ShardSeedBytes)
+// **What a test is expected to hold, once it has run this long.** A suite's tests are of two kinds, the
+// many that compute something in milliseconds and the few that compile a program for a minute, and
+// one mean over both is wrong for each: it lets a dozen compiles start at once at the size of the
+// thousand small tests before them. How long a test has been out tells them apart. So the peaks of the
+// tests that ran at least `TestAges[k]` milliseconds teach the estimate `k`, and a test out that long is
+// charged at it -- at the seed, where no test has run so long yet.
+private val TestAges: [4]long = [250, 1000, 4000, 16000]
+private var mg_ages = test_gates(TestAges.len)
+
+// **And once it holds this much.** A test that waits a second for a sleeping child is as old as one that
+// has compiled for a second, and teaches nothing about it. So the peaks that came to at least
+// `TestSizes[k]` bytes teach an estimate of their own, and a test that has grown that far is charged at
+// it while it goes on growing -- at the seed, where none has grown so far yet.
+private val TestSizes: [3]u64 = [33554432, 134217728, 536870912]
+private var mg_sizes = test_gates(TestSizes.len)
+
+// `n` estimates for tests of one age or size each, all at the seed.
+private test_gates(n: usize) -> Buf[MemGate]
+    var out: Buf[MemGate] = buf()
+
+    for _ in 0..<n
+        out.push(MemGate(TestSeedBytes, TestSettle))
+
+    out
+end test_gates
+
+// When the children's process trees were last begun to be added up, and when they may be again
+// (`mem_sampling`).
+private var mg_began: Duration = micros(0)
+private var mg_next: Option[Duration] = None
 
 // `--max-mem` as the command line gave it, and the budget once settled (`mem_budget`).
 private var mg_flag: Option[u64] = None
@@ -107,9 +196,12 @@ private var mg_pinned: Option[u64] = None
 reset_mem_gate()
     mg_flag = None
     mg_settled = None
-    mg_clangs = new_gate(ClangSeedBytes)
-    mg_tests = new_gate(TestSeedBytes)
-    mg_shards = new_gate(ShardSeedBytes)
+    mg_next = None
+    mg_clangs = MemGate(ClangSeedBytes, 1)
+    mg_tests = MemGate(TestSeedBytes, 1)
+    mg_ages = test_gates(TestAges.len)
+    mg_sizes = test_gates(TestSizes.len)
+    mg_shards = MemGate(ShardSeedBytes, 1)
 
 // --- the size ---------------------------------------------------------------------------------------
 
@@ -246,16 +338,15 @@ mem_left(budget: u64, held: u64) -> u64 = if held >= budget then 0 else budget -
 // divided among the `room` children the pool lets out at once. So the children out together, each
 // gating the clangs it starts at its share, add up to the budget and not to `room` times it -- where
 // without a share every test child would gate its own compiles against the whole of it. The share is
-// the budget over the room rather than the child's own estimate: the estimate is the child's own
-// resident set, which leaves out the clangs it starts, and where the processors and not memory hold
-// the pool back the estimates would leave the rest of the budget unused. None where there is no
+// the budget over the room rather than the child's own estimate: where the processors and not memory
+// hold the pool back the estimates would leave the rest of the budget unused. None where there is no
 // budget, and then nothing is handed down.
 mem_share(pool: MemPool, most: usize) -> Option[u64]
     val b = mem_budget()
 
     if b == 0 then return None
 
-    val room = mem_room(pool, most)
+    val room = gate_of(pool).room(most, b, mem_estimate(pool), mem_held_here())
     val share = mem_left(b, mem_held_here()) / u64(room)
 
     Some(if share < 1 then 1 else share)
@@ -301,20 +392,68 @@ private set_gate(pool: MemPool, g: MemGate)
 // One child of `pool`, at its expected peak: the pinned estimate where a test pinned one.
 mem_estimate(pool: MemPool) -> u64 = mg_pinned.unwrap_or(gate_of(pool).estimate())
 
+// What a child of `pool` about to start is taken at: the estimate, and for a test never under the seed or
+// a little less than half of what the budget leaves once the `held` here is taken out, whichever is less.
+// **A test just started has shown nothing yet**, so a run of small
+// ones lets only as many start together as would fit if they were large. A small test ends before that
+// costs it anything, and one that lasts is soon charged by its age. Under half, so that a small budget
+// still runs two.
+mem_fresh(pool: MemPool, held: u64 = mem_held_here()) -> u64
+    val each = mem_estimate(pool)
+
+    if pool != Tests || mg_pinned.is_some() then return each
+
+    val near_half = mem_left(mem_budget(), held) / 16 * 7
+    val least = if TestSeedBytes < near_half then TestSeedBytes else near_half
+
+    if each > least then each else least
+end mem_fresh
+
+// What a clang or a shard child that is out is charged: the most it has held, or the estimate where that
+// is more.
+mem_charge(pool: MemPool, peak: u64) -> u64
+    val each = mem_estimate(pool)
+
+    if peak > each then peak else each
+
+// What a test that has been out for `age` milliseconds is charged: the most it has held, what
+// the tests that ran as long came to (`TestAges`), or what those that grew as large did (`TestSizes`),
+// whichever is most -- and before the first of those ages, what one about to start is.
+mem_test_charge(peak: u64, age: long) -> u64
+    var each = mem_fresh(Tests)
+
+    if mg_pinned.is_none()
+        for k in 0..<TestAges.len
+            if age >= TestAges[k] then each = mg_ages[k].estimate()
+
+        var grown: u64 = 0
+
+        for k in 0..<TestSizes.len
+            if peak >= TestSizes[k] then grown = mg_sizes[k].estimate()
+
+        if grown > each then each = grown
+    end if
+
+    if peak > each then peak else each
+end mem_test_charge
+
 // How many of `pool`'s children may be out at once, of the `most` the processors allow: the budget is
 // the whole run's, so what this process holds itself -- a compilation's analysis, beside its clangs --
-// comes out of it first.
-mem_room(pool: MemPool, most: usize) -> usize
+// comes out of it first. `out` is what each child already out is charged (`mem_charge`, `mem_test_charge`),
+// and each one more is taken at `mem_fresh`.
+mem_room(pool: MemPool, most: usize, out: []const u64 = []) -> usize
     val b = mem_budget()
 
     if b == 0 then return most
 
-    gate_of(pool).room(most, b, mem_estimate(pool), mem_held_here())
+    val held = mem_held_here()
+
+    gate_of(pool).room(most, b, mem_fresh(pool, held), held, out)
 end mem_room
 
 // What this process holds itself, which a pinned budget leaves out so a test's own size does not move
 // what it pins.
-private mem_held_here() -> u64 =
+mem_held_here() -> u64 =
     if mg_forced_budget.is_some() then 0 else resident_bytes(int(pid())).unwrap_or(0)
 
 // Whether there is a budget, and so whether a pool samples what its children hold.
@@ -327,14 +466,86 @@ mem_observed(pool: MemPool, peak: u64)
     g.observe(peak)
     set_gate(pool, g)
 
+// A test that ended after `age` milliseconds, at `peak` bytes.
+mem_test_observed(peak: u64, age: long)
+    mem_observed(Tests, peak)
+
+    for k in 0..<TestAges.len
+        if age >= TestAges[k] then taught(mg_ages, k, peak)
+
+    for k in 0..<TestSizes.len
+        if peak >= TestSizes[k] then taught(mg_sizes, k, peak)
+end mem_test_observed
+
+private taught(gates: Buf[MemGate], k: usize, peak: u64)
+    var to = gates
+    var g = to[k]
+
+    g.observe(peak)
+    to[k] = g
+
 // How many children of `pool` have been seen to end with a peak, for a test to read.
 mem_seen(pool: MemPool) -> u64 = gate_of(pool).seen
 
-// The most `pid` has held so far: the larger of `prior` and what it holds now.
-mem_sampled(pid: int, prior: u64) -> u64
-    val now = resident_bytes(pid).unwrap_or(0)
+// The most the process tree under `root` has held together so far: the larger of `prior` and what
+// `root` and everything it started, and what those started, hold now. A pool asks it only where
+// `mem_sampling` says to.
+mem_tree_sampled(root: int, prior: u64) -> u64
+    val now = mem_tree_bytes(root)
 
     if now > prior then now else prior
+
+// The resident memory of `root` and of every process below it, added up. A process that ends while
+// this walks counts for nothing, and one whose parent has ended is no longer below `root`. A page
+// two of them share is counted in each, so the answer errs high.
+mem_tree_bytes(root: int) -> u64
+    var found: Buf[int] = buf()
+    var at: usize = 0
+    var total: u64 = 0
+
+    found.push(root)
+
+    while at < found.len()
+        total += resident_bytes(found[at]).unwrap_or(0)
+
+        children(found[at]) match
+            Ok(below) ->
+                for p in below
+                    found.push(p)
+            Err(_) -> ()
+
+        at += 1
+    end while
+
+    total
+end mem_tree_bytes
+
+// Whether the children's trees are to be added up on this sweep, which begins the adding up;
+// `mem_sampling_done` ends it. **Listing a process's children is cheap on macOS and reads all of
+// `/proc` on Linux**, so the wait before the next is `SampleShare` times what this one took, and never
+// under `SampleGap`: watching costs a run at most a twentieth of one processor on any host. Never where
+// there is no budget.
+mem_sampling() -> bool
+    if !mem_gated() then return false
+
+    val now = monotonic()
+
+    mg_next match
+        Some(due) -> if now < due then return false
+        None -> ()
+
+    mg_began = now
+    true
+end mem_sampling
+
+mem_sampling_done()
+    val now = monotonic()
+    val wait = whole_micros(now - mg_began) * SampleShare
+
+    mg_next = Some(now + micros(if wait > SampleGap then wait else SampleGap))
+
+private const SampleShare: long = 20
+private const SampleGap: long = 10000
 
 // Said once per pool under `--verbose`, the first time the budget holds a child back that the
 // processors would have let start: `room` of `most` at once.
@@ -350,7 +561,7 @@ mem_held(pool: MemPool, room: usize, most: usize)
 
     trace(s"the ${mem_shown(mem_budget())} memory budget holds ${pool_name(pool)} to $room at once " +
           s"of $most, " +
-          s"each estimated at ${mem_shown(mem_estimate(pool))}")
+          s"each estimated at ${mem_shown(mem_fresh(pool))}")
 end mem_held
 
 // Said under `--verbose` once a gated pool is done: where its estimate ended, over how many children,

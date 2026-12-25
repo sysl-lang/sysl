@@ -1947,9 +1947,9 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
     // What this build's C reads is gathered afresh: it is part of where the binary is kept.
     clear_files_read()
 
-    val made_build = if std then std_test_build_of(file, named)
+    val made_build = if std then std_test_build_of(file, named, within)
     else if stashed.is_some() then test_build_restored(file, named, stashed.unwrap())
-    else test_build_of(file, named, level, if narrowing then building else buf())
+    else test_build_of(file, named, level, if narrowing then building else buf(), true, within)
 
     val build = made_build match
         Err(why) ->
@@ -1965,6 +1965,11 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
             say_failure(why, note)
             return Failed
         Ok(made) -> made
+
+    // A name `--file` gave has no test: said now, with nothing analyzed.
+    build.untested match
+        Some(found) -> return untested_said(file, found, opts.filters, within, note)
+        None -> ()
 
     if !build.emitted.report.is_empty()
         // **A build that failed only for want of this target** is skipped where a workspace's runner
@@ -2113,6 +2118,40 @@ nothing_to_run(file: string, all: Buf[TTest], programs: Buf[string], filters: Bu
 
     None
 end nothing_to_run
+
+// What is said of `--file` names that have no test, found before the suite was built: `nothing_to_run`'s
+// message and status, without its count of tests -- which the analysis makes -- and with a line saying
+// why of each name. Where every name is one it is no failure, and where another name has tests it is a
+// misuse of the command.
+private untested_said(file: string, found: Untested, filters: Buf[string], within: Buf[string],
+                      note: string -> unit) -> int
+    // A binary's suite that has nothing chosen says nothing, as above.
+    if chosen_binary_for(file).is_some() && found.all then return Fine
+
+    if found.bare
+        if !binaries_tested(file) then note(s"no '@test' functions in $file")
+        return Fine
+    end if
+
+    var said: Buf[string] = buf()
+
+    for named in found.names
+        said.push(named)
+
+        // With another name answered, the first without a test is the one refused.
+        if !found.all then break
+
+    val named = join((if found.all then within else said).view(), "', '")
+    val patterns = s"'${join(filters.view(), "' or '")}'"
+    val asked = if found.all && !filters.is_empty() then s"$patterns in file '$named'" else s"in file '$named'"
+    var out = s"no test matches $asked"
+
+    for name in said
+        out = out + (if found.files.has(name) then s"\n'$name' declares no test" else s"\nno file is named '$name'")
+
+    note(out)
+    if found.all then Fine else Misused
+end untested_said
 
 // The chosen tests, run and reported. `discard` is false for a binary in the cache, which is the
 // whole point of it being there. `exe` is empty where no `@test` function was chosen.
@@ -2612,7 +2651,11 @@ end targets_command
 // Where `main` writes one line: a refusal about the command, and a mistake in the command line with
 // the usage under it, go to standard error, as the reference writes them, and everything else to
 // standard output.
+//
+// A run that is being stopped says nothing more: what it would say is what the stop did to it.
 private said_to_terminal(line: string)
+    if run_stopping() then parked()
+
     if line.starts_with(RefusalLead) || line.starts_with(OptionLead) then eprints(line + "\n")
     else prints(line + "\n")
 
@@ -2633,12 +2676,21 @@ compiler_main(argc: i32, argv: **u8) -> i32
 
     // A `sysl test` builds in a child of its own (`test_child.sysl`), which leaves the stops to the
     // runner that started it.
-    if args.len > 1 && args[1] == "test"
-        if test_build_child().is_some()
-            hold_stops()
-        else
-            watch_for_stop()
-            build_tests_with(executable_path())
+    //
+    // Any other run has a scratch directory of its own, made here while there is one thread
+    // (`run_scratch.sysl`), and a watcher that takes it away if the run is stopped.
+    val testing = args.len > 1 && args[1] == "test"
+
+    if testing && test_build_child().is_some()
+        note_stops(testing)
+        share_scratch()
+        hold_stops()
+    elif makes_scratch(args)
+        note_stops(testing)
+        own_scratch(testing)
+        watch_for_stop(testing)
+
+        if testing then build_tests_with(executable_path())
     end if
 
     val run: &sync CliRun = CliRun(as_ptr(args), args.len, Atomic(i32(Fine)))
@@ -2646,8 +2698,17 @@ compiler_main(argc: i32, argv: **u8) -> i32
     on_compiler_stack(&run_cli_here, &*run)
     flush_report()
 
+    drop_scratch()
+
+    if run_stopping() then parked()
+
     run.code.load()
 end compiler_main
+
+// Whether a command line could need somewhere to put a file: every command but the ones that only answer
+// a question about sysl itself.
+private makes_scratch(args: []const string) -> bool =
+    args.len > 1 && args[1] != "targets" && asked_outright(args) == ""
 
 // What the thread the command line runs on is handed (`compiler_stack.sysl`): the arguments, as their
 // storage and their count -- a slice may not cross to another thread, a pointer may, and `main` waits
