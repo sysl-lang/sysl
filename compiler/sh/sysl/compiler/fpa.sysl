@@ -2046,12 +2046,37 @@ private eval_asm(fb: &FBody, operands: Buf[TAsmOperand], memory: AsmMemory)
 end eval_asm
 
 // What a value may be made of, with every store and call on the way noted.
+//
+// **An operator does not pass through `eval_kind`**, whose frame holds the locals of every arm at once
+// -- some 20 KiB of stack. A chain of operators is walked by recursion on its operands, one level per
+// operator, so that frame paid once per level holds a chain to about four hundred terms on the
+// system's stack (`tests_dpn_deep_operators.sysl`), and any arm that grows takes from it.
 private eval(fb: &FBody, e: TExpr) -> Buf[FAtom]
-    val v = eval_kind(fb, e)
+    val v = *e.kind match
+        TBinary(_, _, _, _) | TUnary(_, _, _) | TLogical(_, _, _) -> eval_operator(fb, e)
+        TCast(operand, _) -> eval(fb, operand)
+        _ -> eval_kind(fb, e)
 
     if v.is_empty() then v else if fpa_holds(fb.fx(), texpr_type(e)) then distinct(v) else buf()
 end eval
 
+// A string an operator builds is bytes of its own; any other operator's value may be made of whatever
+// its operands are.
+@noinline
+private eval_operator(fb: &FBody, e: TExpr) -> Buf[FAtom] =
+    if is_str_t(texpr_type(e)) then built_string(fb, e) else eval_operands(fb, e)
+
+private eval_operands(fb: &FBody, e: TExpr) -> Buf[FAtom]
+    var out: Buf[FAtom] = buf()
+
+    for c in texpr_children(e)
+        join_into(&out, eval(fb, c))
+
+    out
+end eval_operands
+
+// Every form `eval` does not answer itself.
+@noinline
 private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
     TLoad(name, _) -> fb.refs.get(name) match
         Some(place) -> eval(fb, place)
@@ -2328,7 +2353,6 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
         eval(fb, pred)
         buf()
     TCheckedLoop(_, _, loop_expr) -> eval(fb, loop_expr)
-    TCast(operand, _) -> eval(fb, operand)
 
     // A task driven where its call is written ends before the expression does, so what its call was
     // handed is not lent past it.
@@ -2354,22 +2378,7 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
     TFromBytes(v) ->
         eval(fb, v)
         buf()
-    TBinary(_, _, _, ty) ->
-        if is_str_t(ty) then return built_string(fb, e)
-
-        var out: Buf[FAtom] = buf()
-
-        for c in texpr_children(e)
-            join_into(&out, eval(fb, c))
-
-        out
-    _ ->
-        var out: Buf[FAtom] = buf()
-
-        for c in texpr_children(e)
-            join_into(&out, eval(fb, c))
-
-        out
+    _ -> eval_operands(fb, e)
 end eval_kind
 
 // -- calls the tree does not show --------------------------------------------------------------------
