@@ -99,6 +99,10 @@ val big = 4294967295
 the literal 4294967295 does not fit int
 ```
 
+The same holds where the literal would settle a type argument: `Some(4294967295)` is refused at the
+literal unless the position asks for an `Option[long]`, and so is any generic call, struct or variant
+given it.
+
 **Beside an operand of an integer type, an integer literal takes that type**, fitting or not, as in
 Rust: `b + 200` over a `u8` is a `u8` sum (which `+%` wraps), and `b + 300`, `b < 300` and `b + -1` are
 refused at the literal, whatever the sum is for. `int(b) + 300` is the `int` sum. Two operands that
@@ -1755,8 +1759,9 @@ That line should be `Shape.Circle(1)`. The qualified form works at a constructio
 **Where no type is expected, a neighbour or the variant's own payload can still say which enum is
 meant.** A branch of an `if`, an arm of a `match` or an element of an array literal whose variant
 belongs to one enum alone settles its siblings, and a construction whose payload fits only one of the
-candidates — by the number of values, their names or their types — is that candidate's. A bare name
-fits only a variant that carries nothing:
+candidates — by the number of values, their names or their types — is that candidate's. A generic
+enum's variant fits where the values settle type arguments it can be made at. A bare name fits only a
+variant that carries nothing:
 
 ```sysl
 enum Value

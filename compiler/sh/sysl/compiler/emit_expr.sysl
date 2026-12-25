@@ -861,9 +861,16 @@ private gen_binary(e: *Emit, op: string, l: TExpr, r: TExpr, ty: Type, site: Spa
             None -> ()
     end if
 
-    val bt = lt
     val lv = gen_expr(e, l)
-    val rv0 = gen_expr(e, r)
+
+    gen_binary_of(e, op, l, r, ty, site, lv, gen_expr(e, r))
+end gen_binary
+
+// The instructions of a binary operator whose operands are in hand. A function of its own, so that a
+// chain's recursion through `gen_binary` does not hold these locals at every level.
+@noinline
+private gen_binary_of(e: *Emit, op: string, l: TExpr, r: TExpr, ty: Type, site: Span, lv: Val, rv0: Val) -> Val
+    val bt = underlying(texpr_type(l))
 
     // A fixed-point operation reads both operands' formats and the result's: a product or a quotient
     // may mix formats and be given a third, and a `wrapping` type's arithmetic wraps.
@@ -906,11 +913,12 @@ private gen_binary(e: *Emit, op: string, l: TExpr, r: TExpr, ty: Type, site: Spa
         _ -> ()
 
     arith(e, op, bt, lv, rv, reassoc_at(e, site))
-end gen_binary
+end gen_binary_of
 
 // A contracted `±(a * b) ± c` (`fp_contract.sysl`): its three operands in the order they are
 // written, a negated factor or addend negated on its own, and one `llvm.fma` -- clang's shape for
 // each form.
+@noinline
 private gen_contracted(e: *Emit, k: Contraction, addend: TExpr, ty: Type) -> Val
     if !k.product_first then return contracted_onto(e, k, ty, gen_expr(e, addend))
 
@@ -984,6 +992,7 @@ end update_expansion_at
 
 // `p - q`, C's `ptrdiff_t`. The bytes between the two addresses, divided by the pointee's size so
 // the answer counts elements. The divide is skipped for a one-byte pointee.
+@noinline
 private gen_ptr_diff(e: *Emit, l: TExpr, r: TExpr, lt: Type) -> Val
     val stride = lt match
         Ptr(inner, _, _) -> e.layout.size(*inner)
@@ -1012,8 +1021,13 @@ private gen_ptr_diff(e: *Emit, l: TExpr, r: TExpr, lt: Type) -> Val
     n
 end gen_ptr_diff
 
-private gen_unary(e: *Emit, op: string, operand: TExpr, ty: Type, site: Span) -> Val
-    val v = gen_expr(e, operand)
+private gen_unary(e: *Emit, op: string, operand: TExpr, ty: Type, site: Span) -> Val =
+    gen_unary_of(e, op, operand, ty, site, gen_expr(e, operand))
+
+// The instructions of a unary operator whose operand is in hand, apart from the recursion for the same
+// reason `gen_binary_of` is.
+@noinline
+private gen_unary_of(e: *Emit, op: string, operand: TExpr, ty: Type, site: Span, v: Val) -> Val
     val ety = lty(e, ty)
     val r = fresh_reg(e)
 
@@ -1058,7 +1072,7 @@ private gen_unary(e: *Emit, op: string, operand: TExpr, ty: Type, site: Span) ->
         return r
 
     gap_at(e, s"unary '$op'")
-end gen_unary
+end gen_unary_of
 
 // The lane a vector's operation is chosen from, or the type itself where it is not one.
 vector_lane_of(t: Type) -> Type = underlying(t) match

@@ -327,7 +327,7 @@ private call_read(cx: &Analyzer, span: Span, callee: Expr, args: Buf[Expr],
             // which is then the context every value it carries is read against.
             applied_variant(cx, receiver, member) match
                 VsFound(en, v) -> return variant_call(cx, span, en, v, args)
-                VsSaid -> return bad_expr(span)
+                VsSaid(_) -> return bad_expr(span)
                 VsNone -> ()
 
             val qualified = qualified_variant(cx, receiver, member)
@@ -341,7 +341,7 @@ private call_read(cx: &Analyzer, span: Span, callee: Expr, args: Buf[Expr],
             // what the values say.
             qualified_variant_solved(cx, span, named_at, receiver, member, args, expected) match
                 VsFound(en, v) -> return variant_call(cx, span, en, v, args)
-                VsSaid -> return bad_expr(span)
+                VsSaid(_) -> return bad_expr(span)
                 VsNone -> ()
 
             // **A TYPE reached through the module it belongs to**, which is the other half of the
@@ -363,7 +363,7 @@ private call_read(cx: &Analyzer, span: Span, callee: Expr, args: Buf[Expr],
             // the variant where the expected type names its enum, the type everywhere else.
             module_variant_solved(cx, span, named_at, receiver, member, args, expected, a_type) match
                 VsFound(en, v) -> return variant_call(cx, span, en, v, args)
-                VsSaid -> return bad_expr(span)
+                VsSaid(_) -> return bad_expr(span)
                 VsNone -> ()
 
             if a_type then return named_call(cx, span, callee, dotted.unwrap(), args, expected)
@@ -1010,28 +1010,35 @@ private named_call(cx: &Analyzer, span: Span, callee: Expr, name: string, args: 
         // struct's constructor is: `Some(s)` on its own is an `Option[string]` because `s` is a
         // string, and picking whichever instantiation happened to be registered first would make it
         // whatever some other file asked for.
+        //
+        // **Where several enums declare the name, the payload written may fit only one** --
+        // `Interval(0, -1, 0)` beside an `Interval` that carries two values -- and that one is meant.
         variant_solved(cx, span, Span(span.start, span.start + name.bytes.len), name, args) match
             VsFound(en, v) -> return variant_call(cx, span, en, v, args)
-            VsSaid -> return bad_expr(span)
+            VsSaid(_) -> return bad_expr(span)
             VsNone -> ()
+
+        val clash = ambiguous_variant(cx, span, name, expected)
+
+        if clash.is_some() then return clash.unwrap()
 
         val v = variant_of(cx, name, expected)
 
         if v.is_some()
-            // **Where several enums declare the name, the payload written may fit only one** --
-            // `Interval(0, -1, 0)` beside an `Interval` that carries two values. Each candidate's
-            // construction is read and thrown away, and the one that stands alone is the reading.
-            val shaped = variant_by_shape(cx, name, expected, args.len(),
-                                          (en, sv) -> payload_fits(cx, span, en, sv, args))
+            val (en, meant) = v.unwrap()
+            val before = cx.an.complaints()
+            val made = variant_call(cx, span, en, meant, args)
 
-            if shaped.is_some() then
-                return variant_call(cx, span, shaped.unwrap().0, shaped.unwrap().1, args)
+            if !of_generic_enum(en) then return made
 
-            val clash = ambiguous_variant(cx, span, name, expected)
+            // **A generic enum's instantiation is never the one that happens to be registered first**,
+            // which is often `E[T]` itself. Its variant comes here only to be told what is wrong with
+            // the values given, such as their count, so the construction has no type.
+            if cx.an.complaints() == before then
+                cx.fault(span, s"$UNSETTLED_TARG of '$name' here — annotate the expected type")
 
-            if clash.is_some() then return clash.unwrap()
-
-            return variant_call(cx, span, v.unwrap().0, v.unwrap().1, args)
+            return bad_expr(span)
+        end if
 
     // A local holding a callable is called through it, and it wins over a declaration of the same
     // name for the reason the nearest binding always does.
@@ -2441,7 +2448,10 @@ end voice_unknown_fields
 // Which field each written value fills, and the value itself with any `name =` taken off: a name
 // chooses its field, everything else takes the next by position, and -1 is a value that fills none
 // (a name the struct does not declare, or one past the end, which `bind_field_args` refuses).
-field_args(sd: StructDecl, args: Buf[Expr]) -> Buf[(int, Expr)]
+field_args(sd: StructDecl, args: Buf[Expr]) -> Buf[(int, Expr)] = placed_values(sd.fields, args)
+
+// The same of any list of fields, a variant's payload among them.
+private placed_values(fields: Buf[Param], args: Buf[Expr]) -> Buf[(int, Expr)]
     var out: Buf[(int, Expr)] = buf()
     var next = 0
 
@@ -2450,16 +2460,16 @@ field_args(sd: StructDecl, args: Buf[Expr]) -> Buf[(int, Expr)]
             NamedArg(name, value) ->
                 var at = -1
 
-                for i in 0..<sd.fields.len()
-                    if sd.fields[i].name == name then at = int(i)
+                for i in 0..<fields.len()
+                    if fields[i].name == name then at = int(i)
 
                 out.push((at, value))
             _ ->
-                out.push((if next < int(sd.fields.len()) then next else -1, a))
+                out.push((if next < int(fields.len()) then next else -1, a))
                 next += 1
 
     out
-end field_args
+end placed_values
 
 // A simple enum's name in call position is a checked cast from an integer.
 private enum_cast(cx: &Analyzer, span: Span, key: string, written: string,
@@ -2860,6 +2870,10 @@ private subtype_from(cx: &Analyzer, span: Span, t: TExpr, target: Type, written:
         _ -> bad_expr(span)
 end subtype_from
 
+private of_generic_enum(en: Type) -> bool = en match
+    Enum(d) -> !d.targs.is_empty()
+    _ -> false
+
 // A variant with what it carries.
 // Whether constructing the variant `v` of `en` from these values is a reading that stands alone --
 // the count, the field names and every value's type -- tried and thrown away whole.
@@ -3023,28 +3037,43 @@ end refused_field
 // Nothing for an enum that takes no type parameters, which leaves the ordinary lookup to answer:
 // there the registered instantiation is the only one there could be.
 // What working out a generic variant's instantiation came to: the variant at the arguments its values
-// settled, a refusal already said, or nothing -- the name is left to the ordinary lookup.
+// settled, a refusal already said, with the type parameters the values left open where that is what it
+// is about, or nothing -- the name is left to the ordinary lookup.
 private enum VariantSolve
     VsFound(en: Type, v: EnumVariant)
-    VsSaid
+    VsSaid(open: Buf[string])
     VsNone
 
 private variant_solved(cx: &Analyzer, span: Span, named_at: Span, name: string,
                        args: Buf[Expr]) -> VariantSolve
-    // Only where the name means one enum: two at the nearest level are the lookup's to refuse, and
-    // the ordinary lookup answers for an enum that takes no type parameters.
+    // The enum the name means: the one that declares it, the one it was imported from by name, or the
+    // one whose payload these values fit. Any others at the nearest level are the caller's to refuse.
     val homes = variant_homes(cx, name)
 
-    if homes.len() != 1 then return VsNone
+    if homes.is_empty() then return VsNone
 
-    val key = homes[0]
+    var meant = if homes.len() == 1 then Some(homes[0]) else imported_variant_enum(cx, name)
+
+    if meant.is_none() then meant = home_by_payload(cx, span, named_at, name, homes, args)
+
+    if meant.is_none() then return VsNone
+
+    val key = meant.unwrap()
     val decl = cx.an.tables.types.get(key)
 
     if decl.is_none() then return VsNone
 
     decl.unwrap().kind match
         EnumOf(ed) ->
-            if ed.tparams.is_empty() then return VsNone
+            // The ordinary lookup answers for the only enum of the name where it takes no type
+            // parameters.
+            if ed.tparams.is_empty()
+                if homes.len() == 1 then return VsNone
+
+                return plain_enum_variant(cx, key, name) match
+                    Some(one) -> VsFound(one.0, one.1)
+                    None -> VsNone
+            end if
 
             val found = variant_decl_named(ed, name)
 
@@ -3054,6 +3083,136 @@ private variant_solved(cx: &Analyzer, span: Span, named_at: Span, name: string,
                              seeded_for(cx, span, key))
         _ -> VsNone
 end variant_solved
+
+// What the values a construction was given come to against one of several enums declaring the
+// variant. `PfOpen` is a value whose type only its position gives, which nothing here can judge.
+private enum PayloadFit
+    PfFits
+    PfMisfits
+    PfOpen
+
+// **The one enum among several whose variant these values fit** (`reference/types.md § A variant
+// belongs to its enum`), by their count, the fields they name and their types: `Interval(0, -1, 0)`
+// is the `Interval` that carries three values where the other carries two.
+//
+// It answers only where exactly one candidate fits -- a second enum added later that fits too brings
+// the refusal back rather than changing what the line means -- and not at all beside a candidate it
+// cannot judge.
+private home_by_payload(cx: &Analyzer, span: Span, named_at: Span, name: string, homes: Buf[string],
+                        args: Buf[Expr]) -> Option[string]
+    var fit: Option[string] = None
+
+    for key in homes
+        payload_fit(cx, span, named_at, key, name, args) match
+            PfMisfits -> ()
+            PfOpen -> return None
+            PfFits ->
+                if fit.is_some() then return None
+
+                fit = Some(key)
+
+    fit
+end home_by_payload
+
+// How these values fit the variant `name` of the enum `key`. Each construction is read and thrown
+// away.
+private payload_fit(cx: &Analyzer, span: Span, named_at: Span, key: string, name: string,
+                    args: Buf[Expr]) -> PayloadFit
+    val decl = cx.an.tables.types.get(key).unwrap()
+    val ed = decl.kind match
+        EnumOf(e) -> e
+        _ -> return PfMisfits
+
+    val found = variant_decl_named(ed, name)
+
+    if found.is_none() || !fills_fields(found.unwrap().fields, args) then return PfMisfits
+
+    if ed.tparams.is_empty() then
+        return plain_enum_variant(cx, key, name) match
+            Some(one) -> if payload_fits(cx, span, one.0, one.1, args) then PfFits else PfMisfits
+            None -> PfOpen
+
+    // **A generic enum's variant is made at the arguments these values settle**, as it is where its
+    // enum is the only one of the name. Where they leave a parameter open, the variant may carry
+    // nothing of it (`Short(name: char)` of an `Arg[A]`), and what it does carry still has to fit.
+    val vd = found.unwrap()
+    val pooled = cx.partials.len()
+    val tried = begin_trial(cx)
+    val made = variant_instance(cx, span, named_at, key, decl.scope, ed, vd, args, seeded_for(cx, span, key))
+
+    val fit = made match
+        VsFound(en, v) ->
+            val _ = variant_call(cx, span, en, v, args)
+
+            if refused_since(cx, tried) then PfMisfits else PfFits
+        VsSaid(open) -> open_fields_fit(cx, decl.scope, ed, vd, args, open)
+        VsNone -> PfOpen
+
+    discard_trial(cx, tried)
+
+    // A trial leaves the parts of a type a reading settled for the branches being merged, and these
+    // may be of the candidate that is not meant.
+    cx.partials.truncate(pooled)
+    fit
+end payload_fit
+
+// The names of the type parameters a solve found nothing for.
+private names_left_open(tparams: Buf[string], targs: Buf[Type]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for i in 0..<targs.len()
+        if targs[i] == Unknown then out.push(tparams[i])
+
+    out
+end names_left_open
+
+// How the values of a construction that left the parameters `open` unsettled fit its fields. **A value
+// whose type is known and which still left its field's parameter open is of another shape than the
+// field's type** (a `1` given to a `[]T`); one that takes its type from its position (`null`, `None`)
+// has none to judge by.
+private open_fields_fit(cx: &Analyzer, home: Scope, ed: EnumDecl, vd: EnumVariantDecl, args: Buf[Expr],
+                        open: Buf[string]) -> PayloadFit
+    var fit: PayloadFit = PfFits
+
+    for item in placed_values(vd.fields, args)
+        val typ = vd.fields[usize(item.0)].typ
+
+        if ref_mentions(typ, open)
+            if !mentions_unknown(texpr_type(sandboxed_read(cx, item.1, None))) then return PfMisfits
+
+            fit = PfOpen
+        end if
+
+        if ref_mentions(typ, ed.tparams) then continue
+
+        val want = resolve_qualified(cx.an, home, typ, no_bindings())
+        val tried = begin_trial(cx)
+        val got = texpr_type(type_expr(cx, item.1, Some(want)))
+        val refused = refused_since(cx, tried) || disagree(got, want)
+
+        discard_trial(cx, tried)
+
+        if refused then return PfMisfits
+    end for
+
+    fit
+end open_fields_fit
+
+// Whether these values could fill a variant's fields by their count and their names: each fills a
+// field, and every field left out declares a default.
+private fills_fields(fields: Buf[Param], args: Buf[Expr]) -> bool
+    var filled: Buf[int] = buf()
+
+    for item in placed_values(fields, args)
+        if item.0 < 0 then return false
+
+        filled.push(item.0)
+
+    for f in 0..<fields.len()
+        if fields[f].default.is_none() && !filled.contains(int(f)) then return false
+
+    true
+end fills_fields
 
 // What the parameter this variant stands at already fixed of its enum, where it stands at one: the
 // seed names the argument by its span, so a variant written inside the argument gets nothing.
@@ -3082,17 +3241,22 @@ end variant_decl_named
 private variant_instance(cx: &Analyzer, span: Span, named_at: Span, key: string, home: Scope,
                          ed: EnumDecl, vd: EnumVariantDecl, args: Buf[Expr],
                          known: Buf[Binding]) -> VariantSolve
-    // The fields a construction may leave out are the defaulted ones at the end, which settle
-    // nothing: a default never poisons the solve, only written values do.
-    if args.len() > vd.fields.len() then return VsNone
+    // The fields a construction may leave out are the defaulted ones, which settle nothing: a default
+    // never poisons the solve, only written values do.
+    if !fills_fields(vd.fields, args) then return VsNone
 
-    for i in args.len()..<vd.fields.len()
-        if vd.fields[i].default.is_none() then return VsNone
-
+    // The values in the order the construction reads them, field by field, whatever order their names
+    // were written in.
+    val placed = placed_values(vd.fields, args)
+    var given: Buf[Expr] = buf()
     var field_refs: Buf[TypeRef] = buf()
 
-    for i in 0..<args.len()
-        field_refs.push(vd.fields[i].typ)
+    for f in 0..<vd.fields.len()
+        for item in placed
+            if item.0 == int(f)
+                given.push(item.1)
+                field_refs.push(vd.fields[f].typ)
+            end if
 
     var prov: Buf[Type] = buf()
     var soft: Buf[bool] = buf()
@@ -3102,12 +3266,12 @@ private variant_instance(cx: &Analyzer, span: Span, named_at: Span, key: string,
     // will lower them (`sandboxed_read_in_turn`).
     val counted = cx.an.closure_count
 
-    for i in 0..<args.len()
-        val t = sandboxed_read_in_turn(cx, args[i], None)
+    for e in given
+        val t = sandboxed_read_in_turn(cx, e, None)
 
         prov.push(texpr_type(t))
-        soft.push(adaptable(cx, args[i], t))
-        values.push(Some(args[i]))
+        soft.push(adaptable(cx, e, t))
+        values.push(Some(e))
 
     cx.an.closure_count = closure_rewind(cx.an, counted)
     yield_to_boxes(cx, home, ed.tparams, field_refs, values, prov, &soft, known, buf(), None, None, None,
@@ -3121,16 +3285,10 @@ private variant_instance(cx: &Analyzer, span: Span, named_at: Span, key: string,
 
     for i in 0..<targs.len()
         if targs[i] == Unknown
-            // A number too wide for `int` has no type of its own yet and takes the one its position
-            // gives it, so it is not a value that failed to read: the enclosing reading settles it.
-            for j in 0..<args.len()
-                if mentions_unknown(prov[j]) && literal_default(args[j]).is_some() then
-                    return VsNone
-
             if cx.merging > 0 then cx.partials.push((span, key, targs))
 
-            voice_unsolved_variant(cx, named_at, ed, vd, args, prov, i)
-            return VsSaid
+            voice_unsolved_variant(cx, named_at, ed, vd.name, field_refs, given, prov, i)
+            return VsSaid(names_left_open(ed.tparams, targs))
         end if
 
     reinstantiate_at(cx.an, cx.scope, named_at, key, targs) match
@@ -3145,19 +3303,21 @@ end variant_instance
 
 // **A variant whose instantiation the values could not settle says why, rather than being left for
 // a lookup that would call its enum undefined.** A value the provisional reading could not type --
-// `E.A(null)`, `E.A(None)`, `E.A(nope)` -- is read once more, for real, and says what it has to say;
-// only the leftmost speaks, as for a generic call. Where every value was read and a parameter is
-// still open, it is in nothing the variant carries (`C(n: int)` of an `E[T]`), and that is the
-// complaint, about the variant's name.
-private voice_unsolved_variant(cx: &Analyzer, named_at: Span, ed: EnumDecl, vd: EnumVariantDecl,
-                               args: Buf[Expr], prov: Buf[Type], open: usize)
-    for i in 0..<args.len()
-        if ref_mentions(vd.fields[i].typ, ed.tparams) && mentions_unknown(prov[i])
-            type_expr(cx, args[i], None)
+// `E.A(null)`, `E.A(None)`, `E.A(nope)`, `E.A(5000000000)` -- is read once more, for real, and says
+// what it has to say; only the leftmost speaks, as for a generic call. Where every value was read and
+// a parameter is still open, it is in nothing the variant carries (`C(n: int)` of an `E[T]`), and
+// that is the complaint, about the variant's name.
+//
+// `given` is the values, each beside its field's type in `field_refs` and its own in `prov`.
+private voice_unsolved_variant(cx: &Analyzer, named_at: Span, ed: EnumDecl, name: string,
+                               field_refs: Buf[TypeRef], given: Buf[Expr], prov: Buf[Type], open: usize)
+    for i in 0..<given.len()
+        if ref_mentions(field_refs[i], ed.tparams) && mentions_unknown(prov[i])
+            type_expr(cx, given[i], None)
             return
         end if
 
-    cx.fault(named_at, s"$UNSETTLED_TARG '${ed.tparams[open]}' of '${vd.name}' " +
+    cx.fault(named_at, s"$UNSETTLED_TARG '${ed.tparams[open]}' of '$name' " +
              "here — annotate the expected type")
 end voice_unsolved_variant
 
@@ -3223,7 +3383,7 @@ private module_variant_solved(cx: &Analyzer, span: Span, named_at: Span, receive
 
     if homes.len() > 1
         module_variant_ambiguous(cx, named_at, homes, member)
-        return VsSaid
+        return VsSaid(buf())
     end if
 
     val key = Some(homes[0])
@@ -3293,7 +3453,7 @@ private applied_variant(cx: &Analyzer, receiver: Expr, member: string) -> Varian
 
             // A type argument that names nothing has said so already.
             for t in targs
-                if mentions_unknown(t) then return VsSaid
+                if mentions_unknown(t) then return VsSaid(buf())
 
             reinstantiate_at(cx.an, cx.scope, anchor_of(receiver), key.unwrap(), targs) match
                 Enum(d) -> d.variant(member) match
