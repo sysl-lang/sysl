@@ -274,17 +274,7 @@ analyze_value(cx: &Analyzer, e: Expr, expected: Option[Type]) -> TExpr = *e.kind
     // question by the same context, and its scope closes with it.
     Block(stmts) -> TExpr(e.span, TBlockExpr(type_value_block(cx, stmts, expected, false)))
 
-    // With nothing expected, alternatives of two types may still meet at a box (`box_meet.sysl`).
-    IfExpr(cond, then_body, else_body, _) ->
-        if expected.is_some() || else_body.is_none() then
-            if_expr(cx, e.span, cond, then_body, else_body, expected, false)
-        else met_at_box(cx, e, want -> if_expr(cx, e.span, cond, then_body, else_body, want, false))
-    MatchExpr(scrut, arms) ->
-        if expected.is_some() then match_expr(cx, e.span, scrut, arms, expected, false)
-        else met_at_box(cx, e, want -> match_expr(cx, e.span, scrut, arms, want, false))
-    ClausesExpr(group, _) ->
-        if expected.is_some() then clauses_expr(cx, e.span, group, expected, false)
-        else met_at_box(cx, e, want -> clauses_expr(cx, e.span, group, want, false))
+    IfExpr(_, _, _, _) | MatchExpr(_, _) | ClausesExpr(_, _) -> alternatives_expr(cx, e, expected)
 
     While(_, _, _, _) -> loop_reading(cx, e, expected, false)
     DoWhile(_, _, _, _) -> loop_reading(cx, e, expected, false)
@@ -345,6 +335,24 @@ analyze_value(cx: &Analyzer, e: Expr, expected: Option[Type]) -> TExpr = *e.kind
     Bad -> bad_expr(e.span)
 
     _ -> cx.err(e.span, deferred_form(e))
+
+// An `if`, a `match` or a function's clauses. With nothing expected, alternatives of two types may
+// still meet at a box (`box_meet.sysl`). A function of its own, so that the closures reading each form
+// again are not in `analyze_value`'s frame, which every level of a nested expression pays.
+@noinline
+private alternatives_expr(cx: &Analyzer, e: Expr, expected: Option[Type]) -> TExpr = *e.kind match
+    IfExpr(cond, then_body, else_body, _) ->
+        if expected.is_some() || else_body.is_none() then
+            if_expr(cx, e.span, cond, then_body, else_body, expected, false)
+        else met_at_box(cx, e, want -> if_expr(cx, e.span, cond, then_body, else_body, want, false))
+    MatchExpr(scrut, arms) ->
+        if expected.is_some() then match_expr(cx, e.span, scrut, arms, expected, false)
+        else met_at_box(cx, e, want -> match_expr(cx, e.span, scrut, arms, want, false))
+    ClausesExpr(group, _) ->
+        if expected.is_some() then clauses_expr(cx, e.span, group, expected, false)
+        else met_at_box(cx, e, want -> clauses_expr(cx, e.span, group, want, false))
+    _ -> bad_expr(e.span)
+end alternatives_expr
 
 // A range **with both ends written** is a value: `sysl.Range[T]`, three fields, built here.
 //
