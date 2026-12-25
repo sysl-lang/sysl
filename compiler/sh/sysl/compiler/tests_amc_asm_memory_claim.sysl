@@ -297,6 +297,9 @@ private amc_quiet(claim: string) -> string
         "        [craft, wasm32] unavailable \"not this test's business\"\n"
 end amc_quiet
 
+// The same in a function of its own, `quiet`.
+private amc_quiet_callee(claim: string) -> string = "@noinline\nquiet()\n" + amc_quiet(claim) + "\n"
+
 // Every claim beside whether a block making it may write memory.
 private amc_claims() -> [4](string, bool) =
     [("", true), ("clobbers \"memory\"", true), ("preserves memory", false), ("avoids memory", false)]
@@ -305,15 +308,17 @@ private amc_claims() -> [4](string, bool) =
 amc_local_claims()
     if !amc_ready() then return
 
-    // What the walk takes with no block in it: the shares of its own parameters.
-    val none = amc_retains(amc_local(""), "walk")
+    // What the walk takes for its own parameters is not the block's doing, so each is measured beside
+    // a block that says it leaves memory as it was.
+    val inline = amc_retains(amc_local(amc_quiet("preserves memory")), "walk")
+    val called = amc_retains(amc_local("    quiet()\n", amc_quiet_callee("preserves memory")), "walk")
 
     for c in amc_claims()
-        val n = if c.1 then none + 1 else none
-        val callee = "@noinline\nquiet()\n" + amc_quiet(c.0) + "\n"
+        val more = if c.1 then 1usize else 0usize
 
-        assert_eq(amc_retains(amc_local(amc_quiet(c.0)), "walk"), n, s"inline, '${c.0}'")
-        assert_eq(amc_retains(amc_local("    quiet()\n", callee), "walk"), n, s"a callee, '${c.0}'")
+        assert_eq(amc_retains(amc_local(amc_quiet(c.0)), "walk"), inline + more, s"inline, '${c.0}'")
+        assert_eq(amc_retains(amc_local("    quiet()\n", amc_quiet_callee(c.0)), "walk"), called + more,
+                  s"a callee, '${c.0}'")
 end amc_local_claims
 
 @test("an argument lent to a function with a block takes a count exactly where the block may write memory")
@@ -324,7 +329,7 @@ amc_lent_claims()
 
     for c in amc_claims()
         val n = if c.1 then none + 1 else none
-        val callee = "@noinline\nquiet()\n" + amc_quiet(c.0) + "\n"
+        val callee = amc_quiet_callee(c.0)
 
         assert_eq(amc_retains(amc_lent(amc_quiet(c.0)), "walk"), n, s"inline, '${c.0}'")
         assert_eq(amc_retains(amc_lent("    quiet()\n", callee), "walk"), n, s"a callee, '${c.0}'")
@@ -405,7 +410,7 @@ end amc_scope_library
 
 // A block of no instruction with one operand and, where there is one, a claim, `pad` in.
 private amc_takes(operand: string, claim: string, pad: string) -> string
-    val said = if claim == "" then "" else s"$pad            $claim\n"
+    val said = if claim == "" then "" else s"$pad        $claim\n"
 
     s"${pad}asm\n$pad    [aarch64, x86_64, thumb, riscv64, riscv32, craft, wasm32]\n" +
         s"$pad        \"\"\n$pad        $operand\n" + said
