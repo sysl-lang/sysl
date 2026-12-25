@@ -3464,11 +3464,20 @@ private track_call_locs(t: &Track, name: string, j: usize, arg: TExpr) -> Buf[Ke
     end if
 
     for k in steps_left(t, arg)
-        for item in read_path_of(t.cx, name, j, k, hand_path(t, arg, k)).locs
-            out.push(if goes_home(t.cx, name, item, j, k) then item with { home = true } else item)
+        for path in hand_paths(t, arg, k)
+            for item in read_path_of(t.cx, name, j, k, path).locs
+                if !stays_in_local(t, item.loc, j, arg) then out.push(if goes_home(t.cx, name, item, j, k) then item with { home = true } else item)
+    end for
 
     out
 end track_call_locs
+
+// Whether what a callee reads through its parameter at `j` it puts in a field of what that points at, where the
+// argument points into a local of this frame: it has gone nowhere, and the local holds it in that field from
+// then on (`bind_moved`), which is what a pointer converted to an object cannot say of the location. A buffer's
+// slots may be shared with a buffer that lasts longer.
+private stays_in_local(t: &Track, loc: string, j: usize, arg: TExpr) -> bool =
+    in_place_of(loc, j) && loc.index_of(SlotsMark).is_none() && pointed_into(t, arg, 0).is_some()
 
 // **Whether what a callee reads `steps` through its parameter at `j` ends up in the object it came from**:
 // read one step in, it sits in what the pointer points at -- or in a buffer or a box held there -- and put
@@ -3617,8 +3626,12 @@ private track_vcall_locs(t: &Track, recv: TExpr, slot: int, k: usize, arg: TExpr
         out.push(item)
 
     for left in steps_left(t, arg)
-        for item in bodies_reads(t.cx, recv, slot, own, k, left, hand_path(t, arg, left))
-            out.push((item.0, if goes_home(t.cx, item.0, item.1, k, left) then item.1 with { home = true } else item.1))
+        for path in hand_paths(t, arg, left)
+            for item in bodies_reads(t.cx, recv, slot, own, k, left, path)
+                if stays_in_local(t, item.1.loc, k, arg) then continue
+
+                out.push((item.0, if goes_home(t.cx, item.0, item.1, k, left) then item.1 with { home = true } else item.1))
+    end for
 
     if t.steps == 0
         for item in (if t.deep then vcall_deep(t.cx, recv, slot, k) else vcall_through(t.cx, recv, slot, k))
@@ -4196,17 +4209,31 @@ private gather_steps(t: &Track, e: TExpr, out: *Buf[int], depth: int)
             if !may_hold_pointer(t.cx, ty) then return
 
             val handed = with_receiver(recv, args)
+            val bodies = object_bodies(t.cx, recv, slot, own_type(t, recv))
 
-            if t.named
-                for name in object_bodies(t.cx, recv, slot, own_type(t, recv))
-                    if !passes_object_answer(t.cx, name) then call_steps(t, name, handed, ty, out, depth)
-            else
-                any_steps(t, handed, out, depth)
-            end if
+            // The bodies the call may land in say how far in the answer was read: `covering`, answering
+            // `&self.covers` or what the canvas it wraps answers, never answers the canvas it was called
+            // on. Where no body is known it may be anything on the way.
+            if !t.named && bodies.is_empty() then any_steps(t, handed, out, depth)
+
+            for name in bodies
+                if !t.named || !passes_object_answer(t.cx, name) then call_steps(t, name, handed, ty, out, depth)
         TCallPtr(_, args, _, ty) -> if !t.named && may_hold_pointer(t.cx, ty) then any_steps(t, args, out, depth)
 
-        // A value built around a pointer on the way is not itself one.
-        TStructNew(_, _) | TEnumNew(_, _, _) | TArrayLit(_, _) | TArrayFill(_, _) | TBox(_, _) | TTempAddr(_, _) -> ()
+        // **A struct built around a pointer on the way is read at the steps its fields are**, as one whose field is
+        // given the pointer afterwards is: `var t = Two(h, &idle)`, then `put(&t)`, reads what `h` leads to one
+        // step further through `&t` than through `h`. **Asked only by a walk of what is read one step in.**
+        // Further in, a callee moving a pointer between two fields of one object is not told from one moving
+        // what the pointer leads to (`goes_home`), so an object wrapping one that wraps another would be
+        // refused for a move that leaves everything where it was. There such a struct is followed as the
+        // pointer it holds, and what is read past that pointer is not.
+        TStructNew(_, args) ->
+            if t.through && t.steps == 1 && !is_environment(texpr_type(e))
+                for v in args
+                    if may_hold_pointer(t.cx, texpr_type(v)) then gather_steps(t, v, out, depth + 1)
+
+        // Any other value built around a pointer on the way is not itself one.
+        TEnumNew(_, _, _) | TArrayLit(_, _) | TArrayFill(_, _) | TBox(_, _) | TTempAddr(_, _) -> ()
 
         // Anything else made of a pointer on the way -- a branch, a loop's `break`, what a `?` reads out
         // -- is that pointer.
@@ -4294,8 +4321,10 @@ private call_steps(t: &Track, name: string, args: Buf[TExpr], ty: Type, out: *Bu
 
             var k = 1
 
+            val paths = hand_paths(t, args[i], t.steps - s)
+
             while s + k < t.steps
-                if read_answers_path_of(t.cx, name, i, k, if s == 0 then hand_path(t, args[i], t.steps) else "")
+                if answers_along(t.cx, name, i, k, paths)
                     // An answer read past the steps a summary tells apart may be any of them.
                     if reads_past(t.cx, name, i, k)
                         for m in s + k..<t.steps
@@ -4410,6 +4439,37 @@ end path_within
 //
 // Where the argument is an object whose type is known, the question says that too (`OwnMark`).
 private hand_path(t: &Track, arg: TExpr, left: int) -> string = with_own(hand_field(t, arg, left), own_type(t, arg))
+
+// **The fields a callee handed `arg` is asked about**, where the callee is to read `left` steps through it: the
+// one the walk asks about, where the argument leads straight there (`hand_path`), and otherwise the fields of
+// this frame's local that hold what is tracked or the pointer on the way to it (`fields_reached`). `&s`, where
+// `s` is `Survey(c, buf())` and the walk follows what is read through `c`, is asked about along `.inner` alone:
+// what the callee reads out of the buffer beside it is no part of the question. The path is of the first step,
+// which goes through the local; the walk's own field of `c` is further in, where a question names none.
+private hand_paths(t: &Track, arg: TExpr, left: int) -> Buf[string]
+    var out: Buf[string] = buf()
+    val own = own_type(t, arg)
+    val field = hand_field(t, arg, left)
+
+    if field != ""
+        out.push(with_own(field, own))
+        return out
+    end if
+
+    for f in fields_reached(t, arg, 0)
+        out.push(with_own(f, own))
+
+    out
+end hand_paths
+
+// Whether what `name` answers can be made of a value it read `steps` steps through the parameter at `i`, along
+// any of these fields.
+private answers_along(cx: &KeepsCx, name: string, i: usize, steps: int, paths: Buf[string]) -> bool
+    for path in paths
+        if read_answers_path_of(cx, name, i, steps, path) then return true
+
+    false
+end answers_along
 
 private hand_field(t: &Track, arg: TExpr, left: int) -> string
     if t.path == "" || left != t.steps then return ""
@@ -4717,12 +4777,20 @@ end held_field
 
 // **What a callee moves from one field of this frame's local into another** -- `swap(&h)` doing
 // `h.mine = h.p` -- is held in that one too: asked of a direct call, and of every body a call through an
-// object may land in.
+// object may land in. In a walk of what is read through the parameter, a pointer on the way moved so is held
+// there too.
 private bind_moved(t: &Track, name: string, args: Buf[TExpr], j: usize)
     val into = pointed_into(t, args[j], 0)
     val head = s"p$j:".bytes.len
+    var reads = value_reads_along(t, args[j])
 
-    for r in value_reads_along(t, args[j])
+    if into.is_some() && t.through && t.steps > 0 && reads_on(t, args[j])
+        for k in steps_left(t, args[j])
+            for path in hand_paths(t, args[j], k)
+                reads.push((k, path))
+    end if
+
+    for r in reads
         for item in read_path_of(t.cx, name, j, r.0, r.1).locs
             if !in_place_of(item.loc, j) then continue
 
@@ -4830,7 +4898,7 @@ private bind_expr(t: &Track, e: TExpr)
         TCall(name, args, _, _) -> bind_call(t, name, args)
         TCallPtr(callee, args, _, _) -> bind_ptr_call(t, callee, args)
         TVCall(recv, slot, args, _, _) ->
-            if value_walk(t)
+            if value_walk(t) || (t.through && t.steps > 0)
                 val handed = with_receiver(recv, args)
 
                 for name in object_bodies(t.cx, recv, slot, own_type(t, recv))
@@ -5261,7 +5329,8 @@ private named_answer_carries(t: &Track, e: TExpr, name: string, args: Buf[TExpr]
             if t.steps == 0 && object_answers_read(t.cx, name, i, -1, "") then return true
 
             for k in steps_left(t, args[i])
-                if k > 0 && object_answers_read(t.cx, name, i, k, hand_path(t, args[i], k)) then return true
+                for path in hand_paths(t, args[i], k)
+                    if k > 0 && object_answers_read(t.cx, name, i, k, path) then return true
         end if
 
         for k in value_reads_along(t, args[i])
@@ -5409,7 +5478,7 @@ private answers_read(t: &Track, name: string, args: Buf[TExpr], i: usize, failin
 
     for k in steps_left(t, args[i])
         if read_answers_of(t.cx, name, i, k, failing) &&
-           (failing || read_answers_path_of(t.cx, name, i, k, hand_path(t, args[i], k))) then return true
+           (failing || answers_along(t.cx, name, i, k, hand_paths(t, args[i], k))) then return true
 
     false
 end answers_read

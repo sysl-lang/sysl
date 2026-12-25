@@ -266,6 +266,356 @@ mip_overlays_stored()
         end render
         """, "'render' keeps its parameter 'c' (it is stored in 'stash'), and '&s' holds the address")
 
+private const mip_one_frame: string = raw"""
+    snapshot(v: &View, c: *Canvas) -> int
+        var s = Survey(c, buf(), 0)
+        var o = Survey(&s, buf(), 0)
+
+        render(v, &o)
+        o.drew
+    end snapshot
+
+    """
+
+@test("and so is one frame's canvas wrapping another of its own")
+mip_wrapped_in_one_frame()
+    mip_prints(mip_canvas + mip_render + mip_one_frame, "7 7 1 1\n")
+
+@test("a view holding the canvas that wraps two, kept in the innermost one's covers, is refused")
+mip_one_frame_kept()
+    mip_refused(mip_canvas + mip_one_frame + raw"""
+        struct Peek
+            on: *Canvas
+
+        impl View for Peek
+            paint(&self, c: *Canvas) = self.on.fill(1)
+
+        render(v: &View, c: *Canvas)
+            v.paint(c)
+
+            c.covering() match
+                Some(k) -> k.enter(Overlay(Peek(c), 1))
+                None -> ()
+        end render
+        """, "'&o' holds the address")
+
+// -- a source wrapping sources -----------------------------------------------------------------------
+
+// A source answers a buffer of its own and hands on the store of the one it wraps, so a body handed it may
+// put what it answered in storage only the innermost holds.
+private const mip_source: string = raw"""
+    import sysl.buf.*
+
+    trait Source
+        give(*self) -> Buf[*int]
+        sink(*self) -> Option[*Kept] = None
+
+    struct Kept
+        all: Buf[*int]
+
+    struct Base
+        kept: Kept
+        raised: Buf[*int]
+
+    impl Source for Base
+        give(*self) -> Buf[*int] = self.raised
+        override sink(*self) -> Option[*Kept] = Some(&self.kept)
+
+    struct Over
+        inner: *Source
+        raised: Buf[*int]
+
+    impl Source for Over
+        give(*self) -> Buf[*int] = self.raised
+        override sink(*self) -> Option[*Kept] = self.inner.sink()
+
+    one(p: *int) -> Buf[*int]
+        var b: Buf[*int] = buf()
+
+        b.push(p)
+        b
+    end one
+
+    drain(s: *Source)
+        for p in s.give()
+            s.sink() match
+                Some(k) -> k.all.push(p)
+                None -> ()
+        end for
+    end drain
+
+    main()
+        var n = 3
+        var b = Base(Kept(buf()), buf())
+
+        first(&b)
+        println(b.kept.all.len())
+    end main
+
+    """
+
+@test("a source wrapping two others is drained of its own buffer alone")
+mip_wrapped_thrice()
+    mip_prints(mip_source + raw"""
+        var spare = 5
+
+        first(s: *Source)
+            var o = Over(s, one(&spare))
+
+            second(&o)
+            drain(&o)
+        end first
+
+        second(s: *Source)
+            var o = Over(s, buf())
+
+            third(&o)
+        end second
+
+        third(s: *Source)
+            var o = Over(s, one(&spare))
+
+            drain(&o)
+        end third
+        """, "2\n")
+
+@test("an address of a frame's own put in what the innermost source holds, through two wrappers, is refused")
+mip_wrapped_twice_kept()
+    mip_refused(mip_source + raw"""
+        first(s: *Source)
+            var o = Over(s, buf())
+
+            second(&o)
+        end first
+
+        second(s: *Source)
+            var n = 41
+            var o = Over(s, one(&n))
+
+            drain(&o)
+        end second
+        """, "holds the address of a local of 'second'")
+
+// -- a struct built around a pointer handed in --------------------------------------------------------
+
+private const mip_two: string = raw"""
+    import sysl.buf.*
+
+    struct Hold
+        p: *int
+
+    struct Two
+        a: *Hold
+        b: *Hold
+
+    trait Pair
+        turn(*self)
+
+    impl Pair for Two
+        turn(*self) = self.b = self.a
+
+    var spare = 5
+    var idle = Hold(&spare)
+    var stash: Buf[*int] = buf()
+
+    swap(t: *Two) = t.b = t.a
+    round(s: *Pair) = s.turn()
+    put(t: *Two) = stash.push(t.b.p)
+    get(t: *Two) -> *Hold = t.b
+
+    f()
+        var x = 41
+        var o = Hold(&x)
+
+        keep(&o)
+    end f
+
+    main()
+        f()
+        println(s"${stash.len()}")
+    end main
+
+    """
+
+private const mip_x_held: string = "holds the address of a local of 'f'"
+
+@test("a field turned by an object's method, or a callee's, stays in the struct it is in")
+mip_two_turned()
+    mip_prints(mip_two + raw"""
+        keep(h: *Hold)
+            var t = Two(h, &idle)
+            val s: *Pair = &t
+
+            s.turn()
+        end keep
+        """, "0\n")
+    mip_prints(mip_two + raw"""
+        keep(h: *Hold)
+            var t = Two(h, &idle)
+
+            round(&t)
+            swap(&t)
+        end keep
+        """, "0\n")
+end mip_two_turned
+
+@test("a callee letting out the field beside the one that holds the pointer lets nothing of it out")
+mip_two_beside()
+    mip_prints(mip_two + raw"""
+        keep(h: *Hold)
+            var t = Two(h, &idle)
+
+            put(&t)
+            stash.push(get(&t).p)
+        end keep
+        """, "2\n")
+
+@test("and once the pointer is moved into that field, by a callee or an object's method, it is refused")
+mip_two_moved()
+    mip_refused(mip_two + raw"""
+        keep(h: *Hold)
+            var t = Two(h, &idle)
+
+            swap(&t)
+            put(&t)
+        end keep
+        """, mip_x_held)
+    mip_refused(mip_two + raw"""
+        keep(h: *Hold)
+            var t = Two(h, &idle)
+            val s: *Pair = &t
+
+            s.turn()
+            put(&t)
+        end keep
+        """, mip_x_held)
+    mip_refused(mip_two + raw"""
+        keep(h: *Hold)
+            var t = Two(h, &idle)
+
+            round(&t)
+            put(&t)
+        end keep
+        """, mip_x_held)
+end mip_two_moved
+
+@test("as it is where the field is stored to, copied, answered, or moved through a closure or a pointer")
+mip_two_other_ways()
+    mip_refused(mip_two + raw"""
+        keep(h: *Hold)
+            var t = Two(&idle, &idle)
+
+            t.b = h
+            put(&t)
+        end keep
+        """, mip_x_held)
+    mip_refused(mip_two + raw"""
+        keep(h: *Hold)
+            var t = Two(&idle, h)
+            var u = t
+
+            put(&u)
+        end keep
+        """, mip_x_held)
+    mip_refused(mip_two + raw"""
+        keep(h: *Hold)
+            var t = Two(h, &idle)
+
+            swap(&t)
+            stash.push(get(&t).p)
+        end keep
+        """, mip_x_held)
+    mip_refused(mip_two + raw"""
+        twice(g: &Fn() -> unit) = g()
+
+        keep(h: *Hold)
+            var t = Two(h, &idle)
+            val q = &t
+
+            twice(() -> q.b = q.a)
+            put(&t)
+        end keep
+        """, mip_x_held)
+    mip_refused(mip_two + raw"""
+        keep(h: *Hold)
+            var t = Two(h, &idle)
+            val g = &swap
+
+            g(&t)
+            put(&t)
+        end keep
+        """, mip_x_held)
+end mip_two_other_ways
+
+private const mip_get: string = raw"""
+    trait Get
+        me(*self) -> *Get
+        held(*self) -> *Hold
+
+        @answers(h)
+        same(*self, h: *Hold) -> *Hold
+
+    impl Get for Two
+        me(*self) -> *Get = self
+        held(*self) -> *Hold = self.b
+        same(*self, h: *Hold) -> *Hold = h
+
+    struct Over
+        inner: *Get
+
+    impl Get for Over
+        me(*self) -> *Get = self
+        held(*self) -> *Hold = self.inner.held()
+        same(*self, h: *Hold) -> *Hold = self.inner.same(h)
+
+    """
+
+@test("what an object answers is as far in as its body reads it: a field, itself, its argument, or through another")
+mip_object_answers()
+    mip_refused(mip_two + mip_get + raw"""
+        leak(s: *Get) = stash.push(s.held().p)
+
+        keep(h: *Hold)
+            var t = Two(&idle, h)
+
+            leak(&t)
+        end keep
+        """, mip_x_held)
+    mip_refused(mip_two + mip_get + raw"""
+        leak(s: *Get) = stash.push(s.me().held().p)
+
+        keep(h: *Hold)
+            var t = Two(&idle, h)
+
+            leak(&t)
+        end keep
+        """, mip_x_held)
+    mip_refused(mip_two + mip_get + raw"""
+        leak(s: *Get, h: *Hold) = stash.push(s.same(h).p)
+
+        keep(h: *Hold)
+            var t = Two(&idle, &idle)
+            var o = Over(&t)
+
+            leak(&o, h)
+        end keep
+        """, mip_x_held)
+    mip_refused(mip_two + mip_get + raw"""
+        leak(s: *Get)
+            val o = s.held()
+
+            stash.push(o.p)
+        end leak
+
+        keep(h: *Hold)
+            var t = Two(&idle, h)
+            var o = Over(&t)
+
+            leak(&o)
+        end keep
+        """, mip_x_held)
+end mip_object_answers
+
 // -- one address moved ------------------------------------------------------------------------------
 
 private const mip_cell: string = raw"""
