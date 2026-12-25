@@ -2630,12 +2630,66 @@ scope((s) -> s.spawn(() -> bump(&c.hits)).join())
 this 'bump' writes through 'c.hits', which reaches what 'c' does, and 'c' is lent to the threads of this scope, which may be reading it at the same moment
 ```
 
-A foreign call writes what it is handed
-a writable pointer to, and what C can call back into — except where it cannot call back: a symbol the
-program exports itself runs only that function, and the standard library's output (every `println`
-and `eprints`) and a scoped thread's join and lock waits run no code of the program's, so a child that
-prints beside a lend is not refused for what some other function writes. An Armv6-M board, which
-cannot change a count indivisibly, cannot lend at all.
+**A foreign call writes what it is handed a writable pointer to**, what a writable pointer stored there
+leads to in turn, and what C can call back into. A function that hands its own parameter to C writes
+through that parameter, however many calls down, so the call is refused where the argument reaches
+what is lent:
+
+```sysl
+import sysl.threads.scope
+
+extern "frexp" c_frexp(x: f64, e: *i32) -> f64
+
+struct Reading
+    power: i32
+
+measure(p: *i32)
+    c_frexp(8.0, p)
+
+val r: &Reading = Reading(1)
+
+scope((s) -> s.spawn(() -> measure(&r.power)).join())
+```
+
+```error
+this 'measure' writes through 'r.power', which reaches what 'r' does, and 'r' is lent to the threads of this scope, which may be reading it at the same moment
+```
+
+Storage of the child's own may be handed over, and so may a `*const` pointer or a number:
+
+```sysl
+import sysl.threads.scope
+
+extern "frexp" c_frexp(x: f64, e: *i32) -> f64
+
+struct Reading
+    power: i32
+
+measure(p: *i32)
+    c_frexp(8.0, p)
+
+val r: &Reading = Reading(1)
+
+val sum = scope((s) ->
+    s.spawn(() ->
+        var mine: i32 = 0
+
+        measure(&mine)
+        mine + r.power
+    ).join())
+
+println(sum)
+```
+
+```output
+5
+```
+
+A symbol the program exports itself runs only that function, and is judged by its body. The standard
+library's output (every `println` and `eprints`) and a scoped thread's join and lock waits run no code
+of the program's and write nothing they are handed, so a child that prints beside a lend is not
+refused for what some other function writes. An Armv6-M board, which cannot change a count
+indivisibly, cannot lend at all.
 
 #### A `*Trait` behind a lent closure
 
