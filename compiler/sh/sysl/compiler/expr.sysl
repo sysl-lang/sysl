@@ -783,9 +783,10 @@ name_expr(cx: &Analyzer, span: Span, name: string, expected: Option[Type]) -> TE
     // still the mistake it was. **An `extern` is a declared function too**, and the closure made of
     // one calls it exactly as a program would.
     if names_a_function(cx, name)
+        val rivals = name_tie(cx, name, false)
         val want = if expected.is_none() then None else callable_signature(cx.an, expected.unwrap())
 
-        if want.is_some() then
+        if want.is_some() && rivals.is_empty() then
             return function_as_callable(cx, span, name, want.unwrap().0, want.unwrap().1,
                                         callable_marks(cx.an, expected.unwrap()))
 
@@ -794,6 +795,8 @@ name_expr(cx: &Analyzer, span: Span, name: string, expected: Option[Type]) -> TE
         // `dmb(ld)` beside a program's own `ld(a, b)` is the barrier's option.
         if variant_from_expected(cx, name, expected).is_some() then
             return variant_expr(cx, span, name, expected)
+
+        if !rivals.is_empty() then return cx.err(span, ambiguous_offer(name, rivals))
 
         // **The name is not undefined**, the declaration being in front of the reader, so what the
         // message owes is the context that is missing rather than a typo to go looking for. Where
@@ -846,6 +849,10 @@ applied_function_wanted(cx: &Analyzer, head: Expr, expected: Option[Type]) -> bo
 private applied_function_value(cx: &Analyzer, e: Expr, head: Expr, expected: Type) -> TExpr
     val want = callable_signature(cx.an, expected).unwrap()
     val name = written_name_of(cx, head).unwrap()
+    val rivals = name_tie(cx, name, false)
+
+    if !rivals.is_empty() then return cx.err(anchor_of(e), ambiguous_offer(name, rivals))
+
     var generic = false
 
     for key in function_keys(cx, name)
@@ -1182,6 +1189,56 @@ wildcard_kind_tie(cx: &Analyzer, name: string) -> Buf[string]
 
     out
 end wildcard_kind_tie
+
+// **Two wildcards offering what one use could mean are two offers of the name, whatever kind each
+// declaration is** (`reference/modules.md § Resolution`): a function beside an `extern`, and, where
+// the name is `called`, either beside a type whose constructor the call would reach. The keys offered
+// where there are two or more; nothing where a nearer declaration settles the name, or a variant is
+// nearer than the offers. A name with a dot in it says its module already.
+//
+// **What the use could not mean is no offer to it**: a type's name is no value and has no address, a
+// type's position asks for types alone, and a call asks for a function before it asks for storage.
+name_tie(cx: &Analyzer, name: string, called: bool) -> Buf[string]
+    if last_dot_in(name).is_some() || cx.lookup(name).is_some() || names_a_nested(cx, name) ||
+       anonymous_holder_local(cx, name).is_some() || names_a_value_parameter(cx, name) ||
+       holds_string(cx.an.tables.entry_captures, name) then return buf()
+
+    val offers_it: &Fn(string) -> bool = k -> names_code(cx.an, k) || (called && cx.an.tables.types.has(k))
+    val offers = offered_by(cx.an, cx.scope, name, offers_it)
+
+    if offers.len() < 2 || declared_here(cx, name) || imported_variant(cx, name) then return buf()
+
+    val variant_at = import_rank(cx.an, cx.scope, name, k -> enum_of_variant(cx.an, k).is_some())
+
+    if variant_at < import_rank(cx.an, cx.scope, name, offers_it) then buf() else offers
+end name_tie
+
+// Whether the reader's own module declares the name, in a declaration the reader's file may name.
+private declared_here(cx: &Analyzer, name: string) -> bool
+    val own = module_qualify(cx.scope.module_name, name)
+    val here = file_private_key(cx.an, cx.scope.src.name, own)
+
+    if here != own && declares(cx.an, here) then return true
+    if !declares(cx.an, own) then return false
+
+    reachable_key(cx.an, own, cx.scope) || !extern_keys_in_reach(cx, own).is_empty()
+end declared_here
+
+// Whether a function or an `extern` of the spelling is nearer than the type `key` an import offers:
+// the module's own beats any import's, and an import by name a wildcard's.
+code_nearer_than_type(cx: &Analyzer, name: string, key: string) -> bool
+    if module_of(key) == cx.scope.module_name then return false
+
+    val type_at = import_rank(cx.an, cx.scope, name, k -> cx.an.tables.types.has(k))
+
+    if type_at >= NoAnswer then return false
+
+    val own = module_qualify(cx.scope.module_name, name)
+
+    if own_function_name(cx, name) || !extern_keys_in_reach(cx, own).is_empty() then return true
+
+    import_rank(cx.an, cx.scope, name, k -> names_code(cx.an, k)) < type_at
+end code_nearer_than_type
 
 // **Two wildcards offering one spelling in a table of storage refuse the use and name both**, as a
 // call's and a type's do, where falling through would report the name as undefined -- which the

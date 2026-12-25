@@ -447,7 +447,7 @@ println(ld(1, 2), sy())
 | situation | result |
 |---|---|
 | a wildcard offers a name that is also defined locally or imported selectively | the more specific one wins |
-| two wildcards both offer one name | an *unqualified* use is a compile error naming both — unless it is a variant and the expected type says whose |
+| two wildcards both offer one name | an *unqualified* use that could mean either is a compile error naming both — unless it is a variant and the expected type says whose |
 | two selectors bind one name, or two statements do | reported at the second import |
 | a selector binds a name the importing file's own module declares | a compile error at the import, naming both |
 
@@ -531,6 +531,20 @@ unqualified `Option` in that file is a compile error naming both — it does not
 That is deliberate: the alternative is a precedence tier that makes the library quietly lose to
 whatever a program imported, which is the same silent-capture problem an explicit conflict is being
 reported to avoid.
+
+**What the two wildcards offer need not be the same kind of declaration.** A function in one module
+and an `extern` in another are two offers of the name, as two functions are, wherever it is called,
+addressed or handed over as a callable; and a call is offered a type too, whose constructor it would
+reach. Neither the order of the imports nor the types of the arguments picks one, so an import added
+to a file never changes which function its calls reach. A package that has both a module of raw C
+declarations and a module of functions over them, some under the same names, is used by importing
+one of the two whole, and writing the other's module in front of its names or importing them one by
+one.
+
+A use is offered only what it could mean. In a type's place only a type can stand, so `x: Point` is
+not ambiguous beside another wildcard's function `Point`; a call asks for a function before it asks
+for storage to call through, and a bare read asks for storage, so a function in one module and a
+`val` in another each answer the use that is theirs.
 
 **A variant two wildcards both offer is settled by the expected type**, exactly as two enums of one
 module are ([A variant belongs to its enum](/reference/types/#a-variant-belongs-to-its-enum)).

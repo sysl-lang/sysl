@@ -1,0 +1,205 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// **A name two wildcards offer is refused wherever the use could mean either, whatever kinds of
+// declaration they are, and a nearer declaration answers whatever kind it is** (`reference/modules.md
+// § Resolution`): "the three steps rank a name by where it was written, not by what kind of thing it
+// is".
+//
+// Every program is two modules, `a` and `b`, each declaring one `mag`, and a file importing them.
+// `abs` is the C function behind every `extern`, so -3 says which was reached: 3 is C's, -300 the
+// function's, and -9 the file's own.
+
+private const WksFn: string = "mag(x: int) -> int = x * 100"
+private const WksExtern: string = "extern \"abs\" mag(x: int) -> int"
+private const WksStruct: string = "struct mag\n    x: int"
+private const WksVal: string = "val mag: int = 55"
+private const WksConst: string = "const mag: int = 56"
+private const WksCallable: string = "val mag: &Fn(int) -> int = x -> x * 7"
+private const WksGeneric: string = "mag[T](x: T) -> T = x"
+private const WksOwnFn: string = "mag(x: int) -> int = x * 3\n"
+private const WksOwnExtern: string = "extern \"abs\" mag(x: int) -> int\n"
+
+private const WksCall: string = "println(mag(-3))\n"
+private const WksAddress: string = "val p: *extern(int) -> int = &mag\nprintln(p(-3))\n"
+private const WksClosure: string = "val p: &Fn(int) -> int = mag\nprintln(p(-3))\n"
+private const WksArgument: string = "app(f: int -> int) -> int = f(-3)\nprintln(app(mag))\n"
+private const WksRead: string = "println(mag)\n"
+
+private wks_files(a: string, b: string, main: string) -> []const (string, string) =
+    [("main.sysl", main), ("a/a.sysl", s"module a\n\n$a\n"), ("b/b.sysl", s"module b\n\n$b\n")]
+
+private wks_ran(a: string, b: string, main: string) -> string = xvr_ran(wks_files(a, b, main))
+
+// The body is refused once, naming the two wildcards, in the order they were written.
+private wks_refused(a: string, b: string, body: string)
+    for item in [("import a.*\nimport b.*\n\n", "'a.*' and 'b.*'"), ("import b.*\nimport a.*\n\n", "'b.*' and 'a.*'")]
+        val said = xvr_ir(wks_files(a, b, item.0 + body))
+
+        assert_eq(xvr_count(said, s"error: 'mag' is offered by ${item.1} — import it selectively, or " +
+                                  "write the module it comes from"), 1, item.0 + body + said)
+        assert_eq(xvr_count(said, "error: "), 1, said)
+    end for
+end wks_refused
+
+// The body prints this under both orders of the imports.
+private wks_answers(a: string, b: string, first: string, second: string, body: string, expected: string)
+    assert_eq(wks_ran(a, b, s"import $first\nimport $second\n\n$body"), expected, body)
+    assert_eq(wks_ran(a, b, s"import $second\nimport $first\n\n$body"), expected, body)
+end wks_answers
+
+@test("a function one wildcard offers beside another's extern is ambiguous, called, addressed or handed over")
+wks_function_beside_extern()
+    if xvr_no_library() then return
+
+    for body in [WksCall, WksAddress, WksClosure, WksArgument, WksRead]
+        wks_refused(WksFn, WksExtern, body)
+
+@test("and it is so whatever their parameters are, as it is for two functions")
+wks_parameters_decide_nothing()
+    if xvr_no_library() then return
+
+    for other in [WksExtern, WksFn]
+        wks_refused("mag(s: string) -> int = 77", other, WksCall)
+        wks_refused("mag(s: string) -> int = 77", other, "println(mag(\"a\"))\n")
+
+@test("two functions, or two externs, are ambiguous addressed and handed over too, and never undefined")
+wks_two_of_one_kind()
+    if xvr_no_library() then return
+
+    for one in [WksFn, WksExtern]
+        for body in [WksCall, WksAddress, WksClosure, WksArgument, WksRead]
+            wks_refused(one, one, body)
+
+@test("a call or a value writing its type arguments is refused alike")
+wks_written_type_arguments()
+    if xvr_no_library() then return
+
+    for other in [WksExtern, WksGeneric]
+        wks_refused(WksGeneric, other, "println(mag[int](-3))\n")
+        wks_refused(WksGeneric, other, "val f: &Fn(int) -> int = mag[int]\nprintln(f(-3))\n")
+
+@test("a call of a name one wildcard offers as a function or an extern and another as a type is ambiguous")
+wks_beside_a_type()
+    if xvr_no_library() then return
+
+    wks_refused(WksFn, WksStruct, WksCall)
+    wks_refused(WksExtern, WksStruct, WksCall)
+
+@test("where only a type can stand, or no type can, the other kind is no offer")
+wks_a_type_is_no_value()
+    if xvr_no_library() then return
+
+    wks_answers(WksFn, WksStruct, "a.*", "b.*", "val v: Option[mag] = None\nprintln(v.is_none())\n", "true\n")
+    wks_answers(WksFn, WksStruct, "a.*", "b.*", WksAddress, "-300\n")
+    wks_answers(WksExtern, WksStruct, "a.*", "b.*", WksAddress, "3\n")
+
+// A read asks for storage and a call for a function, so one of each is one answer to either -- for an
+// `extern` as for a function (`tests_import.sysl` pins the function's half against `sysl.f`).
+@test("storage one wildcard offers beside another's function or extern is read, and the other is called")
+wks_beside_storage()
+    if xvr_no_library() then return
+
+    for one in [(WksFn, "-300\n"), (WksExtern, "3\n")]
+        wks_answers(one.0, WksVal, "a.*", "b.*", WksRead + WksCall, "55\n" + one.1)
+        wks_answers(one.0, WksConst, "a.*", "b.*", WksRead + WksCall, "56\n" + one.1)
+        wks_answers(one.0, WksCallable, "a.*", "b.*", WksCall, one.1)
+    end for
+end wks_beside_storage
+
+@test("the file's own function, extern or val answers before any wildcard's, whatever kinds they are")
+wks_the_files_own_wins()
+    if xvr_no_library() then return
+
+    for other in [(WksFn, WksExtern), (WksFn, WksStruct), (WksExtern, WksVal)]
+        wks_answers(other.0, other.1, "a.*", "b.*", WksOwnFn + WksCall + WksAddress, "-9\n-9\n")
+        wks_answers(other.0, other.1, "a.*", "b.*", WksOwnExtern + WksCall + WksAddress, "3\n3\n")
+        wks_answers(other.0, other.1, "a.*", "b.*", "val mag: int = 12\n" + WksRead, "12\n")
+    end for
+end wks_the_files_own_wins
+
+@test("a parameter or a local of the name answers before both")
+wks_a_local_wins()
+    if xvr_no_library() then return
+
+    wks_answers(WksFn, WksExtern, "a.*", "b.*", "go(mag: int) -> int = mag + 1\nprintln(go(4))\n", "5\n")
+
+@test("a name imported by name answers before the other wildcard's, whichever of the two it is")
+wks_a_selector_wins()
+    if xvr_no_library() then return
+
+    wks_answers(WksFn, WksExtern, "a.mag", "b.*", WksCall + WksAddress, "-300\n-300\n")
+    wks_answers(WksFn, WksExtern, "a.*", "b.mag", WksCall + WksAddress, "3\n3\n")
+    wks_answers(WksFn, WksExtern, "a.*", "b.mag", WksClosure, "3\n")
+    wks_answers(WksFn, WksStruct, "a.mag", "b.*", WksCall, "-300\n")
+    wks_answers(WksFn, WksStruct, "a.*", "b.mag", "println(mag(-3).x)\n", "-3\n")
+end wks_a_selector_wins
+
+@test("a block's wildcard answers before the file's, whichever kind each offers")
+wks_a_block_wins()
+    if xvr_no_library() then return
+
+    for item in [("a", "b", "3\n"), ("b", "a", "-300\n")]
+        val main = s"import ${item.0}.*\n\ngo()\n    import ${item.1}.*\n\n    println(mag(-3))\n\ngo()\n"
+
+        assert_eq(wks_ran(WksFn, WksExtern, main), item.2, main)
+    end for
+end wks_a_block_wins
+
+@test("a module written in front of the name says which")
+wks_a_path_says_which()
+    if xvr_no_library() then return
+
+    val main = "import a\nimport b\nimport a.*\nimport b.*\n\nprintln(a.mag(-3), b.mag(-3))\n"
+
+    assert_eq(wks_ran(WksFn, WksExtern, main), "-300 3\n")
+
+@test("a declaration a module keeps to a file is no offer")
+wks_a_private_one_is_no_offer()
+    if xvr_no_library() then return
+
+    wks_answers("private " + WksFn, WksExtern, "a.*", "b.*", WksCall, "3\n")
+    wks_answers(WksFn, "private " + WksExtern, "a.*", "b.*", WksCall, "-300\n")
+
+@test("an extern a sibling file keeps to itself does not stand in front of a wildcard's function or extern")
+wks_a_siblings_private_extern()
+    if xvr_no_library() then return
+
+    for item in [("a", "-300\n"), ("b", "3\n")]
+        val m = s"module m\n\nimport ${item.0}.*\n\ngo() -> int = mag(-3)\n"
+        val files: []const (string, string) =
+            [("main.sysl", "println(m.go())\n"), ("m/m.sysl", m),
+             ("m/n.sysl", "module m\n\nprivate extern \"labs\" mag(x: long) -> long\n"),
+             ("a/a.sysl", s"module a\n\n$WksFn\n"), ("b/b.sysl", s"module b\n\n$WksExtern\n")]
+
+        assert_eq(xvr_ran(files), item.1, m)
+    end for
+end wks_a_siblings_private_extern
+
+// The standard module is a wildcard every file starts with, and it declares a `trap`.
+@test("an extern a wildcard offers beside the standard module's function is ambiguous, and a selector settles it")
+wks_beside_the_standard_module()
+    if xvr_no_library() then return
+
+    val b = "extern \"abs\" trap(x: int) -> int"
+
+    for body in ["println(trap(-3))\n", "val p: *extern(int) -> int = &trap\nprintln(p(-3))\n"]
+        val said = xvr_ir(wks_files(WksFn, b, "import b.*\n\n" + body))
+
+        assert_eq(xvr_count(said, "error: 'trap' is offered by 'sysl.*' and 'b.*'"), 1, said)
+        assert_eq(wks_ran(WksFn, b, "import b.trap\n\n" + body), "3\n", body)
+    end for
+end wks_beside_the_standard_module
+
+@test("a compiler form's word two wildcards declare is theirs, and ambiguous")
+wks_a_form_word()
+    if xvr_no_library() then return
+
+    val one = "embed(s: string) -> int = 5"
+    val said = xvr_ir(wks_files(one, one, "import a.*\nimport b.*\n\nprintln(embed(\"x\"))\n"))
+
+    assert_eq(xvr_count(said, "error: 'embed' is offered by 'a.*' and 'b.*'"), 1, said)
+    assert_eq(wks_ran(one, WksFn, "import a.*\nimport b.*\n\nprintln(embed(\"x\"))\n"), "5\n")
+end wks_a_form_word
