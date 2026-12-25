@@ -491,14 +491,14 @@ disagrees with sysl about them. Narrower integers are unaffected.
 An integer wider than C has on the machine being built for is refused wherever a C signature names it: an
 `extern`, an `@export`, a `*extern` type, a variadic tail, or a struct crossing by value.
 
-```sysl target=aarch64-linux
+```sysl target=aarch64-macos
 extern hash(seed: u256) -> u64
 
 println(hash(1))
 ```
 
 ```error
-u256, and C on 'aarch64-linux' has no integer that wide — clang takes a '_BitInt' of at most 128 bits there. Pass a pointer to it
+u256, and C on 'aarch64-macos' has no integer that wide — clang takes a '_BitInt' of at most 128 bits there. Pass a pointer to it
 ```
 
 **On Windows x64, a struct holding an empty struct does not cross by value.** An empty struct
