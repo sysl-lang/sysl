@@ -478,3 +478,286 @@ chs_no_int128()
     remove_dir_all(dir).unwrap_or(())
     assert(!chs_header("@export(\"half\") half(a: u24) -> i12 = 1\n").contains("int128"))
 end chs_no_int128
+
+// -- an integer wider than the target's C has --------------------------------------------------------
+//
+// clang takes a `_BitInt` of at most 128 bits on AArch64, 32-bit Arm and WebAssembly, so a header there
+// names a wider one as `void` behind a pointer and as aligned bytes where C lays it out
+// (`header_wide_int.sysl`). x86-64 has the integer, and its header still says so.
+//
+// The cells: a pointer, a pointer to one, `const` at each level, an array's address as a parameter, a
+// result and a field, an array of pointers, a never-null pointer and an `Option` of one, a function
+// pointer's signature, an exported `type` of the integer and of a function; the integer by value in a
+// struct, a nested one, a union, a generic one, an array, a `@packed` struct (a width held in fewer
+// bytes than its room among them) and an exported variable. The sizes and offsets are sysl's own,
+// exported as constants, which C's `sizeof` and `offsetof` must equal.
+
+private val ChsWideTriples: [3](string, Cpu, string) = [
+    ("aarch64-macos", Aarch64, "arm64-apple-macosx"),
+    ("thumb-freestanding", Thumb, "thumbv8m.main-none-eabihf"),
+    ("wasm32-freestanding", Wasm32, "wasm32-unknown-unknown"),
+]
+
+private chs_wide_lib() -> string = raw"""
+    @export("seed")
+    type Seed = u256
+
+    @export("on_wide")
+    type OnWide = *extern(*const i256, **u256) -> *u256
+
+    struct Inner
+        a: u8
+        b: u256
+
+    @packed
+    struct Packed
+        a: u8
+        b: u256
+        c: Seed
+        d: [2]i200
+        e: u200
+        f: Inner
+        g: u8
+    end Packed
+
+    struct Outer
+        p: *u256
+        q: **const u256
+        r: *[4]u256
+        s: [2]*i256
+        t: Inner
+        u: [3]u256
+        v: Seed
+        w: *Seed
+        x: u8
+    end Outer
+
+    union Either
+        a: u8
+        b: u256
+
+    struct Box[T]
+        a: u8
+        b: T
+
+    @export("OUTER_SIZE") const OuterSize: usize = sizeof(Outer)
+    @export("OUTER_T") const OuterT: usize = offsetof(Outer, t)
+    @export("OUTER_U") const OuterU: usize = offsetof(Outer, u)
+    @export("OUTER_V") const OuterV: usize = offsetof(Outer, v)
+    @export("OUTER_X") const OuterX: usize = offsetof(Outer, x)
+    @export("INNER_SIZE") const InnerSize: usize = sizeof(Inner)
+    @export("INNER_ALIGN") const InnerAlign: usize = alignof(Inner)
+    @export("INNER_B") const InnerB: usize = offsetof(Inner, b)
+    @export("PACKED_SIZE") const PackedSize: usize = sizeof(Packed)
+    @export("PACKED_D") const PackedD: usize = offsetof(Packed, d)
+    @export("PACKED_E") const PackedE: usize = offsetof(Packed, e)
+    @export("PACKED_F") const PackedF: usize = offsetof(Packed, f)
+    @export("PACKED_G") const PackedG: usize = offsetof(Packed, g)
+    @export("EITHER_SIZE") const EitherSize: usize = sizeof(Either)
+    @export("EITHER_ALIGN") const EitherAlign: usize = alignof(Either)
+    @export("BOX_SIZE") const BoxSize: usize = sizeof(Box[i136])
+    @export("BOX_B") const BoxB: usize = offsetof(Box[i136], b)
+
+    @export("w_in") w_in(p: *const u256, q: *i256, r: **u256, s: *const *const i256) = ()
+    @export("w_out") w_out() -> *u256 = null
+    @export("w_out_const") w_out_const() -> *const i200 = null
+    @export("w_out_arr") w_out_arr() -> *[4]u256 = null
+    @export("w_arr") w_arr(p: *[4]u256, q: *const [2][3]i256, r: *[4]*u256) = ()
+    @export("w_seed") w_seed(p: *Seed, q: *const Seed, r: *[4]Seed) = ()
+    @export("w_cb") w_cb(f: OnWide, g: *extern(*u256) -> *const u256) = ()
+    @export("w_opt") w_opt(p: Option[*nonnull u256], q: Option[*nonnull Inner], r: *nonnull i256) = ()
+    @export("w_held") w_held(o: *Outer, p: *Packed, e: *Either, b: *Box[i136]) = ()
+    @export("w_var") var w_var: u256 = 7
+    @export("w_val") val w_val: [2]i256 = [1, 2]
+    @export("w_ptr") var w_ptr: *u256 = null
+    @export("w_inner") var w_inner: Inner = Inner(1, 2)
+    """
+
+private chs_wide_layout_c() -> string = """
+    _Static_assert(sizeof(mylib_Outer) == OUTER_SIZE, "Outer");
+    _Static_assert(offsetof(mylib_Outer, t) == OUTER_T, "Outer.t");
+    _Static_assert(offsetof(mylib_Outer, u) == OUTER_U, "Outer.u");
+    _Static_assert(offsetof(mylib_Outer, v) == OUTER_V, "Outer.v");
+    _Static_assert(offsetof(mylib_Outer, x) == OUTER_X, "Outer.x");
+    _Static_assert(sizeof(mylib_Inner) == INNER_SIZE, "Inner");
+    _Static_assert(_Alignof(mylib_Inner) == INNER_ALIGN, "Inner's boundary");
+    _Static_assert(offsetof(mylib_Inner, b) == INNER_B, "Inner.b");
+    _Static_assert(sizeof(mylib_Packed) == PACKED_SIZE, "Packed");
+    _Static_assert(offsetof(mylib_Packed, d) == PACKED_D, "Packed.d");
+    _Static_assert(offsetof(mylib_Packed, e) == PACKED_E, "Packed.e");
+    _Static_assert(offsetof(mylib_Packed, f) == PACKED_F, "Packed.f");
+    _Static_assert(offsetof(mylib_Packed, g) == PACKED_G, "Packed.g");
+    _Static_assert(sizeof(mylib_Either) == EITHER_SIZE, "Either");
+    _Static_assert(_Alignof(mylib_Either) == EITHER_ALIGN, "Either's boundary");
+    _Static_assert(sizeof(mylib_Box_i136) == BOX_SIZE, "Box");
+    _Static_assert(offsetof(mylib_Box_i136, b) == BOX_B, "Box.b");
+    _Static_assert(sizeof(seed) == 32 && sizeof w_var == 32 && sizeof w_val == 64, "the storage");
+    """
+
+private chs_wide_use_c() -> string = """
+    static void *on(const void *a, void **b) { (void)a; return *b; }
+    static const void *back(void *a) { return a; }
+    void use(mylib_Outer *o, mylib_Packed *p, mylib_Either *e, mylib_Box_i136 *b);
+    void use(mylib_Outer *o, mylib_Packed *p, mylib_Either *e, mylib_Box_i136 *b) {
+        seed one, four[4];
+        void *at = &one;
+        const void *c = at;
+        void *each[4] = {at, at, at, at};
+        w_in(c, at, &at, &c);
+        at = w_out();
+        c = w_out_const();
+        at = w_out_arr();
+        w_arr(o->u, c, each);
+        w_seed(&one, &one, four);
+        w_cb(on, back);
+        w_opt(NULL, &o->t, w_var);
+        w_held(o, p, e, b);
+        o->p = o->r = o->s[1] = at;
+        o->q = &c;
+        o->w = &o->v;
+        w_ptr = w_inner.b;
+    }
+    """
+
+// clang for `triple` reading `c` beside `header`, as `language`, and what it said where it refused.
+private chs_wide_clang(triple: string, language: string, header: string, c: string) -> Option[string]
+    val dir = make_temp_dir("sysl-chs-w").unwrap()
+
+    write_text(s"$dir/probe.h", header).unwrap()
+    write_text(s"$dir/use.c", s"#include \"probe.h\"\n\n$c").unwrap()
+
+    // The host's C++ library is not these machines': the three headers come from clang itself.
+    val library = if language == "c++" then "-nostdinc++" else "-ffreestanding"
+    val got = capture(cbl_oracle(), [s"--target=$triple", "-ffreestanding", library, "-Wall", "-Wextra", "-Werror",
+                                     "-x", language, "-fsyntax-only", s"$dir/use.c"], "", [], true).unwrap()
+
+    remove_dir_all(dir).unwrap_or(())
+
+    if got.status.ok() then None else Some(got.text + got.err.unwrap_or(""))
+end chs_wide_clang
+
+@test("a header naming an integer wider than the target's C has compiles there, and lays out what sysl does")
+chs_wide_compiles()
+    if !chs_ready() then return
+
+    val backends = clang_backends(cbl_oracle())
+
+    for (name, cpu, triple) in ChsWideTriples
+        if !cbl_has(backends, cpu_backend(cpu)) then continue
+
+        val h = chs_header(chs_wide_lib(), ["--target", name])
+
+        assert(!h.contains("_BitInt("), s"$name\n$h")
+
+        val said = chs_wide_clang(triple, "c", h, chs_wide_layout_c() + chs_wide_use_c())
+
+        assert(said.is_none(), s"$name: ${said.unwrap_or("")}\n$h")
+
+        val plus = chs_wide_clang(triple, "c++", h, "")
+
+        assert(plus.is_none(), s"$name, C++: ${plus.unwrap_or("")}\n$h")
+    end for
+end chs_wide_compiles
+
+@test("behind a pointer such an integer is 'void' with its sysl type beside it, and 'const' stays")
+chs_wide_pointers()
+    if !chs_ready() then return
+
+    val h = chs_header(chs_wide_lib(), ["--target", "aarch64-macos"])
+
+    chs_has(h, "void w_in(const void /* u256 */ * p, void /* i256 */ * q, void /* u256 */ * * r, " +
+               "const void /* i256 */ * const * s);")
+    chs_has(h, "void /* u256 */ * w_out(void);")
+    chs_has(h, "const void /* i200 */ * w_out_const(void);")
+    chs_has(h, "void /* [4]u256 */ * w_out_arr(void);")
+    chs_has(h, "void w_arr(void /* [4]u256 */ * p, const void /* [2][3]i256 */ * q, void /* u256 */ * r[4]);")
+    chs_has(h, "void w_seed(seed * p, const seed * q, seed r[4]);")
+    chs_has(h, "typedef void /* u256 */ * (*on_wide)(const void /* i256 */ *, void /* u256 */ * *);")
+    chs_has(h, "const void /* u256 */ * (*g)(void /* u256 */ *)")
+    chs_has(h, "void w_opt(void /* u256 */ * p, mylib_Inner * q, void /* i256 */ * r);")
+    chs_has(h, "\tvoid /* [4]u256 */ * r;\n\tvoid /* i256 */ * s[2];\n")
+    chs_has(h, "extern void /* u256 */ * w_ptr;")
+end chs_wide_pointers
+
+@test("where C lays such an integer out it is bytes on sysl's boundary, and on none in a '@packed' struct")
+chs_wide_storage()
+    if !chs_ready() then return
+
+    val h = chs_header(chs_wide_lib(), ["--target", "aarch64-macos"])
+
+    chs_has(h, "typedef /* u256 */ SYSL_ALIGNED(16) uint8_t seed[32];")
+    chs_has(h, "\tuint8_t a;\n\t/* u256 */ SYSL_ALIGNED(16) uint8_t b[32];\n} mylib_Inner;")
+    chs_has(h, "\t/* u256 */ SYSL_ALIGNED(16) uint8_t u[3][32];\n\tseed v;\n\tseed * w;\n")
+    chs_has(h, "extern /* u256 */ SYSL_ALIGNED(16) uint8_t w_var[32];")
+    chs_has(h, "\t/* u256 */ uint8_t b[32];\n")
+    chs_has(h, "\t/* i200 */ uint8_t d[2][32];\n\t/* u200 */ uint8_t e[25];\n")
+    chs_has(chs_header(chs_wide_lib(), ["--target", "thumb-freestanding"]),
+            "/* u256 */ SYSL_ALIGNED(8) uint8_t b[32];")
+end chs_wide_storage
+
+@test("a target whose C has the integer keeps it, and so does one of 128 bits or fewer everywhere")
+chs_wide_where_c_has_it()
+    if !chs_ready() then return
+
+    val lib = "struct S\n    a: u8\n    b: u256\n\n" +
+              "@export(\"f\") f(p: *const u256, q: *[4]i256, s: *S) -> *i200 = null\n"
+    val h = chs_header(lib, ["--target", "x86_64-linux"])
+
+    chs_has(h, "_BitInt(200) * f(const unsigned _BitInt(256) * p, _BitInt(256) q[4], mylib_S * s);")
+    chs_has(h, "\tunsigned _BitInt(256) b;\n")
+    assert(!h.contains("SYSL_ALIGNED") && !h.contains("void /*"), h)
+
+    if cbl_has(clang_backends(cbl_oracle()), cpu_backend(X86_64))
+        val said = chs_wide_clang("x86_64-unknown-linux-gnu", "c", h, "")
+
+        assert(said.is_none(), s"${said.unwrap_or("")}\n$h")
+
+    for (name, _, _) in ChsWideTriples
+        val narrow = chs_header("@export(\"g\") g(p: *u96, q: *const i128, r: *[2]u24) = ()\n", ["--target", name])
+
+        chs_has(narrow, "void g(unsigned _BitInt(96) * p, const __int128 * q, unsigned _BitInt(24) r[2]);")
+        assert(!narrow.contains("SYSL_ALIGNED"), narrow)
+end chs_wide_where_c_has_it
+
+@test("C hands sysl a wide integer's bytes through the header and reads back what sysl wrote")
+chs_wide_runs()
+    if !chs_ready() then return
+
+    val lib = "struct Held\n    a: u8\n    b: u256\n    c: u8\n\n" +
+        "@export(\"w_total\") var w_total: u256 = 1\n\n" +
+        "@export(\"w_add\")\nadd(x: *const u256, h: *Held, out: *u256)\n" +
+        "    *out = *x + h.b\n    h.b = w_total\n    w_total = *x\n    h.c = h.a + 1\n"
+    val root = chs_project(lib)
+    val built = chs_cli(["sysl", "build-c", root, "-o", s"$root/lib.a", "--header", s"$root/probe.h"])
+
+    assert_eq(built.0, 0, built.1)
+    write_text(s"$root/main.c", """
+        #include <stdio.h>
+        #include <string.h>
+        #include "probe.h"
+        int main(void) {
+            _Alignas(16) unsigned char x[32] = {0}, out[32];
+            mylib_Held h;
+            memset(&h, 0, sizeof h);
+            x[0] = 200; x[31] = 5;
+            ((unsigned char *)&h.b)[0] = 100; ((unsigned char *)&h.b)[31] = 2;
+            h.a = 8;
+            w_add((const void *)x, &h, (void *)out);
+            printf("%d %d %d ", out[0], out[1], out[31]);
+            printf("%d %d %d ", ((unsigned char *)&h.b)[0], ((unsigned char *)&h.b)[31], h.c);
+            printf("%d %d\\n", ((unsigned char *)&w_total)[0], ((unsigned char *)&w_total)[31]);
+            return 0;
+        }
+        """).unwrap()
+
+    val cc = find_clang(host_target(), None).unwrap()
+    val linked = capture(cc, ["-std=c11", "-Wall", "-Werror", s"-I$root", s"$root/main.c", s"$root/lib.a",
+                              "-o", s"$root/main"], "", [], true).unwrap()
+
+    assert(linked.status.ok(), linked.text + linked.err.unwrap_or(""))
+
+    val ran = capture(s"$root/main", [], "", [], true).unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(ran.text, "44 1 7 1 0 9 200 5\n")
+end chs_wide_runs

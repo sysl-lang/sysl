@@ -1,0 +1,158 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+
+// **How a generated header names an integer wider than any the target's C has.**
+//
+// clang takes a `_BitInt` of at most 128 bits on AArch64, 32-bit Arm and WebAssembly (`cabi.sysl`'s
+// `c_bitint_limit`), so a header there cannot say `_BitInt(256)` even behind a pointer. Such an integer
+// crosses by value nowhere -- the checks refuse it -- and what is left is two positions:
+//
+//   - **Behind a pointer it is `void`**, with the sysl type in a comment: `const void /* u256 */ * p`. A
+//     pointer to an array of them is the same, since C has no array of `void`.
+//   - **Where C lays storage out it is its bytes**: a field of a struct the header defines, an exported
+//     variable, the `typedef` of an exported `type`. `SYSL_ALIGNED(16) uint8_t b[32]` has the size and
+//     the boundary sysl gives the integer, so every field after it is where sysl put it.
+//
+// Both are written as types `c_header.sysl` already spells -- a type with a C name of its own, which is
+// what a measured `c type` is -- so the declarator walk is the same one everywhere. A target whose C has
+// every width gets its types back untouched.
+
+private struct WideHeader
+    layout: TargetLayout
+    target: Target
+
+    // Each struct met, beside the header's copy of it: one that reaches itself through a pointer finds
+    // the copy in progress.
+    structs: *Buf[(Type, Type)]
+end WideHeader
+
+// The exported functions with every such integer spelled as above.
+wide_header_exports(target: Target, funcs: Buf[TFunc]) -> Buf[TFunc]
+    if c_bitint_limit(target).is_none() then return funcs
+
+    var structs: Buf[(Type, Type)] = buf()
+    val w = WideHeader(layout_for(target), target, &structs)
+    var out: Buf[TFunc] = buf()
+
+    for f in funcs
+        var params: Buf[(string, Type)] = buf()
+
+        for p in f.params
+            params.push((p.0, wide_stored(w, p.1)))
+
+        out.push(f with { params = params, ret_ty = wide_stored(w, f.ret_ty) })
+    end for
+
+    out
+end wide_header_exports
+
+// The exported variables, the same way.
+wide_header_storage(target: Target, vals: Buf[TVal]) -> Buf[TVal]
+    if c_bitint_limit(target).is_none() then return vals
+
+    var structs: Buf[(Type, Type)] = buf()
+    val w = WideHeader(layout_for(target), target, &structs)
+    var out: Buf[TVal] = buf()
+
+    for v in vals
+        out.push(v with { ty = wide_stored(w, v.ty) })
+
+    out
+end wide_header_storage
+
+// A type where C reads a value of it.
+private wide_stored(w: WideHeader, t: Type) -> Type = t match
+    Constrained(d) ->
+        if d.cname.is_none() && is_wide_int(w, t) then wide_bytes(w, t, w.layout.size(t), true)
+        else
+            Constrained(ConstrainedType(d.name, wide_stored(w, d.base), d.derived, d.lo, d.hi,
+                                        d.exclusive_hi, d.pred_fn, d.cname, d.wrapping, d.generic,
+                                        d.targs, d.c_spelling))
+    Volatile(inner) -> Volatile(wide_stored(w, *inner))
+    Ptr(inner, ro, nn) -> Ptr(wide_pointee(w, *inner), ro, nn)
+    Array(n, elem, term) -> Array(n, wide_stored(w, *elem), term)
+    CFn(ps, r, keeps) ->
+        var params: Buf[Type] = buf()
+
+        for p in ps
+            params.push(wide_stored(w, p))
+
+        CFn(params, wide_stored(w, *r), keeps)
+    Struct(d) -> wide_struct(w, t, d)
+
+    // An `Option` of a pointer that is never null is that pointer to C, and any other enum with a
+    // payload is in no header. An exported name inside one is spelled as what it stands for.
+    Enum(d) ->
+        if option_of_nonnull_pointer(t)
+            var targs: Buf[Type] = buf()
+
+            targs.push(wide_stored(w, nameless(d.targs[0])))
+            Enum(EnumType(d.base, targs, d.simple, d.variants, d.underlying, d.unique))
+        else if is_wide_int(w, t) then wide_bytes(w, t, w.layout.size(t), true)
+        else t
+    _ -> if is_wide_int(w, t) then wide_bytes(w, t, w.layout.size(t), true) else t
+end wide_stored
+
+// A type behind a pointer: `void` where nothing of it but its address can be said.
+private wide_pointee(w: WideHeader, t: Type) -> Type =
+    if only_wide_ints(w, t) then c_named(s"void /* ${type_show(t)} */", Unit) else wide_stored(w, t)
+
+// Whether `t` is such an integer, or an array of them at any depth. An exported `type` is spelled by its
+// name, which the header has declared, and so is not one.
+private only_wide_ints(w: WideHeader, t: Type) -> bool = t match
+    Constrained(d) -> d.cname.is_none() && only_wide_ints(w, d.base)
+    Volatile(inner) -> only_wide_ints(w, *inner)
+    Array(_, elem, _) -> only_wide_ints(w, *elem)
+    _ -> is_wide_int(w, t)
+
+private is_wide_int(w: WideHeader, t: Type) -> bool =
+    c_int_bits(t).is_some() && c_too_wide(t, w.target).is_some()
+
+// The integer as `size` bytes, on its own boundary unless what holds it is packed: clang keeps an
+// alignment written on a field even where the struct around it is packed.
+private wide_bytes(w: WideHeader, t: Type, size: usize, aligned: bool) -> Type
+    val boundary = if aligned then s"SYSL_ALIGNED(${w.layout.align(t)}) " else ""
+
+    Array(int(size), c_named(s"/* ${type_show(t)} */ ${boundary}uint8_t", byte_type()), buf())
+end wide_bytes
+
+// A type C calls `name`. It is a `new` type, so that nothing which sees through a plain second name
+// takes the spelling off again.
+private c_named(name: string, base: Type) -> Type =
+    constrained_exported(name, base, true, None, None, false, None, None, false, Some(CSpelling(name, buf())))
+
+// A struct whose fields are spelled for the header. One the header lays out in no fields -- opaque, a
+// bitfield struct, one with C bitfields -- is itself.
+private wide_struct(w: WideHeader, t: Type, d: &StructType) -> Type
+    if d.opaque || !d.c_bits.is_empty() || bitfield_ranges(d).is_some() then return t
+
+    for item in *w.structs
+        if type_eq(item.0, t) then return item.1
+
+    val copy: &StructType = StructType(d.base, d.targs, buf(), d.packed, d.min_align, d.cname, d.opaque,
+                                       d.big_endian, d.guarded, d.union_layout, d.c_bits, d.promised,
+                                       d.unique, d.promise_asks)
+    val made = Struct(copy)
+
+    w.structs.push((t, made))
+
+    for item in d.fields
+        copy.fields.push((item.0, if d.packed then wide_packed(w, d, item.1) else wide_stored(w, item.1)))
+
+    made
+end wide_struct
+
+// A field of a `@packed` struct, which sits on no boundary. The integer itself is held in the bytes the
+// layout holds it in there, fewer than its room for a width such as 200, so an exported name for it,
+// whose `typedef` has the whole room, does not serve.
+private wide_packed(w: WideHeader, d: &StructType, t: Type) -> Type
+    if is_wide_int(w, t) then return wide_bytes(w, t, w.layout.stored_size(d, t), false)
+
+    wide_packed_elements(w, t)
+end wide_packed
+
+// An array in a packed struct, whose elements step by their whole room.
+private wide_packed_elements(w: WideHeader, t: Type) -> Type = t match
+    Array(n, elem, term) -> Array(n, wide_packed_elements(w, *elem), term)
+    _ -> if is_wide_int(w, t) then wide_bytes(w, t, w.layout.size(t), false) else wide_stored(w, t)
