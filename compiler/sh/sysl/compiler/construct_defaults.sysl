@@ -1,0 +1,135 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// The type arguments a construction takes from its declaration's defaults: `Short('c')` of an
+// `enum Arg[A = string]` is an `Arg[string]` where nothing in the program says what `A` is
+// (`reference/generics.md § A construction takes a default last`).
+//
+// **A default is the last resort, and what settles a construction may stand anywhere in the body
+// around it**: another argument of the call it is written in, the arm beside it, an early `return`, a
+// later use of the binding it is the value of. So a construction whose parameter is still open is
+// refused where it is read, as one without a default is, which is what lets each of those speak, and
+// files its place. Only a refusal that is still standing when the whole body has been read is one
+// nothing answered; the body is then read again with that construction, and no other, taking its
+// defaults.
+
+// Reads a body, or another expression no reading stands around, and again for as long as a reading
+// leaves a construction refused that has defaults to take. Every round but the last adds a place no
+// earlier one had, so there are at most as many as the body has constructions.
+taking_defaults[T](cx: &Analyzer, read: () -> T) -> T
+    val outer = cx.taken_defaults
+    val met = cx.an.held_defaults.len()
+    val taken: Buf[Span] = buf()
+
+    cx.taken_defaults = Some(taken)
+
+    loop
+        val tried = begin_trial(cx)
+        val scope = cx.scope_mark()
+        val got = read()
+
+        if !take_held(cx, taken, tried.said, met)
+            keep_trial(cx)
+            cx.an.held_defaults.truncate(met)
+            cx.taken_defaults = outer
+            return got
+        end if
+
+        discard_trial(cx, tried)
+        cx.rewind_scope(scope)
+
+        // What a branch was refused at before is a fact of the constructions in it.
+        cx.refused_forms.clear()
+end taking_defaults
+
+// Lets each construction still refused since the `said`th complaint take its defaults. Answers
+// whether there was one that had not.
+private take_held(cx: &Analyzer, taken: Buf[Span], said: usize, met: usize) -> bool
+    var any = false
+
+    if cx.an.held_defaults.len() == met then return false
+
+    for i in said..<cx.an.found.len()
+        val at = cx.an.found[i].diag.span
+
+        if held_complaint(cx, i) && !taken.contains(at)
+            taken.push(at)
+            any = true
+
+    any
+end take_held
+
+// Whether the `i`th complaint is of a construction that has defaults to take.
+private held_complaint(cx: &Analyzer, i: usize) -> bool
+    val d = cx.an.found[i]
+
+    if !d.diag.message.starts_with(UNSETTLED_TARG) then return false
+
+    for h in cx.an.held_defaults
+        if h.1 == d.diag.span && h.0 == d.src.name then return true
+
+    false
+end held_complaint
+
+// Whether the construction at `site` takes its declaration's defaults in this reading.
+takes_defaults(cx: &Analyzer, site: Span) -> bool = cx.taken_defaults match
+    Some(taken) -> taken.contains(site)
+    None -> false
+
+// How many constructions take theirs in this reading: a body read under more of them may come to
+// another result (`body_results.sysl`).
+defaults_taken(cx: &Analyzer) -> usize = cx.taken_defaults.map(t -> t.len()).unwrap_or(0)
+
+// Files a construction refused at `site` for a parameter nothing settled, where every parameter left
+// open has a default. A value in it that could not be read has made its own complaint since the
+// `said`th. Where that is a construction with defaults of its own, it goes first, since what it comes
+// to may settle this one. Any other (`null`) may take its type from the default, so the refusal is
+// this construction's until it has been read with it.
+hold_defaults(cx: &Analyzer, site: Span, name: string, tparams: Buf[string], tdefaults: Buf[TypeBinding],
+              targs: Buf[Type], said: usize)
+    if cx.taken_defaults.is_none() || takes_defaults(cx, site) then return
+
+    var open: Option[string] = None
+
+    for i in 0..<targs.len()
+        if targs[i] == Unknown
+            if binding_named(tdefaults, tparams[i]).is_none() then return
+            if open.is_none() then open = Some(tparams[i])
+        end if
+
+    if open.is_none() then return
+
+    for i in said..<cx.an.found.len()
+        if held_complaint(cx, i) then return
+
+    cx.an.restore_complaints(said)
+    cx.fault(site, s"$UNSETTLED_TARG '${open.unwrap()}' of '$name' here — annotate the expected type")
+    cx.an.held_defaults.push((cx.scope.src.name, site))
+end hold_defaults
+
+// The payload-free variant `name` of the generic enum `key`, at its declared defaults, where the
+// construction at `site` takes them. Where it does not yet, it is filed as one that may.
+default_variant(cx: &Analyzer, span: Span, site: Span, key: string, name: string) -> Option[TExpr]
+    val decl = cx.an.tables.types.get(key)?
+    val ed = decl.kind match
+        EnumOf(e) -> e
+        _ -> return None
+
+    if cx.taken_defaults.is_none() || ed.tdefaults.len() < ed.tparams.len() then return None
+
+    if !takes_defaults(cx, site)
+        cx.an.held_defaults.push((cx.scope.src.name, site))
+        return None
+    end if
+
+    val targs = solve(cx.an, decl.scope, cx.scope, site, key, ed.tparams, buf(), buf(), None, None,
+                      buf(), ed.bounds, no_bindings(), buf(), None, ed.tdefaults, ed.tvalues)
+
+    if targs.any(t -> t == Unknown) then return None
+
+    reinstantiate_at(cx.an, cx.scope, site, key, targs) match
+        Enum(d) -> d.variant(name).map(v -> TExpr(span, TEnumNew(Enum(d), v, buf())))
+        _ -> None
+end default_variant

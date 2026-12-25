@@ -1938,12 +1938,14 @@ private struct_call(cx: &Analyzer, span: Span, key: string, written: string, arg
         // **A written list is the answer and nothing is inferred**, which is the whole of why a
         // reader writes one: `Buf[4](1)` says which instantiation where neither the values nor what
         // receives them could.
+        val said = cx.an.complaints()
         val targs = if !named_targs.is_empty() then named_targs
         else struct_targs(cx, span, key, decl.unwrap().scope, sd.unwrap(), args, expected)
 
         for i in 0..<targs.len()
             if targs[i] == Unknown
                 voice_unknown_fields(cx, sd.unwrap(), args)
+                hold_defaults(cx, span, qualified_name(key), sd.unwrap().tparams, sd.unwrap().tdefaults, targs, said)
                 return bad_expr(span)
             end if
 
@@ -2429,7 +2431,7 @@ private struct_targs(cx: &Analyzer, span: Span, key: string, home: Scope, sd: St
                    buf())
 
     solve(cx.an, home, cx.scope, span, key, sd.tparams, field_refs, prov, None, expected, soft, sd.bounds,
-          buf())
+          buf(), buf(), None, if takes_defaults(cx, span) then sd.tdefaults else buf(), sd.tvalues)
 end struct_targs
 
 // **A value the solve could not read is read once more, for real, so that what it could not answer
@@ -3138,7 +3140,7 @@ private payload_fit(cx: &Analyzer, span: Span, named_at: Span, key: string, name
     val vd = found.unwrap()
     val pooled = cx.partials.len()
     val tried = begin_trial(cx)
-    val made = variant_instance(cx, span, named_at, key, decl.scope, ed, vd, args, seeded_for(cx, span, key))
+    val made = variant_instance(cx, span, named_at, key, decl.scope, ed, vd, args, seeded_for(cx, span, key), true)
 
     val fit = made match
         VsFound(en, v) ->
@@ -3240,7 +3242,7 @@ end variant_decl_named
 
 private variant_instance(cx: &Analyzer, span: Span, named_at: Span, key: string, home: Scope,
                          ed: EnumDecl, vd: EnumVariantDecl, args: Buf[Expr],
-                         known: Buf[Binding]) -> VariantSolve
+                         known: Buf[Binding], judging: bool = false) -> VariantSolve
     // The fields a construction may leave out are the defaulted ones, which settle nothing: a default
     // never poisons the solve, only written values do.
     if !fills_fields(vd.fields, args) then return VsNone
@@ -3277,9 +3279,12 @@ private variant_instance(cx: &Analyzer, span: Span, named_at: Span, key: string,
     yield_to_boxes(cx, home, ed.tparams, field_refs, values, prov, &soft, known, buf(), None, None, None,
                    buf())
 
+    // A candidate being judged among several enums of the name is judged by its values alone
+    // (`payload_fit`): a default says nothing of which enum is meant.
+    val at_defaults = !judging && takes_defaults(cx, named_at)
     val mark = cx.an.complaints()
     val targs = solve(cx.an, home, cx.scope, span, key, ed.tparams, field_refs, prov, None, None, soft,
-                      ed.bounds, known)
+                      ed.bounds, known, buf(), None, if at_defaults then ed.tdefaults else buf(), ed.tvalues)
 
     cx.an.restore_complaints(mark)
 
@@ -3288,6 +3293,9 @@ private variant_instance(cx: &Analyzer, span: Span, named_at: Span, key: string,
             if cx.merging > 0 then cx.partials.push((span, key, targs))
 
             voice_unsolved_variant(cx, named_at, ed, vd.name, field_refs, given, prov, i)
+
+            if !judging then hold_defaults(cx, named_at, vd.name, ed.tparams, ed.tdefaults, targs, mark)
+
             return VsSaid(names_left_open(ed.tparams, targs))
         end if
 

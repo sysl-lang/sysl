@@ -1790,7 +1790,7 @@ storage_type(a: &Analysis, key: string, d: ValueDecl, writable: bool) -> Type
 
     val cx = analyzer_for(a, d.scope)
     val tried = begin_trial(cx)
-    val ty = texpr_type(type_expr(cx, d.init.unwrap(), None))
+    val ty = texpr_type(taking_defaults(cx, () -> type_expr(cx, d.init.unwrap(), None)))
 
     discard_trial(cx, tried)
     a.vals_in_progress.truncate(a.vals_in_progress.len() - 1)
@@ -1835,9 +1835,17 @@ variant_expr(cx: &Analyzer, span: Span, name: string, expected: Option[Type]) ->
     // `else` a second time once the `then` has said what the `Option` carries.
     val open = unsettled_variant(cx, name, expected)
 
-    if open.is_some() then
+    if open.is_some()
+        // Only of the one enum the name can mean: a default settles no tie between two.
+        val homes = variant_homes(cx, name)
+        val meant = if homes.len() == 1 then Some(homes[0]) else imported_variant_enum(cx, name)
+        val made = meant.and_then(key -> default_variant(cx, span, span, key, name))
+
+        if made.is_some() then return made.unwrap()
+
         return cx.err(span, s"$UNSETTLED_TARG '${open.unwrap()}' of '$name' here — " +
                       "annotate the expected type")
+    end if
 
     val found = variant_of(cx, name, expected)
 
