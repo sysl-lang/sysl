@@ -1109,6 +1109,44 @@ main()
 42
 ```
 
+**A buffer a function or a method answered holding an address lends what is read out of it as well**: an
+element, one popped, one a loop hands out, one read through a `view()` or a cut of the view, is what the
+call put there.
+
+```sysl
+import sysl.buf.*
+
+var stash: Buf[*int] = buf()
+
+one(p: *int) -> Buf[*int]
+    var b: Buf[*int] = buf()
+
+    b.push(p)
+    b
+end one
+
+keep(p: *int)
+    val v = one(p).view()
+
+    stash.push(v[0])
+end keep
+
+run()
+    var x = 41
+
+    keep(&x)
+end run
+```
+
+```error
+'keep' keeps its parameter 'p' (it is passed to 'push', which keeps it), and '&x' is the address of a local of 'run'
+```
+
+**What a callee puts back in the object it read it out of has not left it**: `self.last = self.next`, a
+list filtered into a new buffer and stored back in its field, an element pushed onto the buffer it was
+read from. Whoever reaches the object reached the value before. An element put in *another* buffer of the
+object has left, since that buffer may be shared with something that lasts longer.
+
 A pointer the callee **read out of** what it was handed — `q.first()` answering `self.head` — is
 somebody else's address, and is the caller's to keep.
 
@@ -1259,6 +1297,10 @@ one C programs live by — **a pointer handed to a call is borrowed for the call
   a C function holding a pointer past the call without saying so is a wrong declaration.
 - **There is no whole-program answer**: no table of the bodies a call through an object or a pointer
   may land in is consulted, since which one it lands in is decided when the program runs.
+- **What is read out of a buffer such a call answered is not followed.** `drain(s: *Source)` storing an
+  element of `s.give()` is taken to keep nothing of `s`, so an implementation whose `give` answers a
+  buffer built around an address its object holds has to answer for that address itself: it must outlive
+  whatever keeps the elements.
 
 ```sysl
 @answers(s)
