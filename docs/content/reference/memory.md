@@ -2806,13 +2806,78 @@ this '=' writes 'at[0]', which 'n' reaches, and 'n' is lent to the threads of th
 
 **What C was given to keep is what the program says it keeps**: an argument of a parameter the
 declaration's [`@keeps`](/reference/ffi/#keeps--a-c-function-that-holds-on-to-a-pointer) names, an
-object given away by `into_raw`, and an address stored through a raw pointer in a struct or a pointer
-of a type the `extern` answers a pointer to, anywhere in the program and at any time. Where one of
-those may lead to what is lent, by its type, a foreign call may answer it. The declaration is trusted:
-a C function that keeps a pointer it was handed and whose `extern` does not say so, or that answers a
-`*u8` to such a struct, may hand a lent object back unseen. A function C can call back into is handed only
-what C has, so its writes through its own parameters are judged by what the foreign call that may run
-it was handed.
+object given away by `into_raw`, an address stored in a variable C shares (an `extern` one, or one the
+program exports), and an address stored through a raw pointer in a struct or a pointer of a type the
+`extern` answers a pointer to, anywhere in the program and at any time. Where one of those may lead to
+what is lent, by its type, a foreign call may answer it, and a variable C shares may hold it. The
+declaration is trusted: a C function that keeps a pointer it was handed and whose `extern` does not say
+so, or that answers a `*u8` to such a struct, may hand a lent object back unseen.
+
+**A function C can call back into is handed only what C has**, so its writes through its own parameters
+are judged by what the foreign call that may run it was handed and by what C was given to keep, an
+address stored in a struct that *any* `extern` answers a pointer to included. A child may sort its own
+array with a comparison of the program's, whatever other functions of the program write:
+
+```sysl
+import sysl.threads.scope
+
+extern qsort(base: *int, n: usize, size: usize, cmp: *extern(*int, *int) -> i32)
+
+struct Reading
+    power: int
+
+bump(r: &Reading) = r.power += 1
+ascending(a: *int, b: *int) -> i32 = *a - *b
+
+main()
+    val r: &Reading = Reading(7)
+    val sum = scope((s) ->
+        s.spawn(() ->
+            var xs = [3, 1, 2]
+
+            qsort(&xs[0], 3, 4, &ascending)
+            r.power + xs[0]
+        ).join())
+    val later = &bump
+
+    println(sum, usize(later) != 0)
+```
+
+```output
+8 true
+```
+
+while a foreign call is refused where a function C can call would be handed what is lent, or finds it
+in a module variable:
+
+```sysl
+import sysl.threads.scope
+
+extern "getpid" c_run() -> i32
+extern "optarg" c_current: *Reading
+
+struct Reading
+    power: int
+
+@export("on_reading")
+on_reading(r: *Reading)
+    r.power += 1
+
+main()
+    val r: &Reading = Reading(7)
+
+    c_current = &*r
+
+    println(scope((s) ->
+        s.spawn(() ->
+            c_run()
+            r.power
+        ).join()))
+```
+
+```error
+this 'c_run' writes a 'Reading' that 'r' reaches, and 'r' is lent to the threads of this scope, which may be reading it at the same moment
+```
 
 A symbol the program exports itself runs only that function, and is judged by its body. The standard
 library's output (every `println` and `eprints`) and a scoped thread's join and lock waits run no code

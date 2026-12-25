@@ -204,6 +204,16 @@ private struct LendCx
     kept: bool = false
     before: Set[string] = set()
 
+    // The module storage C reads by its symbol: an `extern` variable and an exported one, with the types
+    // of the places in it whose address is taken. And whether C's own storage may hold what may be lent,
+    // so that C hands it to a function it calls back into.
+    shared: Map[string, Type] = map()
+    exposed: Buf[Type] = buf()
+    handed: bool = false
+
+    // The `ref` names of the body `note_kept` is reading, with the places they stand for.
+    refs: Map[string, TExpr] = map()
+
     // The bodies checked as scopes.
     roots: Set[string] = set()
 end LendCx
@@ -229,7 +239,7 @@ end PointerUse
 
 // -- the check ------------------------------------------------------------------------------------
 
-check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf[TExtern])
+check_lends(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TVtable], externs: Buf[TExtern])
     if !a.lends then return
 
     var byname: Map[string, TFunc] = map()
@@ -349,8 +359,20 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
             for k in keys
                 lent.add(k)
 
+    for x in reached_extern_vars(a)
+        cx.shared.put(x.symbol, x.ty)
+
+    for v in vals
+        if v.exported.is_some() then cx.shared.put(v.symbol, v.ty)
+
     for f in funcs
         note_kept(cx, lent, f)
+
+    // A variable C shares, written through its address.
+    for t in cx.exposed
+        if leads(t) && cx.before.has(cell_key(t)) then cx.kept = true
+
+    cx.handed = c_holds(cx, externs, entered)
 
     for item in regions
         cx.roots.add(item.0)
@@ -841,8 +863,9 @@ private thread_entry(cx: &LendCx, name: string) -> bool = cx.funcs.get(name) mat
     None -> false
 
 // What a function C can call back into writes, answers and stores. **What C hands it is what C has**:
-// what the foreign call that runs it was handed, and what the program let C keep (`foreign_answer`), so
-// what it writes through its parameters is kept apart, under the first one here.
+// what the foreign call that runs it was handed, and what the program let C keep (`foreign_answer`) or
+// stored in C's own storage (`c_holds`), so what it writes through its parameters is kept apart, under
+// the first one here.
 private join_callback(cx: &LendCx, out: &LendSum, s: &LendSum)
     if out.opaque == "" then out.opaque = s.opaque
 
@@ -994,8 +1017,10 @@ private foreign_sum(cx: &LendCx, x: TExtern) -> &LendSum
     for k in cx.back.glob
         s.glob.add(k)
 
+    val given = if cx.handed then fact_join(s.answer, fact_unknown()) else s.answer
+
     for k in cx.back.top[0]
-        note_write(s, s.answer, k)
+        note_write(s, given, k)
 
     // The library's own thread start: C is handed the entry there and nowhere else.
     if std_module(module_of(x.name)) && takes_code(x) then join_whole(s, cx.started)
@@ -1280,7 +1305,7 @@ private note_def_write(sink: &DefSink, named: TExpr, value: TExpr) = frame_root(
         // A field is followed by its type (`field_fact`), and a module variable by its name.
         val through = *place.kind match
             TField(_, _, _) -> false
-            _ -> module_root(place).is_none()
+            _ -> module_root(sink.aliases, place).is_none()
 
         if through && leads(texpr_type(place)) then sink.stored.push((cell_key(texpr_type(place)), value))
 
@@ -1474,10 +1499,19 @@ end field_fact
 
 // The same of a module variable of type `t`.
 private var_fact(cx: &LendCx, symbol: string, t: Type) -> Fact
-    if cx.stale.is_empty() then return fact_clean()
+    // A variable C shares is C's storage: C may have put there any address it kept.
+    if cx.kept && cx.shared.has(symbol) then return fact_unknown()
+
+    var seen: Set[string] = set()
+    var held = fact_clean()
+
+    // What was stored through a raw pointer before the scope is found behind the variable, as it is behind
+    // what a foreign call answers.
+    if stored_before(cx, t, &seen) then held = fact_held(fact_unknown())
+    if cx.stale.is_empty() then return held
 
     val key = var_key(symbol)
-    val put = slot_fact(cx, key)
+    val put = fact_join(held, slot_fact(cx, key))
 
     if cx.loose.has(key) then fact_join(put, slot_fact(cx, cell_key(t))) else put
 end var_fact
@@ -1588,16 +1622,62 @@ private stored_before(cx: &LendCx, t: Type, seen: *Set[string]) -> bool
     false
 end stored_before
 
+// Whether C may have, in storage of its own the program reached, an address the program put there: by
+// what a foreign function answers or puts through a pointer to a pointer, what a variable C shares
+// leads to, and what C hands a function it calls. **What one foreign function answers, another may read**,
+// and hand what it finds to a function it calls back into, whose parameters say nothing of where C found
+// it: so this is asked of the whole program, where `foreign_answer` asks it of the one call.
+private c_holds(cx: &LendCx, externs: Buf[TExtern], entered: Buf[string]) -> bool
+    var seen: Set[string] = set()
+
+    for x in externs
+        if stored_before(cx, x.ret_ty, &seen) then return true
+
+        for t in x.params
+            if puts_before(cx, t) then return true
+    end for
+
+    for item in cx.shared
+        if stored_before(cx, item.1, &seen) then return true
+
+    for name in entered
+        cx.funcs.get(name) match
+            Some(f) ->
+                for item in f.params
+                    if stored_before(cx, item.1, &seen) then return true
+            None -> ()
+    end for
+
+    false
+end c_holds
+
+// Whether C, handed a `t`, may put there a pointer to storage of its own holding such an address.
+private puts_before(cx: &LendCx, t: Type) -> bool
+    val inner = pointee_of_raw(t).unwrap_or(Unit)
+    var seen: Set[string] = set()
+
+    if pointee_of_raw(inner).is_some() then return stored_before(cx, inner, &seen)
+
+    underlying(inner) match
+        Struct(d) ->
+            for item in d.fields
+                if pointee_of_raw(item.1).is_some() && stored_before(cx, item.1, &seen) then return true
+        _ -> ()
+
+    false
+end puts_before
+
 // -- what C keeps -----------------------------------------------------------------------------------
 
 // **C answers no address the program did not let it have.** What a foreign call answers, and what it
 // puts through a pointer to a pointer, leads to C's own storage; to what its own pointer arguments
 // reach; to what a function C can call back into answered; and to what the program let C keep: an
 // argument of a parameter the declaration's `@keeps` names, an object given away by `into_raw`, and an
-// address stored through a raw pointer, where C's own storage may be, in a type the function answers a
-// pointer to. **The declaration is trusted**, as it is everywhere (`reference/ffi.md § @keeps`): a C
-// function that keeps a pointer and does not say so, or answers a type its declaration does not name, is
-// not seen here.
+// address stored in a variable C shares, or through a raw pointer, where C's own storage may be, in a
+// type the function answers a pointer to -- or any foreign function does, where this one answers a
+// pointer to a struct or calls back into the program (`c_holds`). **The declaration is trusted**, as it
+// is everywhere (`reference/ffi.md § @keeps`): a C function that keeps a pointer and does not say so, or
+// answers a type its declaration does not name, is not seen here.
 //
 // What was kept is asked of the **whole program**, not of what a scope runs, since C may have been handed
 // it at any time before; and it is asked by type (`may_be_lent`), since what is lent now was made by code
@@ -1606,8 +1686,14 @@ end stored_before
 private note_kept(cx: &LendCx, lent: Set[string], f: TFunc)
     if std_module(f.declared_in) then return
 
+    cx.refs = map()
+    walk_whole(f, TWalk(false, e -> (), w -> (), s -> note_ref_name(cx, s)))
     walk_whole(f, TWalk(true, e -> kept_by_node(cx, lent, e), w -> kept_by_write(cx, lent, w.place, w.value), s -> ()))
 end note_kept
+
+private note_ref_name(cx: &LendCx, s: TStmt) = s match
+    TRefDecl(name, _, place) -> cx.refs.put(name, place)
+    _ -> ()
 
 private kept_by_node(cx: &LendCx, lent: Set[string], e: TExpr) = *e.kind match
     TCall(name, args, _, _) -> cx.externs.get(name) match
@@ -1624,6 +1710,9 @@ private kept_by_node(cx: &LendCx, lent: Set[string], e: TExpr) = *e.kind match
             for item in args
                 if may_be_lent(cx, lent, item) then cx.kept = true
     TIntoRaw(value, _) -> if may_be_lent(cx, lent, value) then cx.kept = true
+    TAddrOf(place, _) -> module_root(cx.refs, place) match
+        Some(symbol) -> if cx.shared.has(symbol) then cx.exposed.push(texpr_type(place))
+        None -> ()
     TStore(place, value, _, _) -> kept_by_write(cx, lent, place, value)
     _ -> ()
 
@@ -1632,7 +1721,7 @@ private note_handed_beside(cx: &LendCx, lent: Set[string], args: Buf[TExpr])
     if args.len() < 2 then return
 
     for i in 0..<args.len()
-        val symbol = handed_variable(args[i])
+        val symbol = handed_variable(cx, args[i])
 
         if symbol.is_none() then continue
 
@@ -1640,9 +1729,9 @@ private note_handed_beside(cx: &LendCx, lent: Set[string], args: Buf[TExpr])
             if j != i && names_lent(cx, lent, args[j]) then stale_slot(cx, var_key(symbol.unwrap()), fact_lent())
 end note_handed_beside
 
-private handed_variable(x: TExpr) -> Option[string] = *x.kind match
-    TAddrOf(place, _) -> handed_variable(place)
-    _ -> if leads(texpr_type(x)) then module_root(x) else None
+private handed_variable(cx: &LendCx, x: TExpr) -> Option[string] = *x.kind match
+    TAddrOf(place, _) -> handed_variable(cx, place)
+    _ -> if leads(texpr_type(x)) then module_root(cx.refs, x) else None
 
 // Whether a value is made out of a local that may lead to what some scope lends. One that names none was
 // made on the spot.
@@ -1663,15 +1752,18 @@ private note_lent_name(cx: &LendCx, lent: Set[string], met: &NamedLent, e: TExpr
     TLoad(_, ty) -> if !met.found && leads_to_lent(cx, lent, ty) then met.found = true
     _ -> ()
 
-private kept_by_write(cx: &LendCx, lent: Set[string], place: TExpr, value: TExpr)
-    module_root(place) match
+private kept_by_write(cx: &LendCx, lent: Set[string], named: TExpr, value: TExpr)
+    val place = named_place(cx.refs, named)
+
+    module_root(cx.refs, place) match
         Some(symbol) ->
             if names_lent(cx, lent, value) then stale_slot(cx, var_key(symbol), fact_lent())
+            if cx.shared.has(symbol) && may_be_lent(cx, lent, value) then cx.kept = true
 
             return
         None -> ()
 
-    if !leads(texpr_type(place)) || !through_raw(place) || !may_be_lent(cx, lent, value) then return
+    if !leads(texpr_type(place)) || !through_raw(cx.refs, place) || !may_be_lent(cx, lent, value) then return
 
     *place.kind match
         TField(recv, i, _) -> cx.before.add(ff_key(texpr_type(recv), i))
@@ -1685,10 +1777,13 @@ private kept_by_write(cx: &LendCx, lent: Set[string], place: TExpr, value: TExpr
         _ -> ()
 end kept_by_write
 
-private through_raw(place: TExpr) -> bool = *place.kind match
+private through_raw(refs: Map[string, TExpr], place: TExpr) -> bool = *place.kind match
+    TLoad(name, _) -> refs.get(name) match
+        Some(p) -> through_raw(refs, p)
+        None -> false
     TDeref(inner, _) -> pointee_of_raw(texpr_type(inner)).is_some()
-    TField(r, _, _) -> through_raw(r)
-    TIndex(r, _, _) -> pointee_of_raw(texpr_type(r)).is_some() || through_raw(r)
+    TField(r, _, _) -> through_raw(refs, r)
+    TIndex(r, _, _) -> pointee_of_raw(texpr_type(r)).is_some() || through_raw(refs, r)
     _ -> false
 
 // Whether a value may lead to what some scope lends, by its type alone, or by the place it is the address
@@ -1753,6 +1848,14 @@ private foreign_answer(cx: &LendCx, x: TExtern) -> Fact
     var out = if cx.kept then fact_unknown() else fact_clean()
     var bits = 0u64
     var met: Set[string] = set()
+
+    // A pointer to a struct may be one C read in storage another call answered. One to a number says
+    // nothing, and is what every allocation answers.
+    if cx.handed
+        underlying(pointee_of_raw(x.ret_ty).unwrap_or(Unit)) match
+            Struct(_) -> out = fact_unknown()
+            _ -> ()
+    end if
 
     if stored_before(cx, x.ret_ty, &met) then out = fact_join(out, fact_held(fact_unknown()))
 
@@ -1994,7 +2097,7 @@ private read_write(cx: &LendCx, r: &FnRead, named: TExpr, value: TExpr)
 
             if !field && leads(texpr_type(place)) then put_in(cx, r.sum, cell_key(texpr_type(place)), eval(cx, r, value))
         // The standard library's own module storage is no way for a program to reach what it lends.
-        None -> module_root(place) match
+        None -> module_root(r.aliases, place) match
             Some(symbol) ->
                 if !std_module(r.f.declared_in) && leads(texpr_type(place)) then
                     put_in(cx, r.sum, var_key(symbol), eval(cx, r, value))
@@ -2009,11 +2112,14 @@ private named_place(aliases: Map[string, TExpr], place: TExpr) -> TExpr = *place
     _ -> place
 
 // The module variable a place is in, where no pointer is followed to reach it.
-private module_root(place: TExpr) -> Option[string] = *place.kind match
+private module_root(refs: Map[string, TExpr], place: TExpr) -> Option[string] = *place.kind match
+    TLoad(name, _) -> refs.get(name) match
+        Some(p) -> module_root(refs, p)
+        None -> None
     TGlobal(symbol, _, _) -> Some(symbol)
-    TField(r, _, _) -> module_root(r)
+    TField(r, _, _) -> module_root(refs, r)
     TIndex(r, _, _) -> underlying(texpr_type(r)) match
-        Array(_, _, _) -> module_root(r)
+        Array(_, _, _) -> module_root(refs, r)
         _ -> None
     _ -> None
 

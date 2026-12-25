@@ -17,7 +17,7 @@ import sysl.text.{join, replace_all}
 //   program compiles and runs), nothing at all;
 // - how the child reaches C: `print` (stdout's `sysl_stdout_write`), `eprints` (`write`), an `extern`
 //   the program declares under the sink's own symbol (not trusted), an `extern` handed a callback
-//   (`qsort`: not trusted);
+//   (`qsort`: judged by what C can hand the functions it calls, and by what those write themselves);
 // - what C can call: a function whose address is taken, and one the program exports under the sink's
 //   symbol (`@export("write")`: reached through `eprints`, refused).
 // Skipped: a board's `@export("putchar")`, since a scoped child needs `sysl.threads` (`@requires(os)`),
@@ -176,15 +176,62 @@ lsk_own_extern_not_a_sink()
                                    "my_write(2, &\"hi\".bytes[0], 2)"),
                      "this 'my_write' writes a 'MapCore[string, int]' that 't' reaches")
 
-@test("lsk_ an extern handed a callback still reaches what C can call")
+// `bump` writes only through its parameter, and what C could hand it is the child's own array: nothing
+// in the program lets C have a table.
+@test("lsk_ an extern handed a callback writes what C can hand the functions it calls, and here that is not lent")
 lsk_callback_extern()
-    lsk_refused_once(lsk_addressed(raw"""
+    lsk_prints(lsk_addressed(raw"""
 
         extern qsort(base: *int, n: usize, size: usize, cmp: *extern(*int, *int) -> i32)
 
         same(a: *int, b: *int) -> i32 = 0
-        """, "var xs = [3, 1]\n            qsort(&xs[0], 2, 8, &same)"),
-                     "this 'qsort' writes a 'MapCore[string, int]' that 't' reaches")
+        """, "var xs = [3, 1]\n            qsort(&xs[0], 2, 4, &same)"), "3 true\n")
+
+// A table lent beside a child that sorts with `cmp`, whose body is `writes`; `before` runs in `main`.
+private lsk_sorting(extra: string, before: string, writes: string) -> string =
+    replace_all(replace_all(replace_all(raw"""
+    import sysl.container.{Map, map}
+    import sysl.raw.ptr_cast
+    import sysl.threads.scope
+
+    extern qsort(base: *int, n: usize, size: usize, cmp: *extern(*int, *int) -> i32)
+
+    struct Tables
+        names: Map[string, int]
+
+    var shown: *Tables = null
+    EXTRA
+    cmp(a: *int, b: *int) -> i32
+        WRITES
+        0
+
+    main()
+        val t: &Tables = Tables(map())
+        BEFORE
+
+        val r: int = scope((s) ->
+            val a = s.spawn(() -> t.names.get("f").unwrap_or(0))
+            val b = s.spawn(() ->
+                var xs = [3, 1]
+                qsort(&xs[0], 2, 4, &cmp)
+                2)
+            a.join() + b.join())
+
+        println(r)
+    """, "EXTRA", extra), "BEFORE", before), "WRITES", writes)
+
+@test("lsk_ a callback that writes what is lent, found in a module variable or handed by C, is refused at the foreign call")
+lsk_callback_writes_lent()
+    val said = "this 'qsort' writes a 'MapCore[string, int]' that 't' reaches"
+    val hold = "\n@keeps(p)\nextern \"atexit\" c_hold(p: *Tables)\n"
+    val slot = "\nextern \"optarg\" c_slot: *Tables\n"
+    val through = "val q: *Tables = ptr_cast(a)\n    q.names.put(\"g\", 2)"
+
+    lsk_refused_once(lsk_sorting("", "shown = &*t", "shown.names.put(\"g\", 2)"), said)
+    lsk_refused_once(lsk_sorting(hold, "c_hold(&*t)", through), said)
+    lsk_refused_once(lsk_sorting(slot, "c_slot = &*t", through), said)
+    lsk_prints(lsk_sorting("", "t.names.put(\"f\", 1)", "val own: Map[string, int] = map()\n    own.put(\"g\", 2)"), "3\n")
+end lsk_callback_writes_lent
 
 @test("lsk_ a function the program exports under the sink's symbol is what a print to standard error reaches")
 lsk_exported_under_sink()

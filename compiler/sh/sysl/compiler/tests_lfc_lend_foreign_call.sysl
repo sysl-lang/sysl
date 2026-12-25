@@ -298,6 +298,59 @@ lfc_callbacks()
     lfc_refused(lfc_lent(), back, "c_run(&back, &b.m)")
 end lfc_callbacks
 
+// A function C calls with a pointer of its own finding, and what the program declares beside it.
+private lfc_found(more: string) -> string =
+    "struct State\n    t: *Box\n    k: int\n\nextern \"getpid\" c_go() -> i32\n\n" +
+    "@export(\"lfc_found\")\nfound(p: *Box)\n    p.m += 1\n\n" + more
+
+private lfc_state() -> string = "extern \"lfc_state\" c_state() -> *State\n"
+
+@test("lfc_ a function C calls is handed what the program stored in C's storage, whichever foreign call runs it")
+lfc_callback_storage()
+    if xvr_no_library() then return
+
+    val slot = "extern \"optarg\" c_slot: *Box\n"
+    val mine = "@export(\"lfc_cur\")\nstatic var cur: *Box = null\n"
+    val stores = [
+        lfc_state() + "put(k: &Box)\n    c_state().t = &*k\n",
+        "extern \"lfc_open\" c_open(out: **State)\nput(k: &Box)\n    var h: *State = null\n    c_open(&h)\n    h.t = &*k\n",
+        "@export(\"lfc_fill\")\nfill(h: *State)\n    h.t = kept\n\nstatic var kept: *Box = null\nput(k: &Box)\n    kept = &*k\n",
+        slot + "put(k: &Box)\n    c_slot = &*k\n",
+        slot + "put(k: &Box)\n    val at = &c_slot\n    *at = &*k\n",
+        slot + "put(k: &Box)\n    ref at = c_slot\n    at = &*k\n",
+        slot + "set(at: **Box, k: &Box)\n    *at = &*k\n\nput(k: &Box) = set(&c_slot, k)\n",
+        "extern \"optarg\" c_slot: State\nput(k: &Box)\n    c_slot.t = &*k\n",
+        "extern \"optarg\" c_slot: **Box\nput(k: &Box)\n    *c_slot = &*k\n",
+        mine + "put(k: &Box)\n    cur = &*k\n"]
+
+    for text in stores
+        lfc_refused("this 'c_go' writes a 'Box' that 'b' reaches", lfc_found(text), "c_go()")
+
+    // The same storage given nothing that is lent.
+    for text in [lfc_heap(), lfc_heap() + "extern optind: i32\nput(k: &Box)\n    optind = k.m\n",
+                 lfc_heap() + mine + "@export(\"lfc_n\")\nstatic var n: int = 0\nput(k: &Box)\n    n = int(k.m)\n"]
+        lfc_accepted(lfc_found(text), "c_go()\nval p = malloc(16)\nfree(p)")
+end lfc_callback_storage
+
+@test("lfc_ a variable C shares is read as holding what C kept, and its address may be answered")
+lfc_shared_variable()
+    if xvr_no_library() then return
+
+    val slot = "struct State\n    t: *Box\n\nextern \"optarg\" c_slot: *Box\n"
+    val state = "struct State\n    t: *Box\n\nextern \"optarg\" c_slot: *State\nput(k: &Box)\n    c_slot.t = &*k\n"
+    val module_state = "struct State\n    t: *Box\n\nstatic var now: *State = null\n" + lfc_heap() +
+        "put(k: &Box)\n    val h: *State = ptr_cast(malloc(16))\n    h.t = &*k\n    now = h\n"
+    val get = "extern \"lfc_get\" c_get() -> *Box\n"
+
+    lfc_refused(lfc_lent(), slot + "@keeps(p)\nextern \"putenv\" c_hold(p: *Box)\nput(k: &Box)\n    c_hold(&*k)\n", "c_slot.m = 4")
+    lfc_refused(lfc_lent(), state, "c_slot.t.m = 4")
+    lfc_refused(lfc_lent(), "import sysl.raw.ptr_cast\n" + module_state, "now.t.m = 4")
+    lfc_refused(lfc_lent(), slot + get + "put(k: &Box)\n    c_slot = &*k\n", "c_get().m = 4")
+    lfc_refused(lfc_lent(), "struct State\n    t: *Box\n\n" + get + lfc_state() + "put(k: &Box)\n    c_state().t = &*k\n",
+                "c_get().m = 4")
+    lfc_refused(lfc_lent(), "static var g: *Box = null\nput(k: &Box)\n    ref at = g\n    at = &*k\n", "g.m = 4")
+end lfc_shared_variable
+
 @test("lfc_ an address stored through a pointer to a slot, or in a module variable, is found where it is read")
 lfc_slots()
     if xvr_no_library() then return
