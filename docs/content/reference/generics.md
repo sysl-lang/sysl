@@ -621,7 +621,8 @@ The model is **unification**: each parameter is solved by matching the declared 
 types against the actual argument types and the expected type. A parameter left undetermined by
 **both** directions is a compile error asking for an annotation on the binding, unless the
 declaration wrote a default for it ([§ A function's parameter may carry a
-default](#a-functions-parameter-may-carry-a-default)). There is no silent default.
+default](#a-functions-parameter-may-carry-a-default), and for a struct or a variant [§ A construction
+takes a default last](#a-construction-takes-a-default-last)). There is no silent default.
 
 **A literal is consulted last**, because it has no type of its own to offer. A literal takes its type
 from where it appears, and a parameter still being solved cannot yet provide one. So an argument that
@@ -2146,6 +2147,60 @@ println(named[u16](1))
 ```error
 the default for 'T' is ushort, which does not implement 'Named' — function 'named' asks that of 'T'
 ```
+
+### A construction takes a default last
+
+**Building a struct or an enum's variant takes a parameter's default as the last resort too**, where
+nothing else in the program says what the parameter is. The values come first, then the expected
+type, then whatever else the body says: another argument of the same call, the other branch or
+element beside it, an early `return`, a later use of the binding. The default never competes with
+any of these:
+
+```sysl
+enum Arg[A = string]
+    Short(name: char)
+    Value(v: A)
+    End
+
+strings(x: Arg[string]) -> string = "string"
+ints(x: Arg[int]) -> string = "int"
+
+val a = Short('c')
+val b: Arg[int] = Short('c')
+val c = Short('c')
+val d = [Short('c'), Value(1)]
+val e = End
+
+println(strings(a), ints(b), ints(c), ints(d[0]), strings(e))
+```
+
+```output
+string int int int string
+```
+
+`a` and the bare `e` are left open by everything else, so they are `Arg[string]`. The annotation
+settles `b`, the later use settles `c`, and the element beside it settles the first one of `d`. A
+default does not choose between two enums or two overloads either: a name that is ambiguous without
+it is still refused.
+
+A default that names an earlier parameter takes what settled that one, and a parameter with no
+default is refused where nothing settles it:
+
+```sysl
+enum Step[T, U = T]
+    From(t: T)
+    To(u: U)
+    Stop(code: char)
+
+val s = From(1)
+val t = Stop('c')
+```
+
+```error
+cannot infer the type argument 'T' of 'Stop' here — annotate the expected type
+```
+
+### An `impl` block takes none
 
 **An `impl` block may not carry one.** Its parameters are fixed by the type it is for and nothing
 else, so there is never a gap for a default to fill:

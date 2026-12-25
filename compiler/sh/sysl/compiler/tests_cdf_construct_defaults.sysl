@@ -1,0 +1,487 @@
+module sh.sysl.compiler
+@tests
+
+// **A construction takes a type parameter's declared default last** (`reference/generics.md § A
+// construction takes a default last`): a struct or a variant whose parameter is still open once its
+// values, the position, the values beside it and every later use of its binding have been asked.
+//
+// The axes: the form (a variant called, bare, through its enum or module, by name; a struct); what
+// else could settle the parameter (an annotation, an argument, a sibling argument, a branch, an array
+// element, a `return`, a later use); where it stands (the entry file, a function with and without a
+// written result, a closure, a nested function, a generic body, a method, module storage, a default,
+// a clause); the default (a type, a value, one naming an earlier parameter, one of two missing).
+
+private const CdfArg: string = raw"""
+    enum Arg[A = string]
+        Short(name: char)
+        Long(name: string)
+        Value(v: A)
+        End
+
+    which(x: Arg[string]) -> string = "string"
+    which(x: Arg[int]) -> string = "int"
+    which(x: Arg[real]) -> string = "real"
+    ints(x: Arg[int]) -> int = 1
+    one(x: Arg[string]) -> string = "string"
+
+    struct B[T = int]
+        n: string
+        x: Option[T] = None
+
+    held(b: B[int]) -> string = "B int"
+    held(b: B[string]) -> string = "B string"
+    strs(b: B[string]) -> int = 1
+
+    """
+
+private cdf_answers(body: string, expected: string) =
+    assert_eq(xvr_ran([("main.sysl", CdfArg + body)]), expected, body)
+
+private cdf_plain(body: string, expected: string) = assert_eq(xvr_ran([("main.sysl", body)]), expected, body)
+
+// The program is refused once, in these words.
+private cdf_refused(body: string, part: string)
+    val said = xvr_ir([("main.sysl", body)])
+
+    assert_eq(xvr_count(said, part), 1, body + said)
+    assert_eq(xvr_count(said, "error: "), 1, said)
+end cdf_refused
+
+@test("the library's own: a Short with only 'import sysl.args.*' in front of it")
+cdf_library()
+    if xvr_no_library() then return
+
+    cdf_plain("import sysl.args.*\n\nval e = Short('c')\nval s: Arg[string] = e\n\n" +
+              "println(s is Short('c'), s is Long(\"c\"))\n", "true false\n")
+
+@test("a called variant takes the default, by position and by name, through its enum too")
+cdf_variant_forms()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        val a = Short('c')
+        val b = Short(name = 'c')
+        val c = Arg.Short('c')
+        val d = Arg.Long(name = "x")
+
+        println(which(a), which(b), which(c), which(d))
+        """, "string string string string\n")
+end cdf_variant_forms
+
+@test("a bare variant takes the default, by its name and through its enum")
+cdf_bare_variant()
+    if xvr_no_library() then return
+
+    cdf_answers("val a = End\nval b = Arg.End\n\nprintln(which(a), which(b))\n", "string string\n")
+
+@test("a variant through its module takes the default, called and bare")
+cdf_module_variant()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("main.sysl", "import m\n\nval a = m.Hit('c')\nval b = m.G.Hit('c')\nval c = m.G.Gone\n\n" +
+                                     "println(m.which(a), m.which(b), m.which(c))\n"),
+                       ("m/m.sysl", "module m\n\nenum G[A = string]\n    Hit(c: char)\n    Gone\n    Is(v: A)\n\n" +
+                                    "which(g: G[string]) -> string = \"string\"\n")]), "string string string\n")
+end cdf_module_variant
+
+@test("a struct takes the default, its field left out or given by name")
+cdf_struct()
+    if xvr_no_library() then return
+
+    cdf_answers("val a = B(\"n\")\nval b = B(n = \"n\")\n\nprintln(held(a), held(b))\n", "B int B int\n")
+
+@test("an annotation, a parameter and a result each settle it ahead of the default")
+cdf_position_first()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        made() -> Arg[int] = Short('c')
+        kept(e: Arg[int] = Short('c')) -> string = which(e)
+
+        val a: Arg[int] = Short('c')
+        val b: Arg[int] = End
+        val c: B[string] = B("n")
+
+        println(which(a), which(b), held(c), ints(Short('c')), which(made()), kept())
+        """, "int int B string 1 int int\n")
+end cdf_position_first
+
+@test("a value that mentions the parameter settles it ahead of the default, a literal among them")
+cdf_values_first()
+    if xvr_no_library() then return
+
+    cdf_answers("val a = Value(1)\nval b = Value(\"s\")\nval c = B(\"n\", Some(\"s\"))\n\n" +
+                "println(which(a), which(b), held(c))\n", "int string B string\n")
+
+@test("a later use of the binding settles it ahead of the default, and one that does not leaves it")
+cdf_later_use()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        val a = Short('c')
+        val n = ints(a)
+        val b = B("n")
+        val m = strs(b)
+        val c = End
+        val k = ints(c)
+        val d = Short('c')
+        val same = d is Short('c')
+
+        println(which(a), held(b), which(c), which(d), n + m + k, same)
+        """, "int B string int string 3 true\n")
+end cdf_later_use
+
+@test("another argument of the call settles it ahead of the default, on either side")
+cdf_sibling_argument()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        both[T](a: Arg[T], b: Arg[T]) -> Arg[T] = a
+
+        val i: Arg[int] = Short('i')
+
+        println(which(both(Short('c'), i)), which(both(i, Short('c'))), which(both(Short('c'), Value(1))))
+        val open = both(Short('c'), End)
+
+        println(which(open))
+        """, "int int int\nstring\n")
+end cdf_sibling_argument
+
+@test("an 'if', a 'match' and a loop whose other alternative knows settle it ahead of the default")
+cdf_branches()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        val i: Arg[int] = Short('i')
+        val yes = i is Short('i')
+        val a = if yes then Short('c') else i
+        val b = if yes then i else Short('c')
+        val c = yes match
+            true -> Short('c')
+            false -> i
+        val d = for k in 0..<3
+            if k == 1 then break Short('c')
+        else i
+        val e = if yes then Short('c') else Value(2)
+
+        println(which(a), which(b), which(c), which(d), which(e))
+        """, "int int int int int\n")
+end cdf_branches
+
+@test("where every alternative leaves it open they all take the default")
+cdf_branches_open()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        val yes = Short('c') is Short('c')
+        val a = if yes then Short('c') else Long("d")
+        val b = if yes then End else Short('d')
+        val c = if yes then End else End
+        val d = yes match
+            true -> Long("x")
+            false -> Short('c')
+
+        println(which(a), which(b), which(c), which(d))
+        """, "string string string string\n")
+end cdf_branches_open
+
+@test("an array's other element settles it ahead of the default, and with none that does it is taken")
+cdf_array()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        val i: Arg[int] = Short('i')
+        val a = [Short('c'), i]
+        val b = [i, Short('c'), End]
+        val c = [Short('c'), Long("d"), End]
+
+        println(which(a[0]), which(b[2]), which(c[1]))
+        """, "int int string\n")
+end cdf_array
+
+@test("alternatives that settle a part each still come to one type, and a default fills only the rest")
+cdf_parts()
+    if xvr_no_library() then return
+
+    cdf_plain(raw"""
+        enum R[T, E = string]
+            Good(v: T)
+            Bad(e: E)
+
+        shown(r: R[int, string]) -> string = "string"
+        shown(r: R[int, real]) -> string = "real"
+
+        val yes = Good(1) is Good(1)
+        val a = if yes then Good(1) else Bad(2.5)
+        val b = if yes then Bad(2.5) else Good(1)
+        val c = if yes then Good(1) else Good(2)
+
+        println(shown(a), shown(b), shown(c))
+        """, "real real string\n")
+end cdf_parts
+
+@test("a construction inside another takes the default, and the outer one is made of what it comes to")
+cdf_nested()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        opened(x: Option[Arg[string]]) -> string = "string"
+        opened(x: Option[Arg[int]]) -> string = "int"
+        some_ints(x: Option[Arg[int]]) -> int = 1
+
+        struct W[T = int]
+            v: T
+
+        inner(w: W[Arg[string]]) -> string = "W Arg string"
+
+        val a = Some(Short('c'))
+        val b: Option[Arg[int]] = Some(Short('c'))
+        val c = Some(Short('c'))
+        val n = some_ints(c)
+        val w = W(Short('c'))
+        val t = (Short('c'), 1)
+
+        println(opened(a), opened(b), opened(c), inner(w), which(t.0), n)
+        """, "string int int W Arg string string 1\n")
+end cdf_nested
+
+@test("'Ok(Short('c'))' in a function whose result says the rest, and in one it does not")
+cdf_result()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        next(n: int) -> Result[Arg[string], int] = if n > 0 then Ok(Short('c')) else Err(n)
+
+        early(n: int) =
+            if n == 0 then return Err(n)
+            Ok(Short('c'))
+
+        println(next(1).is_ok(), early(1).is_ok(), early(0).is_err(), which(next(1).unwrap()), which(early(1).unwrap()))
+        """, "true true true string string\n")
+end cdf_result
+
+@test("a function with no written result takes the default only where its returns leave it open")
+cdf_returns()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        open(c: bool) =
+            if c then return Short('c')
+            Long("d")
+
+        told(c: bool, i: Arg[int]) =
+            if c then return Short('c')
+            i
+
+        tail() = End
+
+        println(which(open(true)), which(told(true, Short('i'))), which(tail()))
+        """, "string int string\n")
+end cdf_returns
+
+@test("a closure's body, a nested function's and one inside another take it as any body does")
+cdf_closures()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        run[T](f: () -> T) -> T = f()
+
+        outer() -> string =
+            inside() = Short('c')
+            deep() -> string =
+                val f = () ->
+                    val e = run(() -> Short('c'))
+                    which(e)
+                f()
+
+            which(inside()) + " " + deep()
+
+        val g = (n: int) ->
+            val e = Short('c')
+            which(e)
+        val h: &Fn(int) -> Arg[int] = n -> Short('c')
+
+        val r = run(() -> Short('c'))
+        val s = run(() ->
+            if g(1) == "x" then return Value(1)
+            Short('c'))
+
+        println(which(r), g(1), which(h(1)), outer())
+        println(which(s))
+        """, "string string int string string\nint\n")
+end cdf_closures
+
+@test("a generic body, a method and a trait's default take it at each instance")
+cdf_generic_bodies()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        trait Asks
+            asked(self) -> string = one(Short('c'))
+
+        struct P
+            n: int
+
+            mine(self) -> string
+                val e = Short('c')
+                which(e)
+        end P
+
+        impl Asks for P
+
+        size[T](x: T) -> (string, usize) = (one(Short('c')), sizeof(T))
+
+        println(P(1).mine(), P(1).asked(), size(1u8).0, size(1u8).1, size(1.5).1)
+        """, "string string string 1 8\n")
+end cdf_generic_bodies
+
+@test("module storage, a default and a contract's clause take it")
+cdf_other_places()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("main.sysl", "import m\n\nprintln(m.stored(), m.asked(), m.made(1))\n"),
+                       ("m/m.sysl", raw"""
+                           module m
+
+                           enum G[A = string]
+                               Hit(c: char)
+                               Is(v: A)
+
+                           which(g: G[string]) -> string = "string"
+
+                           val kept = Hit('c')
+                           var held = Hit('d')
+
+                           stored() -> string = which(kept) + which(held)
+                           asked(s: string = which(Hit('c'))) -> string = s
+
+                           made(n: int) -> int
+                               require which(Hit('c')) == "string"
+                               ensure result == old(n) && which(Hit('c')) == "string"
+                               n
+                           end made
+                           """)]), "stringstring string 1\n")
+end cdf_other_places
+
+@test("a default that names an earlier parameter takes what settled that one, and waits where nothing did")
+cdf_earlier_parameter()
+    if xvr_no_library() then return
+
+    cdf_plain(raw"""
+        enum G[T, U = T]
+            Hit(t: T)
+            Is(u: U)
+
+        struct S[T, U = Option[T]]
+            t: T
+            u: *U
+
+        same(g: G[int, int]) -> string = "int int"
+        opt(s: S[int, Option[int]]) -> string = "int Option[int]"
+
+        println(same(Hit(1)), opt(S(1, null)))
+        """, "int int int Option[int]\n")
+
+    cdf_refused("enum G[T, U = T]\n    Hit(c: char)\n    Is(t: T, u: U)\n\nval g = Hit('c')\n",
+                "error: cannot infer the type argument 'T' of 'Hit' here — annotate the expected type")
+end cdf_earlier_parameter
+
+@test("a value parameter's default is taken too")
+cdf_value_parameter()
+    if xvr_no_library() then return
+
+    cdf_plain(raw"""
+        struct Pad[const N: usize = 4]
+            n: int
+
+        size[const N: usize](p: Pad[N]) -> usize = N
+
+        val p = Pad(1)
+        val q: Pad[9] = Pad(1)
+
+        println(size(p), size(q), size(Pad(2)))
+        """, "4 9 4\n")
+end cdf_value_parameter
+
+@test("a parameter with no default is refused as it was, beside one that has a default")
+cdf_no_default()
+    if xvr_no_library() then return
+
+    cdf_refused("enum G[T]\n    Hit(c: char)\n    Is(t: T)\n\nval g = Hit('c')\n",
+                "error: cannot infer the type argument 'T' of 'Hit' here — annotate the expected type")
+    cdf_refused("struct S[T, U = int]\n    c: char\n    t: *T = null\n    u: *U = null\n\nval s = S('c')\n",
+                "error: cannot infer the type argument 'T' of 'S' here — annotate the expected type")
+
+@test("a value with a mistake of its own is told that mistake, not that the parameter is open")
+cdf_value_mistake()
+    if xvr_no_library() then return
+
+    cdf_refused(CdfArg + "val a = Short(nope)\n", "undefined name 'nope'")
+    cdf_refused(CdfArg + "val a = Value(nope)\n", "undefined name 'nope'")
+    cdf_refused(CdfArg + "val a = Short(1.5)\n", "error: 'name' of 'Short' is char, but real was given")
+
+@test("two overloads that differ only in the argument are not chosen between by a default")
+cdf_overloads()
+    if xvr_no_library() then return
+
+    cdf_refused(CdfArg + "println(which(Short('c')))\nval k = 1\n", "error: 'which' is ambiguous here")
+
+@test("two enums that both offer the variant stay a tie, each with a default, called and bare")
+cdf_tie()
+    if xvr_no_library() then return
+
+    val a = "module a\n\nenum G[T = string]\n    Hit(c: char)\n    Gone\n    Is(v: T)\n"
+    val b = "module b\n\nenum H[T = int]\n    Hit(c: char)\n    Gone\n    Is(v: T)\n"
+
+    for body in ["val x = Hit('c')\n", "val x = Gone\n"]
+        val said = xvr_ir([("main.sysl", s"import a.*\nimport b.*\n\n$body"), ("a/a.sysl", a), ("b/b.sysl", b)])
+
+        assert_eq(xvr_count(said, "error: "), 1, said)
+
+    assert_eq(xvr_ran([("main.sysl", "import a.*\nimport b.*\nimport b.H.*\n\nval x: H[int] = Hit('c')\nprintln(x is Hit('c'))\n"),
+                       ("a/a.sysl", a), ("b/b.sysl", b)]), "true\n")
+end cdf_tie
+
+@test("a pattern reads the variant at the type of the value it is matched against")
+cdf_pattern()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        val i: Arg[int] = Value(3)
+        val n = i match
+            Value(v) -> v
+            Short(_) -> 0
+            _ -> 1
+
+        println(n, Short('c') is Short('c'), Value(4) is Value(4))
+        """, "3 true true\n")
+end cdf_pattern
+
+@test("a default that fails its bound is refused where it is written, and a bound it meets is asked")
+cdf_bound()
+    if xvr_no_library() then return
+
+    val head = "trait Named\n    name(self) -> string\n\nimpl Named for int\n    name(self) -> string = \"int\"\n\n"
+
+    cdf_refused(head + "enum G[T: Named = u16]\n    Hit(c: char)\n    Is(t: T)\n",
+                "the default for 'T' is ushort, which does not implement 'Named'")
+    cdf_plain(head + "enum G[T: Named = int]\n    Hit(c: char)\n    Is(t: T)\n\n" +
+              "ok(g: G[int]) -> bool = true\nval g = Hit('c')\n\nprintln(ok(g))\n", "true\n")
+end cdf_bound
+
+@test("many constructions in one body each take their own, a body of its own among them")
+cdf_many()
+    if xvr_no_library() then return
+
+    cdf_answers(raw"""
+        val i: Arg[int] = Short('i')
+        val a = Short('a')
+        val b = Some(a)
+        val c = [Short('c'), i]
+        val d = (End, B("n"))
+        val e = Short('e')
+        val n = ints(e)
+
+        println(which(a), which(b.unwrap()), which(c[0]), which(d.0), held(d.1), which(e), n)
+        """, "string string int string B int int 1\n")
+end cdf_many
