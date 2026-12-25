@@ -294,11 +294,55 @@ end gen_lane_set
 // from and whether the order may be changed. `-0.0` is the identity -- `0.0` would turn a sum of
 // nothing but negative zeros positive -- and `reassoc` is what licenses the tree that makes this
 // worth doing at all rather than a left fold in disguise.
-gen_reduce(e: *Emit, op: string, receiver: TExpr, ty: Type) -> Val
+//
+// **An integer sum wraps, and one of ranged lanes traps where it would** -- in every build, as the
+// scalar `+` over a ranged operand does. The partial sums are not the reduction's to report, their
+// order being its own, so the lanes are added at a width that holds any sum of them and the answer is
+// what has to fit. Where the range says no sum can wrap, the plain reduction is the whole of it.
+gen_reduce(e: *Emit, op: string, receiver: TExpr, ty: Type, site: Span) -> Val
     val v = gen_expr(e, receiver)
+
+    if op == "add" && is_ranged(texpr_type(receiver))
+        (texpr_type(receiver), underlying(ty)) match
+            (Vector(n, lane, _), Integer(bits, signed, _, _)) ->
+                if sum_can_wrap(int(n), *lane, bits, signed)
+                    val wide = sum_width(bits, int(n))
+                    val lanes = cast_to(e, if signed then CastSExt else CastZExt, texpr_type(receiver),
+                                        Vector(n, Integer(wide, signed, false, None), buf()), v)
+                    val total = reduced(e, op, LVec(int(n), LInt(wide)), LInt(wide), LInt(wide), lanes)
+
+                    return checked_narrow(e, wide, signed, bits, signed, total,
+                                          s"${type_show(texpr_type(receiver))}.sum()", site)
+                end if
+            _ -> ()
+    end if
+
     val vty = lty(e, texpr_type(receiver))
     val ety = lty(e, element(repr(texpr_type(receiver))).unwrap_or(Unknown))
-    val rty = lty(e, ty)
+
+    reduced(e, op, vty, ety, lty(e, ty), v)
+end gen_reduce
+
+// The width a sum of `n` lanes of `bits` bits never wraps at: a bit more for every doubling, rounded
+// up to a width the machine adds at.
+private sum_width(bits: int, n: int) -> int
+    var need = bits
+    var room = 1
+
+    while room < n
+        room *= 2
+        need += 1
+
+    var width = 8
+
+    while width < need && width < 128
+        width *= 2
+
+    if width < need then need else width
+end sum_width
+
+// One `llvm.vector.reduce` over the register `v`.
+reduced(e: *Emit, op: string, vty: LType, ety: LType, rty: LType, v: Val) -> Val
     // The suffix is the **vector's** type rather than the lane's.
     val name = llvm_reduce_entry(op).unwrap().at([vty])
 
@@ -320,7 +364,7 @@ gen_reduce(e: *Emit, op: string, receiver: TExpr, ty: Type) -> Val
 
     emit(e, InCall(Some(r), rty, VGlobal(name), ops, no_ir_attrs(), None, fast, false))
     r
-end gen_reduce
+end reduced
 
 // The bit pattern of negative zero. The value is read from
 // text rather than written as `-0.0`, which a fold is free to answer as a positive zero.

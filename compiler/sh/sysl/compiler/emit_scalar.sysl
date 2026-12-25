@@ -391,11 +391,12 @@ end compare_value
 // predicate-only subtype or a bare `new` derivation bounds no magnitude and does not qualify.
 //
 // **A range anywhere along the chain counts**: a `where` or a `new` over a `within` type holds the
-// range as much as the type it names does.
+// range as much as the type it names does. A vector is ranged where its lanes are.
 is_ranged(t: Type) -> bool = t match
     Constrained(_) -> underlying(t) match
         Integer(_, _, _, _) -> states_range(t)
         _ -> false
+    Vector(_, lane, _) -> is_ranged(*lane)
     _ -> false
 
 private states_range(t: Type) -> bool = t match
@@ -406,7 +407,7 @@ private states_range(t: Type) -> bool = t match
 // Whether an integer `+`/`-`/`*` needs the overflow-detecting form.
 overflow_checked(op: string, l: TExpr, r: TExpr, bits: int, signed: bool) -> bool
     if op != "+" && op != "-" && op != "*" then return false
-    if !is_ranged(texpr_type(l)) && !is_ranged(texpr_type(r)) then return false
+    if !ranged_operand(l) && !ranged_operand(r) then return false
 
     val a = interval(l, bits, signed)
     val b = interval(r, bits, signed)
@@ -430,16 +431,41 @@ private most(a: BigInt, b: BigInt) -> BigInt = if cmp(a, b) >= 0 then a else b
 
 // The exact value interval an operand can hold: a literal is its own value; a ranged type is its
 // declared bounds, the tightest along its chain (`subtype_ends`); anything else spans the whole base width.
+// A vector's is what each of its lanes can hold, a splat's being that of the one value in them all.
 private interval(x: TExpr, bits: int, signed: bool) -> (BigInt, BigInt) = *x.kind match
     TIntLit(v, _) -> (v, v)
-    _ -> texpr_type(x) match
-        Constrained(_) ->
-            if !is_ranged(texpr_type(x)) then (base_min(bits, signed), base_max(bits, signed))
-            else
-                val (lo, hi) = subtype_ends(texpr_type(x))
+    TSplat(v, _) -> interval(v, bits, signed)
+    _ -> type_interval_at(texpr_type(operand_source(x)), bits, signed)
 
-                (lo.unwrap_or(base_min(bits, signed)), hi.unwrap_or(base_max(bits, signed)))
-        _ -> (base_min(bits, signed), base_max(bits, signed))
+// Whether an operand's values are a ranged type's.
+ranged_operand(x: TExpr) -> bool = is_ranged(texpr_type(operand_source(x)))
+
+// What an operand of a vector's operator was before it was brought to the type the pair computes at:
+// the scalar a splat repeats, and the vector whose lanes only changed the type they are named by. The
+// type it had says what range its values are in, where the one it has now says only how they are held.
+private operand_source(x: TExpr) -> TExpr = *x.kind match
+    TSplat(v, _) -> operand_source(v)
+    TCast(v, to) ->
+        if is_vector(underlying(to)) && type_eq(computed(texpr_type(v)), computed(to)) then operand_source(v) else x
+    _ -> x
+
+// The values a type of this base width can hold: its declared bounds where it is ranged, and the
+// whole width where it is not.
+private type_interval_at(t: Type, bits: int, signed: bool) -> (BigInt, BigInt)
+    if !is_ranged(t) then return (base_min(bits, signed), base_max(bits, signed))
+
+    val (lo, hi) = subtype_ends(t)
+
+    (lo.unwrap_or(base_min(bits, signed)), hi.unwrap_or(base_max(bits, signed)))
+end type_interval_at
+
+// Whether the sum of `n` lanes of a ranged type can pass what the lane's own width holds.
+sum_can_wrap(n: int, lane: Type, bits: int, signed: bool) -> bool
+    val (lo, hi) = type_interval_at(lane, bits, signed)
+    val count = from_int(long(n))
+
+    cmp(mul(lo, count), base_min(bits, signed)) < 0 || cmp(mul(hi, count), base_max(bits, signed)) > 0
+end sum_can_wrap
 
 base_min(bits: int, signed: bool) -> BigInt =
     if signed then negate(pow(from_int(2), usize(bits - 1))) else from_int(0)

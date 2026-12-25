@@ -31,10 +31,10 @@ literal_value(digits: string, base: int) -> BigInt = parse_radix(digits, base).u
 // base's**: `p + 4096` over a `PhysAddr` reads the 4096 as a `PhysAddr`, exactly as `x + 1` reads the
 // 1 at `x`'s width, and `var q: Meters = 3.0` is three metres. What stays a written conversion is a
 // value that already HAS a type -- a `u64` is not a `PhysAddr` -- which is the mistake a `new` type
-// exists to catch. A qualifier is seen through, as `repr` sees it; a vector's lane is not, a lane
-// being filled by a splat of the base.
+// exists to catch. A qualifier is seen through, as `repr` sees it, and so is a vector, whose lanes the
+// literal is splatted into: `v * 2` over a `<4>Meters` scales it as `d * 2` does one of them.
 private new_type_wanted(expected: Option[Type]) -> Option[Type] = expected match
-    Some(t) -> repr(t) match
+    Some(t) -> scalar_wanted(t) match
         Constrained(d) -> if d.derived then Some(Constrained(d)) else None
         _ -> None
     None -> None
@@ -405,16 +405,18 @@ literal_default(e: Expr) -> Option[Type] = *e.kind match
 // -- what an operator answers --------------------------------------------------------------------
 
 // The type a unary operator yields at `a`: a transparent subtype's arithmetic happens at its base
-// and yields the base, while a derived one's happens at itself and yields itself.
+// and yields the base, while a derived one's happens at itself and yields itself. A vector's is its
+// lane's, in every lane.
 unary_type(a: Type) -> Type = a match
     Constrained(d) -> if d.derived then a else repr(a)
-    _ -> repr(a)
+    _ -> computed(a)
 
 // What a value has to satisfy to come to have a type, where that type is a constrained subtype that
 // asks anything of its values, itself or through a subtype it is declared over. A subtype with neither
-// a range nor a predicate anywhere along its chain asks nothing.
+// a range nor a predicate anywhere along its chain asks nothing. A vector asks what its lane does.
 constraint_of(t: Type) -> Option[Type] = t match
     Constrained(_) -> if checks_values(t) then Some(t) else None
+    Vector(_, _, _) -> if checks_values(t) then Some(t) else None
     _ -> None
 
 // An operation whose *result* is a constrained subtype, checked where it is made. Only a derived
@@ -449,12 +451,12 @@ arith_type(cx: &Analyzer, span: Span, op: string, a: Type, b: Type, rhs: Span) -
 
     if joined.is_some() then return joined.unwrap()
 
-    val ra = repr(a)
+    val ra = computed(a)
     // A fixed-point value shifts too: `x << n` is `x · 2^n` in its own format, saturating, and `x >> n`
     // the floor of `x / 2^n` -- the one rounding toward minus infinity the operators offer.
     val shift = (op == "<<" || op == ">>") && (is_integer(underlying(a)) || is_fixed(a))
 
-    if !shift && !type_eq(ra, repr(b)) then
+    if !shift && !type_eq(ra, computed(b)) then
         cx.fault(rhs, s"'$op' needs matching types, got ${type_show(a)} and ${type_show(b)}" +
                  mixing_hint(a, b))
 
@@ -497,13 +499,20 @@ end arith_type
 // says which side counts). A pair the operands do not agree on is the mismatch's own refusal, not
 // this one. And the body of a generic read again at a type argument -- `[T: Integer]` at a `new u8`
 // -- computes as the bound it was checked against promised.
+//
+// **A vector of such lanes is refused as one of them is**, the product being each lane's.
 refuses_self_product(cx: &Analyzer, span: Span, op: string, a: Type, b: Type, scale: bool) -> bool
     if op != "*" && op != "*%" && op != "*|" && op != "/" then return false
-    if scale || !is_derivation(a) || !computes_numerically(a) then return false
-    if !type_eq(repr(a), repr(b)) then return false
+
+    val one = lane_or_self(a)
+
+    if scale || !is_derivation(one) || !computes_numerically(one) then return false
+    if !type_eq(computed(a), computed(b)) then return false
+
+    val other = lane_or_self(b)
 
     for item in cx.subst
-        if type_eq(item.ty, a) || type_eq(item.ty, b) then return false
+        if type_eq(item.ty, one) || type_eq(item.ty, other) then return false
 
     cx.fault(span, self_product_refusal(op, a))
     true
@@ -512,19 +521,42 @@ end refuses_self_product
 // What a product or quotient of two values of one `new` type is told, naming the block that would
 // make it mean something -- and, for a wrapping or saturating product, which no block reaches, the
 // base to compute at. `op` is the spelling written: an operator, or `mul`/`div` for the method.
+//
+// A vector is told of its lane, and is always sent to the base: a vector's operators are its lane's
+// instructions and reach no block, so an `impl Mul for Meters` would leave this refused.
 self_product_refusal(op: string, t: Type) -> string
-    val name = type_show(t)
-    val base = type_show(underlying(t))
+    val name = type_show(lane_or_self(t))
+    val plain = underlying(t) match
+        Vector(n, lane, term) -> Vector(n, underlying(*lane), term)
+        other -> other
+    val base = type_show(plain)
     val dividing = op == "/" || op == "div"
     val (verb, noun, tr, scaled) = if dividing then ("divide", "quotient", "Div", "divide by a literal")
     else ("multiply", "product", "Mul", "scale by a literal")
-    val fix = if op == "*%" || op == "*|" then
+    val fix = if is_vector(plain) then s"$verb at the base, '$base(a) $op $base(b)', or $scaled"
+    else if op == "*%" || op == "*|" then
         s"multiply at the base, '$base(a) $op $base(b)', or write 'impl Mul for $name' and use '*'"
     else s"write 'impl $tr for $name' with the $noun it means, or $scaled"
 
     s"'$op' over two $name is refused — a 'new' type does not $verb by itself, since a $noun of " +
         s"two of its values is a different quantity. To $verb, $fix"
 end self_product_refusal
+
+// A vector's lane type, and any other type itself.
+lane_or_self(t: Type) -> Type = unqualified(t) match
+    Vector(_, lane, _) -> *lane
+    other -> other
+
+// Whether an operand is a number with no unit: a literal, or a bracket list of nothing but literals,
+// which beside a vector is one number per lane.
+unitless(cx: &Analyzer, e: Expr) -> bool
+    if literal_valued(cx, e) then return true
+
+    *e.kind match
+        ArrayLit(_) -> literal_shaped(e)
+        ArrayFill(_, _) -> literal_shaped(e)
+        _ -> false
+end unitless
 
 // Whether a literal operand makes `op` a scale: either side of `*`, only the divisor of `/` -- `2.0 / d`
 // is per-metre, not metres.

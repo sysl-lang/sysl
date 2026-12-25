@@ -2190,9 +2190,11 @@ end numeric_expectation
 // The type an operand is read at where the result is wanted at `t`: a transparent subtype's arithmetic
 // happens at its base, so its operands are base values and only the result is asked what `t` asks --
 // `val x: Low = n + 6` over an `int within 5..9` admits an `n` of 1. A `new` type's operands are its own.
+// A vector's lanes are read as one of them is.
 private operand_position(t: Type) -> Type = t match
     Constrained(d) -> if d.derived then t else operand_position(d.base)
     Volatile(inner) -> operand_position(*inner)
+    Vector(_, lane, _) -> with_lane(t, operand_position(*lane))
     _ -> t
 
 // The expectation a prefix operator's operand inherits. `-` and `~` produce the type they are
@@ -2477,7 +2479,7 @@ private binary_expr(cx: &Analyzer, span: Span, op: string, l: Expr, r: Expr,
 
     if texpr_type(tl) == Unknown then return bad_expr(span)
 
-    val scale = scale_at(op, literal_valued(cx, l), literal_valued(cx, r))
+    val scale = scale_at(op, unitless(cx, l), unitless(cx, r))
     val before = cx.an.complaints()
     val dispatched = if scales_derivation(op, texpr_type(tl), texpr_type(tr), scale) then None
     else operator_call(cx, span, op, tl, tr, r)
@@ -2717,7 +2719,7 @@ end scale_operands
 // the literal fits it, and otherwise `int`, where the operand widens to it. A shift's count is never
 // widened into.
 private scale_literal_type(cx: &Analyzer, op: string, t: Type, lit: Expr, numeric: Option[Type]) -> Type
-    val own = repr(t)
+    val own = computed(t)
 
     if op != "*" && op != "/" || own == Char || own == Unknown || integer_operand(own) ||
             literal_fits(cx, lit, own) then
@@ -3392,8 +3394,11 @@ private storage_beside_register(a: Type, b: Type) -> bool = (a, b) match
 // that succeeds can only turn a refusal into what the same expression at a *written* type would
 // already have been; one that fails changes nothing and leaves the original complaint to whoever
 // was going to report it.
+//
+// A vector whose lanes compute at `want`'s is left as it is: its type says what range its lanes are
+// in, which is what decides whether the operator can overflow (`emit_scalar.sysl`'s `interval`).
 reread(cx: &Analyzer, t: TExpr, src: Expr, want: Type, widen: bool = true) -> TExpr
-    if !disagree(texpr_type(t), want) then return t
+    if !disagree(texpr_type(t), want) || type_eq(computed(texpr_type(t)), want) then return t
 
     // **An operator does not move lanes between storage and a register.** A vector and an array of
     // its lanes convert where a position names the one it wants (`expr_coerce.sysl`'s `lanes_as`),
@@ -3440,10 +3445,10 @@ private firmest(cx: &Analyzer, operands: Buf[Expr], read: Buf[Option[TExpr]], wi
     for i in 0..<operands.len()
         read[i] match
             Some(t) ->
-                if any.is_none() then any = Some(repr(texpr_type(t)))
+                if any.is_none() then any = Some(computed(texpr_type(t)))
 
                 if taken.is_none() && !adaptable(cx, operands[i], t) then
-                    taken = Some(repr(texpr_type(t)))
+                    taken = Some(computed(texpr_type(t)))
             None -> ()
 
     val chosen = if taken.is_some() then taken else any
@@ -3469,7 +3474,7 @@ private widest_operand(cx: &Analyzer, operands: Buf[Expr], read: Buf[Option[TExp
     for i in 0..<operands.len()
         read[i] match
             Some(t) ->
-                val ty = repr(texpr_type(t))
+                val ty = computed(texpr_type(t))
 
                 if !adaptable(cx, operands[i], t) && !type_eq(ty, chosen) &&
                         holds_every_operand(cx, operands, read, ty, rescales) then return ty
@@ -3483,7 +3488,7 @@ private holds_every_operand(cx: &Analyzer, operands: Buf[Expr], read: Buf[Option
     for i in 0..<operands.len()
         read[i] match
             Some(t) ->
-                val other = repr(texpr_type(t))
+                val other = computed(texpr_type(t))
 
                 if other == Unknown then return false
                 if rescales && is_fixed(other) && is_fixed(ty) && !type_eq(other, ty) then return false

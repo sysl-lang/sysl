@@ -1575,3 +1575,99 @@ f()
 ```output
 2 8
 ```
+
+**Every lane is held to what a scalar of its type is held to**, wherever a vector is made or changed: a
+binding, an argument, a result, a splat, a load, a conversion, a compound assignment. A lane outside
+the range stops the program as the scalar would, with the same report and in every build:
+
+```sysl
+type Small = int within 0..9
+
+f(n: int) -> unit
+    val w: <4>int = [1, 2, 3, n]
+    val v: <4>Small = w
+
+    println(v[3])
+
+f(9)
+f(10)
+```
+
+```output trap
+9
+```
+
+The two types are one register, so a `<4>int` becomes a `<4>Small` where one is wanted, checked on the
+way in, and a `<4>Small` becomes a `<4>int` with nothing to check. The same holds between vectors and
+memory: a `[]int` loads as a `<4>Small`, and a `<4>int` stores into a `[]Small`, once its lanes pass.
+
+**An operator checks what the scalar's checks** ([Where a constraint is
+checked](/reference/errors/#where-a-constraint-is-checked)). Over a subtype declared without `new` it
+answers a vector of the base, checked only when it becomes the subtype again, so `v + v - v` may pass
+through a value the subtype refuses. Over a `new` type it answers that type, and every operator's
+result is checked:
+
+```sysl
+type Small = int within 0..9
+type Slot = new int within 0..9
+
+f() -> unit
+    val v: <4>Small = [6, 7, 8, 9]
+    val back: <4>Small = v + v - v
+    val s: <4>Slot = [1, 2, 3, 4]
+
+    println((v + v)[3], back[3], int((s * 2)[3]))
+
+f()
+```
+
+```output
+18 9 8
+```
+
+A `new` type's vector is refused the product and the quotient its scalar is refused, and is scaled by a
+literal as the scalar is:
+
+```sysl
+type Meters = new f32
+
+f(a: <4>Meters, b: <4>Meters) -> unit
+    println(f32((a * 2.0)[0]))
+    println(f32((a * b)[0]))
+```
+
+```error
+'*' over two Meters is refused
+```
+
+**An integer lane with a range does not wrap.** Other lanes wrap in every build, as the machine's
+instruction does. A `+`, `-`, `*` or `<<` over lanes `within` a range stops where the result does not
+fit the type they are laid out as, in every build, because a value that wrapped could land back inside
+the range — `150 + 150` in a `u8` is `44`:
+
+```sysl
+type Level = u8 within 0..200
+
+f(v: <4>Level) -> unit
+    val w: <4>Level = v + v
+
+    println(w[0])
+
+f([1, 2, 3, 4])
+f([1, 2, 3, 150])
+```
+
+```output trap
+2
+```
+
+`sum()` is one operation: its result is checked and its partial sums, whose order is the machine's to
+choose, are not. A sum of ranged lanes that would wrap stops the program too. `compress` and `lookup`
+fill lanes with zero, so over a `new` type that refuses zero a lane they fill stops it.
+
+**A type declared over another is checked link by link**, as a scalar is, the base's rule first — and
+each link is asked of every lane before the next is asked of any. So where two lanes fail different
+links, the report names the earlier link and not the earlier lane.
+
+A range costs a comparison of the whole register and one branch, however many lanes there are. A
+`where` predicate is a function of one value, and is called for each lane.

@@ -2829,8 +2829,10 @@ private lane_read(r: &EvRun, receiver: TExpr, lane: int) -> Flow = eval_value(r,
     Err(f) -> f
 
 // An operator between two vectors, lane by lane. A shift's count may be one scalar for every lane.
+// `checked` is whether a lane is ranged, and so stops where it would wrap.
 @noinline
-private lanewise(r: &EvRun, at: Span, op: string, lt: Type, rt: Type, ty: Type, x: Const, y: Const) -> Flow
+private lanewise(r: &EvRun, at: Span, op: string, lt: Type, rt: Type, ty: Type, x: Const, y: Const,
+                 checked: bool) -> Flow
     val xs = lanes_of(x)
     val ys = y match
         ConstArray(found) -> found
@@ -2840,7 +2842,7 @@ private lanewise(r: &EvRun, at: Span, op: string, lt: Type, rt: Type, ty: Type, 
 
     for i in 0..<xs.len()
         val lane = if fixed_arith_op(op, ll, rl, tl) then fixed_operate(r, at, op, ll, rl, tl, xs[i], ys[i])
-        else operate(r, at, op, ll, xs[i], ys[i], false)
+        else operate(r, at, op, ll, xs[i], ys[i], checked)
 
         lane match
             EvGave(v) -> out.push(v)
@@ -2860,7 +2862,7 @@ private vector_compare(r: &EvRun, at: Span, op: string, l: TExpr, rt: TExpr, ty:
         Ok(v) -> v
         Err(f) -> return f
 
-    lanewise(r, at, op, texpr_type(l), texpr_type(rt), ty, x, y)
+    lanewise(r, at, op, texpr_type(l), texpr_type(rt), ty, x, y, false)
 end vector_compare
 
 // `m.select(a, b)`: every operand computed, as the lowering computes them, and each lane taken from
@@ -2946,7 +2948,8 @@ end lane_set
 // generic expansion halves -- so no one value is the one the program computes. The minimum and
 // maximum of floats answer the other lane where one is a NaN, as `fmin` does; the integer and
 // fixed-point ones compare the values held, signed or not as the lane is. An integer sum wraps, and
-// wrapping addition gives one answer in any order.
+// wrapping addition gives one answer in any order; over ranged lanes the whole sum has to fit, as
+// `gen_reduce` has it.
 @noinline
 private reduce(r: &EvRun, at: Span, op: string, receiver: TExpr, ty: Type) -> Flow
     if op == "fadd" then
@@ -2959,6 +2962,23 @@ private reduce(r: &EvRun, at: Span, op: string, receiver: TExpr, ty: Type) -> Fl
         Err(f) -> return f
 
     if xs.is_empty() then return refuse_form(r, at, "a vector with no lanes")
+
+    if op == "add" && is_ranged(texpr_type(receiver))
+        underlying(ty) match
+            Integer(bits, signed, _, _) ->
+                var total = from_int(0)
+
+                for x in xs
+                    x match
+                        ConstInt(n) -> total = add(total, n)
+                        _ -> ()
+
+                if !fits(total, bits, signed) then
+                    return trap(r, at, s"the lanes' sum ${to_string(total)} overflows ${type_show(ty)}")
+
+                return EvGave(ConstInt(total))
+            _ -> ()
+    end if
 
     var acc = xs[0]
 
@@ -4188,7 +4208,7 @@ private binary(r: &EvRun, at: Span, op: string, l: TExpr, rt: TExpr, ty: Type) -
         Err(f) -> return f
 
     underlying(texpr_type(l)) match
-        Vector(_, _, _) -> return lanewise(r, at, op, texpr_type(l), texpr_type(rt), ty, x, y)
+        Vector(_, _, _) -> return lanewise(r, at, op, texpr_type(l), texpr_type(rt), ty, x, y, checked_op(op, l, rt))
         Slice(_, _) -> return joined_views(r, at, ty, x, y)
         _ -> ()
 
@@ -4301,8 +4321,8 @@ end fixed_operate
 // Whether an operator is the overflow-checking form: a `within` operand makes it one.
 @noinline
 private checked_op(op: string, l: TExpr, rt: TExpr) -> bool =
-    if op == "<<" then is_ranged(texpr_type(l))
-    else (op == "+" || op == "-" || op == "*") && (is_ranged(texpr_type(l)) || is_ranged(texpr_type(rt)))
+    if op == "<<" then ranged_operand(l)
+    else (op == "+" || op == "-" || op == "*") && (ranged_operand(l) || ranged_operand(rt))
 
 // One binary operator over two values, the left operand being of type `lt`.
 @noinline
@@ -4633,7 +4653,24 @@ private admitted(d: &ConstrainedType, v: Const) -> bool = v match
             None -> true
 
         lo_ok && hi_ok
+    // A vector's lanes, each held to its lane type.
+    ConstArray(xs) ->
+        for x in xs
+            if !admitted(d, x) then return false
+
+        true
     _ -> true
+
+// The value a range refuses: a vector's first lane outside it, and any other value itself.
+refused_value(d: &ConstrainedType, v: Const) -> Const
+    v match
+        ConstArray(xs) ->
+            for x in xs
+                if !admitted(d, x) then return x
+        _ -> ()
+
+    v
+end refused_value
 
 // The same two answers for module storage the analysis lays down as data (`analyze_body.sysl`'s
 // `static_image`): whether a folded value is one a range admits, and the value as a reader writes it.
@@ -4661,7 +4698,7 @@ private unheld(r: &EvRun, at: Span, links: Buf[Type], v: Const) -> Option[Flow]
                                             "evaluated while compiling yet"))
 
                 if !admitted(d, v) then
-                    return Some(trap(r, at, s"${value_text(v, link)} is not a value '${type_show(link)}' admits"))
+                    return Some(trap(r, at, s"${value_text(refused_value(d, v), link)} is not a value '${type_show(link)}' admits"))
             _ -> ()
 
     None
@@ -5803,8 +5840,12 @@ end store
 private combined(r: &EvRun, at: Span, op: string, place_ty: Type, value_ty: Type, cur: Const, v: Const,
                  check: Option[Type]) -> Flow
     val bin = op[0..<(op.bytes.len - 1)]
-    val checked = (is_ranged(place_ty) && (bin == "+" || bin == "-" || bin == "*" || bin == "<<")) ||
-        ev_checked(r, at, bin)
+    val ranged = is_ranged(place_ty) && (bin == "+" || bin == "-" || bin == "*" || bin == "<<")
+
+    if is_vector(underlying(place_ty)) then
+        return held_to(r, at, lanewise(r, at, bin, place_ty, value_ty, place_ty, cur, v, ranged), check)
+
+    val checked = ranged || ev_checked(r, at, bin)
     val fixed = fixed_arith_op(bin, place_ty, value_ty, place_ty)
     val out = if fixed then fixed_operate(r, at, bin, place_ty, value_ty, place_ty, cur, v) else operate(r, at, bin, place_ty, cur, v, checked)
 

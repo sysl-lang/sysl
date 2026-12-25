@@ -13,13 +13,15 @@ import sysl.math.bigint.{BigInt, from_int, sub, cmp}
 // every walk that has to know which predicates such a site calls -- reads the same list.
 
 // Whether a type asks anything of its values, at any link of its chain. A `new` type that is only
-// `new` asks what its base asks.
+// `new` asks what its base asks, and a vector asks what its lane does, of every lane.
 checks_values(t: Type) -> bool = t match
     Constrained(d) -> !constraint_free(d) || checks_values(d.base)
     Volatile(inner) -> checks_values(*inner)
+    Vector(_, lane, _) -> checks_values(*lane)
     _ -> false
 
 // Every link of `t`'s chain that asks something, base first: what a value nothing is known of owes.
+// A vector's links are its lane's, each asked of every lane before the next is asked of any.
 all_checks(t: Type) -> Buf[Type]
     var out: Buf[Type] = buf()
 
@@ -43,10 +45,11 @@ end checks_between
 // What making `value` into a `target` checks (`TConstrainedCheck`).
 //
 // **A literal and an operator's result carry a type nobody checked them against**, so theirs says
-// nothing: a check around them asks everything.
+// nothing: a check around them asks everything. So do a vector's lane-wise operation and its reduction.
 value_checks(value: TExpr, target: Type) -> Buf[Type] = *value.kind match
     TIntLit(_, _) | TFloatLit(_, _) | TQuadLit(_, _, _) -> all_checks(target)
     TBinary(_, _, _, _) | TUnary(_, _, _) | TIntOp(_, _, _, _, _) | TCast(_, _) -> all_checks(target)
+    TVecOp(_, _, _) | TReduce(_, _, _) -> all_checks(target)
     _ -> checks_between(texpr_type(value), target)
 
 private push_links(out: *Buf[Type], from: Type, t: Type, itself: bool)
@@ -58,6 +61,7 @@ private push_links(out: *Buf[Type], from: Type, t: Type, itself: bool)
 
             if !constraint_free(d) then out.push(t)
         Volatile(inner) -> push_links(out, from, *inner, itself)
+        Vector(_, lane, _) -> push_links(out, from, *lane, itself)
         _ -> ()
 end push_links
 
@@ -65,6 +69,7 @@ end push_links
 private stands_on(from: Type, link: Type) -> bool = from match
     Constrained(d) -> type_eq(from, link) || stands_on(d.base, link)
     Volatile(inner) -> stands_on(*inner, link)
+    Vector(_, lane, _) -> stands_on(*lane, link)
     _ -> false
 
 // The functions a run of checks calls, in the order it calls them: each link's `where` predicate, an
