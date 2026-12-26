@@ -19,6 +19,11 @@ import sysl.text.{Search, join}
 // **Both halves have to change.** A cursor's `next()` moves only the copy, and a `push` into a `Buf`
 // the copy holds moves only what is shared; each leaves the original whole, and neither is refused.
 //
+// **An iterator taken by value is the rest of its sequence, handed over**, which is how every consumer
+// of `Iterate` is written (`fold`, `count`: `var cur = self`, then `cur.next()` to the end). A cursor
+// over a file moves the file with it, but whoever hands it over means it to be drained, so its `next()`
+// and `next_back()` are never refused.
+//
 // **What a function does with what it is handed** is read off its body, on demand and only along the
 // arguments that can reach something: for each parameter, whether it writes the storage the parameter
 // points at (`wrote.at`), whether it writes storage reached through a handle held there
@@ -104,6 +109,7 @@ end TornPlace
 // A `*self` call on part of a by-value name.
 private struct TornSite
     root: string
+    receiver: Type
     callee: string
     span: Span
 end TornSite
@@ -133,7 +139,7 @@ check_torn_calls(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable])
 
             if followed.is_none() then followed = Some(torn_followed(a, f, names))
             if !holds_string(followed.unwrap(), site.root) then continue
-            if torn_replaced(f, site) || torn_handed_back(a, f, site.root) then continue
+            if torn_drains(a, site) || torn_replaced(f, site) || torn_handed_back(a, f, site.root) then continue
 
             val at = if f.src.is_some() then f.src.unwrap().name else f.name
 
@@ -143,6 +149,16 @@ check_torn_calls(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable])
         end for
     end for
 end check_torn_calls
+
+// Whether the call moves an iterator on: `next()` of a type that is an `Iterate`, or `next_back()`.
+private torn_drains(a: &Analysis, site: TornSite) -> bool
+    val word = member_word(a, site.callee)
+    val key = if word.starts_with("next_back") then catalog_key(a, "Back")
+              else if word.starts_with("next") then catalog_key(a, "Iterate")
+              else None
+
+    key.is_some() && conforms(a, plain_bound(key.unwrap(), buf()), site.receiver)
+end torn_drains
 
 // Whether `lost_writes.sysl` refused the same call already: one answering nothing, on a copy nothing
 // reads afterwards.
@@ -256,7 +272,7 @@ private note_torn_site(a: &Analysis, found: *Buf[TornSite], e: TExpr)
     if root.is_none() || callable_of(a, texpr_type(place.unwrap())).is_some() then return
 
     *e.kind match
-        TCall(name, _, _, _) -> found.push(TornSite(root.unwrap(), name, e.span))
+        TCall(name, _, _, _) -> found.push(TornSite(root.unwrap(), texpr_type(place.unwrap()), name, e.span))
         _ -> ()
 end note_torn_site
 

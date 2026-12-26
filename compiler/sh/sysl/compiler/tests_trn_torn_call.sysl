@@ -337,9 +337,50 @@ trn_one_half()
 trn_iterator()
     if xvr_no_library() then return
 
-    assert_eq(trn_lines("f(xs: Buf[int]) -> int\n    var it = xs.iter()\n\n    g(it)\n\n" +
-                        "g[I: Iterator[Item = int]](it: I) -> int = it.next().unwrap()\n\n" +
-                        "val b = buf[int]()\nb.push(1)\nprintln(f(b))\n"), "")
+    // `Feed` moves a tally it shares as well as its own place, as a cursor over a file moves the file.
+    val feed = raw"""
+        struct Feed
+            from: &Tally
+            at: int
+
+        impl Iterate for Feed
+            type Item = int
+
+            next(*self) -> Option[int]
+                if self.at >= 3 then return None
+
+                self.at += 1
+                self.from.n += 1
+                Some(self.at)
+
+        """
+
+    assert_eq(trn_lines(feed + raw"""
+        f(it: Feed) -> int = it.next().unwrap()
+        g[I: Iterate[Item = int]](it: I) -> int = it.next().unwrap()
+
+        val t: &Tally = Tally(0)
+
+        println(f(Feed(t, 0)), g(Feed(t, 0)), Feed(t, 0).count())
+        """), "")
+
+@test("a 'next' of a type that is no iterator is held to the rule")
+trn_not_an_iterator()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines(raw"""
+        struct Ids
+            used: Buf[int]
+            at: int
+
+            next(*self) -> int
+                self.used.push(self.at)
+                self.at += 1
+                self.at
+
+        f(ids: Ids) -> int = ids.next()
+        println(f(Ids(buf(), 0)))
+        """), "10 ")
 
 @test("storage the method makes, copies or puts in place itself is not the caller's")
 trn_own_storage()
