@@ -1,0 +1,210 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Status}
+
+// `p - q` counts elements with an EXACT quotient (`emit_expr.sysl`'s `gen_ptr_diff`,
+// `reference/memory.md § Arithmetic`): two pointers a whole number of elements apart, which the
+// program answers for in a release build and a debug build or a `@checked` region checks.
+//
+// The axes: the pointee's size (none, one byte, a power of two, an odd size, an even one that is no
+// power of two); the sign of the difference; the mode and the `@checked` region; the level, since a
+// wrong `exact` shows only where an optimizer reads it; and a target whose word is 32 bits. The
+// values are read through `@noinline` functions, or LLVM would fold them from the constants.
+
+private pdx_ready() -> bool = std_root().is_ok() && clang_available()
+
+// `text` built in the mode `flag` names at `level` and run: its status, its standard output and its
+// standard error -- or the compiler's refusal as the error, with status -1.
+private pdx_run(text: string, flag: string, level: string) -> (Status, string, string)
+    val root = absolute_path(make_temp_dir("sysl-pdx").unwrap())
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    var flags: [1]string = [flag]
+
+    assert_eq(took_search_flag(flags[..], 0), 1)
+
+    val exe = s"$root/built"
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    reset_search_paths()
+
+    val out = built match
+        Err(why) -> (Status.Exited(-1), "", failure_text(why))
+        Ok(_) -> capture(exe, [], "", [], true) match
+            Err(_) -> (Status.Exited(-1), "", "the program that was built could not be run")
+            Ok(ran) -> (ran.status, ran.text, ran.err.unwrap_or(""))
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end pdx_run
+
+// The program prints `expected` in both modes at every level.
+private pdx_prints(text: string, expected: string)
+    if !pdx_ready() then return
+
+    for level in ["0", DefaultOptimization, "2"]
+        for flag in ["--release", "--debug"]
+            val (state, printed, err) = pdx_run(text, flag, level)
+
+            assert_eq(err, "")
+            assert_eq(printed, expected)
+            assert(state.ok(), s"$flag -O$level stopped with $state")
+end pdx_prints
+
+// The program, built in the mode `flag` names, prints `before` and stops having written `report`.
+private pdx_traps(text: string, flag: string, before: string, report: string)
+    if !pdx_ready() then return
+
+    for level in ["0", DefaultOptimization, "2"]
+        val (state, printed, err) = pdx_run(text, flag, level)
+
+        assert_eq(err, report)
+        assert_eq(printed, before)
+        assert(state == Status.Signalled(5), s"$flag -O$level stopped with $state")
+end pdx_traps
+
+// The LLVM of the function `name` of `text`, lowered in the mode `flag` names for `target`.
+private pdx_body(text: string, name: string, flag: string, target: Option[string] = None) -> string
+    val root = make_temp_dir("sysl-pdx").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    var flags: [1]string = [flag]
+
+    assert_eq(took_search_flag(flags[..], 0), 1)
+
+    val made = emit_llvm_text(s"$root/main.sysl", target)
+
+    reset_search_paths()
+    remove_dir_all(root).unwrap_or(())
+
+    val text_of = made match
+        Err(why) -> panic(failure_text(why))
+        Ok(m) ->
+            assert(m.report.is_empty())
+            m.text
+
+    for item in func_texts(text_of)
+        if item.0.starts_with(name) then return item.1
+
+    panic(s"no definition of '$name'")
+end pdx_body
+
+private pdx_words() -> string = "gap(p: *isize, q: *isize) -> isize = p - q\n\nvar a: [4]isize\nprintln(gap(&a[3], &a[1]))\n"
+
+// -- what is emitted ----------------------------------------------------------------------------------
+
+@test("a release build's pointer difference is an exact quotient, at any element size over a byte")
+pdx_exact_quotient()
+    if !pdx_ready() then return
+
+    val words = pdx_body(pdx_words(), "gap", "--release")
+
+    assert(words.contains("sdiv exact i64 ") && words.contains(", 8\n"), words)
+    assert(!words.contains("srem") && !words.contains("br i1"), words)
+
+    val odd = pdx_body("struct T\n    a: u8\n    b: u8\n    c: u8\n\ngap(p: *T, q: *T) -> isize = p - q\n\n" +
+                       "var a: [4]T\nprintln(gap(&a[3], &a[1]))\n", "gap", "--release")
+
+    assert(odd.contains("sdiv exact i64 ") && odd.contains(", 3\n"), odd)
+end pdx_exact_quotient
+
+@test("a debug build's quotient is an ordinary one, multiplied back and compared")
+pdx_checked_quotient()
+    if !pdx_ready() then return
+
+    val words = pdx_body(pdx_words(), "gap", "--debug")
+
+    assert(words.contains("sdiv i64 ") && !words.contains("exact"), words)
+    assert(words.contains("mul i64 ") && words.contains("br i1"), words)
+
+@test("bytes and elements of no size divide by nothing in either mode, and check nothing")
+pdx_no_quotient()
+    if !pdx_ready() then return
+
+    for flag in ["--release", "--debug"]
+        val bytes = pdx_body("gap(p: *u8, q: *u8) -> isize = p - q\n\nvar a: [4]u8\nprintln(gap(&a[3], &a[1]))\n",
+                             "gap", flag)
+
+        assert(bytes.contains("sub i64 ") && !bytes.contains("sdiv") && !bytes.contains("br i1"), bytes)
+
+        val none = pdx_body("gap(p: *unit, q: *unit) -> isize = p - q\n\nvar a: [4]unit\nprintln(gap(&a[3], &a[1]))\n",
+                            "gap", flag)
+
+        assert(none.contains("ret i64 0") && !none.contains("sdiv") && !none.contains("br i1"), none)
+end pdx_no_quotient
+
+@test("a 32-bit machine's pointer difference is an exact quotient of its own word")
+pdx_narrow_word()
+    if !pdx_ready() then return
+
+    val body = pdx_body("@export(\"gap\")\ngap(p: *u32, q: *u32) -> isize = p - q\n", "gap", "--release",
+                        Some("thumb-freestanding-softfp"))
+
+    assert(body.contains("sdiv exact i32 ") && body.contains(", 4\n"), body)
+
+// -- the values ---------------------------------------------------------------------------------------
+
+@test("a difference has its sign and its count at a power of two, an odd size and an even one between")
+pdx_values()
+    pdx_prints("struct Three\n    a: u8\n    b: u8\n    c: u8\n\nstruct Twelve\n    a: int\n    b: int\n    c: int\n\n" +
+               "@noinline\nwords(p: *isize, q: *isize) -> isize = p - q\n\n" +
+               "@noinline\nthrees(p: *Three, q: *Three) -> isize = p - q\n\n" +
+               "@noinline\ntwelves(p: *Twelve, q: *Twelve) -> isize = p - q\n\n" +
+               "var a: [9]isize\nvar b: [9]Three\nvar c: [9]Twelve\n\n" +
+               "println(words(&a[7], &a[2]), words(&a[2], &a[7]), words(&a[4], &a[4]))\n" +
+               "println(threes(&b[8], &b[1]), threes(&b[1], &b[8]), threes(&b[4], &b[4]))\n" +
+               "println(twelves(&c[8], &c[3]), twelves(&c[3], &c[8]), twelves(&c[4], &c[4]))\n",
+               "5 -5 0\n7 -7 0\n5 -5 0\n")
+
+@test("elements of no size are no distance apart, in one array or in two variables")
+pdx_zero_sized()
+    pdx_prints("struct None0\n\nend None0\n\n@noinline\ngap[T](p: *T, q: *T) -> isize = p - q\n\n" +
+               "var a: [9]unit\nvar x = ()\nvar y = ()\nvar e: [4]None0\nvar b: [4][0]int\n\n" +
+               "println(gap(&a[7], &a[2]), gap(&x, &y), gap(&e[3], &e[0]), gap(&b[3], &b[0]))\n",
+               "0 0 0 0\n")
+
+@test("both operands are evaluated once, left first, where the elements have no size")
+pdx_zero_sized_effects()
+    pdx_prints("var x = ()\n\nat(n: int) -> *unit\n    println(n)\n    &x\n\nprintln(at(1) - at(2))\n", "1\n2\n0\n")
+
+@test("a difference compared with zero and one put back through an index hold where they are folded")
+pdx_folds()
+    pdx_prints("@noinline\nsame(p: *int, q: *int) -> bool = p - q == 0\n\n" +
+               "@noinline\nback(p: *int, q: *int) -> *int = &q[p - q]\n\n" +
+               "@noinline\nbefore(p: *int, q: *int) -> bool = p - q < 0\n\n" +
+               "var a = [10, 20, 30, 40]\n\n" +
+               "println(same(&a[1], &a[1]), same(&a[1], &a[2]), before(&a[0], &a[1]), before(&a[1], &a[0]))\n" +
+               "println(*back(&a[3], &a[1]), *back(&a[0], &a[3]))\n",
+               "true false true false\n40 10\n")
+
+// -- pointers a fraction of an element apart ------------------------------------------------------------
+
+private pdx_apart(mark: string) -> string =
+    "import sysl.raw.ptr_cast\n\n" + mark + "gap(p: *u32, q: *u32) -> isize = p - q\n\n" +
+    "var a: [4]u32\nval b: *u8 = ptr_cast(&a[0])\nval p: *u32 = ptr_cast(&b[8])\nval q: *u32 = ptr_cast(&b[6])\n\n" +
+    "println(gap(p, &a[0]))\nprintln(gap(&a[0], q))\n"
+
+private pdx_said(line: int) -> string =
+    s"*u32 - *u32: the pointers are not a whole number of elements apart (main.sysl:$line:34)\n"
+
+@test("a debug build stops where two pointers are a fraction of an element apart")
+pdx_debug_traps()
+    pdx_traps(pdx_apart(""), "--debug", "2\n", pdx_said(3))
+
+@test("a @checked function stops there in a release build too")
+pdx_checked_traps()
+    pdx_traps(pdx_apart("@checked\n"), "--release", "2\n", pdx_said(4))
+
+@test("the check does not stop an odd-sized element's honest difference, and stops a dishonest one")
+pdx_odd_traps()
+    pdx_traps("import sysl.raw.ptr_cast\n\nstruct T\n    a: u8\n    b: u8\n    c: u8\n\n" +
+              "gap(p: *T, q: *T) -> isize = p - q\n\nvar a: [4]T\nval b: *u8 = ptr_cast(&a[0])\n" +
+              "val q: *T = ptr_cast(&b[8])\n\nprintln(gap(&a[0], &a[3]))\nprintln(gap(&a[0], q))\n",
+              "--debug", "-3\n",
+              "*T - *T: the pointers are not a whole number of elements apart (main.sysl:8:30)\n")

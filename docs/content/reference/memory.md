@@ -4705,8 +4705,22 @@ inverse of `&p[n]` — which is what turns `memchr`'s or `strstr`'s answer into 
 stays `&p[n]`**: `p + n` is not spelled, and `p + q` names no address. Two pointee types are refused by
 the ordinary matching-types rule, and **a `&T` has no arithmetic of its own**: an operator reads it
 through to its referent ([generics](/reference/generics/#operators-see-through-a-reference)), so two
-`&Point`s subtract only where `Point` does, and the refusal names `Point`. Whether two pointers into
-unrelated objects may be subtracted is the programmer's business.
+`&Point`s subtract only where `Point` does, and the refusal names `Point`.
+
+**The two addresses are a whole number of elements apart, and less than half the address space.** That
+is the program's promise, as it is in C and in Rust's `offset_from`, and it is what lets the count be
+one shift where the element's size is a power of two. Two elements of one array keep it by themselves.
+The pointers need not come from one allocation: the answer is arithmetic on two addresses, so two
+objects that happen to lie a whole number of elements apart have a count too. Pointers a fraction of
+an element apart — one of them made by `ptr_cast`, or two objects of which one is a field of something
+else — have none. A **debug build** stops the program there with a report, as does code marked
+[`@checked`](/reference/attributes/#checked--integer-overflow-that-traps-in-every-build); a release
+build checks nothing, and a program that breaks the promise there is wrong in the way one reading
+through a dangling pointer is, with no answer to rely on. A distance in bytes is `isize(p) - isize(q)`,
+which asks for no such thing.
+
+**Elements that occupy no bytes are no distance apart**: `p - q` of two `*unit`s is `0`, whatever the
+two addresses are, since `&p[n]` is `p` for every `n`.
 
 ```sysl
 var buf: [8]int = [10, 20, 30, 40, 50, 60, 70, 80]
@@ -4718,6 +4732,21 @@ println(*third, third - base, base - third, *(&base[3]))
 
 ```output
 30 2 -2 40
+```
+
+```sysl
+import sysl.raw.ptr_cast
+
+var words: [4]u32 = [0u32; 4]
+val bytes: *u8 = ptr_cast(&words[0])
+val torn: *u32 = ptr_cast(&bytes[6])
+
+println(isize(torn) - isize(&words[0]))
+println(torn - &words[0])
+```
+
+```output trap
+6
 ```
 
 ```sysl

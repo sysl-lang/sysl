@@ -1002,9 +1002,11 @@ before the program stops. So `defer` is for releasing a resource, not for restor
 | `T::Succ` past `T::Last`, `T::Pred` below `T::First` | below |
 | overflow of `+`, `-`, `*` where an operand came through a ranged type | below |
 | in a **debug build**, overflow of a plain `+`, `-`, `*`, a unary `-`, or a written integer conversion | `i8(200)`, `x * 2` past the width |
-| the same in **every build**, inside a [`@checked`](/reference/attributes/#checked--integer-overflow-that-traps-in-every-build) function or block, or in a package that says [`checked_overflow = true`](/reference/packages/#overflow-that-traps-in-every-build) | `x * 2` past the width |
+| in a **debug build**, `p - q` between two pointers that are not [a whole number of elements apart](/reference/memory/#arithmetic-two-directions-one-spelling-each) | two `*u32` six bytes apart |
+| the same two in **every build**, inside a [`@checked`](/reference/attributes/#checked--integer-overflow-that-traps-in-every-build) function or block, or in a package that says [`checked_overflow = true`](/reference/packages/#overflow-that-traps-in-every-build) | `x * 2` past the width |
 
-**A build is debug or release, and the one difference is integer overflow.** `sysl test` and `sysl
+**A build is debug or release, and the difference is integer overflow** — and, on the raw tier, the
+one precondition of `p - q`, which a debug build checks and a release build takes on trust. `sysl test` and `sysl
 run` build in debug; `sysl build` and every other command build in release; `--debug` and
 `--release` say otherwise for any of them ([the command line](/getting-started/cli/#debug-and-release)).
 In a debug build an overflow of a plain operator is a bug, and it stops the program with a report. In
@@ -1038,7 +1040,9 @@ ranged type's checks — including the ranged-type overflow row above — are in
 switch that removed one would make a program's meaning depend on how it was compiled. Overflow of a
 plain operator is the exception because both of its meanings are defined: a release build gives the
 two's-complement answer, and a debug build refuses to give one. A program whose output differs
-between the two has a bug a debug run reports.
+between the two has a bug a debug run reports. The check on `p - q` is no removal either: a raw
+pointer's arithmetic is unchecked, as its `p[i]` is, and a debug build adds the one test that needs
+nothing but the two addresses.
 
 **A trap while a constant is being evaluated is a compile error.** A
 [`const` function](/reference/declarations/#a-const-function-runs-while-compiling) called where a

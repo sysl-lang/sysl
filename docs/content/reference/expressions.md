@@ -625,7 +625,8 @@ one.
 
 `p - q`, between two `*T`s of the same pointee, is an `isize` counting the **elements** between them
 — C's `ptrdiff_t`, and the inverse of `&p[n]`. It is the only operator whose result type is neither
-operand's.
+operand's. The two are a whole number of elements apart, which a debug build checks and a release
+build takes the program's word for ([memory](/reference/memory/#arithmetic-two-directions-one-spelling-each)).
 
 Nothing else is defined: `p + q` names no address, `p - n` is what `&p[n]` is for, and a counted
 `&T` has no arithmetic at all.

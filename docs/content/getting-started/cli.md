@@ -1630,11 +1630,12 @@ alone. The [language server](#lsp) is handed every diagnostic whatever the limit
 
 ### Debug and release
 
-**Every build is debug or release, and the mode decides one thing: what a plain integer `+`, `-`,
+**Every build is debug or release, and the mode decides what a plain integer `+`, `-`,
 `*`, a unary `-` and a written integer conversion such as `u8(n)` do when the answer does not fit the
 type.** In a debug build they stop the program with a report naming the operation, its types and the
 line — `integer overflow: int * int (main.sysl:3:13)`. In a release build they wrap at the declared
-width, which is defined behaviour.
+width, which is defined behaviour. A debug build also stops at a `p - q` of two raw pointers that are
+not [a whole number of elements apart](/reference/memory/#arithmetic-two-directions-one-spelling-each).
 
 | command | builds in |
 |---|---|

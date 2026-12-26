@@ -842,7 +842,7 @@ private gen_binary(e: *Emit, op: string, l: TExpr, r: TExpr, ty: Type, site: Spa
 
     lt match
         Ptr(_, _, _) ->
-            if op == "-" then return gen_ptr_diff(e, l, r, lt)
+            if op == "-" then return gen_ptr_diff(e, l, r, lt, site)
         _ -> ()
 
     contracted_binary(fusing_here(e), op, l, r, ty) match
@@ -990,9 +990,15 @@ update_expansion_at(e: *Emit, span: Span, place: TExpr, value: TExpr, ty: Type, 
 end update_expansion_at
 
 // `p - q`, C's `ptrdiff_t`. The bytes between the two addresses, divided by the pointee's size so
-// the answer counts elements. The divide is skipped for a one-byte pointee.
+// the answer counts elements. The divide is skipped for a one-byte pointee, and elements of no size
+// all have one address, so their difference is zero whatever the two addresses are.
+//
+// **The addresses are a whole number of elements apart, and the program answers for that**
+// (`reference/memory.md`): the quotient is `sdiv exact`, a shift where a rounding divide is four
+// instructions. Where a plain operator is checked (`checked_at`) the quotient is an ordinary one,
+// multiplied back and compared, so the check itself never forms the poison an exact one would be.
 @noinline
-private gen_ptr_diff(e: *Emit, l: TExpr, r: TExpr, lt: Type) -> Val
+private gen_ptr_diff(e: *Emit, l: TExpr, r: TExpr, lt: Type, site: Span) -> Val
     val stride = lt match
         Ptr(inner, _, _) -> e.layout.size(*inner)
         _ -> usize(1)
@@ -1000,6 +1006,9 @@ private gen_ptr_diff(e: *Emit, l: TExpr, r: TExpr, lt: Type) -> Val
     val ity = LInt(e.word_bits)
     val lv = gen_expr(e, l)
     val rv = gen_expr(e, r)
+
+    if stride == 0 then return VInt(from_int(0))
+
     val la = fresh_reg(e)
 
     emit(e, InCast(la, CastPtrToInt, LPtr, lv, ity))
@@ -1012,11 +1021,26 @@ private gen_ptr_diff(e: *Emit, l: TExpr, r: TExpr, lt: Type) -> Val
 
     emit(e, InBin(bytes, OpSub, ity, la, ra))
 
-    if stride <= 1 then return bytes
+    if stride == 1 then return bytes
 
+    val size = VInt(from_int(long(stride)))
+    val checked = checked_at(e, site)
     val n = fresh_reg(e)
 
-    emit(e, InBin(n, OpSDiv, ity, bytes, VInt(from_int(long(stride)))))
+    emit(e, InBin(n, if checked then OpSDiv else OpSDivExact, ity, bytes, size))
+
+    if checked
+        val back = fresh_reg(e)
+        val whole = fresh_reg(e)
+        val file = e.src match
+            Some(s) -> s.name
+            None -> ""
+
+        emit(e, InBin(back, OpMul, ity, n, size))
+        emit(e, InIntCmp(whole, IEq, ity, back, bytes))
+        trap_unless(e, whole, "apart", trap_name(file, site, arith_text("-", texpr_type(l), texpr_type(r))))
+    end if
+
     n
 end gen_ptr_diff
 
