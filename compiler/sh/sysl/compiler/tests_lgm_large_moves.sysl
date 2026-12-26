@@ -1,0 +1,628 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, read_text, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **A large value is moved to where it is going, not carried there through temporaries.** `expr?` over
+// a large result reads its payload in the slot the call wrote (`gen_try`, `try_place`), a local it
+// initializes is that payload (`gen_try_decl`), a failure is built in the caller's storage, and an
+// element taken out of a buffer's slot goes straight to its destination (`gen_slot_out`). So each `?`
+// costs a frame one slot, and `remove` costs its frame one element.
+//
+// Two things are held here. The frames, read from clang's own report, because a recursion of a parser
+// is as deep as its frames allow. And the counts: each value is let go of once on every path. The
+// program's objects print as they go, so an early release, a late one and a second one all show in the
+// order, and the counted heap reports what was never released.
+//
+// The axes of the run tests: where the payload lands (a `val`, a `var` written again in a loop, an
+// argument, a field, a `match`, a push, a nested `?`, nothing); the operand (a function, a method, a
+// trait object, a closure, a branch, a place); the way out (success, failure, a converted failure, an
+// `errdefer`, an `ensure`, an async body); a small payload of a large result and a large error; the
+// removals at the first, a middle and the last element, with a view of the buffer out and without.
+
+private lgm_ready() -> bool = std_root().is_ok() && clang_available()
+
+private lgm_run(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-lgm").unwrap()
+    val exe = s"$root/built"
+
+    write_text(s"$root/main.sysl", text).unwrap()
+    force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    force_alloc_counting(false)
+
+    val said = built match
+        Err(why) -> failure_text(why)
+        Ok(_) -> capture(exe, [], "", [], true) match
+            Err(_) -> "the program that was built could not be run"
+            Ok(out) ->
+                val text = out.text + out.err.unwrap_or("")
+
+                if out.status.ok() then text else s"$text(status ${shell_status(out.status)})"
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end lgm_run
+
+private lgm_prints(text: string, want: string)
+    if !lgm_ready() then return
+
+    for level in ["0", "2"]
+        assert_eq(s"-O$level: ${lgm_run(text, level)}", s"-O$level: $want")
+
+// clang's `-fstack-usage` report for `program` at `-O0`'s and the default level's text.
+private lgm_report(program: string, level: string) -> string
+    val root = make_temp_dir("sysl-lgm").unwrap()
+
+    write_text(s"$root/main.sysl", program).unwrap()
+
+    val ir = emit_llvm_text(s"$root/main.sysl", None, level) match
+        Ok(emitted) -> emitted.text
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return s"it did not lower: ${failure_text(why)}"
+
+    write_text(s"$root/main.ll", for_clang(ir, host_target())).unwrap()
+
+    val made = capture(find_clang(host_target(), None).unwrap(),
+                       ["-x", "ir", s"-O$level", "-c", "-fstack-usage", "-Wno-override-module", s"$root/main.ll",
+                        "-o", s"$root/main.o"], "", [], true)
+    val text = made match
+        Ok(out) -> if out.status.ok() then read_text(s"$root/main.su").unwrap_or("") else
+            s"clang refused it: ${out.err.unwrap_or("")}"
+        Err(_) -> "clang could not be run"
+
+    remove_dir_all(root).unwrap_or(())
+    text
+end lgm_report
+
+// The frame of the first function whose symbol starts with `name`.
+private lgm_frame(report: string, name: string) -> int
+    val at = report.index_of(s":$name") match
+        Some(i) -> i
+        None -> return -1
+
+    var i = at
+
+    while i < report.bytes.len && report.bytes[i] != u8('\t')
+        i += 1
+
+    i += 1
+
+    var n = 0
+
+    while i < report.bytes.len && report.bytes[i] >= u8('0') && report.bytes[i] <= u8('9')
+        n = n * 10 + int(report.bytes[i] - u8('0'))
+        i += 1
+
+    n
+end lgm_frame
+
+private lgm_at_most(report: string, name: string, bound: int)
+    val frame = lgm_frame(report, name)
+
+    assert(frame > 0 && frame <= bound, s"$name takes $frame bytes, more than $bound:\n$report")
+
+// -- the frames -----------------------------------------------------------------------------------
+
+// `Big` is 256 bytes: the bounds below are counted in it.
+private const LgmBig: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Big
+        name: string
+        tag: string
+        nums: [27]u64
+        more: string
+
+    make(n: int) -> Big = Big(s"big$n", "t", [u64(n); 27], s"m$n")
+
+    @noinline
+    get(n: int) -> Result[Big, string]
+        if n > 5 then return Err(s"no $n")
+        Ok(make(n))
+
+    @noinline
+    look(b: Big) -> int = int(b.nums[3])
+
+    @noinline
+    step(n: int) -> Result[int, string] = if n > 5 then Err(s"no step $n") else Ok(n)
+    """
+
+@test("a '?' over a large result costs a frame the one slot its call wrote")
+lgm_try_frame()
+    if !lgm_ready() then return
+
+    val program = LgmBig + "\n" + raw"""
+        @noinline
+        one(n: int) -> Result[int, string]
+            val b = get(n)?
+            Ok(look(b))
+
+        @noinline
+        passed(n: int) -> Result[int, string] = Ok(look(get(n)?))
+
+        // Twelve ways to fail, each of which once held the whole result in a slot of its own.
+        @noinline
+        many(n: int) -> Result[Big, string]
+            val a = step(n)?
+            val b = step(a + 1)?
+            val c = step(b)?
+            val d = step(c)?
+            val e = step(d)?
+            val f = step(e)?
+            val g = step(f)?
+            val h = step(g)?
+            val i = step(h)?
+            val j = step(i)?
+            val k = step(j)?
+            get(step(k)?)
+
+        // Three large results are made here, and one is handed back.
+        @noinline
+        again(n: int) -> Result[Big, string]
+            var left = get(n)?
+            loop
+                if left.nums[0] > 3 then break
+                val right = get(n + 1)?
+                left = Big(left.name + right.name, "t", right.nums, right.more)
+                if left.nums[1] > 1 then break
+            Ok(left)
+
+        println(one(1).unwrap(), passed(2).unwrap(), many(1).unwrap().name, again(1).unwrap().name)
+        """
+
+    for level in ["1", "2"]
+        val report = lgm_report(program, level)
+
+        lgm_at_most(report, "one", 400)
+        lgm_at_most(report, "passed", 400)
+        lgm_at_most(report, "many", 320)
+        lgm_at_most(report, "again", 1300)
+end lgm_try_frame
+
+@test("a removal costs a frame the element it hands back")
+lgm_remove_frame()
+    if !lgm_ready() then return
+
+    val program = LgmBig + "\n" + raw"""
+        var xs: Buf[Big] = buf()
+        for i in 0..<5 do xs.push(make(i))
+        println(xs.remove(1).name, xs.swap_remove(0).name, xs.len())
+        """
+
+    for level in ["1", "2"]
+        val report = lgm_report(program, level)
+
+        lgm_at_most(report, "sysl.buf$BufCore.remove.", 400)
+        lgm_at_most(report, "sysl.buf$BufCore.swap_remove.", 400)
+end lgm_remove_frame
+
+// -- the counts -----------------------------------------------------------------------------------
+
+// `Item` is large and holds an object that says when it goes, a string of its own and a buffer.
+private const LgmLoud: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Loud
+        id: int
+
+    impl Drop for Loud
+        drop(*self) = println(s"drop ${self.id}")
+
+    struct Item
+        loud: &Loud
+        name: string
+        xs: Buf[int]
+        nums: [20]u64
+
+    item(n: int) -> Item
+        val xs = buf[int]()
+        xs.push(n)
+        Item(Loud(n), s"item number $n made on the heap", xs, [u64(n); 20])
+
+    says(i: Item) -> string = s"${i.name} ${i.loud.id} ${i.xs[0]} ${i.nums[19]}"
+
+    get(n: int) -> Result[Item, string]
+        if n >= 100 then return Err(s"refused number $n in words")
+        Ok(item(n))
+    """
+
+@test("what '?' reads out of a large result is let go of once wherever it lands")
+lgm_try_counts() =
+    lgm_prints(LgmLoud + "\n" + raw"""
+        struct Pair
+            a: Item
+            b: Item
+
+        trait Source
+            fetch(&self, n: int) -> Result[Item, string]
+
+        struct Shelf
+            base: int
+
+            local(self, n: int) -> Result[Item, string] = get(self.base + n)
+
+        impl Source for Shelf
+            fetch(&self, n: int) -> Result[Item, string] = get(self.base + n)
+
+        kept(n: int) -> Result[int, string]
+            val i = get(n)?
+            println("kept", says(i))
+            Ok(n)
+
+        rewritten(n: int) -> Result[Item, string]
+            var left = get(n)?
+            for k in 1..2
+                val right = get(n + k)?
+                left = Item(right.loud, left.name + "+", right.xs, right.nums)
+                println("round", k)
+            Ok(left)
+
+        passed(n: int) -> Result[string, string] = Ok(says(get(n)?))
+
+        field(n: int) -> Result[string, string] = Ok(get(n)?.name)
+
+        paired(n: int) -> Result[Pair, string] = Ok(Pair(get(n)?, get(n + 1)?))
+
+        pushed(n: int, out: Buf[Item]) -> Result[int, string]
+            out.push(get(n)?)
+            Ok(1)
+
+        ignored(n: int) -> Result[int, string]
+            get(n)?
+            println("ignored")
+            Ok(n)
+
+        assigned(n: int) -> Result[int, string]
+            var i = item(n)
+            i = get(n + 1)?
+            println("assigned", says(i))
+            Ok(n)
+
+        matched(n: int) -> Result[string, string]
+            val s = get(n)? match
+                Item(l, name, _, _) if l.id > 1000 -> name
+                other -> says(other)
+            Ok(s)
+
+        twice(n: int) -> Result[Result[Item, string], string] = Ok(get(n))
+
+        nested(n: int) -> Result[string, string]
+            val i = twice(n)??
+            Ok(says(i))
+
+        branch(n: int) -> Result[int, string]
+            val i = (if n % 2 == 0 then get(n) else get(n + 1))?
+            println("branch", says(i))
+            Ok(n)
+
+        others(s: &Source, f: &Fn(int) -> Result[Item, string], shelf: Shelf) -> Result[int, string]
+            val a = s.fetch(1)?
+            val b = f(2)?
+            val c = shelf.local(3)?
+            println("others", a.name.len, b.loud.id, c.loud.id)
+            Ok(0)
+
+        place(r: Result[Item, string]) -> Result[int, string]
+            val i = r?
+            println("place", says(i))
+            Ok(1)
+
+        show(t: string, r: Result[int, string]) = r match
+            Ok(n) -> println(t, n)
+            Err(e) -> println(t, e)
+
+        words(t: string, r: Result[string, string]) = r match
+            Ok(n) -> println(t, n)
+            Err(e) -> println(t, e)
+
+        main()
+            show("a", kept(1))
+            show("a", kept(100))
+            rewritten(2) match
+                Ok(i) -> println("b", says(i))
+                Err(e) -> println("b", e)
+            rewritten(98) match
+                Ok(i) -> println("b", says(i))
+                Err(e) -> println("b", e)
+            words("c", passed(5))
+            words("d", field(6))
+            paired(7) match
+                Ok(p) -> println("e", says(p.a), says(p.b))
+                Err(e) -> println("e", e)
+            paired(99) match
+                Ok(p) -> println("e", says(p.a), says(p.b))
+                Err(e) -> println("e", e)
+            val out = buf[Item]()
+            show("f", pushed(9, out))
+            show("f", pushed(100, out))
+            println("held", out.len(), says(out[0]))
+            out.clear()
+            show("g", ignored(10))
+            show("h", assigned(11))
+            show("h", assigned(99))
+            words("i", matched(13))
+            words("j", nested(14))
+            words("j", nested(100))
+            show("k", branch(15))
+            show("l", others(Shelf(20), n -> get(30 + n), Shelf(40)))
+            show("m", place(get(50)))
+            show("m", place(get(100)))
+            println("end")
+        """, LgmTryWant)
+
+private const LgmTryWant: string = raw"""
+    kept item number 1 made on the heap 1 1 1
+    drop 1
+    a 1
+    a refused number 100 in words
+    drop 2
+    round 1
+    drop 3
+    round 2
+    b item number 2 made on the heap++ 4 4 4
+    drop 4
+    drop 98
+    round 1
+    drop 99
+    b refused number 100 in words
+    drop 5
+    c item number 5 made on the heap 5 5 5
+    drop 6
+    d item number 6 made on the heap
+    e item number 7 made on the heap 7 7 7 item number 8 made on the heap 8 8 8
+    drop 7
+    drop 8
+    drop 99
+    e refused number 100 in words
+    f 1
+    f refused number 100 in words
+    held 1 item number 9 made on the heap 9 9 9
+    drop 9
+    drop 10
+    ignored
+    g 10
+    drop 11
+    assigned item number 12 made on the heap 12 12 12
+    drop 12
+    h 11
+    drop 99
+    h refused number 100 in words
+    drop 13
+    i item number 13 made on the heap 13 13 13
+    drop 14
+    j item number 14 made on the heap 14 14 14
+    j refused number 100 in words
+    branch item number 16 made on the heap 16 16 16
+    drop 16
+    k 15
+    others 31 32 43
+    drop 43
+    drop 32
+    drop 21
+    l 0
+    place item number 50 made on the heap 50 50 50
+    m 1
+    drop 50
+    m refused number 100 in words
+    end
+    """
+
+@test("a large result's small payload, large error, converted error and watched failure are let go of once")
+lgm_try_ways_out() =
+    lgm_prints(LgmLoud + "\n" + raw"""
+        struct Bad
+            item: Item
+
+        enum Why
+            Refused(item: Item, times: int)
+            Said(text: string)
+
+        impl From[string] for Why
+            from(s: string) -> Why = Said(s + " (converted)")
+
+        impl From[Bad] for Why
+            from(b: Bad) -> Why = Refused(b.item, 2)
+
+        small(n: int) -> Result[&Loud, Item] = if n > 5 then Err(item(n)) else Ok(Loud(n))
+
+        bad(n: int) -> Result[Item, Bad] = if n > 5 then Err(Bad(item(n))) else Ok(item(n))
+
+        through(n: int) -> Result[int, Item]
+            val l = small(n)?
+            println("small", l.id)
+            Ok(n)
+
+        converted(n: int) -> Result[Item, Why]
+            val a = get(n)?
+            val b = bad(n)?
+            println("both", a.loud.id, b.loud.id)
+            Ok(b)
+
+        watched(n: int) -> Result[Item, string]
+            errdefer println("watched", n)
+            val a = get(n)?
+            val b = get(n + 1)?
+            Ok(Item(a.loud, b.name, a.xs, b.nums))
+
+        // A clause that reads the answer has it as a value on the failing way out too.
+        ensured(n: int) -> Result[Item, string]
+            ensure result.is_ok() || n > 90
+            val a = get(n)?
+            Ok(a)
+
+        optional(n: int) -> Option[Item] = if n > 5 then None else Some(item(n))
+
+        chosen(n: int) -> Option[Item]
+            val i = optional(n)?
+            println("chosen", says(i))
+            Some(i)
+
+        why(r: Result[Item, Why]) = r match
+            Ok(i) -> println("ok", says(i))
+            Err(Refused(i, n)) -> println("refused", says(i), n)
+            Err(Said(s)) -> println(s)
+
+        tell(r: Result[Item, string]) = r match
+            Ok(i) -> println("ok", says(i))
+            Err(e) -> println(e)
+
+        main()
+            for n in [1, 6]
+                through(n) match
+                    Ok(k) -> println("through", k)
+                    Err(i) -> println("failed", says(i))
+            why(converted(2))
+            why(converted(7))
+            why(converted(100))
+            tell(watched(3))
+            tell(watched(99))
+            tell(ensured(4))
+            tell(ensured(100))
+            println(chosen(5).is_some(), chosen(8).is_some())
+            println("end")
+        """, LgmWaysWant)
+
+private const LgmWaysWant: string = raw"""
+    small 1
+    drop 1
+    through 1
+    failed item number 6 made on the heap 6 6 6
+    drop 6
+    both 2 2
+    drop 2
+    ok item number 2 made on the heap 2 2 2
+    drop 2
+    drop 7
+    refused item number 7 made on the heap 7 7 7 2
+    drop 7
+    refused number 100 in words (converted)
+    drop 4
+    ok item number 4 made on the heap 3 3 4
+    drop 3
+    drop 99
+    watched 99
+    refused number 100 in words
+    ok item number 4 made on the heap 4 4 4
+    drop 4
+    refused number 100 in words
+    chosen item number 5 made on the heap 5 5 5
+    true false
+    drop 5
+    end
+    """
+
+@test("an element moved out of a buffer is let go of once, by whoever has it, and a view keeps its own share")
+lgm_remove_counts() =
+    lgm_prints(LgmLoud + "\n" + raw"""
+        filled(n: int) -> Buf[Item]
+            val out = buf[Item]()
+            for i in 0..<n do out.push(item(i))
+            out
+
+        ids(t: string, xs: Buf[Item])
+            var s = t
+            for x in xs do s = s + s" ${x.loud.id}/${x.xs[0]}/${x.nums[7]}"
+            println(s)
+
+        main()
+            for at in [0, 2, 4]
+                val xs = filled(5)
+                val gone = xs.remove(usize(at))
+                println("removed", says(gone))
+                ids("left", xs)
+            for at in [0, 3]
+                val xs = filled(4)
+                val gone = xs.swap_remove(usize(at))
+                println("swapped", says(gone))
+                ids("left", xs)
+            val ys = filled(3)
+            ys.insert(1, item(9))
+            ids("inserted", ys)
+            println("popped", says(ys.pop().unwrap()))
+            ys.remove(0)
+            println("dropped the first")
+            val seen = ys.view()
+            val gone = ys.remove(0)
+            println("under a view", says(gone), seen.len, ys.len())
+            val last = ys.pop()
+            println("the last", says(last.unwrap()), says(seen[1]))
+            println("end")
+        """, LgmRemoveWant)
+
+private const LgmRemoveWant: string = raw"""
+    removed item number 0 made on the heap 0 0 0
+    left 1/1/1 2/2/2 3/3/3 4/4/4
+    drop 0
+    drop 1
+    drop 2
+    drop 3
+    drop 4
+    removed item number 2 made on the heap 2 2 2
+    left 0/0/0 1/1/1 3/3/3 4/4/4
+    drop 2
+    drop 0
+    drop 1
+    drop 3
+    drop 4
+    removed item number 4 made on the heap 4 4 4
+    left 0/0/0 1/1/1 2/2/2 3/3/3
+    drop 4
+    drop 0
+    drop 1
+    drop 2
+    drop 3
+    swapped item number 0 made on the heap 0 0 0
+    left 3/3/3 1/1/1 2/2/2
+    drop 0
+    drop 3
+    drop 1
+    drop 2
+    swapped item number 3 made on the heap 3 3 3
+    left 0/0/0 1/1/1 2/2/2
+    drop 3
+    drop 0
+    drop 1
+    drop 2
+    inserted 0/0/0 9/9/9 1/1/1 2/2/2
+    popped item number 2 made on the heap 2 2 2
+    drop 2
+    drop 0
+    dropped the first
+    under a view item number 9 made on the heap 9 9 9 2 1
+    the last item number 1 made on the heap 1 1 1 item number 1 made on the heap 1 1 1
+    end
+    drop 9
+    drop 1
+    """
+
+@test("an element put back in the slot it was taken from stays there")
+lgm_put_back() =
+    lgm_prints(LgmLoud + "\n" + raw"""
+        main()
+            var xs: []Item = slot_storage(2)
+            slot_place(xs, 0, item(1))
+            slot_place(xs, 1, item(2))
+            for i in 0..<2
+                for j in 0..<2
+                    if i == j then slot_put(&xs[i], slot_take(&xs[j]))
+            println(says(xs[0]))
+            println(says(xs[1]))
+            val a = slot_take(&xs[0])
+            slot_put(&xs[0], slot_take(&xs[1]))
+            slot_put(&xs[1], a)
+            println(says(xs[0]), says(xs[1]))
+            println("end")
+        """, raw"""
+        item number 1 made on the heap 1 1 1
+        item number 2 made on the heap 2 2 2
+        item number 2 made on the heap 2 2 2 item number 1 made on the heap 1 1 1
+        end
+        drop 2
+        drop 1
+        """)

@@ -618,16 +618,66 @@ private gen_slot_take(e: *Emit, at: TExpr, elem: Type) -> Val
     own_temp(e, v, elem)
 end gen_slot_take
 
-// `v` stored at `p` with a share of its own and nothing at `p` given back: the slot was empty.
+// Whether a form moves a large element out of a slot, whose bytes go straight from the slot to wherever
+// the element is wanted (`gen_slot_out`).
+slot_moves_out(e: *Emit, op: string, elem: Type) -> bool =
+    (op == "slot_take" || op == "slot_pop") && e.layout.indirect(elem) && !value_drops(e, elem)
+
+// `slot_take` or `slot_pop` of a large element, written at `dest` with the count the slot had: no
+// temporary holds it on the way, so none is taken for `dest` and none given back.
+//
+// `apart` says that `dest` is storage of the frame, or the caller's, and so not the slot being emptied.
+gen_slot_out(e: *Emit, dest: Val, op: string, args: Buf[TExpr], elem: Type, apart: bool)
+    if op == "slot_pop"
+        gen_slot_pop(e, args[0], args[1], elem, Some(dest))
+        return
+    end if
+
+    val p = gen_expr(e, args[0])
+
+    emit_memcpy(e, dest, p, int(e.layout.size(elem)), int(e.layout.claim(elem)))
+
+    if !contains_counted(elem) then return
+
+    if apart
+        emit(e, InStore(lty(e, elem), zero_of(e, elem), p, AccPlain, None))
+        return
+    end if
+
+    // An element put back where it was taken from is there already, and stays.
+    val moved = fresh_reg(e)
+    val empty_l = fresh_label(e, "take.empty")
+    val done_l = fresh_label(e, "take.end")
+
+    emit(e, InIntCmp(moved, INe, LPtr, p, dest))
+    emit_term(e, InCondBr(moved, empty_l, done_l))
+    emit_label(e, empty_l)
+    emit(e, InStore(lty(e, elem), zero_of(e, elem), p, AccPlain, None))
+    emit_term(e, InBr(done_l))
+    emit_label(e, done_l)
+end gen_slot_out
+
+// `v` stored at `p` with a share of its own and nothing at `p` given back: the slot was empty. The share
+// is the value's own where the frame holds one it would give back (`emit_moves.sysl`).
 private gen_slot_put(e: *Emit, at: TExpr, value: TExpr, elem: Type)
     val p = gen_expr(e, at)
-    val v = gen_expr(e, value)
+    val moved = *value.kind match
+        TSlots(op, args, _, _) if slot_moves_out(e, op, elem) ->
+            gen_slot_out(e, p, op, args, elem, false)
+            true
+        _ -> false
 
-    if zero_sized(elem) then return
+    if !moved
+        val v = gen_expr(e, value)
 
-    if contains_counted(elem) then retain_value(e, elem, v)
+        if zero_sized(elem) then return
 
-    emit(e, InStore(lty(e, elem), v, p, AccPlain, None))
+        if value_drops(e, elem) then retain_value(e, elem, v)
+        else if contains_counted(elem) && !(e.layout.indirect(elem) && take_large(e, v, elem)) then
+            retain_moving(e, value, elem, v)
+
+        emit(e, InStore(lty(e, elem), v, p, AccPlain, None))
+    end if
 
     *at.kind match
         TAddrOf(place, _) -> share_stored(e, place, elem, p)
@@ -1310,7 +1360,10 @@ end gen_slot_vacate
 // The last live slot, `at`, moved out where nothing else reads it: the value is loaded once, and the two
 // ways differ in whose share it owns -- the slot's, which the shortened prefix no longer covers, or one
 // taken for it before the slot is vacated the ordinary way.
-private gen_slot_pop(e: *Emit, xs: TExpr, at: TExpr, elem: Type) -> Val
+//
+// With `dest` the value's bytes are copied there from the slot, and `dest` owns the share (`gen_slot_out`);
+// the register handed back is then nothing.
+private gen_slot_pop(e: *Emit, xs: TExpr, at: TExpr, elem: Type, dest: Option[Val] = None) -> Val
     val view = slot_view(e, xs)
     val n = widen_index(e, at, at.span, BoundsCountTooWide)
     val within = fresh_reg(e)
@@ -1321,9 +1374,11 @@ private gen_slot_pop(e: *Emit, xs: TExpr, at: TExpr, elem: Type) -> Val
     if zero_sized(elem) then return zero_of(e, elem)
 
     val slot = slot_at(e, elem, view.1, n)
-    val v = fresh_reg(e)
+    val v = if dest.is_some() then VNothing else fresh_reg(e)
 
-    emit(e, InLoad(v, lty(e, elem), slot, AccPlain, None))
+    if dest.is_some() then
+        emit_memcpy(e, dest.unwrap(), slot, int(e.layout.size(elem)), int(e.layout.claim(elem)))
+    else emit(e, InLoad(v, lty(e, elem), slot, AccPlain, None))
 
     if !contains_counted(elem) then return v
 
@@ -1363,11 +1418,12 @@ private gen_slot_pop(e: *Emit, xs: TExpr, at: TExpr, elem: Type) -> Val
     emit(e, InStore(word_lty(e), fewer, lp, AccPlain, None))
     emit_term(e, InBr(done_l))
     emit_label(e, share_l)
-    retain_value(e, elem, v)
+    if dest.is_some() then retain_at(e, elem, dest.unwrap()) else retain_value(e, elem, v)
     vacate_from(e, view, n, elem)
     emit_term(e, InBr(done_l))
     emit_label(e, done_l)
-    own_temp(e, v, elem)
+
+    if dest.is_some() then v else own_temp(e, v, elem)
 end gen_slot_pop
 
 // Every live slot from `n` on let go of, where the storage is a slot buffer nothing else holds.

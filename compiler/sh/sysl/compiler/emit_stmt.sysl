@@ -58,6 +58,9 @@ private gen_stmt_body(e: *Emit, s: TStmt) = s match
             // and that storage is a slot of this frame nothing else will ever name -- so it is `p`'s
             // storage.
             gen_in_place_decl(e, name, ty, init, match_in_place(e, ty, init).unwrap())
+        else if align.is_none() && !e.frame_slots.has(name) && try_fills_local(e, ty, init) then
+            // `var p = make()?`: the same, the payload being where the call's result was written.
+            gen_try_decl(e, name, ty, init)
         else if e.lent_decls.has(name) && !e.frame_slots.has(name)
             // A part of a lent loop variable is lent with it (`borrowing.sysl`'s `lent_element`):
             // the bytes the element's storage holds, with no count taken and none to give back. So is
@@ -229,6 +232,28 @@ private gen_in_place_decl(e: *Emit, name: string, ty: Type, init: TExpr, m: Move
         _ -> ()
 end gen_in_place_decl
 
+// Whether a large local is the payload `?` answers, in the slot the operand's result was written to.
+// The slot is a statement's that nothing else names, as `match_in_place`'s is.
+private try_fills_local(e: *Emit, ty: Type, init: TExpr) -> bool =
+    try_opens(e, init) && texpr_type(init) == ty && !value_drops(e, ty)
+
+// That local: its address is the payload's, and the count the statement held of the result is its own
+// from here on.
+private gen_try_decl(e: *Emit, name: string, ty: Type, init: TExpr)
+    val at = try_place(e, init).unwrap()
+
+    // A declaration nothing reaches takes no name (`TRefDecl`).
+    val own = if e.terminated then local_name(e, name) else declare_local(e, name)
+    var idx: Buf[IrArg] = buf()
+
+    idx.push(ir_arg(l_i32(), VInt(from_int(0))))
+    emit(e, InGep(VReg(s"$own.addr"), LInt(8), at, idx))
+
+    if !take_large(e, at, ty) then retain_at(e, ty, VReg(s"$own.addr"))
+
+    own_slot(e, name, ty)
+end gen_try_decl
+
 // Whether this local is the one the body builds in its caller's result storage.
 private is_return_slot(e: *Emit, name: string) -> bool = e.return_slot match
     Some(plan) -> plan.name == name
@@ -315,11 +340,39 @@ gen_into(e: *Emit, dest: Val, x: TExpr, straight: bool = false)
                 gen_if(e, cond, then_block, else_block, ity, Some(dest))
                 return
             end if
+        // An element moved out of its slot goes straight there, with the count the slot had.
+        TSlots(op, args, elem, _) ->
+            if slot_moves_out(e, op, elem)
+                gen_slot_out(e, dest, op, args, elem, true)
+                return
+            end if
+        TTry(_, _, _, _, _, _, _) ->
+            val at = if value_drops(e, ty) then None else try_place(e, x)
+
+            if at.is_some()
+                emit_memcpy(e, dest, at.unwrap(), int(e.layout.size(ty)), int(e.layout.claim(ty)))
+                if !take_large(e, at.unwrap(), ty) then retain_at(e, ty, dest)
+                return
+            end if
         _ -> ()
+
+    // A value the statement holds a count of hands that count over with its bytes.
+    if stored_whole(e, x) && !value_drops(e, ty)
+        val v = store_through_value(e, dest, x, ty)
+
+        if !take_large(e, v, ty) then retain_at(e, ty, dest)
+        return
+    end if
 
     gen_borrowed_into(e, dest, x)
     retain_at(e, ty, dest)
 end gen_into
+
+// Whether `gen_borrowed_into` has nothing to build `x` out of and no place to copy it from, so that it
+// is produced as one value and stored.
+private stored_whole(e: *Emit, x: TExpr) -> bool = *x.kind match
+    TStructNew(_, _) | TArrayLit(_, _) | TEnumNew(_, _, _) | TArrayFill(_, _) -> false
+    _ -> !(has_address(x) && bytes_are_value(e, x))
 
 // Whether `x` is a call of a sysl function whose result of type `ty` crosses through its out-pointer
 // though the body holds it as a value.
@@ -506,10 +559,13 @@ private part_into(e: *Emit, p: Val, parts: Buf[TExpr], i: usize, written: Set[st
     gen_borrowed_into(e, p, part)
 end part_into
 
-private store_through_value(e: *Emit, dest: Val, x: TExpr, ty: Type)
+private store_through_value(e: *Emit, dest: Val, x: TExpr, ty: Type) -> Val
     val v = gen_expr(e, x)
 
     if !(is_zeroed(e, dest) && is_zero_const(v)) then emit(e, InStore(lty(e, ty), v, dest, AccPlain, None))
+
+    v
+end store_through_value
 
 // `x` built where a value of it is wanted, for a caller that asked for a register rather than
 // offering somewhere to put one. The load is the very thing the destination forms avoid, so this is

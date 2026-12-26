@@ -258,6 +258,16 @@ enum_value(e: *Emit, en: Type, d: &EnumType, v: EnumVariant, vals: Buf[Val]) -> 
 
     val slot = scratch_slot(e, enum_lty(d))
 
+    variant_at(e, d, v, vals, slot)
+
+    val r = fresh_reg(e)
+
+    emit(e, InLoad(r, enum_lty(d), slot, AccPlain, None))
+    r
+end enum_value
+
+// A variant that carries a payload, written into storage for the enum at `slot`. No count is taken.
+variant_at(e: *Emit, d: &EnumType, v: EnumVariant, vals: Buf[Val], slot: Val)
     enum_tag_store(e, d, v, slot)
 
     val p = payload_ptr(e, d, slot)
@@ -274,11 +284,7 @@ enum_value(e: *Emit, en: Type, d: &EnumType, v: EnumVariant, vals: Buf[Val]) -> 
 
         emit(e, InCast(z, CastZExt, LInt(b), x, wide))
         emit(e, InStore(wide, z, p, AccPlain, None))
-
-        val r = fresh_reg(e)
-
-        emit(e, InLoad(r, enum_lty(d), slot, AccPlain, None))
-        return r
+        return
     end if
 
     var payload: Val = VUndef
@@ -292,12 +298,40 @@ enum_value(e: *Emit, en: Type, d: &EnumType, v: EnumVariant, vals: Buf[Val]) -> 
             payload = r
 
     emit(e, InStore(variant_lty(d, v), payload, p, AccPlain, None))
+end variant_at
 
-    val r = fresh_reg(e)
+// The address of one field of a variant's payload, in the enum at `base`.
+variant_field_at(e: *Emit, d: &EnumType, v: EnumVariant, i: usize, base: Val) -> Val
+    val p = fresh_reg(e)
+    var idx: Buf[IrArg] = buf()
 
-    emit(e, InLoad(r, enum_lty(d), slot, AccPlain, None))
-    r
-end enum_value
+    idx.push(ir_arg(l_i32(), VInt(from_int(0))))
+    idx.push(ir_arg(l_i32(), VInt(from_int(long(variant_field_index(e.layout, v, v.slot(i)))))))
+    emit(e, InGep(p, variant_lty(d, v), payload_ptr(e, d, base), idx))
+    p
+end variant_field_at
+
+// The values one variant's payload holds, read out of the enum at `base` -- `payload_values`, where the
+// enum is in storage and each field is loaded alone.
+payload_values_at(e: *Emit, d: &EnumType, v: EnumVariant, base: Val) -> Buf[Val]
+    var out: Buf[Val] = buf()
+
+    if !v.carries then return out
+
+    for i in 0..<v.fields.len()
+        val ty = v.fields[i].1
+
+        if zero_sized(ty) then out.push(zero_of(e, ty))
+        else
+            val at = variant_field_at(e, d, v, i, base)
+            val f = fresh_reg(e)
+
+            emit(e, InLoad(f, lty(e, ty), at, AccPlain, None))
+            out.push(f)
+        end if
+
+    out
+end payload_values_at
 
 // The width and value of a variant's only stored field, where that field is an integer whose width
 // is not a whole number of bytes.

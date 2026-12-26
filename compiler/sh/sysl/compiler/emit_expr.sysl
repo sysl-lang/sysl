@@ -461,8 +461,7 @@ private gen_expr_kind(e: *Emit, x: TExpr) -> Val = *x.kind match
 
         gen_slice(e, base, lo, hi, inclusive, slice_ty, x.span)
 
-    TTry(operand, ok, fail, ret_enum, ret_fail, _, convert) ->
-        gen_try(e, operand, ok, fail, ret_enum, ret_fail, convert, x.span)
+    TTry(_, _, _, _, _, _, _) -> gen_try(e, x)
 
     // The task forms (`emit_async.sysl`).
     TAwait(operand, ty) -> gen_await(e, operand, ty)
@@ -2591,18 +2590,74 @@ end end_value
 // **`expr?`** -- on success the payload becomes the expression's value; on failure the function
 // returns immediately with the failure re-wrapped in its own return type, carrying the error payload
 // across unchanged.
-private gen_try(e: *Emit, operand: TExpr, ok: EnumVariant, fail: EnumVariant, ret_enum: Type,
-                ret_fail: EnumVariant, convert: Option[string], site: Span) -> Val
-    val d = enum_decl(texpr_type(operand))
-    val rd = enum_decl(ret_enum)
+private gen_try(e: *Emit, x: TExpr) -> Val = *x.kind match
+    TTry(operand, ok, fail, ret_enum, ret_fail, _, convert) ->
+        val d = enum_decl(texpr_type(operand))
+        val rd = enum_decl(ret_enum)
 
-    if d.is_none() || rd.is_none() then return gap_at(e, "'?' on something that is not an enum")
+        if d.is_none() || rd.is_none() then return gap_at(e, "'?' on something that is not an enum")
 
-    val en = d.unwrap()
-    val v = gen_expr(e, operand)
+        val en = d.unwrap()
+        val ty = texpr_type(operand)
+        val placed = opens_in_place(e, operand)
+        val v = if placed then address(e, operand) else gen_expr(e, operand)
+
+        leave_on_failure(e, operand, v, placed, ok, fail, ret_enum, ret_fail, convert, x.span)
+
+        val got = read_payload(e, en, ok, v, placed)
+
+        // Past the failure's edge the operand is known to be its success, whose one payload is all it
+        // holds: the count the statement has of a call's answer is the payload's, for whatever it
+        // lands in to take over.
+        if got.len() == 1 then open_temp(e, v, ty, got[0], ok.fields[0].1)
+
+        if got.is_empty() then VNothing else got[0]
+    _ -> VNothing
+end gen_try
+
+// Whether `?` reads its operand where the call wrote it: a large result made for this statement, which
+// the call writes into a slot of the frame that nothing else names. Its tag and the payload it turns
+// out to hold are read there, so the result is never copied to be taken apart.
+private opens_in_place(e: *Emit, operand: TExpr) -> bool =
+    e.layout.indirect(texpr_type(operand)) && makes_owned(operand) && !value_drops(e, texpr_type(operand))
+
+// The address of what `x`, an `expr?` with a large payload, is worth: inside the slot the operand's
+// result was written to, where it is held until the statement ends -- or by whatever takes it over
+// first (`take_large`, asked by this address). None, with nothing emitted, for any other expression,
+// whose value has no address of its own to be read at.
+try_place(e: *Emit, x: TExpr) -> Option[Val] = *x.kind match
+    TTry(operand, ok, fail, ret_enum, ret_fail, _, convert) ->
+        if !try_opens(e, x) then return None
+
+        val held = address(e, operand)
+
+        leave_on_failure(e, operand, held, true, ok, fail, ret_enum, ret_fail, convert, x.span)
+
+        val at = variant_field_at(e, enum_decl(texpr_type(operand)).unwrap(), ok, 0, held)
+
+        open_temp(e, held, texpr_type(operand), at, ok.fields[0].1)
+        Some(at)
+    _ -> None
+
+// Whether `try_place` has an address for `x`.
+try_opens(e: *Emit, x: TExpr) -> bool = *x.kind match
+    TTry(operand, ok, _, ret_enum, _, _, _) ->
+        opens_in_place(e, operand) && enum_decl(ret_enum).is_some() && ok.fields.len() == 1 &&
+            e.layout.indirect(ok.fields[0].1)
+    _ -> false
+
+private read_payload(e: *Emit, d: &EnumType, v: EnumVariant, from: Val, placed: bool) -> Buf[Val] =
+    if placed then payload_values_at(e, d, v, from) else payload_values(e, d, v, from)
+
+// The test `?` makes and the return it takes where its operand failed. `v` is the operand, or its
+// address where it is `placed`; what follows is emitted where it succeeded.
+private leave_on_failure(e: *Emit, operand: TExpr, v: Val, placed: bool, ok: EnumVariant, fail: EnumVariant,
+                         ret_enum: Type, ret_fail: EnumVariant, convert: Option[string], site: Span)
+    val en = enum_decl(texpr_type(operand)).unwrap()
+    val rd = enum_decl(ret_enum).unwrap()
     val tag = fresh_reg(e)
 
-    enum_tag_into(e, en, tag, v)
+    if placed then enum_tag_load(e, en, tag, v) else enum_tag_into(e, en, tag, v)
 
     val is_ok = fresh_reg(e)
 
@@ -2619,19 +2674,29 @@ private gen_try(e: *Emit, operand: TExpr, ok: EnumVariant, fail: EnumVariant, re
     if uninhabited_fields(fail.fields)
         emit_term(e, InUnreachable)
         emit_label(e, ok_l)
-
-        val only = payload_values(e, en, ok, v)
-
-        return if only.is_empty() then VNothing else only[0]
+        return
     end if
+
+    val payload = read_payload(e, en, fail, v, placed)
+
+    // **A large result is built in the caller's storage where nothing on the way out reads it.** Held
+    // as a value it would take a slot of the frame for every `?` the function has.
+    val direct = e.coro.is_none() && sysl_indirect(e, ret_enum) && e.ensures.is_empty() && !errdefer_pending(e) &&
+                     ret_fail.carries && !value_drops(e, ret_enum)
 
     // **The conversion happens here and nowhere else**, which is why `?` carries a name rather than
     // a node: what it converts is the failure payload, and the payload exists only inside this
     // branch. Everything else about the early return is unchanged.
     val failed = convert match
+        None if direct ->
+            variant_at(e, rd, ret_fail, payload, sret_param())
+
+            for i in 0..<payload.len()
+                retain_value(e, ret_fail.fields[i].1, payload[i])
+
+            VNothing
         None ->
-            val f = enum_value(e, ret_enum, rd.unwrap(), ret_fail,
-                               payload_values(e, en, fail, v))
+            val f = enum_value(e, ret_enum, rd, ret_fail, payload)
 
             // The payload was borrowed out of the operand, so the value leaving the function takes a
             // count of its own.
@@ -2641,14 +2706,17 @@ private gen_try(e: *Emit, operand: TExpr, ok: EnumVariant, fail: EnumVariant, re
             // **A converted failure arrives owned and is NOT retained again.** The conversion is a
             // call, and a call's result is a share of its own -- so the count the early return
             // carries out is the one `from` already took.
-            val payload = payload_values(e, en, fail, v)
             val from_ty = type_arg_at(texpr_type(operand), 1)
             val to_ty = type_arg_at(ret_enum, 1)
 
             var made: Buf[Val] = buf()
 
             made.push(gen_conversion(e, fn, payload[0], from_ty, to_ty))
-            enum_value(e, ret_enum, rd.unwrap(), ret_fail, made)
+
+            if direct
+                variant_at(e, rd, ret_fail, made, sret_param())
+                VNothing
+            else enum_value(e, ret_enum, rd, ret_fail, made)
 
     // The hop, recorded in the error return trace once the failure is the function's own -- after
     // the conversion, which is part of the hop rather than a frame of its own.
@@ -2664,6 +2732,9 @@ private gen_try(e: *Emit, operand: TExpr, ok: EnumVariant, fail: EnumVariant, re
 
     if e.coro.is_some()
         coro_deliver(e, failed, exit, Some(failed))
+    else if direct
+        leave_ensured(e, Leaving, None)
+        emit_term(e, InRet(None, None))
     else if sysl_indirect(e, ret_enum)
         emit(e, InStore(lty(e, ret_enum), failed, sret_param(), AccPlain, None))
         leave_ensured(e, exit, Some(failed))
@@ -2673,17 +2744,7 @@ private gen_try(e: *Emit, operand: TExpr, ok: EnumVariant, fail: EnumVariant, re
         emit_term(e, InRet(Some(lty(e, ret_enum)), Some(failed)))
 
     emit_label(e, ok_l)
-
-    val got = payload_values(e, en, ok, v)
-
-    // Past the failure's edge the operand is known to be its success, whose one payload is all it
-    // holds: the count the statement has of a call's answer is the payload's, for whatever it lands in
-    // to take over.
-    if got.len() == 1 && !value_drops(e, texpr_type(operand)) then
-        retype_temp(e, v, texpr_type(operand), got[0], ok.fields[0].1)
-
-    if got.is_empty() then VNothing else got[0]
-end gen_try
+end leave_on_failure
 
 // One type argument of a generic named type, where it has one.
 private type_arg_at(t: Type, i: usize) -> Type = underlying(t) match

@@ -59,6 +59,9 @@ import sysl.container.{Map, map, Set, set}
 // `dying` is the locals the statement being emitted names for the last time however often it names
 // them, where that statement is a branch (`hand_in`). `drain` is the copy out of storage the next
 // statement lets go of, where the statement being emitted is one (`slot_drain.sysl`).
+//
+// `opened` is the large payloads `?` read out of a result, each with the result the statement holds:
+// the count of one is the count of the other (`open_temp`).
 struct Moves
     ready: bool
     last_uses: Set[string]
@@ -68,9 +71,10 @@ struct Moves
     dying: Set[string]
     drain: Option[Drain]
     calm: Calm
+    opened: Map[string, (Val, Type)]
 end Moves
 
-moves_none() -> Moves = Moves(false, set(), set(), map(), None, set(), None, calm_none())
+moves_none() -> Moves = Moves(false, set(), set(), map(), None, set(), None, calm_none(), map())
 
 // The names a walk collected.
 private struct Names
@@ -469,12 +473,57 @@ end temp_at
 
 // An erased temporary stays the statement's under the type it now has (`gen_erase`): the object and
 // its count are the same, and it is let go of the same way, so a destination taking the erased value
-// finds the temporary to take. So does a view that gave up writing, and what `?` reads out of a
-// result (`gen_try`).
+// finds the temporary to take. So does a view that gave up writing.
 retype_temp(e: *Emit, from: Val, from_ty: Type, to: Val, to_ty: Type)
     temp_at(e, from, from_ty) match
         Some(j) -> e.temps[j] = (to, to_ty)
         None -> ()
+
+// What `?` read out of a result (`gen_try`): `part`, the one payload of the success the result is known
+// to be. `whole` is the result, a register or the slot it was written to. The count the statement has
+// of the one is the other's, for whatever the payload lands in to take over.
+//
+// **A small payload becomes the temporary. A large one leaves the result as it is** and only says where
+// its count is: let go of at an address of its own, it would need storage of its own to be let go of
+// in, held across every call the function makes.
+open_temp(e: *Emit, whole: Val, whole_ty: Type, part: Val, part_ty: Type)
+    if value_drops(e, whole_ty) || reg_of(part) == "" then return
+
+    if e.layout.indirect(part_ty) then e.moves.opened.put(reg_of(part), (whole, whole_ty))
+    else
+        held_temp(e, whole, whole_ty) match
+            Some(j) -> e.temps[j] = (part, part_ty)
+            None -> ()
+end open_temp
+
+// Takes over the count the statement holds of the large value `v` -- a register, or the address of a
+// payload `?` opened in place -- and answers whether there was one. The storage the bytes were copied
+// to then owns them, and nothing is retained there or let go of here.
+take_large(e: *Emit, v: Val, ty: Type) -> bool
+    if !e.moves.ready || value_drops(e, ty) then return false
+
+    val whole = e.moves.opened.get(reg_of(v))
+    val at = if whole.is_some() then held_temp(e, whole.unwrap().0, whole.unwrap().1) else temp_at(e, v, ty)
+
+    if at.is_none() then return false
+
+    forget_temp(e, at.unwrap())
+    true
+end take_large
+
+// `temp_at`, for a temporary that may be held at its address (`own_temp_at`).
+private held_temp(e: *Emit, v: Val, ty: Type) -> Option[usize]
+    val r = reg_of(v)
+
+    if r == "" || e.temp_marks.is_empty() then return None
+
+    for j in e.temp_marks[e.temp_marks.len() - 1]..<e.temps.len()
+        val t = e.temps[j]
+
+        if reg_of(t.0) == r && t.1 == ty then return Some(j)
+
+    None
+end held_temp
 
 // Whether a direct call's argument, handed to an owned parameter, would hand over a count this frame
 // holds -- a local at its last use, or a value a call or a construction made for this one -- rather
