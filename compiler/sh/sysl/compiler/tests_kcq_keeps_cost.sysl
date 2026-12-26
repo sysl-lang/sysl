@@ -219,9 +219,28 @@ private const kcq_ops: string = raw"""
 
     """
 
+// The same of `ops` functions in a ring, each keeping the address it is handed: one program read by itself sees no
+// tables, so nothing says where a call through an object lands.
+private kcq_leaking_ring(ops: int) -> string
+    var out = "struct Node\n    n: int\n\nstatic var spare: Node = Node(7)\nstatic var told: *Node = &spare\n\n" +
+        "launch(n: *Node) = told = n\n\n"
+
+    for k in 0..<ops
+        val next = (k + 1) % ops
+
+        out = out + s"op$k(n: *Node)\n    if n.n > 30 then op$next(n)\n\n    launch(n)\n\n" +
+            s"    if n.n > 40 then op$next(n)\nend op$k\n\n"
+    end for
+
+    out + "op0(&spare)\n"
+end kcq_leaking_ring
+
 // How many bodies are walked for what they do with what a module variable holds, to settle every answer of `text`.
 private kcq_module_walks(text: string) -> usize
     val done = typed_of(text)
+
+    assert(done.reported.is_empty(), if done.reported.is_empty() then "" else done.reported[0].diag.message)
+
     val walks = module_walks_made()
     val _ = settled_keeps(done.an, done.funcs, reached_vtables(done.an))
 
@@ -230,8 +249,8 @@ end kcq_module_walks
 
 @test("kcq: an address let out into a variable nothing reads is not looked for in every body that may come there")
 kcq_leak_cost()
-    val six = kcq_module_walks(kcq_leaking(6))
-    val twelve = kcq_module_walks(kcq_leaking(12))
+    val six = kcq_module_walks(kcq_leaking_ring(6))
+    val twelve = kcq_module_walks(kcq_leaking_ring(12))
 
     assert(six > 0)
     assert(twelve <= six, s"$six bodies walked for a leak among six, $twelve among twelve")
@@ -239,7 +258,7 @@ kcq_leak_cost()
     // Without asking first who moves what the variable holds, each of them is walked.
     keeps_ask_first(false)
 
-    val every = kcq_module_walks(kcq_leaking(12))
+    val every = kcq_module_walks(kcq_leaking_ring(12))
 
     keeps_ask_first(true)
     assert(every >= 12, s"$every bodies walked for a leak among twelve")
