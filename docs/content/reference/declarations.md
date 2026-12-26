@@ -1261,8 +1261,8 @@ program writes. **Both halves have to change**: a method that moves only the cop
 is shared (a `push` into a `Buf` field), leaves the caller's value whole and is accepted. A copy made in
 the body of a field, an element or a parameter (`var c = self.log`) is held to the same rule, unless it
 is stored back or handed on. **An iterator taken by value is the rest of its sequence, handed over**, so
-`next()` on an `Iterate` is always accepted, whatever else it moves. So is one that puts storage of its own in the field before writing it, and a call made
-after the body has done so (`log.lines = log.lines.copy()`). An atomic write does not count, since what
+`next()` on an `Iterate` is always accepted, whatever else it moves. Accepted too is a method that puts
+storage of its own in the field before writing it, and a call made after the body has done so (`log.lines = log.lines.copy()`). An atomic write does not count, since what
 it writes is made to be shared, and neither does what a C function or a closure may write, which the
 compiler does not see. As above, a parameter that may be reached under another name is not followed.
 

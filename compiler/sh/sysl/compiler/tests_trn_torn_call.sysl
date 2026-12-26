@@ -83,21 +83,24 @@ private trn_prelude() -> string = raw"""
 
     """
 
-// The refusals the program's own file is given, as `line: message`, the line counted from the first
-// line after the prelude. Any other error fails the test.
-private trn_errors(text: string) -> Buf[string]
+private trn_analysis(text: string) -> &Analysis
     var units: Buf[Program] = buf()
 
     for item in trn_library()
         units.push(item)
 
     units.push(parse(source_of("main.sysl", forms_imported(trn_prelude() + text))).program)
+    analyze_bodies(units, host_target()).an
+end trn_analysis
 
-    val done = analyze_bodies(units, host_target())
+// The refusals the program's own file is given, as `line: message`, the line counted from the first
+// line after the prelude. Any other error fails the test.
+private trn_errors(text: string) -> Buf[string]
+    val told = errors_of(trn_analysis(text).diagnostics())
     var out: Buf[string] = buf()
 
-    for item in errors_of(done.an.diagnostics())
-        assert(item.diag.message.contains("left half changed"), analysis_report(errors_of(done.an.diagnostics())))
+    for item in told
+        assert(item.diag.message.contains("left half changed"), analysis_report(told))
         out.push(s"${item.src.locate(item.diag.span.start).line - trn_first() + 1}: ${item.diag.message}")
 
     out
@@ -195,12 +198,36 @@ trn_bound()
 
     assert_eq(trn_lines(raw"""
         impl Sink for Stack[int]
-            put(*self, v: int) = self.add(v)
+            put(*self, v: int)
+                self.add(v)
+
             size(*self) -> int = self.add(0)
 
         f[S: Sink](s: S) -> int = s.size()
         println(f(Stack(buf[int](), 0)))
-        """), "5 ")
+        """), "7 ")
+
+@test("a write behind '&&', or in a method of a struct whose invariant is checked after it, is seen")
+trn_behind_other_forms()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines(raw"""
+        struct V
+            items: Buf[int]
+            n: int
+            invariant n >= 0
+
+            add(*self) -> bool
+                self.items.push(1)
+                self.n += 1
+                true
+
+            both(*self, go: bool) -> bool = go && self.add()
+
+        f(v: V) -> bool = v.add()
+        g(v: V) -> bool = v.both(true)
+        println(f(V(buf(), 0)), g(V(buf(), 0)))
+        """), "13 14 ")
 
 @test("a by-value 'self' is a copy too, and the refusal says '*self'")
 trn_self()
@@ -290,8 +317,13 @@ trn_answers_nothing()
                 "        self.n += 1\n\n"
 
     assert_eq(trn_lines(quiet + "f(q: Q) -> bool\n    q.put(1)\n    q.n == 1 && q.items.len() == 1\n\n" +
-                        "f(Q(buf(), 0))\n"), "")
+                        "f(Q(buf(), 0))\n"), "10 ")
     assert_eq(trn_lines(quiet + "f(q: Q)\n    q.put(1)\n    assert(q.n == 1)\n\nf(Q(buf(), 0))\n"), "10 ")
+
+    val once = errors_of(trn_analysis(quiet + "f(q: Q) = q.put(1)\n\nf(Q(buf(), 0))\n").diagnostics())
+
+    assert_eq(once.len(), 1)
+    assert(once[0].diag.message.contains("so the change is lost"), once[0].diag.message)
 
 // -- accepted ---------------------------------------------------------------------------------------
 

@@ -361,11 +361,20 @@ private torn_local(place: TExpr) -> Option[string] = *place.kind match
     _ -> None
 
 // Whether a value is, or is made out of, one of these names or a part of it read by value. What a
-// `*self` call on one answers is not: that is the call's own answer.
+// `*self` call on one answers is not: that is the call's own answer. Nor is a test of one (`s.n == 1`),
+// which says something of the copy without handing any of it over, nor what answers nothing.
 private torn_gives(a: &Analysis, names: Buf[string], e: TExpr) -> bool
     if root_in(names, e).is_some() then return torn_gives_part(texpr_type(e))
 
+    texpr_type(e) match
+        Unit -> return false
+        Never -> return false
+        _ -> ()
+
     *e.kind match
+        TCompare(_, _) -> return false
+        TLogical(_, _, _) -> return false
+        TRecheck(after, _, _, _) -> return torn_gives(a, names, after)
         TIf(_, then_block, else_block, _) ->
             return torn_block_gives(a, names, then_block) ||
                 else_block.is_some() && torn_block_gives(a, names, else_block.unwrap())
@@ -792,6 +801,12 @@ private torn_value(b: &TornBody, e: TExpr) -> TornOf = *e.kind match
         torn_branch(b, body, None)
         torn_opt_branch(b, else_block)
     TCheckedLoop(_, _, loop_expr) -> torn_val(b, loop_expr)
+    TLogical(_, left, right) ->
+        torn_val(b, left)
+        torn_branch(b, buf(), Some(right))
+
+    // The receiver is read again only to check the invariant the call left.
+    TRecheck(after, _, _, _) -> torn_val(b, after)
     TQuantifier(_, _, _, _, _, _, _) -> torn_none()
     _ -> torn_all(b, texpr_children(e))
 
