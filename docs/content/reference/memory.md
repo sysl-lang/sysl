@@ -911,6 +911,45 @@ run(&cell)
 '&n' is the address of a local of 'run', and it is stored in 'c.next', which outlives 'run'
 ```
 
+**A callee that puts what it read back in the same object has not let it out of the object**, whether it
+is called by name or through a trait's object. A board that holds its own address is held by the board,
+which ends when the address does; where in the object it lands has no name here, so no later store takes
+it back:
+
+```sysl
+struct Board
+    ticks: int
+    peer: *Board
+    last: *Board
+
+trait Bus
+    poke(*self)
+
+impl Bus for Board
+    poke(*self) = self.last = self.peer
+
+struct Wire
+    bus: *Bus
+
+go(w: *Wire) = w.bus.poke()
+
+work(b: *Board)
+    b.peer = b
+    var wire = Wire(b)
+    go(&wire)
+
+run() -> int
+    var board = Board(7, null, null)
+    work(&board)
+    board.last.ticks
+
+println(run())
+```
+
+```output
+7
+```
+
 A callee need not be handed the place to move what it holds: one that copies a module variable into another
 (`shift() = told = next`) moves the pointer too. Where two arguments of a call name one storage
 (`run(&o.cell, o)`), what the callee stores through one parameter and moves on through the other is

@@ -392,10 +392,30 @@ private moved_by(m: &HeldMoves, name: string, args: Buf[TExpr], first: usize, p:
             val itself = keeps_of(m.cx, name, j).locs
 
             for item in lets.locs
-                if !holds_keep(itself, item) then put_moved(m, args, item, out)
+                if holds_keep(itself, item) then continue
+
+                // A walk of what is read at any depth counts no steps, so nothing it finds is known to
+                // have gone home.
+                val home = !m.any_depth && goes_home(m.cx, name, item, j, r.0)
+
+                put_moved(m, args, item, out, if home then own_object(m, p) else "")
+            end for
         end for
     end for
 end moved_by
+
+// **What a callee puts back in the object it read it out of is still in that object** (`KeptAt.home`),
+// at a place nobody can name: `go(&wire)` reaching `m` through the pointer `wire` holds, and doing
+// `m.last = m.peer` there, moves what `m.peer` holds to somewhere in what `m` points at. Said only of a
+// place in what a parameter points at, with no pointer on the way to it, and only where nothing further
+// in than the place is followed: a value read past it came out of another object, and went home there.
+private own_object(m: &HeldMoves, p: KeptAt) -> string
+    if !p.loc.starts_with("p") || p.loc.index_of(">").is_some() || !m.deeper(p).is_empty() then return ""
+
+    p.loc.index_of(":") match
+        Some(k) -> p.loc[0..k] + "[?]"
+        None -> ""
+end own_object
 
 private holds_keep(xs: Buf[KeptAt], k: KeptAt) -> bool
     for x in xs
@@ -405,10 +425,12 @@ private holds_keep(xs: Buf[KeptAt], k: KeptAt) -> bool
 end holds_keep
 
 // A task holds what it was handed until it is awaited, which the pointer it was handed already says.
-private put_moved(m: &HeldMoves, args: Buf[TExpr], item: KeptAt, out: *Buf[string])
+// `unnamed` is where it is where this body has no name for the callee's place, or "" for anywhere at all.
+private put_moved(m: &HeldMoves, args: Buf[TExpr], item: KeptAt, out: *Buf[string], unnamed: string = "")
     if item.loc.starts_with("j") then return
 
-    val loc = translate_loc(m.org, args, item.loc)
+    val named = translate_loc(m.org, args, item.loc)
+    val loc = if named == "" then unnamed else named
 
     if !holds_string(*out, loc) then out.push(loc)
 end put_moved

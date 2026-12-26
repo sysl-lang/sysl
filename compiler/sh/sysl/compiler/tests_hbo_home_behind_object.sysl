@@ -1,0 +1,178 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **What a method puts back in the object it read it out of has not left the object**, also where the
+// call goes through a trait's object held in a struct (`keeps_moved.sysl`'s `own_object`): `m.peer = m`,
+// then `go(&wire)` whose `wire.bus` is `m`, where the method does `self.last = self.peer`. The machine is
+// then held in the machine, which ends when it does.
+//
+// Axes: what is stored (the machine itself, one part of it in another, a second parameter), who asks (a
+// frame lending its local, a function whose address is taken), and where the method puts what it read (in
+// the same object; in module storage; in another object; in a buffer another object shares; in a box).
+// A place in the object nobody can name is taken back by no store, so a local's address lent to the
+// object that way is still refused, as is what is later read out of the object into module storage.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private hbo_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-hbo").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end hbo_outcome
+
+private hbo_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = hbo_outcome(text)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end hbo_prints
+
+private hbo_refused(text: string, part: string)
+    if xvr_no_library() then return
+
+    val out = hbo_outcome(text)
+
+    assert_eq(out.1, -1, out.0)
+    assert(out.0.index_of(part).is_some(), out.0)
+end hbo_refused
+
+// A machine that may point at machines, its method `body`, and a run handed the machine as an object.
+private hbo_machine(body: string) -> string =
+    "import sysl.buf.{Buf, buf}\n\n" +
+        "struct M\n    a: int\n    peer: *M\n    last: *M\n    other: *M\n    held: Buf[*M]\n\n" +
+        "trait Bus\n    poke(*self)\n\n" +
+        s"impl Bus for M\n    poke(*self) = $body\n\n" +
+        "struct Wire\n    bus: *Bus\n\n" +
+        "machine(a: int) -> M = M(a, null, null, null, buf())\n\n" +
+        "static var spare = M(0, null, null, null, buf())\n" +
+        "static var out: *M = &spare\n\n" +
+        "go(w: *Wire) = w.bus.poke()\n\n"
+
+private val HboHome = "self.last = self.peer"
+
+private val HboWork = "work(m: *M)\n    m.peer = m\n    var wire = Wire(m)\n    go(&wire)\n\n"
+
+private val HboFrame = "run() -> int\n    var one = machine(7)\n    work(&one)\n    one.last.a\n\nprintln(run())\n"
+
+// -- accepted -------------------------------------------------------------------------------------
+
+@test("a machine held in itself is moved within itself by a method behind an object, lent by a frame")
+hbo_frame() = hbo_prints(hbo_machine(HboHome) + HboWork + HboFrame, "7\n")
+
+@test("the same in a function whose address is taken")
+hbo_address_taken()
+    hbo_prints(hbo_machine(HboHome) + HboWork + "val f = &work\nvar one = machine(7)\n\nf(&one)\nprintln(one.last.a)\n",
+               "7\n")
+
+@test("the object called on without a struct between")
+hbo_no_wire()
+    val work = "work(m: *M)\n    m.peer = m\n    var wire = Wire(m)\n    wire.bus.poke()\n\n"
+
+    hbo_prints(hbo_machine(HboHome) + work + HboFrame, "7\n")
+
+@test("the machine handed through two more calls")
+hbo_deeper()
+    val work = "go2(w: *Wire) = go(w)\n\ngo3(w: *Wire) = go2(w)\n\n" + HboWork.replace_all("go(&wire)", "go3(&wire)")
+
+    hbo_prints(hbo_machine(HboHome) + work + HboFrame, "7\n")
+
+// Two cores of one board, each pointing at the other, run through the board's own bus on a thread's entry.
+private hbo_board(body: string) -> string =
+    "struct Core\n    pc: int\n    peer: *Core\n    seen: *Core\n\n" +
+        "struct Board\n    cores: [2]Core\n    paired: bool\n\n" +
+        "trait Bus\n    write(*self, x: int)\n\n" +
+        s"impl Bus for Board\n    write(*self, x: int)\n$body\n" +
+        "struct Wire\n    bus: *Bus\n\n" +
+        "static var nowhere = Core(0, null, null)\nstatic var out: *Core = &nowhere\n\n" +
+        "pair(a: *Core, b: *Core)\n    a.peer = b\n    b.peer = a\n\n" +
+        "step(c: *Core, w: *Wire)\n    c.pc += 1\n    w.bus.write(c.pc)\n\n" +
+        "batch(m: *Board)\n    var wire = Wire(m)\n    val w = &wire\n\n    if !m.paired\n" +
+        "        pair(&m.cores[0], &m.cores[1])\n        m.paired = true\n\n" +
+        "    step(&m.cores[0], w)\n    step(&m.cores[1], w)\n\n" +
+        "worker(m: *Board)\n    for _ in 0..<3 do batch(m)\n\n" +
+        "val f = &worker\nvar one = Board([Core(10, null, null), Core(20, null, null)], false)\n\n" +
+        "f(&one)\nprintln(one.cores[0].seen.pc, one.cores[1].seen.pc)\n"
+
+@test("two parts of one object pointing at each other, run through the object's own bus")
+hbo_paired_parts() =
+    hbo_prints(hbo_board("        for k in 0..<2 do self.cores[k].seen = self.cores[k].peer\n"), "23 13\n")
+
+// -- refused --------------------------------------------------------------------------------------
+
+@test("the paired parts let out into module storage")
+hbo_paired_parts_let_out() =
+    hbo_refused(hbo_board("        out = self.cores[0].peer\n"), "outlive the call")
+
+@test("the method puts what it read in module storage")
+hbo_module_storage() = hbo_refused(hbo_machine("out = self.peer") + HboWork + HboFrame, "outlive the call")
+
+@test("the method puts what it read in another object its own points at")
+hbo_another_object()
+    val run = "run()\n    var one = machine(7)\n    one.other = &spare\n    work(&one)\n\nrun()\nprintln(spare.last.a)\n"
+
+    hbo_refused(hbo_machine("self.other.last = self.peer") + HboWork + run, "is the address of a local of 'run'")
+
+@test("the method puts what it read in a buffer another object shares")
+hbo_shared_buffer()
+    val run = "run()\n    var one = machine(7)\n    one.held = spare.held\n    work(&one)\n\n" +
+        "run()\nprintln(spare.held[0].a)\n"
+
+    hbo_refused(hbo_machine("self.held.push(self.peer)") + HboWork + run, "is the address of a local of 'run'")
+
+@test("moved within the object, then read out of it into module storage")
+hbo_moved_then_let_out()
+    val work = HboWork.replace_all("go(&wire)\n", "go(&wire)\n    out = m.last\n")
+
+    hbo_refused(hbo_machine(HboHome) + work + HboFrame, "'run'")
+
+@test("moved within the object, then read out by a callee into module storage")
+hbo_moved_then_stashed()
+    val work = "stash(m: *M)\n    out = m.last\n\n" + HboWork.replace_all("go(&wire)\n", "go(&wire)\n    stash(m)\n")
+
+    hbo_refused(hbo_machine(HboHome) + work + HboFrame, "'run'")
+
+private val HboTaken = "work(m: *M)\n    var n = machine(9)\n    var wire = Wire(m)\n\n" +
+    "    m.peer = &n\n    go(&wire)\n    m.peer = null\n\n" +
+    "var one = machine(7)\n\nwork(&one)\nprintln(one.last.a)\n"
+
+@test("a local's address moved within the object before the place it was stored at is overwritten")
+hbo_taken_back_too_late() =
+    hbo_refused(hbo_machine(HboHome) + HboTaken, "'&n' is the address of a local of 'work'")
+
+@test("a second parameter moved within the object, and only its first place overwritten by the caller")
+hbo_second_parameter()
+    val lend = "lend(m: *M, n: *M)\n    m.peer = n\n    var wire = Wire(m)\n    go(&wire)\n\n"
+    val work = "work(m: *M)\n    var n = machine(9)\n\n    lend(m, &n)\n    m.peer = null\n\n" +
+        "var one = machine(7)\n\nwork(&one)\nprintln(one.last.a)\n"
+
+    hbo_refused(hbo_machine(HboHome) + lend + work, "'&n' is the address of a local of 'work'")
+
+@test("another machine's address, whose block ends first")
+hbo_shorter_block()
+    val run = "run()\n    var one = machine(7)\n    var wire = Wire(&one)\n\n    if one.a == 7\n" +
+        "        var n = machine(9)\n\n        one.peer = &n\n        go(&wire)\n        one.peer = null\n    end if\n\n" +
+        "    println(one.last.a)\nend run\n\nrun()\n"
+
+    hbo_refused(hbo_machine(HboHome) + run, "a local of")
