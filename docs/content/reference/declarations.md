@@ -1170,8 +1170,8 @@ println(next(Counter(1)))
 A `*self` method that answers nothing, called on the copy (`c.reset()`), is a write in the same
 sense, and so is a whole assignment (`c = Counter(0)`). One that answers a value (`it.next()`) is a
 read, since what it did is in its answer: the call is accepted, and the caller's value has still not
-moved on — unless it changed part of that value all the same, which the next section refuses. A write through what the copy refers to — a `*T` or `&T` field, a
-slice's element, a `Buf` — reaches storage the caller shares, and is never lost. So is a `*self`
+moved on — unless it changed part of that value all the same, which the next section refuses. A write
+through what the copy refers to — a `*T` or `&T` field, a slice's element, a `Buf` — reaches storage the caller shares, and is never lost. So is a `*self`
 call answering a view of a value that holds no elements in place: `items.view_mut()` on a `Buf`
 parameter is a view of the caller's elements, as `items[i]` is one of them, while a view of an array
 the copy holds is the copy's own. A parameter that is
@@ -1262,9 +1262,10 @@ is shared (a `push` into a `Buf` field), leaves the caller's value whole and is 
 the body of a field, an element or a parameter (`var c = self.log`) is held to the same rule, unless it
 is stored back or handed on. **An iterator taken by value is the rest of its sequence, handed over**, so
 `next()` on an `Iterate` is always accepted, whatever else it moves. Accepted too is a method that puts
-storage of its own in the field before writing it, and a call made after the body has done so (`log.lines = log.lines.copy()`). An atomic write does not count, since what
-it writes is made to be shared, and neither does what a C function or a closure may write, which the
-compiler does not see. As above, a parameter that may be reached under another name is not followed.
+storage of its own in the field before writing it, and a call made after the body has done so
+(`log.lines = log.lines.copy()`). An atomic write does not count, since what it writes is made to be
+shared, and neither does what a C function or a closure may write, which the compiler does not see. As
+above, a parameter that may be reached under another name is not followed.
 
 ### The result type
 
