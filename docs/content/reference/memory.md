@@ -913,8 +913,9 @@ run(&cell)
 
 **A callee that puts what it read back in the same object has not let it out of the object**, whether it
 is called by name or through a trait's object. A board that holds its own address is held by the board,
-which ends when the address does; where in the object it lands has no name here, so no later store takes
-it back:
+which ends when the address does. Where in the object it lands has no name here, so no later store takes
+it back, and whatever is read out of the object afterwards and stored somewhere that outlives the call may
+be it:
 
 ```sysl
 struct Board
