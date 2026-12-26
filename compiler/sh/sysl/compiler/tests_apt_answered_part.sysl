@@ -417,6 +417,127 @@ apt_pointer_lets_out()
         apt_outer("o5", ", make: MakeOut", "make(c, &byte)"),
         ["o1", "o2", "o3", "o4", "o5", "through_same", "left"])
 
+// The ways a call through a pointer of type `Pick` is reached.
+private apt_pick() -> string = raw"""
+    struct Ctx
+        top: *int
+        spare: *int
+
+    type Pick = *extern(*Ctx) -> *int
+
+    struct Ops
+        pick: Pick
+
+    trait Asks
+        @answers(c)
+        ask(&self, c: *Ctx, p: Pick) -> *int
+
+    struct Asker
+        n: int
+
+        picked(*self, c: *Ctx, p: Pick) -> *int = p(c)
+    end Asker
+
+    impl Asks for Asker
+        ask(&self, c: *Ctx, p: Pick) -> *int = p(c)
+
+    static var kept = 7
+    static var cell: *int = &kept
+
+    inner(c: *Ctx, p: Pick) -> *int = p(c)
+
+    deeper(c: *Ctx, p: Pick) -> *int
+        val got = inner(c, p)
+
+        got
+    end deeper
+
+    by_field(c: *Ctx, o: *Ops) -> *int = o.pick(c)
+
+    generic[T](c: *Ctx, x: T, p: Pick) -> *int = p(c)
+
+    """ + apt_outer("o1", ", p: Pick", "p(c)") + apt_outer("o2", ", p: Pick", "inner(c, p)") +
+    apt_outer("o3", ", p: Pick", "deeper(c, p)") + apt_outer("o4", ", o: *Ops", "o.pick(c)") +
+    apt_outer("o5", ", o: *Ops", "by_field(c, o)") + apt_outer("o6", ", p: Pick", "generic(c, 1, p)") +
+    apt_outer("o7", ", a: *Asker, p: Pick", "a.picked(c, p)") + apt_outer("o8", ", a: &Asks, p: Pick", "a.ask(c, p)")
+
+private const apt_pick_main: string = raw"""
+
+    static var context = Ctx(null, &kept)
+
+    main()
+        var ops = Ops(&picked)
+        var asker = Asker(1)
+
+        o1(&context, &picked)
+        print(s"${*cell} ")
+        o2(&context, &picked)
+        o3(&context, &picked)
+        o4(&context, &ops)
+        o5(&context, &ops)
+        o6(&context, &picked)
+        o7(&context, &asker, &picked)
+        o8(&context, Asker(1), &picked)
+        println(s"${*cell}")
+    end main
+    """
+
+@test("a function pointer whose functions answer something else is accepted however the call is reached")
+apt_pointer_reads_elsewhere()
+    apt_prints(apt_pick() + "\npicked(c: *Ctx) -> *int = c.spare\n" + apt_pick_main, "7 7\n")
+    apt_prints(apt_pick() + "\npicked(c: *Ctx) -> *int = if *c.top == 41 then &kept else c.spare\n" + apt_pick_main, "7 7\n")
+
+@test("a function pointer that may answer what the place holds is refused however the call is reached")
+apt_pointer_reads_the_place()
+    val all = ["o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8"]
+
+    apt_refused_in(apt_pick() + "\npicked(c: *Ctx) -> *int = c.top\n" + apt_pick_main, all)
+
+    // Itself through a call, and as one of two functions taken at the type.
+    apt_refused_in(apt_pick() + "\nread(c: *Ctx) -> *int = c.top\npicked(c: *Ctx) -> *int = read(c)\n" + apt_pick_main, all)
+    apt_refused_in(apt_pick() + "\npicked(c: *Ctx) -> *int = c.spare\nother(c: *Ctx) -> *int = c.top\n" +
+        "static var also: Pick = &other\n" + apt_pick_main, all)
+
+@test("a pointer the body itself was given is judged by its one function")
+apt_pointer_known()
+    apt_refused_in(apt_pick() + raw"""
+        top_of(c: *Ctx) -> *int = c.top
+
+        local(c: *Ctx) -> *int
+            val f = &top_of
+
+            f(c)
+        end local
+        """ + apt_outer("k1", "", "local(c)"), ["k1"])
+
+    apt_prints(raw"""
+        struct Ctx
+            top: *int
+
+        static var kept = 7
+        static var cell: *int = &kept
+
+        kept_of(c: *Ctx) -> *int = &kept
+
+        top_of(c: *Ctx) -> *int = c.top
+
+        local(c: *Ctx) -> *int
+            val f = &kept_of
+
+            f(c)
+        end local
+        """ + apt_outer("k1", "", "local(c)") + raw"""
+        static var context = Ctx(&kept)
+
+        main()
+            val g = &top_of
+
+            print(s"${*g(&context)} ")
+            k1(&context)
+            println(s"${*cell}")
+        end main
+        """, "7 7\n")
+
 // -- a frame of its own in the same place -------------------------------------------------------------
 
 // A thread's stack of frames, each a local whose address `c.top` holds while its body runs: how a collector
@@ -548,6 +669,242 @@ apt_frame_moved()
         apt_frame_outer("o10", "", "b10(c)") + apt_frame_outer("o11", "", "b11(c)") +
         apt_frame_outer("o12", "", "b12(c, Lift(1))"),
         ["o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9", "o10", "o11", "o12"])
+
+// A body that pushes a frame, and stores what `call` answers in the object it keeps there, through an address
+// worked out as a number.
+private apt_frame_store(name: string, params: string, call: string) -> string =
+    apt_frame_body(name, params, s"root.object = alloc(c)\n    val x0: *Frame = $call\n    " +
+        "val p0: **Frame = ptr_cast(usize(root.object) + 0usize)\n    p0[0] = x0", "root.object")
+
+// Ways to ask a body handed `c`, each of which answers what `one` does.
+private const apt_frame_ways: string = raw"""
+    trait Converts
+        @answers(c)
+        convert(&self, c: *Ctx) -> *Frame
+
+    struct Conv
+        n: int
+
+        by_method(*self, c: *Ctx) -> *Frame = one(c)
+    end Conv
+
+    impl Converts for Conv
+        convert(&self, c: *Ctx) -> *Frame = one(c)
+
+    struct Ops
+        convert: *extern(*Ctx) -> *Frame
+
+    generic[T](c: *Ctx, x: T) -> *Frame = one(c)
+
+    """
+
+private apt_frame_stores() -> string =
+    apt_frame_ways + apt_frame_store("two", "", "one(c)") + apt_frame_store("three", "", "two(c)") +
+        apt_frame_store("method", ", v: *Conv", "v.by_method(c)") + apt_frame_store("gen", "", "generic(c, 1)") +
+        apt_frame_store("object", ", v: &Converts", "v.convert(c)") +
+        apt_frame_store("field", ", o: *Ops", "o.convert(c)") +
+        apt_frame_outer("o1", "", "two(c)") + apt_frame_outer("o2", "", "three(c)") +
+        apt_frame_outer("o3", ", v: *Conv", "method(c, v)") + apt_frame_outer("o4", "", "gen(c)") +
+        apt_frame_outer("o5", ", v: &Converts", "object(c, v)") + apt_frame_outer("o6", ", o: *Ops", "field(c, o)") +
+        raw"""
+
+        var context = Ctx(&base, 0, null)
+
+        main()
+            var conv = Conv(1)
+            var ops = Ops(&one)
+
+            o1(&context)
+            o2(&context)
+            o3(&context, &conv)
+            o4(&context)
+            o5(&context, Conv(2))
+            o6(&context, &ops)
+            println(s"${cell.n}")
+        end main
+        """
+
+@test("what another body with a frame of its own answered, stored through a raw pointer, is accepted at any depth")
+apt_frame_stored_raw()
+    apt_prints(apt_frames + apt_frame_body("one", "", "root.object = alloc(c)", "root.object") + apt_frame_stores(), "7\n")
+
+@test("an answer that holds a caller's frame, stored through a raw pointer, is refused at any depth")
+apt_frame_stored_raw_refused()
+    val movers = raw"""
+        lift(c: *Ctx)
+            val r: *Root = ptr_cast(c.top)
+
+            r.object = r.frame.prev
+        end lift
+
+        save(c: *Ctx)
+            c.saved = c.top.prev
+
+        back(c: *Ctx)
+            val r: *Root = ptr_cast(c.top)
+
+            r.object = c.saved
+        end back
+
+        via(c: *Ctx) -> *Frame
+            c.saved = c.top.prev
+
+            val r = c.saved
+
+            c.saved = null
+            r
+        end via
+        """
+
+    for what in ["root.object = c.top.prev", "lift(c)", "save(c)\n    back(c)\n    c.saved = null",
+                 "c.saved = root.frame.prev\n    back(c)\n    c.saved = null", "root.object = via(c)"]
+        apt_refused_in(apt_frames + movers + apt_frame_body("one", "", what, "root.object") + apt_frame_stores(),
+                       ["o1", "o2", "o3", "o4", "o5", "o6"])
+
+@test("a pointer nobody can name a function for, called inside a frame, two frames further in")
+apt_frame_unnamed_pointer()
+    apt_prints(raw"""
+        import sysl.raw.ptr_cast
+
+        struct Frame
+            prev: *Frame
+            n: int
+
+        struct Root
+            frame: Frame
+            object: *u8
+
+        struct Ctx
+            top: *Frame
+
+        static var bytes: [16]u8 = [0; 16]
+        static var context = Ctx(null)
+        var cell: *u8 = null
+
+        // Taken at another type, so no call below may land in it.
+        prev_of(c: *Ctx) -> *Frame = c.top.prev
+
+        finish(c: *Ctx, p: *u8) -> *u8 = p
+
+        inner(c: *Ctx, ds: *const *u8) -> *u8
+            var root = Root(Frame(c.top, 1), null)
+
+            c.top = ptr_cast(&root)
+            root.object = ds[0]
+
+            val f: *extern(*Ctx, *u8) -> *u8 = ptr_cast(ds[1])
+            val made = f(c, root.object)
+
+            c.top = root.frame.prev
+            made
+        end inner
+
+        mid(c: *Ctx, ds: *const *u8) -> *u8
+            var root = Root(Frame(c.top, 1), null)
+
+            c.top = ptr_cast(&root)
+            root.object = ds[0]
+
+            val x0: *u8 = inner(c, ds)
+            val p0: **u8 = ptr_cast(usize(root.object) + 0usize)
+
+            p0[0] = x0
+            c.top = root.frame.prev
+            root.object
+        end mid
+
+        outer(c: *Ctx, ds: *const *u8)
+            var root = Root(Frame(c.top, 1), null)
+
+            c.top = ptr_cast(&root)
+            cell = mid(c, ds)
+            c.top = root.frame.prev
+        end outer
+
+        main()
+            val other: *extern(*Ctx) -> *Frame = &prev_of
+            var ds: [2]*u8 = [&bytes[0], ptr_cast(&finish)]
+            var f = Frame(null, 3)
+
+            context.top = &f
+            println(other(&context) == null)
+            context.top = null
+            outer(&context, &ds[0])
+            println(cell == &bytes[0])
+        end main
+        """, "true\ntrue\n")
+
+// -- by way of another field ----------------------------------------------------------------------------
+
+@test("an answer read back out of another field of the same object, left empty again, is refused")
+apt_by_another_field()
+    apt_refused_in(raw"""
+        struct Slot
+            at: *int
+
+        struct Ctx
+            top: *int
+            saved: *int
+            other: *Slot
+
+        static var spare = 0
+        static var cell: *int = &spare
+
+        plain(c: *Ctx) -> *int
+            c.saved = c.top
+
+            val r = c.saved
+
+            c.saved = null
+            r
+        end plain
+
+        deeper(c: *Ctx) -> *int = plain(c)
+
+        by_pointer(c: *Ctx) -> *int
+            c.other.at = c.top
+
+            val r = c.other.at
+
+            c.other.at = null
+            r
+        end by_pointer
+
+        put(c: *Ctx)
+            c.saved = c.top
+
+        set(p: **int, v: *int)
+            p[0] = v
+
+        by_call(c: *Ctx) -> *int
+            put(c)
+
+            val r = c.saved
+
+            c.saved = null
+            r
+        end by_call
+
+        by_address(c: *Ctx) -> *int
+            set(&c.saved, c.top)
+
+            val r = c.saved
+
+            c.saved = null
+            r
+        end by_address
+
+        by_function(c: *Ctx, f: *extern(*Ctx) -> unit) -> *int
+            f(c)
+
+            val r = c.saved
+
+            c.saved = null
+            r
+        end by_function
+        """ + apt_outer("o1", "", "plain(c)") + apt_outer("o2", "", "deeper(c)") + apt_outer("o3", "", "by_pointer(c)") +
+        apt_outer("o4", "", "by_call(c)") + apt_outer("o5", "", "by_address(c)") + apt_outer("o6", "", "by_function(c, &put)"),
+        ["o1", "o2", "o3", "o4", "o5", "o6"])
 
 @test("a function behind a pointer that changes the frame it reaches is refused")
 apt_frame_moved_by_pointer()

@@ -376,6 +376,18 @@ private left_in(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> int
         TMatch(_, _, _) -> branch_left(m, e, p, depth)
         TBlockExpr(_) -> branch_left(m, e, p, depth)
         TCall(name, args, ty, _) -> answer_in(m, name, args, ty, p, depth)
+        TCallPtr(callee, args, _, ty) ->
+            var least = least_in(m, value_parts(e), p, depth)
+
+            for name in called_through(m.cx, m.org, callee, 0)
+                if !answers_moved(m, name, args, ty, p, depth) then continue
+
+                val left = answer_in(m, name, args, ty, p, depth)
+
+                if left < least then least = left
+            end for
+
+            least
         _ -> 0
 end left_in
 
@@ -832,9 +844,11 @@ private pointee_of(t: Type) -> Option[Type] = underlying(t) match
 // **Whether a value of type `ty` may lead back to the place at `path` in what a pointer of type `from` points
 // at**, read through as its type says: it holds, at any depth, a pointer to what the pointer points at, or to
 // one of the parts of it the place is in or is.
-private reads_again(ty: Type, from: Type, path: string) -> bool
+reads_again(ty: Type, from: Type, path: string) -> bool
     var parts: Buf[Type] = buf()
     var seen: Buf[string] = buf()
+
+    if pointee_of(from).is_none() then return true
 
     place_types(pointee_of(from).unwrap(), "", path, &parts)
     leads_to(ty, parts, &seen, 0)

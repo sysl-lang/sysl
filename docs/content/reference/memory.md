@@ -1017,8 +1017,10 @@ is read back out of the object, or the object itself is kept, somewhere that out
 **What a callee answers in between is judged by what the answer is.** A field read out of a struct is what
 was built into that field, however the struct's other fields were made, as long as nothing the compiler
 cannot follow may have moved one into the other. And an answer that can only be the pointer the place is
-reached through holds nothing the place does — which is what a call through a function pointer handed that
-pointer answers — unless a value of the answer's type leads back to the place:
+reached through holds nothing the place does, unless a value of the answer's type leads back to the place.
+What a call through a function pointer answers is judged by the functions the pointer may hold, as what they
+move is: `second` below answers its other argument, and a program that took the address of one of the same type
+answering `c.top` would have the store of `&n` refused:
 
 ```sysl
 struct Ctx

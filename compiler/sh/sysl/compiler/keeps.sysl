@@ -3239,6 +3239,14 @@ end object_answers_read
 // **What a `?` hands back is an answer as a `return`'s value is** (`ways_answered`). With `failing`,
 // only the answers that are failures are asked of (`FailsQ`).
 private answered(t: &Track, f: TFunc, failing: bool) -> KeptWhy
+    if t.path != "" && moves_off_path(t)
+        val whole = track_along(t.cx, f, param_at(f, t.param), t.raw, t.through, t.steps, with_own("", t.own))
+
+        whole.past = t.past
+        whole.named = t.named
+        return answered(whole, f, failing)
+    end if
+
     val ans: &Answers = Answers(buf(), buf(), failing)
 
     for w in ways_answered(f)
@@ -3262,6 +3270,115 @@ private answered(t: &Track, f: TFunc, failing: bool) -> KeptWhy
 
     t.why
 end answered
+
+private param_at(f: TFunc, name: string) -> usize
+    for i in 0..<f.params.len()
+        if f.params[i].0 == name then return i
+
+    f.params.len()
+end param_at
+
+// **Whether the body, or a callee, puts something read along the walk's field in another field of what the
+// parameter points at**: `c.saved = c.top`, `val r = c.saved`, `c.saved = null`, then `r`. A read along
+// `.saved` is no longer somebody else's storage then, though nothing is left there once the body returns, so
+// the answer is asked along every field.
+private moves_off_path(t: &Track) -> bool
+    val moves: Buf[bool] = buf()
+
+    walk_block_stmts(t.func.body, with_effects(t.cx.drops, true, TWalk(false,
+        e -> if moves.is_empty() && expr_off_path(t, e) then moves.push(true),
+        w -> if moves.is_empty() && store_off_path(t, w.place, w.value) then moves.push(true), s -> ())))
+
+    !moves.is_empty()
+end moves_off_path
+
+private expr_off_path(t: &Track, e: TExpr) -> bool = *e.kind match
+    TStore(place, v, _, _) -> store_off_path(t, place, v)
+    TCall(name, args, _, _) -> call_off_path(t, name, args)
+    TVCall(recv, slot, args, _, _) -> any_off_path(t, landing(t.cx, recv, slot), with_receiver(recv, args))
+    TCallPtr(callee, args, _, _) -> any_off_path(t, called_through(t.cx, t.org, callee, 0), args)
+    _ -> false
+
+private any_off_path(t: &Track, bodies: Buf[string], args: Buf[TExpr]) -> bool
+    for name in bodies
+        if call_off_path(t, name, args) then return true
+
+    false
+end any_off_path
+
+private store_off_path(t: &Track, place: TExpr, v: TExpr) -> bool
+    if local_root(t.refs, place).is_some() || !carries(t, v) then return false
+
+    first_path(t, place) match
+        Some(p) -> p == "" || !paths_overlap(p, t.path)
+        None -> stepped_through(place) match
+            Some(x) -> led_off_path(t, x, 0)
+            None -> false
+end store_off_path
+
+// Whether a pointer is the parameter's own under another name, or was read through a field beside the walk's:
+// `c.other.slot = c.top` is read back along `.other`.
+private led_off_path(t: &Track, x: TExpr, depth: int) -> bool
+    if depth > 24 then return true
+    if is_param_pointer(t, x, 0) then return true
+
+    if first_path(t, x) is Some(p) then return p == "" || !paths_overlap(p, t.path)
+
+    *x.kind match
+        TCast(v, _) -> led_off_path(t, v, depth + 1)
+        TLoad(n, _) -> stable_name(t.org, n) != "" && (t.org.inits.get(n) match
+            Some(init) -> led_off_path(t, init, depth + 1)
+            None -> false)
+        TGlobal(_, _, _) -> false
+        _ -> stepped_through(x) match
+            Some(v) -> led_off_path(t, v, depth + 1)
+            None -> false
+end led_off_path
+
+private call_off_path(t: &Track, name: string, args: Buf[TExpr]) -> bool
+    for k in 0..<args.len()
+        val whole = param_load(t, args[k])
+
+        // What a callee does with a part of the pointee beside the field is no part of the question.
+        if !whole && !carries(t, args[k]) then continue
+
+        if !whole
+            for item in keeps_of(t.cx, name, k).locs
+                if lands_off_path(t, args, item.loc) then return true
+
+            continue
+        end if
+
+        val lets = if t.steps == 0 then deep_path_of(t.cx, name, k, t.path)
+        else read_path_of(t.cx, name, k, t.steps, t.path)
+
+        for item in lets.locs
+            if lands_off_path(t, args, item.loc) then return true
+    end for
+
+    false
+end call_off_path
+
+// Whether a place a callee names lies in what this body's parameter points at, and not along the walk's field.
+private lands_off_path(t: &Track, args: Buf[TExpr], loc: string) -> bool
+    if !loc.starts_with("p") && !loc.starts_with("d:p") then return false
+
+    var here = translate_loc(t.org, args, loc)
+
+    while here.starts_with("d:")
+        here = here[2..<here.bytes.len]
+
+    val head = s"p${param_at(t.func, t.param)}:"
+
+    if !here.starts_with(head) then return false
+
+    val rest = here[head.bytes.len..<here.bytes.len]
+    val first = rest.index_of(">") match
+        Some(k) -> rest[0..<k]
+        None -> rest
+
+    first == "" || !paths_overlap(first, t.path)
+end lands_off_path
 
 // The same answer, saying how far short of the value read the nearest of the ways out is (`KeptAt.left`).
 private with_left(t: &Track, f: TFunc, ans: &Answers) -> KeptWhy
@@ -4830,6 +4947,24 @@ private left_of(t: &Track, v: TExpr, depth: int) -> int
             end for
 
             least
+        TCallPtr(callee, args, _, ty) ->
+            for j in 0..<args.len()
+                if !pointer_through(t.cx, callee, j).is_empty() then return 0
+
+            if carries(t, callee) then return 0
+
+            // Any argument may be the answer, and so may what a function the pointer may hold reads through one.
+            var least = least_left(t, args, depth)
+
+            for name in called_through(t.cx, t.org, callee, 0)
+                if !call_carries(t, name, args, ty, false) then continue
+
+                val left = answer_left(t, name, args, ty, depth)
+
+                if left < least then least = left
+            end for
+
+            least
         _ -> 0
 end left_of
 
@@ -5852,8 +5987,8 @@ private with_path(paths: Buf[string], path: string) -> Buf[string]
     out
 end with_path
 
-// **What a call through a function pointer may land in is every function the program takes the address of**:
-// its type promises to let nothing out, and says nothing of a move inside what it is handed.
+// **What a call through a function pointer may land in is every function it may hold** (`called_through`): its
+// type promises to let nothing out, and says nothing of a move inside what it is handed.
 private pointer_moves_lent(t: &Track, callee: TExpr, args: Buf[TExpr], paths: Buf[string], far: int) -> bool
     for k in 0..<args.len()
         if !pointer_through(t.cx, callee, k).is_empty() then return true
@@ -5864,8 +5999,8 @@ private pointer_moves_lent(t: &Track, callee: TExpr, args: Buf[TExpr], paths: Bu
             continue
         end if
 
-        for f in t.cx.funcs
-            if t.cx.addressed.has(f.name) && lets_lent_out(t, f.name, k, paths, far) then return true
+        for name in called_through(t.cx, t.org, callee, 0)
+            if lets_lent_out(t, name, k, paths, far) then return true
     end for
 
     false
@@ -5877,11 +6012,29 @@ private store_moves_lent(t: &Track, place: TExpr, v: TExpr, paths: Buf[string]) 
     if local_root(t.refs, place).is_some() then return false
 
     first_path(t, place) match
-        Some(p) -> carries(t, v) && !holds_string(paths, p)
-        None -> carries(t, v) || (stepped_through(place) match
+        Some(p) -> carries(t, v) && !holds_string(paths, p) && !hides_param(t, v, paths)
+        None -> (carries(t, v) && !hides_param(t, v, paths)) || (stepped_through(place) match
             Some(x) -> through_lent(t, x)
             None -> true)
 end store_moves_lent
+
+// **Whether a value can only be the parameter's own pointer, at a type that does not lead back to the fields
+// the locals were lent to** (`reads_again`): what a function pointer answered as a `*u8` may be the `ctx` it was
+// handed, and nobody reads a frame through that.
+private hides_param(t: &Track, v: TExpr, paths: Buf[string]) -> bool
+    if !only_the_pointer(t, v, 0) then return false
+
+    for p in t.func.params
+        if p.0 != t.param then continue
+
+        for path in with_path(paths, t.path)
+            if reads_again(texpr_type(v), p.1, path) then return false
+
+        return true
+    end for
+
+    false
+end hides_param
 
 // The pointer the last step to a place goes through.
 private stepped_through(place: TExpr) -> Option[TExpr] = *place.kind match
