@@ -51,7 +51,7 @@ struct KeptWhy
         var out = if self.kept then "1" else "0"
 
         for item in self.locs
-            out = out + (if item.home then ";=" else ";") + item.loc + (if item.slots == "" then "" else "@" + item.slots)
+            out = out + (if item.back == 0 then ";" else s";=${item.back}") + item.loc + (if item.slots == "" then "" else "@" + item.slots)
 
             if item.left != 0 then out = out + s"^${item.left}"
         end for
@@ -2922,6 +2922,7 @@ private walk_track(t: &Track, i: usize, endless: bool = false) -> KeptWhy
     val moves = moves_of(t.cx, t.org, f.body, t.through, p -> buf(), x -> false, t.steps)
 
     if t.through && t.steps == 1 && t.path == "" then moves.followed = s"p$i:"
+    if t.through && is_ptr_type(f.params[i].1) then moves.param = s"p$i:"
 
     // A body that promised to let go of what this parameter runs (`@scoped`, `@bounded`) keeps it where it
     // likes until then, and moves it as it likes.
@@ -3027,7 +3028,7 @@ private walk_module(cx: &KeepsCx, f: TFunc, q: string) -> KeptWhy
 
     // Asked at any depth, the place holds a value the question says nothing of, so what holds just that
     // value is told from what holds something read through it (`KeptAt.left`).
-    val seed = KeptAt(q[at + 1..<q.bytes.len], "it is moved out of module storage", span_zero(), 0, false, "",
+    val seed = KeptAt(q[at + 1..<q.bytes.len], "it is moved out of module storage", span_zero(), 0, 0, "",
                       if any_depth then AnyLeft else 0)
     var steps: Buf[int] = buf()
 
@@ -3403,7 +3404,7 @@ private with_left(t: &Track, f: TFunc, ans: &Answers) -> KeptWhy
     end for
 
     t.moves = None
-    locs.push(KeptAt(AnsweredLoc, "", span_zero(), 0, false, "", if some then least else 0))
+    locs.push(KeptAt(AnsweredLoc, "", span_zero(), 0, 0, "", if some then least else 0))
     KeptWhy(true, t.why.how, t.why.at, locs)
 end with_left
 
@@ -3665,13 +3666,13 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
                     if at < kept_n && item.how == SCOPE_HOW && item.loc == "p0:" && hands_on(t, args[0]) then continue
 
                     val named = if item.loc == "j" then task_loc(t.hs, true) else track_loc(t, args, item.loc)
-                    val loc = if named == "" && at >= kept_n && (went_home(t, item) || moved_in_place(t, item.loc, j, args[j]))
+                    val loc = if named == "" && at >= kept_n && (went_home(t, item, j) || moved_in_place(t, item.loc, j, args[j]))
                         own_pointee(t)
                     else
                         named
 
                     if loc.starts_with("j:") && said_already(evs, loc, args[j]) then continue
-                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j], item.home, slots_of(t, name, args, j),
+                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j], item.back, slots_of(t, name, args, j),
                                                                            left_after(t, args[j], item, at < kept_n)))
 
                 // **A buffer holding what is tracked, lent by address, lets out whatever the callee
@@ -3709,13 +3710,16 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
                     if item.1.loc == "j" && has_span(t.hs.chained, e.span) then continue
 
                     val named = if item.1.loc == "j" then task_loc(t.hs, true) else translate_loc(t.org, all, item.1.loc)
-                    val loc = if named == "" && at >= kept_n && went_home(t, item.1) then own_pointee(t) else named
+
+                    // A place named by a local that is an object (`val b: *Bus = m`) says nothing of whose it is.
+                    val nameless = named == "" || named.starts_with("d:@") && erased_trait(texpr_type(all[k])).is_some()
+                    val loc = if nameless && at >= kept_n && went_home(t, item.1, k) then own_pointee(t) else named
 
                     if loc.starts_with("j:") && said_already(evs, loc, all[k]) then continue
 
                     val how = passed_how(callee_said(t.cx.an, item.0), at < kept_n, item.1.how)
 
-                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, all[k], item.1.home, "",
+                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, all[k], item.1.back, "",
                                                                            left_after(t, all[k], item.1, at < kept_n)))
         TCallPtr(callee, args, _, _) ->
             for j in 0..<args.len()
@@ -3735,7 +3739,7 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
                         s"it is passed through a function pointer to '${shown_name(t.cx.an, item.0)}', " +
                             (if at < kept_n then "which keeps it" else "which lets what it reads through it out")
 
-                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j], false, "",
+                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j], 0, "",
                                                                            left_after(t, args[j], item.1, at < kept_n)))
         _ -> ()
 end kept_at
@@ -3758,7 +3762,7 @@ private aliased_kept(t: &Track, evs: &EvBuf, name: string, args: Buf[TExpr])
             val loc = track_loc(t, args, item.loc)
 
             if !loc.starts_with("l:")
-                evs.items.push(kept_ev(loc, passed_how(callee_said(t.cx.an, name), true, item.how), args[j], false, "",
+                evs.items.push(kept_ev(loc, passed_how(callee_said(t.cx.an, name), true, item.how), args[j], 0, "",
                                        left_of(t, args[j], 0)))
     end for
 end aliased_kept
@@ -3790,12 +3794,22 @@ private moved_in_place(t: &Track, loc: string, j: usize, arg: TExpr) -> bool
 end moved_in_place
 
 // **Whether a callee put what a walk of the parameter's own pointee follows (`steps` is one) back in that
-// pointee**, wherever it reached it (`KeptAt.home`): `go(&wire)`, where `wire.bus` is the parameter and the
+// pointee**, wherever it reached it (`KeptAt.back`): `go(&wire)`, where `wire.bus` is the parameter and the
 // method called on it does `self.last = self.peer`. The value followed sits in the pointee, so the object
-// it was read out of and put back in is the pointee. Of a value further in only the callee could say which
-// object that was.
-private went_home(t: &Track, item: KeptAt) -> bool =
-    t.through && t.steps == 1 && t.param != "" && item.home && item.loc != "j"
+// it was read out of and put back in is the pointee. A value further in is put in the pointee where the callee
+// put it in place through a pointer that is the parameter itself, handed on as an object (`run(m)`).
+private went_home(t: &Track, item: KeptAt, j: usize) -> bool
+    if !t.through || t.param == "" || item.loc == "j" || item.back == 0 || item.back != t.steps then return false
+
+    item.back == 1 || in_place_of(item.loc, j) && has_pointer_param(t)
+end went_home
+
+private has_pointer_param(t: &Track) -> bool
+    for p in t.func.params
+        if p.0 == t.param then return is_ptr_type(p.1)
+
+    false
+end has_pointer_param
 
 // Somewhere in what the walk's parameter points at, at a place nobody can name -- so no later store is
 // taken to overwrite it, and a caller that takes its own pointer back is still told what holds it.
@@ -3837,14 +3851,14 @@ private track_call_locs(t: &Track, name: string, j: usize, arg: TExpr) -> Buf[Ke
         if lent
             for f in fields_reached(t, arg, 0)
                 for item in read_path_of(t.cx, name, j, 1, f).locs
-                    if !item.home then out.push(item)
+                    if item.back != 1 then out.push(item with { back = 0 })
         end if
 
         for k in reads
             if lent && k.0 == 1 then continue
 
             for item in read_path_of(t.cx, name, j, k.0, k.1).locs
-                if !item.home && !in_place_of(item.loc, j) then out.push(item)
+                if item.back != 1 && !in_place_of(item.loc, j) then out.push(item with { back = 0 })
         end for
 
         return out
@@ -3858,7 +3872,7 @@ private track_call_locs(t: &Track, name: string, j: usize, arg: TExpr) -> Buf[Ke
     for k in steps_left(t, arg)
         for path in hand_paths(t, arg, k)
             for item in read_path_of(t.cx, name, j, k, path).locs
-                if !stays_in_local(t, item.loc, j, arg) then out.push(if goes_home(t.cx, name, item, j, k) then item with { home = true } else item)
+                if !stays_in_local(t, item.loc, j, arg) then out.push(item with { back = back_along(t, name, item, j, k, arg) })
     end for
 
     out
@@ -3874,14 +3888,42 @@ private stays_in_local(t: &Track, loc: string, j: usize, arg: TExpr) -> bool =
 // **Whether what a callee reads `steps` through its parameter at `j` ends up in the object it came from**:
 // read one step in, it sits in what the pointer points at -- or in a buffer or a box held there -- and put
 // back in place through the same pointer, it is held by the same object as before. A walk past that object
-// says so (`KeptAt.home`), and one following the value into the call keeps nothing for it.
+// says so (`KeptAt.back` is 1), and one following the value into the call keeps nothing for it.
 //
 // A buffer's slots are not in place: the buffer may be shared with an object that lasts longer, so what
 // lands in them went home only where it was read out of that same buffer (`refills`). Nor is a read any
 // further in: what is moved out of storage the object points at gains a new holder.
 goes_home(cx: &KeepsCx, name: string, item: KeptAt, j: usize, steps: int) -> bool =
-    item.home || (steps == 1 && (refills(cx, name, item, j) ||
+    item.back == 1 || (steps == 1 && (refills(cx, name, item, j) ||
         (in_place_of(item.loc, j) && item.loc.index_of(SlotsMark).is_none())))
+
+// **Which object on the way to what a callee reads `steps` through its parameter at `j` it puts that in**
+// (`KeptAt.back`): the one it came from (`goes_home`); the one the callee's own walk said, which is the same
+// object whoever asks; or, put in place through the parameter, the one the parameter points at. Only a pointer
+// leads to one object: a struct handed by value may hold two.
+back_of(cx: &KeepsCx, name: string, item: KeptAt, j: usize, steps: int) -> int =
+    if goes_home(cx, name, item, j, steps) then 1
+    else if item.back > 0 then item.back
+    else if steps > 1 && steps < CycleStep && in_place_of(item.loc, j) && item.loc.index_of(SlotsMark).is_none() &&
+            takes_pointer(cx, name, j) then steps
+    else 0
+
+private takes_pointer(cx: &KeepsCx, name: string, j: usize) -> bool = cx.find(name) match
+    Some(f) -> j < f.params.len() && is_ptr_type(f.params[j].1)
+    None -> false
+
+// The same for a callee the walk hands `arg`. An object further back than the one the value came from is on the
+// walk's own way only where `arg` is a pointer read off that way at one step: handed the address of a local
+// holding what was read there, the callee puts it in the local.
+private back_along(t: &Track, name: string, item: KeptAt, j: usize, steps: int, arg: TExpr) -> int
+    val back = back_of(t.cx, name, item, j, steps)
+
+    if back < 2 then return back
+
+    val pointer = made_from(t.org, arg)
+
+    if on_the_way(t, pointer, 0) && ptr_steps(t, pointer).len() == 1 then back else 0
+end back_along
 
 // The buffer a member of `Buf` is called on, where it sits in what a parameter of the body points at:
 // what a member keeps of its other arguments, it keeps in that buffer's slots (`KeptAt.slots`).
@@ -4005,7 +4047,7 @@ private track_vcall_locs(t: &Track, recv: TExpr, slot: int, k: usize, arg: TExpr
 
         for r in reads
             for item in bodies_reads(t.cx, recv, slot, own, k, r.0, r.1)
-                if !item.1.home && !in_place_of(item.1.loc, k) then out.push(item)
+                if item.1.back != 1 && !in_place_of(item.1.loc, k) then out.push((item.0, item.1 with { back = 0 }))
 
         return out
     end if
@@ -4022,7 +4064,7 @@ private track_vcall_locs(t: &Track, recv: TExpr, slot: int, k: usize, arg: TExpr
             for item in bodies_reads(t.cx, recv, slot, own, k, left, path)
                 if stays_in_local(t, item.1.loc, k, arg) then continue
 
-                out.push((item.0, if goes_home(t.cx, item.0, item.1, k, left) then item.1 with { home = true } else item.1))
+                out.push((item.0, item.1 with { back = back_along(t, item.0, item.1, k, left, arg) }))
     end for
 
     if t.steps == 0
@@ -4050,7 +4092,7 @@ private track_pointer_locs(t: &Track, callee: TExpr, j: usize, arg: TExpr) -> Bu
 
         for left in reads
             for item in pointer_reads(t.cx, callee, j, left, "")
-                if !item.1.home && !in_place_of(item.1.loc, j) then out.push(item)
+                if item.1.back != 1 && !in_place_of(item.1.loc, j) then out.push(item)
 
         return out
     end if
@@ -4110,7 +4152,7 @@ private captures_kept(t: &Track, evs: &EvBuf, st: &StructType, args: Buf[TExpr])
         if !carries(t, arg) then continue
 
         for item in read_path_of(t.cx, body, 0, capture_steps(arg), s".${st.fields[c].0}${capture_rest(t, arg)}").locs
-            val loc = if item.home then None else outlasting_loc(item.loc, item.how)
+            val loc = if item.back == 1 then None else outlasting_loc(item.loc, item.how)
 
             if loc.is_some()
                 evs.items.push(kept_ev(loc.unwrap(), s"it is captured by a closure, which lets it out (${item.how})", arg))
@@ -5001,7 +5043,7 @@ private stored(t: &Track, evs: &EvBuf, place: TExpr, v: TExpr)
     // `ptr_cast` that turns one back into a pointer is the program's own responsibility.
     if !carries(t, v) || is_integer_type(texpr_type(v)) then return
 
-    evs.items.push(kept_ev(loc, s"it is stored in '${place_said(t.scope, place)}'", v, false, slots_written(t.org, place),
+    evs.items.push(kept_ev(loc, s"it is stored in '${place_said(t.scope, place)}'", v, 0, slots_written(t.org, place),
                            left_of(t, v, 0)))
 end stored
 

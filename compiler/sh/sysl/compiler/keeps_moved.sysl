@@ -56,6 +56,9 @@ struct HeldMoves
     // The parameter (`p0:`) whose own pointee the walk follows everything read out of, or "".
     followed: string = ""
 
+    // The parameter (`p0:`) whose reads the walk follows, where that is a pointer, or "".
+    param: string = ""
+
     // Which state of the way `now` is (`PathState.held_stamp`), and what that one holds by place.
     stamp: usize = 0
     places: Option[&PlacesHeld] = None
@@ -242,13 +245,13 @@ private put_on(m: &HeldMoves, movers: Buf[(usize, Buf[(string, int)])], p: KeptA
         for put in one.1
             val loc = put.0
             val left = if m.any_depth then put.1 else 0
-            val moved = KeptAt(loc, p.how, p.at, p.site, false, "", left)
+            val moved = KeptAt(loc, p.how, p.at, p.site, 0, "", left)
 
             if loc == p.loc && by == -1 && !op_clears(evs, loc) then continue
             if holds_move(held, moved) && by != -1 then continue
             if holds_event(evs, moved) then continue
 
-            evs.items.push(FlowEv(false, loc, p.how, p.at, p.site, false, "", left))
+            evs.items.push(FlowEv(false, loc, p.how, p.at, p.site, 0, "", left))
             held.push((moved, int(one.0)))
         end for
 end put_on
@@ -780,7 +783,7 @@ private moved_by(m: &HeldMoves, name: string, args: Buf[TExpr], first: usize, p:
                 if item.left > r.past then continue
 
                 put_moved(m, args, item, if follows_all(m) then 0 else item.left, out,
-                          if put_back_home(m, name, args[j], item, j, r) then own_object(m, p) else "")
+                          put_back_in(m, name, args[j], item, j, r, p), erased_trait(texpr_type(args[j])).is_some())
             end for
         end for
     end for
@@ -789,7 +792,7 @@ end moved_by
 // Whether the walk follows what is read at any depth, so that a callee is asked about every step at once.
 private follows_all(m: &HeldMoves) -> bool = m.any_depth && m.steps == 0
 
-// **What a callee puts back in the object it read it out of is still in that object** (`KeptAt.home`),
+// **What a callee puts back in the object it read it out of is still in that object** (`KeptAt.back`),
 // at a place nobody can name: `go(&wire)` reaching `m` through the pointer `wire` holds, and doing
 // `m.last = m.peer` there, moves what `m.peer` holds to somewhere in what `m` points at. Said only of a
 // place in what a parameter points at, with no pointer on the way to it, and only where nothing further
@@ -814,7 +817,7 @@ end own_object
 // Where the value followed sits further in than the place, what the place holds is a pointer on the way to
 // it, and going home is a matter of that pointer: so the callee is asked about the pointer, read as many
 // steps in as the place is, and everything it does there with it has to go home.
-private put_back_home(m: &HeldMoves, name: string, arg: TExpr, item: KeptAt, j: usize, r: Reach) -> bool
+private went_home_from(m: &HeldMoves, name: string, arg: TExpr, item: KeptAt, j: usize, r: Reach) -> bool
     if follows_all(m)
         val pointer = texpr_type(arg) match
             Ptr(_, _, _) -> true
@@ -840,19 +843,76 @@ private put_back_home(m: &HeldMoves, name: string, arg: TExpr, item: KeptAt, j: 
     end for
 
     some
-end put_back_home
+end went_home_from
+
+// **Where what the callee `name` does with what the place `p` holds, reached by `r`, leaves it**, for a callee's
+// place this body has no name for: somewhere in the object `p` is in, in the one the walk's parameter points
+// at, or `""` for anywhere at all.
+//
+// A callee that says which object on its way to the value it put it in (`KeptAt.back`) says it of an object this
+// body may know. The way goes through `p`: the object `p` is in is one step further from the value than the
+// pointer `p` holds, and where that pointer is the parameter itself (`m.other = m`), what it points at is the
+// parameter's own. So it is where the walk follows what the parameter's object holds and the callee put that back
+// in the object it read it out of, for whatever holds it is one the parameter's object held it through already.
+// Any other object on the way is one the callee reached for itself, the caller's `wire` among
+// them, and what is read out of that is not followed from here.
+private put_back_in(m: &HeldMoves, name: string, arg: TExpr, item: KeptAt, j: usize, r: Reach, p: KeptAt) -> string
+    if went_home_from(m, name, arg, item, j, r) then return own_object(m, p)
+    if follows_all(m) || !r.on || r.past < 1 then return ""
+
+    val back = back_of(m.cx, name, item, j, r.steps)
+    val one_in = m.param != "" && m.any_depth && r.past == m.steps
+    val itself = one_in && p.left == m.steps
+
+    if back == r.past + 1
+        if own_object(m, p) != "" && only_moved_in(m.cx, name, j, r, itself) then own_object(m, p) else ""
+    else if back == r.past && one_in && (itself || back == 1 && item.left == 0) && only_moved_in(m.cx, name, j, r, true)
+        m.param + WithinMark
+    else ""
+end put_back_in
+
+// **Whether a callee that put what it follows in an object on its way there leaves it in that object**: from then
+// on it is read out of there in fewer steps than before, so whatever the callee does with what it reads so few
+// steps in it may do with this. All of it has to stay in the same object, and none of it be answered. A pointer
+// on the way that the callee holds (`KeptAt.left`) is asked about at the step it is read at itself.
+//
+// `itself` is whether the pointer the place holds leads to that same object, a step further on.
+private only_moved_in(cx: &KeepsCx, name: string, j: usize, r: Reach, itself: bool) -> bool
+    val at = r.steps - r.past - 1
+    val path = if at > 0 then r.path else ""
+
+    // A body of one expression may be a store, whose value nobody is given.
+    val answers = cx.find(name) match
+        Some(f) -> may_hold_pointer(cx, f.ret_ty)
+        None -> true
+
+    for steps in at + 1..<r.steps
+        if answers && answered_left(cx, name, j, steps, path) == 0 then return false
+
+        for item in read_path_of(cx, name, j, steps, path).locs
+            if item.left > 0 then continue
+
+            val back = back_of(cx, name, item, j, steps)
+
+            if back == 0 || steps - back != at && !(itself && steps - back == at + 1) then return false
+        end for
+    end for
+
+    true
+end only_moved_in
 
 // A place somewhere in a part of what a parameter points at (`own_object`), which is all that is known of it.
 private in_own_object(loc: string) -> bool = loc.starts_with("p") && loc.ends_with(WithinMark)
 
 // A task holds what it was handed until it is awaited, which the pointer it was handed already says.
-// `unnamed` is where it is where this body has no name for the callee's place, or "" for anywhere at all.
+// `unnamed` is where it is where this body has no name for the callee's place, or "" for anywhere at all. A place
+// named by a local that is an `object` (`val b: *Bus = m`) is no name: it says nothing of whose storage that is.
 private put_moved(m: &HeldMoves, args: Buf[TExpr], item: KeptAt, left: int, out: *Buf[(string, int)],
-                  unnamed: string = "")
+                  unnamed: string = "", object: bool = false)
     if item.loc.starts_with("j") then return
 
     val named = translate_loc(m.org, args, item.loc)
-    val loc = if named == "" then unnamed else named
+    val loc = if named == "" || object && unnamed != "" && named.starts_with("d:@") then unnamed else named
 
     for o in *out
         if o.0 == loc && o.1 == left then return
@@ -1208,12 +1268,14 @@ end holds_step
 // the field of the argument's pointee the first step goes through (`read_path_of`), or none where that
 // is not known. What sits further in than the place is read as many steps further, which `past` counts.
 // `within` is whether the argument itself is a pointer into the very storage the place is in, with no pointer
-// between the two; a local it is read out of has to have been given one value and never lent.
+// between the two; a local it is read out of has to have been given one value and never lent. `on` is whether
+// the way goes through the object the place is in, rather than starting past the place.
 private struct Reach
     steps: int
     path: string
     past: int
     within: bool = false
+    on: bool = false
 end Reach
 
 // How many steps past a place what is tracked may be read. A walk of what is read so many steps in knows how
@@ -1242,12 +1304,12 @@ private reaches(m: &HeldMoves, arg: TExpr, p: KeptAt, depth: int) -> Buf[Reach]
             Some(d) ->
                 val inside = d.1 == 0
 
-                if follows_all(m) then push_reach(&out, Reach(1 + d.0, d.2, AnyLeft - 1, d.0 == 0 && inside))
-                else if !m.any_depth && (d.0 != 0 || inside) then push_reach(&out, Reach(1 + d.0, d.2, 0))
+                if follows_all(m) then push_reach(&out, Reach(1 + d.0, d.2, AnyLeft - 1, d.0 == 0 && inside, inside))
+                else if !m.any_depth && (d.0 != 0 || inside) then push_reach(&out, Reach(1 + d.0, d.2, 0, false, inside))
 
                 if !follows_all(m)
                     for k in past_place(m, p)
-                        if k >= d.1 then push_reach(&out, Reach(1 + d.0 + k - d.1, d.2, k - d.1))
+                        if k >= d.1 then push_reach(&out, Reach(1 + d.0 + k - d.1, d.2, k - d.1, false, inside))
                 end if
     end if
 
@@ -1260,7 +1322,7 @@ private reaches(m: &HeldMoves, arg: TExpr, p: KeptAt, depth: int) -> Buf[Reach]
         _ ->
             for x in value_parts(arg)
                 for r in reaches(m, x, p, depth + 1)
-                    push_reach(&out, Reach(r.steps, "", r.past, r.within && hands_pointer(arg)))
+                    push_reach(&out, Reach(r.steps, "", r.past, r.within && hands_pointer(arg), r.on && hands_pointer(arg)))
 
     out
 end reaches
@@ -1299,16 +1361,18 @@ private reach_given(m: &HeldMoves, n: string, p: KeptAt, depth: int, further: in
 
         for r in reaches(m, g.1, p, depth + 1)
             push_reach(out, Reach(r.steps + further, if further == 0 && !g.2 then r.path else "", r.past,
-                                  r.within && further == 0 && !g.2 && one_value(m, n)))
+                                  r.within && further == 0 && !g.2 && one_value(m, n), r.on && !g.2))
     end for
 end reach_given
 
 // One question asked along every field answers the same one along any, where it drops no more and says no more
-// of where what it finds is put.
+// of where what it finds is put: `past` and `on` say which object on the way is the place's own.
 private push_reach(out: *Buf[Reach], one: Reach)
     for r in *out
-        if r.steps == one.steps && (r.path == one.path || r.path == "") && r.past >= one.past && (one.within || !r.within)
+        if r.steps == one.steps && (r.path == one.path || r.path == "") && (one.within || !r.within) &&
+                (if r.on then one.on && r.past == one.past else r.past >= one.past)
             return
+        end if
 
     out.push(one)
 end push_reach
