@@ -918,6 +918,52 @@ followed, and an address of the callee's own local let go that way is refused at
 in the callee shows it. An address stored in an object the body made (`r.p = &n`) is the body's own until it
 is read back out of the object, or the object itself is kept, somewhere that outlives the call.
 
+**What a callee answers in between is judged by what the answer is.** A field read out of a struct is what
+was built into that field, however the struct's other fields were made, as long as nothing the compiler
+cannot follow may have moved one into the other. And an answer that can only be the pointer the place is
+reached through holds nothing the place does — which is what a call through a function pointer handed that
+pointer answers — unless a value of the answer's type leads back to the place:
+
+```sysl
+struct Ctx
+    top: *int
+
+struct Pair
+    kept: *int
+    byte: *u8
+
+static var seven: u8 = 7
+static var cell: *u8 = &seven
+
+part(c: *Ctx) -> *u8
+    val p = Pair(c.top, &seven)
+
+    p.byte
+end part
+
+made(c: *Ctx, make: *extern(*Ctx, *u8) -> *u8) -> *u8 = make(c, &seven)
+
+run(c: *Ctx, make: *extern(*Ctx, *u8) -> *u8)
+    var n = 1
+
+    c.top = &n
+    cell = part(c)
+    cell = made(c, make)
+    c.top = null
+end run
+
+second(c: *Ctx, p: *u8) -> *u8 = p
+
+var ctx = Ctx(null)
+
+run(&ctx, &second)
+println(*cell)
+```
+
+```output
+7
+```
+
 **A scope keeps what it was lent.** A caller is promised that what it hands to a `@scoped` parameter is
 finished with before the scope ends, so a function handed the scope that stores it in module storage —
 the scope's own method or any other — is refused where it is written.
