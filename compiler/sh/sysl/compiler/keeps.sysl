@@ -959,6 +959,11 @@ through_of(cx: &KeepsCx, name: string, i: usize) -> KeptWhy = summary(cx, name, 
 through_answers_of(cx: &KeepsCx, name: string, i: usize, failing: bool = false) -> bool =
     summary(cx, name, i, answers_asked(ThroughAnswersQ, failing)).kept
 
+// **The same along one field of the pointee**, at any depth, as `deep_path_of` asks what is kept: what a
+// body answers out of `c.heap` is no part of what it answers of anything read along `.top`.
+private through_answers_asked(path: string) -> string =
+    if path == "" then ThroughAnswersQ else s"$ThroughAnswersQ<$path>"
+
 // **What a body lets out of what it reads EXACTLY `steps` steps through the pointer or view at `i`**
 // -- one step: the pointee's own fields and elements; two: what is read through an address one of
 // those holds -- which is the borrow rule's question (`read_cores`): `stash(p: *H) = kept.push(p.p)`
@@ -1017,7 +1022,7 @@ read_answers_path_of(cx: &KeepsCx, name: string, i: usize, steps: int, path: str
 // a pointer kept past the call reads its place again when it is used, by which time the place holds something
 // else (`keeps_moved.sysl`'s `answers_moved`). At 0 steps, of anything read at any depth.
 answers_past_pointer(cx: &KeepsCx, name: string, i: usize, steps: int, path: string) -> bool
-    val q = if steps == 0 || reads_past(cx, name, i, steps) then ThroughAnswersQ
+    val q = if steps == 0 || reads_past(cx, name, i, steps) then through_answers_asked(path)
     else if path == "" then s"$ReadAnswersQ$steps"
     else s"$ReadAnswersQ$steps<$path>"
 
@@ -1243,7 +1248,8 @@ private answer(cx: &KeepsCx, name: string, i: usize, asked: string) -> KeptWhy
     val reading = q.starts_with(ReadQ)
     val read_answering = q.starts_with(ReadAnswersQ)
     val deep = q.starts_with(DeepQ)
-    val through = q == ThroughQ || q == ThroughAnswersQ || reading || read_answering || deep
+    val through_answering = q.starts_with(ThroughAnswersQ)
+    val through = q == ThroughQ || through_answering || reading || read_answering || deep
 
     cx.settled.get(key) match
         Some(v) -> return v
@@ -1341,7 +1347,7 @@ private answer(cx: &KeepsCx, name: string, i: usize, asked: string) -> KeptWhy
     else if q == WritesQ then walk_writes(cx, f, i)
     else if q == ThroughQ then walk_through(cx, f, i)
     else if deep then walk_deep(cx, f, i, path_of(q))
-    else if q == ThroughAnswersQ then walk_answers_through(cx, f, i, failing)
+    else if through_answering then walk_answers_through(cx, f, i, path_of(q), failing)
     else if reading then walk_track(read_track(cx, f, i, q), i)
     else if read_answering then answered(track_along(cx, f, i, false, true, steps_of(q), path_of(q)), f, failing)
     else walk_answers(cx, f, i, q == RawAnswersQ, failing)
@@ -2883,13 +2889,14 @@ private walk_deep(cx: &KeepsCx, f: TFunc, i: usize, path: string) -> KeptWhy
     walk_track(t, i)
 end walk_deep
 
-// Whether what `f` answers can be made of a value it reads through its parameter at `i`.
-private walk_answers_through(cx: &KeepsCx, f: TFunc, i: usize, failing: bool) -> KeptWhy =
-    answered(track_as(cx, f, i, false, true, 0), f, failing)
+// Whether what `f` answers can be made of a value it reads through its parameter at `i`, along `path`.
+private walk_answers_through(cx: &KeepsCx, f: TFunc, i: usize, path: string, failing: bool) -> KeptWhy =
+    answered(track_along(cx, f, i, false, true, 0, path), f, failing)
 
 // The same, or of a value read some steps in, not counting the parameter's own pointer (`PastQ`).
 private walk_answers_past(cx: &KeepsCx, f: TFunc, i: usize, q: string) -> KeptWhy
-    val t = if q == ThroughAnswersQ then track_as(cx, f, i, false, true, 0) else read_track(cx, f, i, q)
+    val t = if q.starts_with(ThroughAnswersQ) then track_along(cx, f, i, false, true, 0, path_of(q))
+    else read_track(cx, f, i, q)
 
     t.past = true
     answered(t, f, false)
@@ -3296,10 +3303,9 @@ private way_carries(t: &Track, ans: &Answers, w: WayOut) -> bool = w.failure mat
 
 // **Whether nothing in a value may be what is read through the parameter, only the pointer the parameter
 // is**: that pointer, one moved along inside what it points at, a value built of them, or a call's answer
-// made of no more. **A call through a function pointer may answer with anything it was handed, and what it
-// reads through that is what the type would mark** (`reference/memory.md § Where no body is in sight, the
-// call borrows`), so its answer is no more than its arguments are. Anything this cannot place may be
-// something read.
+// made of no more. **A call through a function pointer may answer with anything it was handed, and with what
+// any function the pointer may hold reads through that** (`called_through`): its type says nothing of either.
+// Anything this cannot place may be something read.
 private only_the_pointer(t: &Track, e: TExpr, depth: int) -> bool
     if !carries(t, e) then return true
     if depth > 16 then return false
@@ -3327,9 +3333,12 @@ private only_the_pointer(t: &Track, e: TExpr, depth: int) -> bool
                 if !answers_only_pointer(t, name, handed, ty, depth) then return false
 
             !bodies.is_empty()
-        TCallPtr(callee, args, _, _) ->
+        TCallPtr(callee, args, _, ty) ->
             for j in 0..<args.len()
                 if !pointer_through(t.cx, callee, j).is_empty() then return false
+
+            for name in called_through(t.cx, t.org, callee, 0)
+                if !answers_only_pointer(t, name, args, ty, depth) then return false
 
             only_the_pointer(t, callee, depth + 1) && only_pointers(t, args, depth)
         _ -> false
@@ -5740,7 +5749,7 @@ private in_place_root(e: TExpr) -> TExpr = *e.kind match
 private followed_fields(t: &Track, n: string) -> Buf[string]
     var out: Buf[string] = buf()
 
-    if is_unfollowed(t, n) || (is_loose(t, n) && !lent_unmoved(t, n)) then return out
+    if (is_unfollowed(t, n) || is_loose(t, n)) && !lent_unmoved(t, n) then return out
 
     for item in t.fields
         if item.0 == n then out.push(item.1)
@@ -5753,10 +5762,14 @@ end followed_fields
 // points at, and from then on every body handed `ctx` may read the local's fields and write them. Each such body
 // is asked what it lets out of what it reads along that field of the parameter, as far in as the local's
 // fields are, and must let out nothing at all: a value put anywhere may be put in the local by the next one.
+// What the walk itself follows is asked about too, along the walk's own field: a body doing
+// `c.top.obj = c.saved` puts what is read along `.saved` in the local, having read nothing along `.top`.
+//
+// A walk of anything read at any depth asks each body about every step at once.
 //
 // Asked again while it is being worked out, it says yes: what moves first is found by the question under way.
 private lent_unmoved(t: &Track, n: string) -> bool
-    if t.steps == 0 || !t.through || bound_step(t, n) then return false
+    if !t.through || bound_step(t, n) then return false
 
     val paths = lent_paths(t)
 
@@ -5817,17 +5830,50 @@ end call_moves_lent
 private lets_lent_out(t: &Track, name: string, k: usize, paths: Buf[string], far: int) -> bool
     if !keeps_of(t.cx, name, k).locs.is_empty() then return true
 
-    for path in paths
-        for steps in 1..far
-            // What it puts back in that field, as a body popping a frame of its own does, is asked about there.
-            for item in read_path_of(t.cx, name, k, steps, path).locs
-                if item.loc != s"p$k:$path" then return true
+    val own = with_path(paths, t.path)
 
-            if answers_past_pointer(t.cx, name, k, steps, path) then return true
-        end for
+    for path in own
+        if t.steps == 0
+            if lets_lent_at(t, name, k, CycleStep, path, own) then return true
+
+            continue
+        end if
+
+        for steps in 1..far
+            if lets_lent_at(t, name, k, steps, path, own) then return true
+
+        if t.steps >= far && lets_lent_at(t, name, k, t.steps, path, own) then return true
+    end for
 
     false
 end lets_lent_out
+
+private lets_lent_at(t: &Track, name: string, k: usize, steps: int, path: string, own: Buf[string]) -> bool
+    // What it puts back in such a field, as a body popping a frame of its own does, is asked about there.
+    for item in read_path_of(t.cx, name, k, steps, path).locs
+        if !is_place_among(item.loc, k, own) then return true
+
+    answers_past_pointer(t.cx, name, k, steps, path)
+end lets_lent_at
+
+private is_place_among(loc: string, k: usize, paths: Buf[string]) -> bool
+    for path in paths
+        if path != "" && loc == s"p$k:$path" then return true
+
+    false
+end is_place_among
+
+private with_path(paths: Buf[string], path: string) -> Buf[string]
+    if holds_string(paths, path) then return paths
+
+    var out: Buf[string] = buf()
+
+    for p in paths
+        out.push(p)
+
+    out.push(path)
+    out
+end with_path
 
 // **What a call through a function pointer may land in is every function the program takes the address of**:
 // its type promises to let nothing out, and says nothing of a move inside what it is handed.
@@ -5946,7 +5992,8 @@ end is_unfollowed
 
 // **The locals whose fields a callee may move among themselves unseen by a walk of what is read through the
 // parameter**: one a part of which is handed over by its address, which that walk takes for no pointer to
-// what is tracked (`holds_local`), and, at any depth, one an object's method may be handed (`bind_expr`).
+// what is tracked (`holds_local`), and, at any depth, one an object's method may be handed (`bind_expr`) --
+// where nothing else says what those callees do (`lent_unmoved`).
 private unfollowed_locals(t: &Track) -> Buf[string]
     val out: Buf[string] = buf()
 
@@ -6220,7 +6267,10 @@ private is_ptr_type(ty: Type) -> bool = ty match
     _ -> false
 
 private answers_read(t: &Track, name: string, args: Buf[TExpr], i: usize, failing: bool) -> bool
-    if t.steps == 0 then return through_answers_of(t.cx, name, i, failing)
+    if t.steps == 0
+        return through_answers_of(t.cx, name, i, failing) &&
+            (failing || summary(t.cx, name, i, through_answers_asked(hand_path(t, args[i], 0))).kept)
+    end if
 
     for k in steps_left(t, args[i])
         if read_answers_of(t.cx, name, i, k, failing) &&

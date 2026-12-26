@@ -303,7 +303,7 @@ private moved_to(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[(string, int)]
             // handed** (`cx.other = cx.top`): every function the program takes the address of at such a type
             // is asked, as every body an object's call may land in is, or the one function the pointer is where
             // the body says which.
-            for name in called_through(m, callee, 0)
+            for name in called_through(m.cx, m.org, callee, 0)
                 moved_by(m, name, args, 0, p, &out)
                 moved_in_module(m, name, args, p, &out)
             end for
@@ -314,7 +314,7 @@ end moved_to
 
 // The functions a call through the pointer `callee` may land in: the one whose address it is, written there or
 // given to the one local that names it, and otherwise every one of its type.
-private called_through(m: &HeldMoves, callee: TExpr, depth: int) -> Buf[string]
+called_through(cx: &KeepsCx, org: &Origins, callee: TExpr, depth: int) -> Buf[string]
     *callee.kind match
         TFuncAddr(name, _, _) ->
             var out: Buf[string] = buf()
@@ -322,13 +322,13 @@ private called_through(m: &HeldMoves, callee: TExpr, depth: int) -> Buf[string]
             out.push(name)
             return out
         TLoad(n, _) ->
-            if depth < 8 && stable_name(m.org, n) != ""
-                m.org.inits.get(n) match
-                    Some(init) -> return called_through(m, init, depth + 1)
+            if depth < 8 && stable_name(org, n) != ""
+                org.inits.get(n) match
+                    Some(init) -> return called_through(cx, org, init, depth + 1)
                     None -> ()
         _ -> ()
 
-    taken_as(m.cx, texpr_type(callee))
+    taken_as(cx, texpr_type(callee))
 end called_through
 
 // Every function whose address the program takes at a type a call through `ty` may be made at. The marks a
@@ -752,6 +752,17 @@ private carried(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
 
             for name in landing(m.cx, recv, slot)
                 if answers_moved(m, name, handed, ty, p, depth) then return true
+
+            false
+
+        // **The type of a function pointer says nothing of what the call answers**, so every function it may
+        // hold is asked, and whatever was handed over may be the answer besides.
+        TCallPtr(callee, args, _, ty) ->
+            for x in value_parts(e)
+                if carried(m, x, p, depth + 1) then return true
+
+            for name in called_through(m.cx, m.org, callee, 0)
+                if answers_moved(m, name, args, ty, p, depth) then return true
 
             false
         _ ->
