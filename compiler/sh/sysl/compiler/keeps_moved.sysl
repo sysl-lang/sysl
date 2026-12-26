@@ -1,6 +1,7 @@
 module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
 
 // **What is held in storage outside a body may be read back out of it and held somewhere else**
 // (`reference/memory.md § Taken back before it returns`): `o.next = &x`, then `move(o)` doing
@@ -45,16 +46,23 @@ struct HeldMoves
     // gathered with `givers`.
     stores: Buf[(string, TExpr)]
     lent: Buf[string]
+
+    // Where each call and store of the body puts each thing found held as it begins (`moved_to`), with the
+    // call or store itself, which keeps the nodes a key names from becoming anybody else's.
+    puts: Map[string, (MoveOp, Buf[(string, int)])]
+
+    // Whether what `deeper` and `own_place` answer stands still while the body is walked.
+    steady: bool
 end HeldMoves
 
 moves_of(cx: &KeepsCx, org: &Origins, body: TBlock, any_depth: bool, deeper: &Fn(KeptAt) -> Buf[int],
-         own_place: &Fn(TExpr) -> bool, steps: int = 0) -> &HeldMoves =
-    HeldMoves(cx, org, body, buf(), deeper, any_depth, buf(), false, own_place, steps, buf(), buf())
+         own_place: &Fn(TExpr) -> bool, steps: int = 0, steady: bool = true) -> &HeldMoves =
+    HeldMoves(cx, org, body, buf(), deeper, any_depth, buf(), false, own_place, steps, buf(), buf(), map(), steady)
 
 // One thing a piece does that may hold a value somewhere: a call, or a store of `value` at `place` (or
 // into the local `name`). `sites` are the nodes a keep it makes itself is told by, and `within` every
 // node evaluated before it.
-private struct MoveOp
+struct MoveOp
     call: Option[TExpr]
     name: string
     place: Option[TExpr]
@@ -238,7 +246,38 @@ end nodes_within
 
 // Every place `op` puts what `p` holds, each with how far short of the tracked value what it puts there is
 // (`KeptAt.left`).
+//
+// **Asked once for each thing held, however many ways and rounds of a loop bring it back** to the same call
+// or store: the answer is made of the body, of what `p` is, and of answers that stand still while one walk
+// is under way.
 private moved_to(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[(string, int)]
+    kc_asks += 1
+    kc_tick(m.cx.busy)
+
+    if !m.steady || kc_nomemo() then return moved_afresh(m, op, p)
+
+    val key = s"${op_key(op)}|${p.site}|${p.left}|${p.loc}"
+
+    if m.puts.get(key) is Some(known)
+        kc_hits += 1
+        return known.1
+    end if
+
+    val out = moved_afresh(m, op, p)
+
+    m.puts.put(key, (op, out))
+    out
+end moved_to
+
+// Which call or store of the body `op` is.
+private op_key(op: MoveOp) -> string
+    val done = if op.call is Some(e) then node_id(e) else node_id(op.value.unwrap())
+    val place = if op.place is Some(at) then node_id(at) else 0
+
+    s"$done|$place|${op.name}"
+end op_key
+
+private moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[(string, int)]
     var out: Buf[(string, int)] = buf()
 
     if op.value.is_some()
@@ -310,7 +349,7 @@ private moved_to(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[(string, int)]
         _ -> ()
 
     out
-end moved_to
+end moved_afresh
 
 // The functions a call through the pointer `callee` may land in: the one whose address it is, written there or
 // given to the one local that names it, and otherwise every one of its type.
@@ -725,6 +764,7 @@ end made_type
 // **Whether the value of `e` may be what `p` holds**: read out of the place itself, out of a local given
 // it, answered by a call that reads it, or built around any of those.
 private carried(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
+    kc_carried += 1
     if depth > 24 then return true
     if is_integer_type(texpr_type(e)) || !may_hold_pointer(m.cx, texpr_type(e)) then return false
     if in_held_box(m, e, p) then return true
@@ -1016,6 +1056,7 @@ end past_place
 private reaches(m: &HeldMoves, arg: TExpr, p: KeptAt, depth: int) -> Buf[Reach]
     var out: Buf[Reach] = buf()
 
+    kc_reaches += 1
     if depth > 8 || is_integer_type(texpr_type(arg)) || !may_hold_pointer(m.cx, texpr_type(arg)) then return out
 
     var one: Buf[TExpr] = buf()
