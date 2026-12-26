@@ -49,6 +49,13 @@ import sysl.math.bigint.{BigInt, add, cmp, from_int}
 // pointer one step short, and `k.last = c.top` holding the value, which is 0. It is 0 too wherever the
 // walk cannot say, and `AnyLeft` for the parameter itself in a walk of what is read at any depth. Whoever
 // holds a pointer on the way reads the place again when it is used (`keeps_moved.sysl`).
+//
+// **`exact` says that `left` is just that**: the place holds a pointer on the walk's own way, or a struct built in
+// place around one, exactly so many steps short of the value, in storage of the object itself and not in a buffer's
+// slot. A pointer into a box may be at any of several distances, and is held once at each (`box_lefts`). Without it
+// a `left` of 0 is also what is said of whatever the walk could not measure, a pointer to storage of the callee's
+// own around the value among it, through which the value may be read any number of steps further on
+// (`keeps_moved.sysl`'s `past_place`).
 struct KeptAt
     loc: string
     how: string
@@ -57,13 +64,15 @@ struct KeptAt
     back: int = 0
     slots: string = ""
     left: int = 0
+    exact: bool = false
 end KeptAt
 
 // `KeptAt.left` of the parameter itself, where what is read through it is followed at any depth.
 val AnyLeft: int = 1 << 30
 
 // One thing a statement does to what is held: stores what is tracked at a location, or overwrites a
-// location with something else. `site`, `back`, `slots` and `left` are as `KeptAt` holds them.
+// location with something else. `site`, `back`, `slots`, `left` and `exact` are as `KeptAt` holds
+// them.
 struct FlowEv
     clear: bool
     loc: string
@@ -73,17 +82,20 @@ struct FlowEv
     back: int = 0
     slots: string = ""
     left: int = 0
+    exact: bool = false
 end FlowEv
 
 // A store of what is tracked at `loc`, by the expression `by`.
-kept_ev(loc: string, how: string, by: TExpr, back: int = 0, slots: string = "", left: int = 0) -> FlowEv =
-    FlowEv(false, loc, how, by.span, node_id(by), back, slots, left)
+kept_ev(loc: string, how: string, by: TExpr, back: int = 0, slots: string = "", left: int = 0,
+        exact: bool = false) -> FlowEv =
+    FlowEv(false, loc, how, by.span, node_id(by), back, slots, left, exact)
 
 // An overwrite of `loc`. What is cleared is a location, so where it was done identifies nothing.
 cleared_ev(loc: string, at: Span) -> FlowEv = FlowEv(true, loc, "", at, 0)
 
 // The keep an event makes, at the location `loc`.
-kept_at(ev: FlowEv, loc: string) -> KeptAt = KeptAt(loc, ev.how, ev.at, ev.site, ev.back, ev.slots, ev.left)
+kept_at(ev: FlowEv, loc: string) -> KeptAt = KeptAt(loc, ev.how, ev.at, ev.site, ev.back, ev.slots, ev.left,
+                                                    ev.exact)
 
 // What is held along one way through a body, and which locations have been overwritten on it.
 //
@@ -330,7 +342,7 @@ private place_in(xs: Buf[KeptAt], k: KeptAt, from: usize) -> usize
 end place_in
 
 private same_keep(x: KeptAt, k: KeptAt) -> bool =
-    same_site(x, k) && x.left == k.left && x.back == k.back && x.loc == k.loc && x.how == k.how
+    same_site(x, k) && x.left == k.left && x.exact == k.exact && x.back == k.back && x.loc == k.loc && x.how == k.how
 
 // Whether two keeps were made by one node. A keep no node made -- an assumption -- is told by where it
 // points, which is all it has.
