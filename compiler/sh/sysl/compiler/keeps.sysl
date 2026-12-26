@@ -3341,7 +3341,7 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
                     if at < kept_n && item.how == SCOPE_HOW && item.loc == "p0:" && hands_on(t, args[0]) then continue
 
                     val named = if item.loc == "j" then task_loc(t.hs, true) else track_loc(t, args, item.loc)
-                    val loc = if named == "" && at >= kept_n && moved_in_place(t, item.loc, j, args[j])
+                    val loc = if named == "" && at >= kept_n && (went_home(t, item) || moved_in_place(t, item.loc, j, args[j]))
                         own_pointee(t)
                     else
                         named
@@ -3384,7 +3384,8 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
 
                     if item.1.loc == "j" && has_span(t.hs.chained, e.span) then continue
 
-                    val loc = if item.1.loc == "j" then task_loc(t.hs, true) else translate_loc(t.org, all, item.1.loc)
+                    val named = if item.1.loc == "j" then task_loc(t.hs, true) else translate_loc(t.org, all, item.1.loc)
+                    val loc = if named == "" && at >= kept_n && went_home(t, item.1) then own_pointee(t) else named
 
                     if loc.starts_with("j:") && said_already(evs, loc, all[k]) then continue
 
@@ -3464,11 +3465,19 @@ private moved_in_place(t: &Track, loc: string, j: usize, arg: TExpr) -> bool
     steps.len() == 1 && steps[0] == 0
 end moved_in_place
 
+// **Whether a callee put what a walk of the parameter's own pointee follows (`steps` is one) back in that
+// pointee**, wherever it reached it (`KeptAt.home`): `go(&wire)`, where `wire.bus` is the parameter and the
+// method called on it does `self.last = self.peer`. The value followed sits in the pointee, so the object
+// it was read out of and put back in is the pointee. Of a value further in only the callee could say which
+// object that was.
+private went_home(t: &Track, item: KeptAt) -> bool =
+    t.through && t.steps == 1 && t.param != "" && item.home && item.loc != "j"
+
 // Somewhere in what the walk's parameter points at, at a place nobody can name -- so no later store is
 // taken to overwrite it, and a caller that takes its own pointer back is still told what holds it.
 private own_pointee(t: &Track) -> string
     for i in 0..<t.func.params.len()
-        if t.func.params[i].0 == t.param then return s"p$i:[?]"
+        if t.func.params[i].0 == t.param then return s"p$i:$OwnMark"
 
     ""
 end own_pointee
@@ -8995,8 +9004,11 @@ end in_pointee
 private field_join(base: string, rest: string) -> string = if base.ends_with("#") then base else s"$base$rest"
 
 // A callee location's fields and elements as a path (`.inner.peer`, `.cells[]`), or nothing where it
-// steps through anything else -- a pointer read on the way, an offset nobody knows.
+// steps through anything else -- a pointer read on the way, an offset nobody knows. A place somewhere in the
+// storage named before it (`OwnMark`) may be in any field of that, so it is that storage whole.
 private loc_path(s: string) -> Option[string]
+    if s.index_of(OwnMark) is Some(k) then return loc_path(s[0..<k])
+
     var out = ""
     var at = 0
     val bytes = s.bytes

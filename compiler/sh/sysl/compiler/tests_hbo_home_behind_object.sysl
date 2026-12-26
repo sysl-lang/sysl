@@ -98,6 +98,16 @@ hbo_deeper()
 
     hbo_prints(hbo_machine(HboHome) + work + HboFrame, "7\n")
 
+@test("moved again and again, by name, behind the object and through the struct")
+hbo_in_a_loop()
+    val work = "work(m: *M)\n    var wire = Wire(m)\n\n    for _ in 0..<3\n        m.peer = m\n        go(&wire)\n" +
+        "        m.poke()\n        m.peer = null\n\n" +
+        "direct(m: *M)\n    m.peer = m\n    val wire = Wire(m)\n\n    for _ in 0..<3\n        wire.bus.poke()\n        m.poke()\n\n" +
+        "outer(m: *M)\n    work(m)\n    direct(m)\n\n"
+
+    hbo_prints(hbo_machine(HboHome) + work + HboFrame.replace_all("work(&one)", "outer(&one)"), "7\n")
+end hbo_in_a_loop
+
 // Two cores of one board, each pointing at the other, run through the board's own bus on a thread's entry.
 private hbo_board(body: string) -> string =
     "struct Core\n    pc: int\n    peer: *Core\n    seen: *Core\n\n" +
@@ -152,6 +162,51 @@ hbo_moved_then_stashed()
     val work = "stash(m: *M)\n    out = m.last\n\n" + HboWork.replace_all("go(&wire)\n", "go(&wire)\n    stash(m)\n")
 
     hbo_refused(hbo_machine(HboHome) + work + HboFrame, "'run'")
+
+// The object called on in the body itself, with no function between.
+private val HboDirect = HboWork.replace_all("go(&wire)", "wire.bus.poke()")
+
+@test("called on directly, the place it was stored at overwritten, then read out by a callee")
+hbo_direct_then_stashed()
+    val work = "stash(m: *M)\n    out = m.last\n\n" +
+        HboDirect.replace_all("wire.bus.poke()\n", "wire.bus.poke()\n    m.peer = null\n    stash(m)\n")
+
+    hbo_refused(hbo_machine(HboHome) + work + HboFrame, "a local of 'run'")
+
+@test("called on directly, into another object")
+hbo_direct_another_object()
+    val run = "run()\n    var one = machine(7)\n    one.other = &spare\n    work(&one)\n\nrun()\nprintln(spare.last.a)\n"
+
+    hbo_refused(hbo_machine("self.other.last = self.peer") + HboDirect + run, "is the address of a local of 'run'")
+
+@test("called on directly, into a buffer another object shares")
+hbo_direct_shared_buffer()
+    val run = "run()\n    var one = machine(7)\n    one.held = spare.held\n    work(&one)\n\n" +
+        "run()\nprintln(spare.held[0].a)\n"
+
+    hbo_refused(hbo_machine("self.held.push(self.peer)") + HboDirect + run, "is the address of a local of 'run'")
+
+@test("the struct pointed at another object by then")
+hbo_direct_repointed()
+    val work = "work(m: *M, q: *M)\n    m.peer = m\n    q.peer = m\n    var wire = Wire(m)\n    wire.bus = q\n" +
+        "    wire.bus.poke()\n    q.peer = null\n\n"
+    val run = "run()\n    var one = machine(7)\n    work(&one, &spare)\n\nrun()\nprintln(spare.last.a)\n"
+
+    hbo_refused(hbo_machine(HboHome) + work + run, "is the address of a local of 'run'")
+end hbo_direct_repointed
+
+@test("moved within a part of the object by a callee handed the part, then read out of it")
+hbo_part_then_let_out()
+    val text = "struct Part\n    peer: *M\n    last: *M\n\nstruct M\n    a: int\n    part: Part\n\n" +
+        "trait Bus\n    poke(*self)\n\nimpl Bus for Part\n    poke(*self) = self.last = self.peer\n\n" +
+        "struct Wire\n    bus: *Bus\n\nstatic var spare = M(0, Part(null, null))\nstatic var out: *M = &spare\n\n" +
+        "go(w: *Wire) = w.bus.poke()\n\n" +
+        "lend(p: *Part, m: *M)\n    p.peer = m\n    var wire = Wire(p)\n    go(&wire)\n    p.peer = null\n\n" +
+        "work(m: *M)\n    lend(&m.part, m)\n    out = m.part.last\n\n" +
+        "run()\n    var one = M(7, Part(null, null))\n    work(&one)\n\nrun()\nprintln(out.a)\n"
+
+    hbo_refused(text, "a local of 'run'")
+end hbo_part_then_let_out
 
 private val HboTaken = "work(m: *M)\n    var n = machine(9)\n    var wire = Wire(m)\n\n" +
     "    m.peer = &n\n    go(&wire)\n    m.peer = null\n\n" +
