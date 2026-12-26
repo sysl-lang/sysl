@@ -8546,42 +8546,75 @@ private kept_inside(ft: &FrameTrack, args: Buf[TExpr], callee_loc: string, arg: 
     settle_points(ft)
     addrs(ft, args[usize(i)], &level, 0)
 
-    // `d:p0:.core>.pages` is one step past what the argument points at, through its `.core`.
-    if !in_pointee(callee_loc, i)
-        val at = callee_loc.index_of(":.")
+    if in_pointee(callee_loc, i) then return all_own(level)
 
-        if at.is_none() then return frame_closed(ft, args[usize(i)])
+    val named = named_targets(ft, args[usize(i)], callee_loc, i, level)
 
-        val steps = callee_loc[at.unwrap() + 1..<callee_loc.bytes.len]
-        val end_at = steps.index_of(">")
-        val field = if end_at.is_some() then loc_path(steps[0..<end_at.unwrap()]) else None
+    if named.is_none() then return frame_closed(ft, args[usize(i)])
 
-        if field.is_none() || steps.last_index_of(">") != end_at || steps.index_of(">&").is_some() then
-            return frame_closed(ft, args[usize(i)])
-
-        if !all_own(level) then return false
-
-        level = pointers_at(ft, args[usize(i)], level, field.unwrap())
-    end if
-
-    all_own(level)
+    all_own(level) && all_own(named.unwrap())
 end kept_inside
 
-// Where the pointers a field of what an argument points at may hold lead: by the field where the locals it
-// points at are known whole (`arg_bases`), and out of any of their fields otherwise.
-private pointers_at(ft: &FrameTrack, arg: TExpr, level: Buf[(string, string)], field: string) -> Buf[(string, string)]
+// **The storage a callee's location through pointers read on the way names** -- `d:p0:.core>{*Core}.pages` is
+// `.pages` of what the `.core` of the argument's pointee points at -- each with the field of it, or `""` where
+// that is not known. `level` is what the argument points at. Nothing where the location is not spelled field
+// by field, which may be anything the argument reaches.
+private named_targets(ft: &FrameTrack, arg: TExpr, loc: string, i: int,
+                      level: Buf[(string, string)]) -> Option[Buf[(string, string)]]
+    val head = s"d:p$i:"
+
+    if !loc.starts_with(head) || loc.index_of(WithinMark).is_some() then return None
+
     val bases = arg_bases(ft, arg)
 
-    if bases.is_none() then return deref_level(ft, level)
+    // The storage come to so far, each with the field of it the next steps start from (`#` for one not known).
+    var at: Buf[(string, string)] = buf()
+
+    if bases.is_some()
+        for b in bases.unwrap()
+            at.push(b)
+
+    for p in level
+        if bases.is_none() || p.0 == "?" then at.push((p.0, "#"))
+
+    var rest = loc[head.bytes.len..<loc.bytes.len]
+
+    while rest.index_of(">") is Some(k)
+        val field = loc_path(rest[0..<k])
+        val past = rest[k + 1..<rest.bytes.len]
+        val close = past.index_of("}")
+
+        if field.is_none() || close.is_none() || !past.starts_with("{*") then return None
+
+        val pointee = past["{*".bytes.len..<close.unwrap()]
+        var next: Buf[(string, string)] = buf()
+
+        for a in at
+            if a.0 == "?" then push_point(&next, a)
+
+            for item in ft.fields
+                if item.0 == a.0 && paths_overlap(item.1, named_field(a.1, field.unwrap())) then
+                    push_point(&next, (item.2, if whole_of(ft, item.2, pointee) then "" else "#"))
+        end for
+
+        at = next
+        rest = past[close.unwrap() + 1..<past.bytes.len]
+    end while
+
+    val last = loc_path(rest)
+
+    if last.is_none() then return None
 
     var out: Buf[(string, string)] = buf()
 
-    for b in bases.unwrap()
-        for item in ft.fields
-            if item.0 == b.0 && paths_overlap(along(item.1, b.1), field) then push_point(&out, (item.2, item.3))
+    for a in at
+        out.push((a.0, named_field(a.1, last.unwrap())))
 
-    out
-end pointers_at
+    Some(out)
+end named_targets
+
+// A field further in, from storage whose own field is known; from any other (`#`), every field.
+private named_field(at: string, field: string) -> string = if at == "#" then "" else field_join(at, field)
 
 // A place reached through calls as the reader wrote it, with the bracket closing a subscript that
 // ends it.
@@ -10659,6 +10692,22 @@ private into_handed(ft: &FrameTrack, handed: Buf[TExpr], loc: string, vals: Buf[
 
     val field = handed_field(ft, handed[usize(i)], loc, i)
     var changed = false
+
+    // One through pointers read on the way lands in what those lead to, and nowhere else.
+    val named = named_targets(ft, handed[usize(i)], loc, i, first)
+
+    if named.is_some()
+        for t in named.unwrap()
+            if t.0 == "?" || flat_local(ft, t.0) then continue
+
+            note_moved(ft, t.0, vals)
+
+            for v in vals
+                if add_point_at(ft, t.0, t.1, v) then changed = true
+        end for
+
+        return changed
+    end if
 
     // A location in the pointee's own storage (`p0:.peer`) lands in what the argument points at and
     // nowhere further in.
