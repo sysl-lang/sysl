@@ -1170,7 +1170,7 @@ println(next(Counter(1)))
 A `*self` method that answers nothing, called on the copy (`c.reset()`), is a write in the same
 sense, and so is a whole assignment (`c = Counter(0)`). One that answers a value (`it.next()`) is a
 read, since what it did is in its answer: the call is accepted, and the caller's value has still not
-moved on. A write through what the copy refers to — a `*T` or `&T` field, a
+moved on — unless it changed part of that value all the same, which the next section refuses. A write through what the copy refers to — a `*T` or `&T` field, a
 slice's element, a `Buf` — reaches storage the caller shares, and is never lost. So is a `*self`
 call answering a view of a value that holds no elements in place: `items.view_mut()` on a `Buf`
 parameter is a view of the caller's elements, as `items[i]` is one of them, while a view of an array
@@ -1198,6 +1198,71 @@ println(b.view())
 ```output
 [10, 20]
 ```
+
+### A call that changes half of the caller's value
+
+**Copying a struct copies its fields, not what they refer to**: the copy's `int` is its own, and its
+`Buf` is a second name for the caller's elements. A `*self` method that changes both, called on a
+by-value parameter, leaves the caller's value torn — the elements are new and the count beside them is
+old — so the compiler refuses the call, whatever it answers:
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+struct Log
+    lines: Buf[string]
+    count: int
+
+    add(*self, line: string) -> int
+        self.lines.push(line)
+        self.count += 1
+        self.count
+
+note(log: Log) -> int = log.add("started")
+
+println(note(Log(buf(), 0)))
+```
+
+```error
+this call to 'add' changes 'log', a copy of what the caller passed, and storage the copy shares with the caller's value, so the caller's value is left half changed: what it writes to 'count' is lost — take 'log: *Log' to change the caller's value, or return the changed value
+```
+
+`note(log: *Log)`, called as `note(&log)`, changes the caller's value whole. A body that hands the
+changed copy back, whole or in part, is accepted:
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+struct Log
+    lines: Buf[string]
+    count: int
+
+    add(*self, line: string) -> int
+        self.lines.push(line)
+        self.count += 1
+        self.count
+
+note(log: Log) -> Log
+    log.add("started")
+    log
+
+val log = note(Log(buf(), 0))
+
+println(log.count, log.lines.len())
+```
+
+```output
+1 1
+```
+
+What the method does is read from its body and the bodies it calls, a trait's method reached through a
+bound included; a call through a trait object counts as writing where every implementation in the
+program writes. **Both halves have to change**: a method that moves only the copy (`it.next()` on a
+cursor) or changes only what is shared (a `push` into a `Buf` field) leaves the caller's value whole and
+is accepted. So is one that puts storage of its own in the field before writing it, and a call made
+after the body has done so (`log.lines = log.lines.copy()`). An atomic write does not count, since what
+it writes is made to be shared, and neither does what a C function or a closure may write, which the
+compiler does not see. As above, a parameter that may be reached under another name is not followed.
 
 ### The result type
 

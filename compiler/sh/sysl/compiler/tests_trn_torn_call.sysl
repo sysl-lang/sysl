@@ -1,0 +1,399 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// A `*self` call on a by-value parameter that changes both the copy's own fields and storage the copy
+// shares with the caller's value is refused (`reference/declarations.md § A call that changes half of
+// the caller's value`). The errors are read off an in-process analysis.
+
+private trn_prelude() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Tally
+        n: int
+
+    trait Sink
+        put(*self, v: int)
+        size(*self) -> int
+
+    impl Sink for Tally
+        put(*self, v: int) = self.n += v
+        size(*self) -> int = self.n
+
+    struct Stack[T]
+        items: Buf[T]
+        len: int
+
+        add(*self, v: T) -> int
+            self.items.push(v)
+            self.len += 1
+            self.len
+
+        twice(*self, v: T) -> int
+            self.add(v)
+            self.add(v)
+
+        moved(*self) -> int
+            self.len += 1
+            self.len
+
+        shared(*self, v: T) -> int
+            self.items.push(v)
+            self.len
+
+        renewed(*self, v: T) -> int
+            self.items = buf()
+            self.items.push(v)
+            self.len = 1
+            self.len
+
+        maybe(*self, v: T) -> int
+            if self.len > 3 then self.items = buf()
+
+            self.items.push(v)
+            self.len += 1
+            self.len
+
+        listed(*self) -> int
+            val mine = buf[T]()
+
+            for x in self.items
+                mine.push(x)
+
+            self.len = int(mine.len())
+            self.len
+
+        copied(*self, v: T) -> int
+            val mine = self.items.copy()
+
+            mine.push(v)
+            self.len += 1
+            self.len
+
+        named(*self, v: T) -> int
+            val held = self.items
+
+            held.push(v)
+            self.len += 1
+            self.len
+
+        count(self) -> int = self.len
+
+    """
+
+// The refusals the program's own file is given, as `line: message`, the line counted from the first
+// line after the prelude. Any other error fails the test.
+private trn_errors(text: string) -> Buf[string]
+    var units: Buf[Program] = buf()
+
+    for item in trn_library()
+        units.push(item)
+
+    units.push(parse(source_of("main.sysl", forms_imported(trn_prelude() + text))).program)
+
+    val done = analyze_bodies(units, host_target())
+    var out: Buf[string] = buf()
+
+    for item in errors_of(done.an.diagnostics())
+        assert(item.diag.message.contains("left half changed"), analysis_report(errors_of(done.an.diagnostics())))
+        out.push(s"${item.src.locate(item.diag.span.start).line - trn_first() + 1}: ${item.diag.message}")
+
+    out
+end trn_errors
+
+private var trn_library_cache: Buf[Program] = buf()
+private var trn_library_read: bool = false
+
+private trn_library() -> Buf[Program]
+    if trn_library_read then return trn_library_cache
+
+    trn_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> trn_library_cache = units
+
+    trn_library_cache
+end trn_library
+
+private trn_first() -> usize
+    var n: usize = 1
+
+    for b in trn_prelude().bytes
+        if b == u8('\n') then n += 1
+
+    n
+
+private trn_lines(text: string) -> string
+    var out = ""
+
+    for w in trn_errors(text)
+        out = out + w[0..<w.index_of(":").unwrap()] + " "
+
+    out
+
+private trn_message(word: string, name: string, lost: string, take: string) -> string =
+    s"this call to '$word' changes '$name', a copy of what the caller passed, and storage the copy shares " +
+    s"with the caller's value, so the caller's value is left half changed: what it writes to '$lost' is " +
+    s"lost — take $take to change the caller's value, or return the changed value"
+
+private trn_new() -> string = "val s: Stack[int] = Stack(buf(), 0)\n"
+
+// -- refused ----------------------------------------------------------------------------------------
+
+@test("a method answering a value that changes the copy's length and the shared elements is refused, in the page's words")
+trn_direct()
+    if xvr_no_library() then return
+
+    val got = trn_errors("f(s: Stack[int]) -> int = s.add(1)\n" + trn_new() + "println(f(s))\n")
+
+    assert_eq(got.len(), 1)
+    assert_eq(got[0], s"1: ${trn_message("add", "s", "len", "'s: *Stack[int]'")}")
+
+@test("what a method does through the methods it calls counts as its own")
+trn_nested()
+    if xvr_no_library() then return
+
+    val got = trn_errors("f(s: Stack[int]) -> int = s.twice(1)\n" + trn_new() + "println(f(s))\n")
+
+    assert_eq(got.len(), 1)
+    assert_eq(got[0], s"1: ${trn_message("twice", "s", "len", "'s: *Stack[int]'")}")
+
+@test("a generic body is told once, however many types it is made for")
+trn_generic()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines("f[T](s: Stack[T], v: T) -> int = s.add(v)\n" + trn_new() +
+                        "val u: Stack[string] = Stack(buf(), 0)\nprintln(f(s, 1), f(u, \"a\"))\n"), "1 ")
+
+@test("a write made through a trait object the copy holds is a write of shared storage")
+trn_trait_object()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines(raw"""
+        struct Log
+            to: &Sink
+            n: int
+
+            say(*self, v: int) -> int
+                self.to.put(v)
+                self.n += 1
+                self.n
+
+        f(l: Log) -> int = l.say(3)
+        val t: &Tally = Tally(0)
+        println(f(Log(t, 0)))
+        """), "10 ")
+
+@test("a trait's method reached through a bound is followed to the implementation")
+trn_bound()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines(raw"""
+        impl Sink for Stack[int]
+            put(*self, v: int) = self.add(v)
+            size(*self) -> int = self.add(0)
+
+        f[S: Sink](s: S) -> int = s.size()
+        println(f(Stack(buf[int](), 0)))
+        """), "5 ")
+
+@test("a by-value 'self' is a copy too, and the refusal says '*self'")
+trn_self()
+    if xvr_no_library() then return
+
+    val got = trn_errors(raw"""
+        struct W
+            s: Stack[int]
+
+            f(self) -> int = self.s.add(1)
+
+        println(W(Stack(buf(), 0)).f())
+        """)
+
+    assert_eq(got.len(), 1)
+    assert(got[0].contains("take '*self' to change the caller's value"), got[0])
+
+@test("a handle first read into a local, or replaced on one path only, still leads to shared storage")
+trn_by_local()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines("f(s: Stack[int]) -> int = s.named(1)\ng(s: Stack[int]) -> int = s.maybe(1)\n" +
+                        trn_new() + "println(f(s), g(s))\n"), "1 2 ")
+
+@test("methods that call each other are followed all the way round")
+trn_ring()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines(raw"""
+        struct R
+            items: Buf[int]
+            n: int
+
+            even(*self, k: int) -> int = if k == 0 then self.n else self.odd(k - 1)
+
+            odd(*self, k: int) -> int
+                if k > 5 then self.items.push(k)
+                if k == 3 then self.n = k
+
+                self.even(k - 1)
+
+        f(r: R) -> int = r.even(4)
+        println(f(R(buf(), 0)))
+        """), "13 ")
+
+@test("reading the copy afterwards does not mend the caller's value")
+trn_read_after()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines("f(s: Stack[int])\n    s.add(1)\n    assert(s.count() == 1)\n" + trn_new() + "f(s)\n"), "2 ")
+
+@test("a copy made in the body, of a field or an element, tears what it was made from")
+trn_local_copy()
+    if xvr_no_library() then return
+
+    val got = trn_errors(raw"""
+        struct H
+            s: Stack[int]
+            all: Buf[Stack[int]]
+
+            f(*self) -> int
+                var c = self.s
+
+                c.add(1)
+
+        g(h: *H) -> int
+            var c = h.s
+            val n = c.add(1)
+
+            n + c.moved()
+
+        var h = H(Stack(buf(), 0), buf())
+        println(h.f(), g(&h))
+        """)
+
+    assert_eq(got.len(), 2)
+    assert_eq(got[0], "8: this call to 'add' changes 'c', a copy made here, and storage the copy shares with " +
+                      "the value it was made from, so that value is left half changed: what it writes to 'len' " +
+                      "is lost — call 'add' on the value itself, or store the changed copy back")
+    assert(got[1].starts_with("12: "), got[1])
+
+@test("a call answering nothing is refused where the copy is read after it, and told once where it is not")
+trn_answers_nothing()
+    if xvr_no_library() then return
+
+    val quiet = "struct Q\n    items: Buf[int]\n    n: int\n\n    put(*self, v: int)\n        self.items.push(v)\n" +
+                "        self.n += 1\n\n"
+
+    assert_eq(trn_lines(quiet + "f(q: Q) -> bool\n    q.put(1)\n    q.n == 1 && q.items.len() == 1\n\n" +
+                        "f(Q(buf(), 0))\n"), "")
+    assert_eq(trn_lines(quiet + "f(q: Q)\n    q.put(1)\n    assert(q.n == 1)\n\nf(Q(buf(), 0))\n"), "10 ")
+
+// -- accepted ---------------------------------------------------------------------------------------
+
+@test("a local copy stored back, handed on, or made from a local that is not read again is accepted")
+trn_local_kept()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines(raw"""
+        struct H
+            s: Stack[int]
+
+            f(*self) -> int
+                var c = self.s
+                val n = c.add(1)
+
+                self.s = c
+                n
+
+            g(*self) -> Stack[int]
+                var c = self.s
+
+                c.add(1)
+                c
+
+        k() -> int
+            val made: Stack[int] = Stack(buf(), 0)
+            var c = made
+
+            c.add(1)
+
+        var h = H(Stack(buf(), 0))
+        println(h.f(), h.g().len, k())
+        """), "")
+
+@test("a method that changes only the copy, or only what is shared, is accepted")
+trn_one_half()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines("f(s: Stack[int]) -> int = s.moved()\ng(s: Stack[int]) -> int = s.shared(1)\n" +
+                        trn_new() + "println(f(s), g(s))\n"), "")
+
+@test("an iterator taken by value may be moved on")
+trn_iterator()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines("f(xs: Buf[int]) -> int\n    var it = xs.iter()\n\n    g(it)\n\n" +
+                        "g[I: Iterator[Item = int]](it: I) -> int = it.next().unwrap()\n\n" +
+                        "val b = buf[int]()\nb.push(1)\nprintln(f(b))\n"), "")
+
+@test("storage the method makes, copies or puts in place itself is not the caller's")
+trn_own_storage()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines("f(s: Stack[int]) -> int = s.renewed(1)\ng(s: Stack[int]) -> int = s.copied(1)\n" +
+                        "h(s: Stack[int]) -> int = s.listed()\n" + trn_new() + "println(f(s), g(s), h(s))\n"), "")
+
+@test("a body that hands the changed copy back, whole or in part, is accepted")
+trn_handed_back()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines("f(s: Stack[int]) -> (int, Stack[int])\n    val n = s.add(1)\n\n    (n, s)\n\n" +
+                        "g(s: Stack[int]) -> (int, int)\n    val n = s.add(1)\n    val m = s.len\n\n    (n, m)\n" +
+                        trn_new() + "println(f(s).0, g(s).0)\n"), "")
+
+@test("a body that gives the copy storage of its own first is accepted")
+trn_replaced()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines("f(s: Stack[int]) -> int\n    s.items = s.items.copy()\n    s.add(1)\n" +
+                        trn_new() + "println(f(s))\n"), "")
+
+@test("a parameter that is an address is no copy")
+trn_address()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines("f(s: *Stack[int]) -> int = s.add(1)\ng(s: &Stack[int]) -> int = s.add(1)\n" +
+                        "var s: Stack[int] = Stack(buf(), 0)\nval r: &Stack[int] = Stack(buf(), 0)\n" +
+                        "println(f(&s), g(r))\n"), "")
+
+@test("a method of a trait only one of whose implementations writes is not held to that one")
+trn_one_implementation()
+    if xvr_no_library() then return
+
+    assert_eq(trn_lines(raw"""
+        struct Still
+            n: int
+
+        impl Sink for Still
+            put(*self, v: int) = ()
+            size(*self) -> int = self.n
+
+        struct Log
+            to: &Sink
+            n: int
+
+            say(*self, v: int) -> int
+                self.to.put(v)
+                self.n += 1
+                self.n
+
+        f(l: Log) -> int = l.say(3)
+        val t: &Tally = Tally(0)
+        val u: &Still = Still(0)
+        println(f(Log(t, 0)), f(Log(u, 0)))
+        """), "")
