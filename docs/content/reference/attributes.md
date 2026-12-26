@@ -4927,6 +4927,9 @@ pattern, `checked_add` answers `None`, a shift is
 [defined](/reference/expressions/#shifting-by-the-width-or-more) at every count, and a vector's lanes
 wrap as the machine's lane instructions do. Division by zero traps everywhere already.
 
+**The other thing a debug build checks is checked here too**: `p - q` between two raw pointers stops the
+program where they are not [a whole number of elements apart](/reference/memory/#arithmetic-two-directions-one-spelling-each).
+
 ### What it covers
 
 The region is **lexical**, as [`@reassociate`](#reassociate--float-sums-the-back-end-may-regroup)'s
