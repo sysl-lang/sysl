@@ -79,6 +79,15 @@ private const frk_prelude: string = raw"""
 
     core(n: int) -> &sync Core = Core(n, &spare)
 
+    // A `Core` with no `Drop`, so one may also be a local by value.
+    struct Cell
+        n: int
+        p: *int
+
+    var cells: Buf[&sync Cell] = buf()
+
+    cell(n: int) -> &sync Cell = Cell(n, &spare)
+
     """
 
 // -- accepted ------------------------------------------------------------------------------------
@@ -205,10 +214,10 @@ frk_pointer_kept_by_callee()
         two(a: *Core, b: *Core, n: int) = one(a, b, n)
 
         entry(p: *Core)
-            two(&other, p, 1)
+            two(&*other, p, 1)
             kept.push(from_raw(p))
 
-        var other = Core(1, &spare)
+        var other = core(1)
 
         main()
             spawn(&entry, core(42).into_raw()).unwrap().join()
@@ -217,11 +226,11 @@ frk_pointer_kept_by_callee()
 @test("spawn of a local's address is refused, whatever the body adopts")
 frk_spawn_local()
     frk_refused(raw"""
-        entry(p: *Core)
-            kept.push(from_raw(p))
+        entry(p: *Cell)
+            cells.push(from_raw(p))
 
         main()
-            var c = Core(42, &spare)
+            var c = Cell(42, &spare)
             spawn(&entry, &c).unwrap().join()
         """, "'spawn' keeps its parameter 'arg' (it reaches another concurrency domain), and '&c' is the address of a local of 'main'")
 
@@ -240,11 +249,11 @@ frk_spawn_holding_local()
 @test("a local's address handed through a @lets_out pointer a body behind which adopts and keeps is refused")
 frk_pointer_local()
     frk_refused(raw"""
-        entry(p: *Core)
-            kept.push(from_raw(p))
+        entry(p: *Cell)
+            cells.push(from_raw(p))
 
-        call(f: *extern(@lets_out *Core) -> unit)
-            var c = Core(42, &spare)
+        call(f: *extern(@lets_out *Cell) -> unit)
+            var c = Cell(42, &spare)
             f(&c)
 
         main() = call(&entry)
@@ -253,13 +262,13 @@ frk_pointer_local()
 @test("a wrapper handing its parameter to such a pointer keeps it")
 frk_pointer_wrapper()
     frk_refused(raw"""
-        entry(p: *Core)
-            kept.push(from_raw(p))
+        entry(p: *Cell)
+            cells.push(from_raw(p))
 
-        call(f: *extern(@lets_out *Core) -> unit, q: *Core) = f(q)
+        call(f: *extern(@lets_out *Cell) -> unit, q: *Cell) = f(q)
 
         main()
-            var c = Core(42, &spare)
+            var c = Cell(42, &spare)
             call(&entry, &c)
         """, "'call' keeps its parameter 'q'")
 
@@ -280,15 +289,15 @@ frk_pointer_holding_local()
 @test("a body called by name with a local's address is refused where it keeps what it adopts")
 frk_by_name_local()
     frk_refused(raw"""
-        entry(p: *Core)
-            kept.push(from_raw(p))
+        entry(p: *Cell)
+            cells.push(from_raw(p))
 
         go()
-            var c = Core(42, &spare)
+            var c = Cell(42, &spare)
             entry(&c)
 
         main()
-            spawn(&entry, core(42).into_raw()).unwrap().join()
+            spawn(&entry, cell(42).into_raw()).unwrap().join()
             go()
         """, "'entry' keeps its parameter 'p'")
 
