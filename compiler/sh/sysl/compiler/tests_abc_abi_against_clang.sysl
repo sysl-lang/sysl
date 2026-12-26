@@ -62,6 +62,16 @@ private abc_shapes() -> Buf[AbcShape]
     out.push(sh("a double beside an integer", "    a: f64\n    b: i64", "double a; long long b;"))
     out.push(sh("a float beside an integer", "    a: f32\n    b: i32", "float a; int b;"))
 
+    // A struct whose own pointer takes and answers it by value (`abc_through_its_pointer`): one word
+    // of it is an address, so none is ever all floats, and what is beside the address decides.
+    out.push(sh("a pointer to a function of the struct, alone", "    f: *extern(S) -> S", "struct S (*f)(struct S);"))
+    out.push(sh("a pointer to a function of the struct, beside an integer", "    f: *extern(S) -> S\n    a: i32",
+                "struct S (*f)(struct S); int a;"))
+    out.push(sh("a pointer to a function of the struct, beside a double", "    f: *extern(S) -> S\n    a: f64",
+                "struct S (*f)(struct S); double a;"))
+    out.push(sh("a pointer to a function of the struct, beside four doubles", "    f: *extern(S) -> S\n    a: [4]f64",
+                "struct S (*f)(struct S); double a[4];"))
+
     // `@packed` is the one thing a layout attribute changes about a call: System V classifies an
     // aggregate with a member off its own alignment as MEMORY whatever its size.
     out.push(pk("a packed header", "    a: u8\n    b: u32", "unsigned char a; unsigned int b;"))
@@ -184,6 +194,53 @@ private abc_declaring(t: Target, ir: string, symbol: string) -> Option[string]
 
     None
 end abc_declaring
+
+// A call through the struct's own pointer hands it over as a call of a C function of that signature
+// does, which the `declare`s have just compared with clang's.
+private abc_through_its_pointer(t: Target, library: Buf[Program], s: AbcShape, what: string)
+    val ir = abc_sysl_compiles(t, library, s"struct S\n${s.sysl}\nextern give() -> S\nextern pass(v: S) -> S\n" +
+                                           "go()\n    val s = give()\n    pass(s)\n    s.f(s)\n\ngo()\n")
+    var named: Buf[string] = buf()
+    var pointed: Buf[string] = buf()
+
+    for l in lines_of(ir)
+        val at = l.index_of("call ")
+
+        if at.is_none() then continue
+
+        val call = abc_unnumbered(l[at.unwrap()..])
+
+        if call.contains(" @pass(") then named.push(replace_all(call, " @pass(", " %t("))
+        else if call.contains(" %t(") then pointed.push(call)
+
+    assert_eq(named.len(), 1, s"$what: $ir")
+    assert_eq(pointed.len(), 1, s"$what: $ir")
+    assert_eq(s"$what, through its own pointer: ${pointed[0]}", s"$what, through its own pointer: ${named[0]}")
+end abc_through_its_pointer
+
+// Every numbered temporary as `%t`.
+private abc_unnumbered(s: string) -> string
+    var b = str_builder()
+    var i: usize = 0
+
+    while i < s.bytes.len
+        val numbered = s.bytes[i] == u8('%') && i + 2 < s.bytes.len && s.bytes[i + 1] == u8('t') &&
+                       s.bytes[i + 2] >= u8('0') && s.bytes[i + 2] <= u8('9')
+
+        if !numbered
+            b.push(s.slice(i, i + 1))
+            i += 1
+        else
+            b.push("%t")
+            i += 2
+
+            while i < s.bytes.len && s.bytes[i] >= u8('0') && s.bytes[i] <= u8('9')
+                i += 1
+        end if
+    end while
+
+    b.finish()
+end abc_unnumbered
 
 // The line defining `S`'s IR type, where the module has one. For a union it is part of the answer:
 // where a convention passes the aggregate as its own type -- an HFA under AAPCS32 hard-float -- the
@@ -558,7 +615,7 @@ private const AbcParts: usize = 7
 private abc_shapes_in(part: usize)
     val shapes = abc_shapes()
 
-    assert_eq(shapes.len(), 51)
+    assert_eq(shapes.len(), 55)
     abc_ask(shapes, part)
 end abc_shapes_in
 
@@ -731,6 +788,8 @@ private abc_ask(shapes: Buf[AbcShape], part: usize)
                       s"$what, returning it: ${abc_declaring(t, c, "give")}")
             assert_eq(s"$what, passing it: ${abc_declaring(t, m, "take")}",
                       s"$what, passing it: ${abc_declaring(t, c, "take")}")
+
+            if s.sysl.contains("*extern(S) -> S") then abc_through_its_pointer(t, library, s, what)
 
             // A union led by something holding a `bool` is not written as clang writes it: clang's
             // `_Bool` is an `i8` in memory and sysl's `bool` an `i1`, so the lead goes in as

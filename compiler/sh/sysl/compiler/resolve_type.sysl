@@ -70,7 +70,7 @@ resolve_type_arg(a: &Analysis, scope: Scope, t: TypeRef, subst: Buf[Binding]) ->
 resolve_type(a: &Analysis, scope: Scope, t: TypeRef, subst: Buf[Binding]) -> Type = *t.kind match
     NamedType(name, args) ->
         if name == CountParamType then count_kind_type(a) else resolve_named(a, scope, t.span, name, args, subst, "")
-    // **A hop is what makes a cycle finite**, so the four forms that point rather than hold are
+    // **A hop is what makes a cycle finite**, so the five forms that point rather than hold are
     // counted -- and the count is what a type reached again is judged against.
     PtrType(inner, read_only, non_null, sync) -> resolve_ptr(a, scope, t.span, inner, read_only, non_null, sync, subst)
     RefType(inner, sync, kind) -> resolve_ref(a, scope, t.span, inner, sync, kind, subst)
@@ -99,8 +99,11 @@ resolve_type(a: &Analysis, scope: Scope, t: TypeRef, subst: Buf[Binding]) -> Typ
 
         if abandons then a.abandoning_pointers = true
 
-        CFn(resolve_list(a, scope, kept.0, subst), resolve_result(a, scope, ret, subst),
-            with_nonnull(with_abandons(kept.1, abandons), non_null))
+        // The value is one address whatever the signature names, so a type its own field's signature
+        // takes or answers by value is behind a hop there, as it is behind a `*T`.
+        under_indirection(a, () -> CFn(resolve_list(a, scope, kept.0, subst),
+                                       resolve_result(a, scope, ret, subst),
+                                       with_nonnull(with_abandons(kept.1, abandons), non_null)))
     FnType(params, ret, bare) -> resolve_unboxed_callable(a, scope, t, params, ret, bare, subst)
     // A `some` result that reached resolution is one written where the inference behind it has
     // nothing to read: a type position already refused it at the parse, so what arrives here is a
@@ -2434,8 +2437,16 @@ reachable_key(a: &Analysis, key: string, from: Scope) -> bool = access_for(a, ke
 // -- filling in a declaration ---------------------------------------------------------------------
 
 // The type a declaration at these arguments is.
+//
+// **It is asked what it holds even where it is finished.** A type first reached behind a hop --
+// `struct A` with `p: *B` above `b: B`, where `B` holds an `A` -- is laid out while `A` is still open
+// and rightly finite there; the field that then holds it by value is where the cycle closes.
 instantiate(a: &Analysis, scope: Scope, span: Span, written: string, key: string,
-            targs: Buf[Type]) -> Type
+            targs: Buf[Type]) -> Type =
+    substituted(a, scope, span, instantiate_decl(a, scope, span, written, key, targs))
+
+private instantiate_decl(a: &Analysis, scope: Scope, span: Span, written: string, key: string,
+                         targs: Buf[Type]) -> Type
     if !reachable_key(a, key, scope) && !refused_at_import(scope, written, key) then
         a.fault(scope, span, out_of_reach(a, key))
         return Unknown

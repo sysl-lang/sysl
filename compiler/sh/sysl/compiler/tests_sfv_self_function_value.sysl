@@ -1,0 +1,539 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **A function pointer is one address, whatever its signature names**, so a type may carry one that
+// takes or answers that very type by value (`resolve_type.sysl`'s `CFnType`). `reference/memory.md §
+// Recursive types` is the specification. Each accepted shape is run, calling through the pointer; a
+// type that holds itself by value beside such a pointer is refused as ever, with the same words and at
+// the field that holds it. `tests_abc_abi_against_clang.sysl` asks clang how such a struct crosses, and
+// how the call through its pointer hands it over, on every machine.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private sfv_ready() -> bool = std_root().is_ok() && clang_available()
+
+// What a program at `root` prints, with the counted heap's net at exit where it is not zero.
+private sfv_built(root: string) -> string
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) -> s"refused: ${failure_text(why)}"
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(out) -> out.text + out.err.unwrap_or("") + (if out.status.ok() then "" else "exited badly\n")
+end sfv_built
+
+private sfv_outcome(text: string) -> string
+    val root = make_temp_dir("sysl-sfv").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val said = sfv_built(root)
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end sfv_outcome
+
+private sfv_prints(text: string, want: string)
+    if sfv_ready() then assert_eq(sfv_outcome(text), want)
+
+private sfv_counted(text: string, want: string)
+    if !sfv_ready() then return
+
+    force_alloc_counting(true)
+
+    val said = sfv_outcome(text)
+
+    force_alloc_counting(false)
+    assert_eq(said, want)
+end sfv_counted
+
+// Refused as containing itself, once, with nothing said beside it, at the place named.
+private sfv_infinite(text: string, name: string, at: string)
+    if !sfv_ready() then return
+
+    val said = sfv_outcome(text)
+    val words = s"error: type '$name' contains itself, so it has no finite size\n"
+
+    assert(said.contains(words), said)
+    assert(said.contains(s"main.sysl:$at\n"), said)
+    assert_eq(said.index_of("error: "), said.last_index_of("error: "), said)
+end sfv_infinite
+
+// -- the struct in its own field's signature --------------------------------------------------------
+
+@test("a struct's function pointer takes the struct by value, and is called with it")
+sfv_as_a_parameter() =
+    sfv_prints(raw"""
+        struct Node
+            value: int
+            f: *extern(Node) -> int
+
+        @export
+        read_node(n: Node) -> int = n.value + 1
+
+        val n = Node(41, &read_node)
+        val many = [n, Node(9, &read_node)]
+        val boxed: &Node = n
+
+        println(n.f(n), many[1].f(many[1]), boxed.f(*boxed))
+        println(sizeof(Node) == 2 * sizeof(*u8), offsetof(Node, f) == sizeof(*u8), n.f == many[1].f)
+        """, "42 10 42\ntrue true true\n")
+
+@test("and answers it by value, small and large, beside integers and beside floats")
+sfv_as_an_answer() =
+    sfv_prints(raw"""
+        struct Step
+            n: int
+            next: *extern(Step) -> Step
+
+        @export
+        advance(s: Step) -> Step = Step(s.n + 1, s.next)
+
+        struct Large
+            x: f64
+            y: f64
+            z: [4]f64
+            f: *extern(Large, *Large, int) -> Large
+
+        @export
+        grow(b: Large, into: *Large, k: int) -> Large
+            into.x = b.x
+            Large(b.x + f64(k), b.y, b.z, b.f)
+
+        val s = Step(0, &advance)
+        var seen = Large(0.0, 0.0, [0.0, 0.0, 0.0, 0.0], null)
+        val b = Large(1.5, 2.5, [1.0, 2.0, 3.0, 4.0], &grow)
+        val c = b.f(b, &seen, 3)
+
+        println(s.next(s.next(s)).n, c.x, c.y, c.z[3], seen.x, c.f == b.f)
+        """, "2 4.5 2.5 4 1.5 true\n")
+
+@test("the signature may hold it in an option, a tuple, an array, a union or another struct")
+sfv_inside_another_type() =
+    sfv_prints(raw"""
+        struct Held
+            n: int
+            option: *extern(Option[Held]) -> int
+            tuple: *extern((int, Held)) -> (Held, int)
+            array: *extern([2]Held) -> int
+            wrap: *extern(Wrap[Held]) -> int
+            both: *extern(Two) -> Two
+
+        struct Wrap[T]
+            x: T
+
+        struct Two
+            a: Held
+            b: Held
+
+        union Un
+            f: *extern(Un) -> int
+            n: u64
+
+        @export
+        unwrapped(w: Wrap[Held]) -> int = w.x.n
+
+        @export
+        swapped(t: Two) -> Two = Two(t.b, t.a)
+
+        val h = Held(7, null, null, null, &unwrapped, &swapped)
+        val i = h with { n = 8 }
+
+        println(h.wrap(Wrap(h)), h.both(Two(h, i)).a.n, h.option == null)
+        println(sizeof(Held) == 6 * sizeof(*u8), sizeof(Un))
+        """, "7 8 true\ntrue 8\n")
+
+@test("the layout attributes are what they are with any other pointer")
+sfv_layout_attributes() =
+    sfv_prints(raw"""
+        @align(32)
+        struct Wide
+            f: *extern(Wide) -> Wide
+            n: int
+
+        @packed
+        struct Tight
+            b: u8
+            f: *extern(Tight) -> int
+
+        @export
+        widen(a: Wide) -> Wide = Wide(a.f, a.n + 1)
+
+        @export
+        tighten(a: Tight) -> int = int(a.b)
+
+        val a = Wide(&widen, 1)
+        val k = Tight(7, &tighten)
+
+        println(a.f(a).n, k.f(k), sizeof(Wide), sizeof(Tight) == 1 + sizeof(*u8))
+        """, "2 7 32 true\n")
+
+@test("and a length its own signature measures the struct in is the struct's finished size")
+sfv_measured_in_its_signature() =
+    sfv_prints("struct A\n    f: *extern([sizeof(A)]u8) -> int\n    n: int\n\n" +
+               "println(sizeof(A) == 2 * sizeof(*u8))\n", "true\n")
+
+// -- cycles through more than one type --------------------------------------------------------------
+
+@test("two structs whose pointers name each other, in both orders")
+sfv_mutual()
+    val a = "struct A\n    n: int\n    f: *extern(B) -> int\n\n"
+    val b = "struct B\n    a: A\n    g: *extern(A, B) -> A\n\n"
+    val use = raw"""
+        @export
+        of_b(b: B) -> int = b.a.n * 2
+
+        @export
+        of_ab(a: A, b: B) -> A = A(a.n + b.a.n, a.f)
+
+        val a = A(5, &of_b)
+        val b = B(a, &of_ab)
+
+        println(a.f(b), b.a.f(b), b.g(a, b).n)
+        """
+
+    sfv_prints(a + b + use, "10 10 10\n")
+    sfv_prints(b + a + use, "10 10 10\n")
+end sfv_mutual
+
+@test("a name for the pointer type, declared above the struct or below it")
+sfv_through_a_named_pointer()
+    val named = "type Callback = *extern(Node) -> int\n\n"
+    val node = "struct Node\n    n: int\n    f: Callback\n\n"
+    val use = "@export\ntwice(n: Node) -> int = n.n * 2\n\nval n = Node(6, &twice)\n\nprintln(n.f(n))\n"
+
+    sfv_prints(named + node + use, "12\n")
+    sfv_prints(node + named + use, "12\n")
+end sfv_through_a_named_pointer
+
+@test("a generic struct at each of its arguments")
+sfv_generic() =
+    sfv_prints(raw"""
+        struct Held[T]
+            v: T
+            f: *extern(Held[T], T) -> T
+
+        @export
+        add(h: Held[int], t: int) -> int = h.v + t
+
+        @export
+        scale(h: Held[f64], t: f64) -> f64 = h.v * t
+
+        through[T](h: Held[T], t: T) -> T = h.f(h, t)
+
+        val h = Held(3, &add)
+        val d = Held(1.5, &scale)
+
+        println(h.f(h, 4), d.f(d, 3.0), through(h, 5), through(d, 5.0))
+        """, "7 4.5 8 7.5\n")
+
+@test("an enum whose variant carries a pointer to a function of the enum, or of what holds it")
+sfv_enum_variant() =
+    sfv_prints(raw"""
+        struct Machine
+            n: int
+            act: Act
+
+        enum Act
+            Stop
+            Go(f: *extern(*Machine) -> int, turn: *extern(Pt) -> Pt)
+            Whole(f: *extern(Act, Machine) -> Act)
+
+        struct Pt
+            x: f32
+            y: f32
+            sum: Option[*nonnull extern(Pt) -> f32]
+
+        @export
+        flip(p: Pt) -> Pt = Pt(p.y, p.x, p.sum)
+
+        @export
+        sum(p: Pt) -> f32 = p.x + p.y
+
+        @export
+        see(m: *Machine) -> int = m.n
+
+        var m = Machine(3, Stop)
+
+        m.act = Go(&see, &flip)
+        m.act match
+            Go(f, turn) ->
+                val p = turn(Pt(1.0f32, 2.5f32, Some(&sum)))
+
+                println(f(&m), p.x, p.sum.unwrap()(p))
+            _ -> println("no")
+        """, "3 2.5 3.5\n")
+
+// -- what walks the type ----------------------------------------------------------------------------
+
+@test("a closure over the struct was an indirection already, counted or shared or borrowed")
+sfv_closures() =
+    sfv_counted(raw"""
+        struct Named
+            n: int
+            f: &Fn(Named) -> Named
+            s: string
+
+        struct Shared
+            n: int
+            f: &sync Fn(Shared) -> int
+
+        struct Lent[T]
+            v: T
+            f: *Fn(Lent[T]) -> T
+
+        run()
+            val d = Named(1, x -> Named(x.n + 1, x.f, x.s + "!"), "hey")
+            val e = Shared(2, x -> x.n * 5)
+
+            println(d.f(d.f(d)).s, e.f(e))
+
+        run()
+        """, "hey!! 10\n")
+
+@test("a struct holding a reference beside the pointer is dropped and copied once")
+sfv_drop_and_copy() =
+    sfv_counted(raw"""
+        struct Noisy
+            n: int
+
+        impl Drop for Noisy
+            drop(*self) = println("drop", self.n)
+
+        struct Holder
+            it: &Noisy
+            s: string
+            f: *extern(Holder) -> int
+
+        run()
+            val a = Holder(Noisy(1), "a" + 1.to_string(), null)
+            val b = a with { s = "b" }
+            val many = [a, b]
+
+            println(many[1].it.n, many[0].s, a.f == b.f)
+
+        run()
+        """, "1 a1 true\ndrop 1\n")
+
+@test("equality is derived, a generic is made at it, and a shared closure captures it")
+sfv_derived_generic_and_shared() =
+    sfv_prints(raw"""
+        struct Node derives Eq
+            n: int
+            f: *extern(Node) -> int
+
+        @export
+        twice(n: Node) -> int = n.n * 2
+
+        apply[T](x: T, f: *extern(T) -> int) -> int = f(x)
+
+        val n = Node(6, &twice)
+        val g: &sync Fn() -> int = () -> n.f(n)
+
+        println(n == n, n == Node(6, null), g(), apply(n, n.f))
+        """, "true false 12 12\n")
+
+// -- the C half -------------------------------------------------------------------------------------
+
+@test("C calls sysl and sysl calls C through the pointer each struct carries")
+sfv_with_c()
+    if !sfv_ready() then return
+
+    val root = make_temp_dir("sysl-sfv").unwrap()
+
+    make_dir_all(s"$root/p").unwrap()
+    write_text(s"$root/main.sysl", "println(p.check())\n").unwrap()
+    write_text(s"$root/p/p.sysl", raw"""
+        module p
+
+        struct Small
+            f: *extern(Small) -> Small
+            n: i32
+
+        struct Mixed
+            f: *extern(Mixed) -> Mixed
+            x: f64
+
+        struct Large
+            f: *extern(Large) -> Large
+            z: [4]i64
+
+        struct Pt
+            x: f32
+            y: f32
+
+        struct Table
+            turn: *extern(Pt, Table) -> Pt
+
+        extern c_small() -> Small
+        extern c_mixed() -> Mixed
+        extern c_large() -> Large
+        extern c_table() -> Table
+        extern c_score(s: Small, m: Mixed, l: Large, t: Table) -> u32
+
+        @export
+        s_small(s: Small) -> Small = Small(s.f, s.n * 2)
+
+        @export
+        s_mixed(m: Mixed) -> Mixed = Mixed(m.f, m.x * 2.0)
+
+        @export
+        s_large(l: Large) -> Large = Large(l.f, [l.z[3], l.z[2], l.z[1], l.z[0]])
+
+        @export
+        s_turn(p: Pt, t: Table) -> Pt = Pt(p.y, p.x)
+
+        check() -> string
+            val s = c_small()
+            val m = c_mixed()
+            val l = c_large()
+            val t = c_table()
+            val p = t.turn(Pt(1.5f32, 2.5f32), t)
+            val score = c_score(Small(&s_small, 21), Mixed(&s_mixed, 1.25), Large(&s_large, [1, 2, 3, 4]),
+                                Table(&s_turn))
+
+            s"${s.f(s).n} ${m.f(m).x} ${l.f(l).z[3]} ${p.x} ${p.y} $score"
+        """).unwrap()
+    write_text(s"$root/p/probe.c", raw"""
+        #include <stdint.h>
+        struct Small { struct Small (*f)(struct Small); int32_t n; };
+        struct Mixed { struct Mixed (*f)(struct Mixed); double x; };
+        struct Large { struct Large (*f)(struct Large); int64_t z[4]; };
+        struct Pt { float x, y; };
+        struct Table { struct Pt (*turn)(struct Pt, struct Table); };
+
+        static struct Small small(struct Small s) { s.n += 1; return s; }
+        static struct Mixed mixed(struct Mixed m) { m.x += 0.5; return m; }
+        static struct Large large(struct Large l) { l.z[3] += l.z[0]; return l; }
+        static struct Pt turn(struct Pt p, struct Table t) { p.x += 1; p.y += t.turn == turn; return p; }
+
+        struct Small c_small(void) { struct Small s = { small, 41 }; return s; }
+        struct Mixed c_mixed(void) { struct Mixed m = { mixed, 1.0 }; return m; }
+        struct Large c_large(void) { struct Large l = { large, { 10, 0, 0, 32 } }; return l; }
+        struct Table c_table(void) { struct Table t = { turn }; return t; }
+
+        uint32_t c_score(struct Small s, struct Mixed m, struct Large l, struct Table t) {
+            uint32_t got = 0;
+            struct Pt p = { 3.0f, 4.0f };
+            if (s.f(s).n == 42) got |= 1;
+            if (m.f(m).x == 2.5) got |= 2;
+            struct Large r = l.f(l);
+            if (r.z[0] == 4 && r.z[1] == 3 && r.z[2] == 2 && r.z[3] == 1 && r.f == l.f) got |= 4;
+            p = t.turn(p, t);
+            if (p.x == 4.0f && p.y == 3.0f) got |= 8;
+            return got;
+        }
+        """).unwrap()
+
+    val said = sfv_built(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, "42 1.5 42 2.5 3.5 15\n")
+end sfv_with_c
+
+@test("the header declares such structs so that C reads them, alone and in a ring")
+sfv_header()
+    if !sfv_ready() then return
+
+    val root = make_temp_dir("sysl-sfv").unwrap()
+
+    make_dir_all(s"$root/mylib").unwrap()
+    write_text(s"$root/package.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(s"$root/mylib/mylib.sysl", raw"""
+        module mylib
+
+        @export("node")
+        struct Node
+            n: i32
+            f: *extern(Node) -> Node
+
+        @export("a_side")
+        struct A
+            f: *extern(B) -> i32
+
+        @export("b_side")
+        struct B
+            a: A
+            g: *extern(A, B) -> A
+
+        @export("take_all")
+        take(n: Node, a: A, b: B) -> Node = n
+        """).unwrap()
+
+    var said = ""
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(["sysl", "emit-header", root], piece -> sink.push(piece))
+
+    reset_search_paths()
+
+    for l in lines
+        said += l + "\n"
+
+    assert_eq(code, 0, said)
+    write_text(s"$root/probe.h", said).unwrap()
+    write_text(s"$root/probe.c", "#include \"probe.h\"\n" +
+               "_Static_assert(sizeof(node) == 2 * sizeof(void *) && sizeof(b_side) == 2 * sizeof(void *), \"\");\n" +
+               "int go(node n, a_side a, b_side b) { return n.f(take_all(n, a, b)).n + a.f(b) + b.g(a, b).f(b); }\n").unwrap()
+
+    val cc = find_clang(host_target(), None).unwrap()
+    val ran = capture(cc, ["-std=c11", "-Wall", "-Werror", "-fsyntax-only", s"-I$root", s"$root/probe.c"], "",
+                      [], true).unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+    assert(ran.status.ok(), ran.err.unwrap_or("") + said)
+end sfv_header
+
+// -- what still holds itself ------------------------------------------------------------------------
+
+@test("a struct that holds itself beside such a pointer is refused at the field holding it")
+sfv_by_value_beside_the_pointer()
+    sfv_infinite("struct Node\n    f: *extern(Node) -> int\n    n: Node\n\nprintln(1)\n", "Node", "3:8")
+    sfv_infinite("struct Node\n    n: [2]Node\n    f: *extern(Node) -> int\n\nprintln(1)\n", "Node", "2:11")
+    sfv_infinite("struct Good\n    f: *extern(Bad) -> int\n\nstruct Bad\n    b: [2]Bad\n\nprintln(1)\n", "Bad", "5:11")
+end sfv_by_value_beside_the_pointer
+
+// The other type is finished behind the hop, where holding the open one is no cycle, and the field
+// after it is the one that closes it.
+@test("and so is a ring closed after the other type was reached through a hop")
+sfv_ring_closed_after_a_hop()
+    val b = "struct B\n    a: A\n\nprintln(1)\n"
+
+    sfv_infinite("struct A\n    f: *extern(B) -> int\n    b: B\n\n" + b, "A", "3:8")
+    sfv_infinite("struct A\n    p: *B\n    b: B\n\n" + b, "A", "3:8")
+    sfv_infinite("struct A\n    p: &B\n    b: B\n\n" + b, "A", "3:8")
+    sfv_infinite("struct A\n    p: []B\n    b: [3]B\n\n" + b, "A", "3:11")
+    sfv_infinite("struct A\n    p: *B\n    t: (int, B)\n\n" + b, "A", "3:14")
+    // Enums are laid out before structs, so it is `B` this ring is entered at.
+    sfv_infinite("struct A\n    p: *B\n    b: B\n\nenum B\n    No\n    Yes(a: A)\n\nprintln(1)\n", "B", "3:8")
+    sfv_infinite("enum A\n    No\n    Yes(p: *B, b: B)\n\n" + b, "A", "3:19")
+end sfv_ring_closed_after_a_hop
+
+@test("while the same ring held behind a hop in every field is finite")
+sfv_ring_behind_hops() =
+    sfv_prints(raw"""
+        struct A
+            p: *B
+            q: &Phantom[B]
+            f: *extern(B) -> B
+            w: Phantom[B]
+
+        struct B
+            a: A
+            n: int
+
+        struct Phantom[T]
+            n: int
+
+        val a = A(null, Phantom(1), null, Phantom(2))
+        val b = B(a, 3)
+
+        println(b.a.w.n + b.a.q.n + b.n)
+        """, "6\n")

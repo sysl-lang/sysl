@@ -5632,8 +5632,9 @@ f[T](v: []volatile T) = ()
 ## Recursive types
 
 A type may reach itself **through an indirection**, and only through one. The rule is **per cycle**: a
-cycle is legal as soon as one edge on it is a `*T`, a `&T` or a `[]T` (a view points at its elements;
-a fixed `[4]T` holds them). Mutually recursive types work, in either declaration order.
+cycle is legal as soon as one edge on it is a `*T`, a `&T`, a `[]T` (a view points at its elements;
+a fixed `[4]T` holds them) or the signature of a function pointer. Mutually recursive types work, in
+either declaration order.
 
 ```sysl
 struct Node
@@ -5651,6 +5652,28 @@ type 'Node' contains itself, so it has no finite size
 `Buf[T]` reaches its elements through a `[]T`, so `enum Json` with `Arr(items: Buf[Json])` is finite,
 and so is a cycle `Json` → `Buf[Member]` → `Member` → `Json`. A generic holding its parameter **by
 value** (`struct Wrap[T]` with a field `x: T`) closes the cycle, and the refusal names the field.
+
+**A function pointer holds nothing its signature names.** It is one address, so a struct may carry a
+[`*extern`](/reference/ffi/#a-functions-address--externa-b---r) that takes or answers that very
+struct by value, itself or inside another type, as C's may; a closure's type, `&Fn(Step) -> Step`, is
+an indirection for the same reason.
+
+```sysl
+struct Step
+    count: int
+    next: *extern(Step) -> Step
+
+@export
+advance(s: Step) -> Step = Step(s.count + 1, s.next)
+
+val s = Step(0, &advance)
+
+println(s.next(s.next(s)).count, sizeof(Step) == 2 * sizeof(*u8))
+```
+
+```output
+2 true
+```
 
 ## What a count costs
 
