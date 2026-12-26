@@ -246,9 +246,9 @@ const_fold(cx: &Analyzer, e: Expr) -> Option[Const] = *e.kind match
 
     // `sizeof(T)` and `alignof(T)` are compile-time constants, so they fold exactly as a literal
     // does -- which is what makes them usable in an array bound and in a `const`.
-    LayoutOf(what, t) -> layout_bytes(cx, what, measured(cx, t))
+    LayoutOf(what, t) -> layout_bytes(cx, what, measured(cx, e.span, t))
     TraitTest(subject, bounds) -> trait_test(cx, e.span, subject, bounds)
-    OffsetOf(t, field) -> offset_bytes(cx, e.span, measured(cx, t), field)
+    OffsetOf(t, field) -> offset_bytes(cx, e.span, measured(cx, e.span, t), field)
 
     // A value read where another declaration wrote it folds in that file's names, under the
     // reading's own bindings.
@@ -658,12 +658,13 @@ end bool_binary
 // and the measurement has no value because of that mistake rather than because it is not a constant.
 // So it counts as a refused fold: a reader asking "did this fold refuse?" stays silent, where it would
 // otherwise add "an array length must be a constant" to a `[sizeof(Loop)]u8` inside `Loop` itself.
-private measured(cx: &Analyzer, t: TypeRef) -> Type
+private measured(cx: &Analyzer, span: Span, t: TypeRef) -> Type
     val out = resolve_type(cx.an, cx.scope, t, cx.subst)
 
-    if out == Unknown then cx.an.const_refusals += 1
+    if out != Unknown && measurable(cx, span, out) then return out
 
-    out
+    cx.an.const_refusals += 1
+    Unknown
 end measured
 
 // How many bytes `sizeof` or `alignof` answers with, where the type is one this compilation has a

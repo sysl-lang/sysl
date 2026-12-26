@@ -4,7 +4,8 @@ import sh.sysl.parsing.*
 
 // **An `opaque struct` withholds its layout from every module but the one declaring it**
 // (`reference/ffi.md § opaque`). Outside, the type is incomplete exactly as C's `struct foo;` is, and
-// the one thing that may be said about it is `*Name`.
+// the one thing that may be said about it is `*Name`. **One that declares no fields is incomplete
+// everywhere**, its own module included: the storage is C's, and nothing in sysl lays it out.
 //
 // The reach is the declaring module **exactly**, not a subtree the way `private[M]` widens: what the
 // modifier buys is that a field may move with nothing downstream recompiled, and the unit that
@@ -14,17 +15,26 @@ import sh.sysl.parsing.*
 // same next step -- reach the value through that module's own functions. The positions are the ones
 // that need a size or an offset: a type written anywhere but behind a `*` (`resolve_named`), a
 // construction, a field selection, a dereference, a by-value receiver, and a temporary's address.
+// Stepping a pointer needs the size as well, and has a next step of its own -- bytes -- so it is told
+// in its own words (`stride_known`).
 
 // Whether the layout of the struct at `key` is hidden from code written in `scope`.
-layout_hidden(a: &Analysis, scope: Scope, key: string) -> bool
-    val d = a.tables.types.get(key)
+layout_hidden(a: &Analysis, scope: Scope, key: string) -> bool =
+    opaque_outside(a, scope, key) || opaque_fieldless(a, key)
 
-    if d.is_none() then return false
-
-    d.unwrap().kind match
-        StructOf(s) -> s.opaque && d.unwrap().scope.module_name != scope.module_name
+// Whether `key` is another module's `opaque struct`.
+opaque_outside(a: &Analysis, scope: Scope, key: string) -> bool = a.tables.types.get(key) match
+    Some(d) -> d.kind match
+        StructOf(s) -> s.opaque && d.scope.module_name != scope.module_name
         _ -> false
-end layout_hidden
+    None -> false
+
+// Whether `key` is an `opaque struct` that declares no fields, whose layout nobody in sysl knows.
+private opaque_fieldless(a: &Analysis, key: string) -> bool = a.tables.types.get(key) match
+    Some(d) -> d.kind match
+        StructOf(s) -> s.opaque && s.fields.is_empty()
+        _ -> false
+    None -> false
 
 // Refuses a use of the struct at `key` that would need its layout, answering whether it was allowed.
 // `written` is how the diagnostic names the type: what the source wrote where it wrote a type, the
@@ -32,16 +42,102 @@ end layout_hidden
 layout_known(a: &Analysis, scope: Scope, span: Span, key: string, written: string) -> bool
     if !layout_hidden(a, scope, key) then return true
 
-    val home = a.tables.types.get(key).unwrap().scope.module_name
-
-    a.fault(scope, span, s"'$written' is opaque outside '$home', so its layout is not known here — " +
-            s"it may be named as '*$written' and passed to that module's own functions, but not " +
-            "built, held by value, laid out inside another type, taken apart, or measured")
+    a.fault(scope, span, layout_refusal(a, key, written))
     false
 end layout_known
 
+private layout_refusal(a: &Analysis, key: string, written: string) -> string
+    if opaque_fieldless(a, key) then
+        return s"'$written' is an opaque struct with no fields, so its layout is not known anywhere — " +
+               s"it may be named as '*$written' and passed to the functions that take one, but not " +
+               "built, held by value, laid out inside another type, taken apart, or measured"
+
+    val home = a.tables.types.get(key).unwrap().scope.module_name
+
+    s"'$written' is opaque outside '$home', so its layout is not known here — " +
+        s"it may be named as '*$written' and passed to that module's own functions, but not " +
+        "built, held by value, laid out inside another type, taken apart, or measured"
+end layout_refusal
+
 // The same asked of a value's type, where the type is a struct: a dereference produces the value, a
-// by-value receiver is a copy of it, and a temporary's address lays one down.
+// by-value receiver is a copy of it, and a temporary's address lays one down. In a body read at type
+// arguments the refusal says which instance it is about.
 value_layout_known(cx: &Analyzer, span: Span, ty: Type) -> bool = underlying(ty) match
-    Struct(d) -> layout_known(cx.an, cx.scope, span, d.base, qualified_name(d.base))
+    Struct(d) ->
+        if !layout_hidden(cx.an, cx.scope, d.base) then return true
+
+        cx.fault(span, refused_in(cx.an, cx.scope, cx.subst, cx.func_name,
+                                  layout_refusal(cx.an, d.base, qualified_name(d.base))))
+        false
     _ -> true
+
+// Whether `sizeof`, `alignof` or `offsetof` has an answer for `ty`. Another module's opaque type is
+// refused where it is written; one with no fields, and one a type parameter stands for, are asked here.
+measurable(cx: &Analyzer, span: Span, ty: Type) -> bool = hidden_at_instance(cx, ty) match
+    Some(d) -> value_layout_known(cx, span, Struct(d))
+    None -> true
+
+// Whether the size of `pointee` is known here, for `what` -- `p - q`, `p[i]` or `p[a..<b]` -- to step a
+// pointer by, refusing it where it is not. C refuses arithmetic on a pointer to an incomplete type for
+// the same reason: there is no number to multiply or divide by.
+stride_known(cx: &Analyzer, span: Span, what: string, pointee: Type) -> bool
+    val d = hidden_at_instance(cx, pointee) match
+        Some(d) -> d
+        None -> return true
+
+    val name = qualified_name(d.base)
+    val why = if d.fields.is_empty() then "an opaque struct with no fields"
+              else s"opaque outside '${cx.an.tables.types.get(d.base).unwrap().scope.module_name}'"
+
+    cx.fault(span, refused_in(cx.an, cx.scope, cx.subst, cx.func_name,
+                              s"'$what' over a '${type_show(Ptr(pointee, false, false))}' needs the size of " +
+                                  s"'$name', which is not known here — it is $why. Count in bytes " +
+                                  "instead, through the '*u8' that 'ptr_cast' makes of the pointer"))
+    false
+end stride_known
+
+// The struct whose hidden layout gives `ty` no size here, an array having none where its element has
+// none.
+//
+// **A body read at type arguments has the layout of whatever they stand for**, so a generic such as
+// `Buf` serves the module that declares an opaque type; what the body wrote out itself was refused
+// when it was read at its definition. A struct with no fields has no layout to have.
+private hidden_at_instance(cx: &Analyzer, ty: Type) -> Option[&StructType] = underlying(ty) match
+    Array(_, elem, _) -> hidden_at_instance(cx, *elem)
+    Struct(d) ->
+        if opaque_outside(cx.an, cx.scope, d.base) && !at_type_arguments(cx) then Some(d)
+        else fieldless_part(ty, 0)
+    other -> fieldless_part(other, 0)
+
+// The `opaque struct` with no fields that `ty` is or holds in place, whose missing size leaves `ty`
+// without one. The depth is bounded because a type refused for containing itself is still read.
+private fieldless_part(ty: Type, depth: int) -> Option[&StructType]
+    if depth > 12 then return None
+
+    underlying(ty) match
+        Array(_, elem, _) -> return fieldless_part(*elem, depth + 1)
+        Struct(d) ->
+            if d.opaque && d.fields.is_empty() then return Some(d)
+
+            for f in d.fields
+                val found = fieldless_part(f.1, depth + 1)
+
+                if found.is_some() then return found
+        Enum(d) ->
+            for v in d.variants
+                for f in v.fields
+                    val found = fieldless_part(f.1, depth + 1)
+
+                    if found.is_some() then return found
+        _ -> ()
+
+    None
+end fieldless_part
+
+// Whether the body being read is an instance's, a method's own `Self` being no argument.
+private at_type_arguments(cx: &Analyzer) -> bool
+    for b in cx.subst
+        if b.name != "Self" then return true
+
+    false
+end at_type_arguments
