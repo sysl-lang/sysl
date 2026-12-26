@@ -1095,12 +1095,8 @@ private reached_by_value(a: &Analysis, t: Type, seen: *Buf[string], found: *Buf[
         Constrained(d) -> reached_by_value(a, d.base, seen, found)
         _ -> ()
 
-private is_resolving(a: &Analysis, key: string) -> bool
-    for item in a.resolving
-        if item.0 == key then return true
-
-    false
-end is_resolving
+// `in_progress` holds exactly the instances `resolving` lists, by the same key.
+private is_resolving(a: &Analysis, key: string) -> bool = a.tables.in_progress.has(key)
 
 // A tuple is an ordinary struct declared by the compiler, and a result list is that tuple wearing a
 // second name -- which is what tells `return a, b` from `return (a, b)`.
@@ -2652,6 +2648,7 @@ instantiate_struct(a: &Analysis, scope: Scope, span: Span, written: string, key:
         return open.unwrap()
 
     if !check_atomic_element(a, scope, span, key, targs) then return Unknown
+    if !enter_unfolding(a, scope, span, key, inst, targs) then return Unknown
 
     // **`@align` is part of what the layout IS**, so it is folded here rather than left for whoever
     // asks the size: it is fixed while compiling and is part of what the module publishes.
@@ -2699,6 +2696,7 @@ instantiate_struct(a: &Analysis, scope: Scope, span: Span, written: string, key:
     if made.union_layout && a.tables.members.hoisted then check_union_fields(a, scope, span, made)
 
     a.resolving.truncate(a.resolving.len() - 1)
+    leave_unfolding(a)
     a.tables.in_progress.remove(inst)
     a.tables.struct_insts.put(inst, ty)
     ty
@@ -2730,6 +2728,8 @@ instantiate_enum(a: &Analysis, scope: Scope, span: Span, written: string, key: s
         if cycle_check(a, scope, span, inst) then return Unknown
 
         return open.unwrap()
+
+    if !enter_unfolding(a, scope, span, key, inst, targs) then return Unknown
 
     var simple = true
 
@@ -2853,6 +2853,7 @@ instantiate_enum(a: &Analysis, scope: Scope, span: Span, written: string, key: s
     check_pinned_payloads(a, scope, span, made)
 
     a.resolving.truncate(a.resolving.len() - 1)
+    leave_unfolding(a)
     a.tables.in_progress.remove(inst)
     a.tables.enum_insts.put(inst, ty)
 
