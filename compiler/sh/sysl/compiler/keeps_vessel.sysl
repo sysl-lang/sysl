@@ -256,6 +256,18 @@ private use_expr(cx: &KeepsCx, u: &LocalUses, refs: Buf[(string, TExpr)], e: TEx
                             _ -> ()
                     _ -> ()
         TAddrOf(place, _) -> if roots_at(refs, place, u.name) && !has_span(u.lent, e.span) then u.other = true
+
+        // **A view's own address seen as one of its words gives the view nothing that is followed**: what is
+        // read there is a number, and what a store there names is the program's own responsibility, as any
+        // pointer `ptr_cast` makes of a number is. `val raw: *[3]usize = ptr_cast(&items)` is how
+        // `freeze()` takes a view's one share out of a local.
+        TCast(v, ty) ->
+            *v.kind match
+                TAddrOf(place, _) ->
+                    *place.kind match
+                        TLoad(m, Slice(_, _)) -> if m == u.name && points_at_words(ty) then u.lent.push(v.span)
+                        _ -> ()
+                _ -> ()
         TMatch(_, arms, _) ->
             for arm in arms
                 for p in arm.patterns
@@ -277,6 +289,13 @@ private use_expr(cx: &KeepsCx, u: &LocalUses, refs: Buf[(string, TExpr)], e: TEx
             end if
         _ -> ()
 end use_expr
+
+// Whether a type is a pointer to an array of integers.
+private points_at_words(ty: Type) -> bool = ty match
+    Ptr(seen, _, _) -> *seen match
+        Array(_, elem, _) -> is_integer_type(*elem)
+        _ -> false
+    _ -> false
 
 private use_terms(u: &LocalUses, cond: Buf[TCondTerm])
     for term in cond

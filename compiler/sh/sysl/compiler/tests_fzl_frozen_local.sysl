@@ -64,10 +64,22 @@ end fzl_refused
 
 private const fzl_prelude: string = raw"""
     import sysl.buf.{Buf, buf, Frozen}
+    import sysl.threads.{scope, spawn}
 
     struct At
         p: *u8
         n: int
+
+    struct Job
+        k: &sync Frozen[*u8]
+
+    struct Keep
+        k: &Frozen[*u8]
+        n: int
+
+    works(j: *Job) = println(*j.k[0])
+    through(k: &Frozen[*u8]) -> &Frozen[*u8] = k
+    first[T](k: &Frozen[T]) -> T = k[0]
 
     struct Holder
         shared: Option[&sync Frozen[*u8]]
@@ -77,6 +89,7 @@ private const fzl_prelude: string = raw"""
     var held_plain: Option[&Frozen[*u8]] = None
     var held_at: Option[&Frozen[At]] = None
     var one: Option[*u8] = None
+    var held_n = 0
 
     copied(from: *const *u8, n: usize) -> &sync Frozen[*u8]
         var own: Buf[*u8] = buf()
@@ -194,11 +207,104 @@ fzl_generic()
 
 @test("a frozen buffer holding a local's address is read by a thread joined here, and not by one left running")
 fzl_thread()
-    val head = "import sysl.threads.{scope, spawn}\n"
+    val kept = "    val k = copied(&xs[0], 1)\n"
+    val job = "    val j: &sync Job = Job(k)\n"
 
-    fzl_prints(head + fzl_run("    val k = copied(&xs[0], 1)\n\n    scope(s -> s.spawn(() -> println(*k[0])))\n"), "5\n")
-    fzl_refused(head + fzl_run("    val k = copied(&xs[0], 1)\n    val f: &sync Fn() = () -> println(*k[0])\n\n" +
-                               "    spawn(f).unwrap().detach()\n"), fzl_local)
+    fzl_prints(fzl_run(kept + "\n    scope(s -> s.spawn(() -> println(*k[0])))\n"), "5\n")
+    fzl_refused(fzl_run(kept + "\n    scope(s -> s.spawn(() -> one = Some(k[0])))\n"), fzl_local)
+    fzl_refused(fzl_run(kept + job + "\n    spawn(&works, &*j).unwrap()\n"), fzl_local)
+end fzl_thread
+
+// Each way of reading an element, of a frozen buffer whose count is shared and of one whose count is not.
+private fzl_readings(kept: string)
+    for reading in ["    val q = k[0]\n\n    one = Some(q)\n",
+                    "    val v = k.view()\n\n    one = Some(v[0])\n",
+                    "    val j = k\n\n    one = Some(j[0])\n",
+                    "    for p in k.view()\n        one = Some(p)\n",
+                    "    for p in k\n        one = Some(p)\n",
+                    "    if k.get(0) is Some(p)\n        one = Some(p)\n",
+                    "    k.get(0) match\n        Some(p) -> one = Some(p)\n        None -> ()\n",
+                    "    val f = () -> k[0]\n\n    one = Some(f())\n",
+                    "    val f = () -> one = Some(k[0])\n\n    f()\n"]
+        fzl_refused(fzl_run(kept + reading), fzl_local)
+
+@test("an element is followed out of a frozen buffer however it is read")
+fzl_element_readings() = fzl_readings("    val k = copied_plain(&xs[0], 1)\n")
+
+@test("an element is followed out of a shared frozen buffer however it is read")
+fzl_element_readings_shared() = fzl_readings("    val k = copied(&xs[0], 1)\n")
+
+@test("an element read every way and let go before the frame ends is accepted")
+fzl_element_used()
+    val used = raw"""
+            println(*k[0], *k.view()[0], *k.get(0).unwrap())
+
+            for p in k
+                println(*p)
+
+            val f = () -> *k[0]
+
+            println(f())
+        """
+
+    fzl_prints(fzl_run("    val k = copied_plain(&xs[0], 1)\n" + used), "5 5 5\n5\n5\n")
+    fzl_prints(fzl_run("    val k = copied(&xs[0], 1)\n" + used), "5 5 5\n5\n5\n")
+
+@test("an element is followed out of a frozen buffer reached through a call, a struct, an array, a buffer or a branch")
+fzl_element_reached()
+    val kept = "    val k = copied_plain(&xs[0], 1)\n"
+
+    for reading in ["\n    one = Some(through(k)[0])\n",
+                    "\n    one = Some(first(k))\n",
+                    "    val h = Keep(k, 1)\n\n    one = Some(h.k[0])\n",
+                    "    val h = [k]\n\n    one = Some(h[0][0])\n",
+                    "    var h: Buf[&Frozen[*u8]] = buf()\n\n    h.push(k)\n    one = Some(h[0][0])\n",
+                    "\n    if Some(k) is Some(j)\n        one = Some(j[0])\n",
+                    "    val h = if xs[0] == null then copied_plain(&xs[0], 0) else k\n\n    one = Some(h[0])\n"]
+        fzl_refused(fzl_run(kept + reading), fzl_local)
+
+    fzl_prints(fzl_run(kept + "\n    println(*first(k), *through(k)[0])\n"), "5 5\n")
+end fzl_element_reached
+
+@test("a field of an element, and an element of an element, is followed as the element is")
+fzl_element_parts()
+    val at = "    val k = copied_at(&xs[0])\n"
+    val inner = "    val k = nested(&xs[0])\n"
+
+    fzl_refused(fzl_run(at + "    val t = k[0]\n\n    one = Some(t.p)\n"), fzl_local)
+    fzl_refused(fzl_run(at + "    val At(p, _) = k[0]\n\n    one = Some(p)\n"), fzl_local)
+    fzl_refused(fzl_run(at + "\n    for t in k\n        one = Some(t.p)\n"), fzl_local)
+    fzl_refused(fzl_run(inner + "\n    one = Some(k[0][0])\n"), fzl_local)
+    fzl_refused(fzl_run(inner + "\n    for j in k\n        for p in j\n            one = Some(p)\n"), fzl_local)
+    fzl_prints(fzl_run(at + "\n    held_n = k[0].n\n    println(held_n)\n"), "7\n")
+    fzl_prints(fzl_run(inner + "\n    for j in k\n        for p in j\n            println(*p)\n"), "5\n")
+
+@test("an element of a frozen buffer that reaches no local is stored anywhere")
+fzl_element_lasting()
+    fzl_prints(fzl_prelude + raw"""
+        var spot = 9u8
+
+        run()
+            var a = 5u8
+            var own: Buf[*u8] = buf()
+
+            own.push(&spot)
+
+            val k: &Frozen[*u8] = own.freeze()
+
+            one = Some(k[0])
+            println(a)
+
+        run()
+        println(*one.unwrap())
+        """, "5\n9\n")
+
+@test("a pointer read through the address of an element of a literal's view is kept where it is stored")
+fzl_literal_element_address()
+    val made = "    val s: []*u8 = [p, p]\n    val q = &s[0]\n"
+
+    fzl_prints(fzl_slot(made + "\n    println(**q)\n"), "5\n")
+    fzl_refused(fzl_slot(made + "\n    one = Some(*q)\n"), fzl_keeps)
 
 @test("a frozen buffer of module storage's addresses goes anywhere")
 fzl_module_addresses()
@@ -292,6 +398,18 @@ fzl_slot_let_out_first()
     fzl_refused(fzl_slot(made + "    val t = s\n\n    whole = t\n    slot_place(s, 0, p)\n"), fzl_keeps)
     fzl_refused(fzl_slot(made + "    val all: [][]*u8 = slot_storage(1)\n\n    slot_place(all, 0, s)\n" +
                          "    slot_place(s, 0, p)\n    one = Some(all[0][0])\n"), fzl_keeps)
+
+@test("reading a slot storage's words leaves it the local's, and a second address of it does not")
+fzl_slot_words()
+    val head = "import sysl.raw.ptr_cast\n"
+    val words = "    var s: []*u8 = slot_storage(1)\n\n    slot_place(s, 0, p)\n\n    val raw: *[3]usize = ptr_cast(&s)\n"
+
+    fzl_prints(head + fzl_slot(words + "\n    println((*raw)[2], *s[0])\n"), "1 5\n")
+    fzl_refused(head + fzl_slot(words + "\n    whole = s\n"), fzl_keeps)
+    fzl_refused(head + fzl_slot(words + "\n    one = Some(s[0])\n"), fzl_keeps)
+    fzl_refused(fzl_slot("    var s: []*u8 = slot_storage(1)\n    val at = &s\n\n    *at = whole\n    slot_place(s, 0, p)\n"),
+                fzl_keeps)
+end fzl_slot_words
 
 @test("slot storage put in another value, by hand or by a call, is still held anywhere")
 fzl_slot_wrapped()

@@ -5282,10 +5282,11 @@ private holds_local(t: &Track, place: TExpr) -> bool = *place.kind match
     TField(_, _, _) -> value_walk(t) && part_held(t, place)
 
     // The address of a slot this frame filled (`frame_slots`) leads to what was placed there, in every
-    // walk that follows the element.
+    // walk that follows the element -- and so does the address of an element of a literal's view, in a
+    // walk of the value itself, as a view cut from it does.
     TIndex(r, _, _) ->
         if is_array_type(texpr_type(r)) then value_walk(t) && part_held(t, place)
-        else frame_slots(t.cx, t.func, t.org, r).is_some() && carries(t, place)
+        else (at_the_value(t, r) || frame_slots(t.cx, t.func, t.org, r).is_some()) && carries(t, place)
     _ -> false
 
 private value_walk(t: &Track) -> bool = !t.through && t.steps == 0
@@ -7823,8 +7824,10 @@ private held_buffer_core(ft: &FrameTrack, name: string, args: Buf[TExpr], ty: Ty
     if args.is_empty() || !reads_buffer_slots(ft.cx, name, ty) then None
     else buffer_core(ft, args[0])
 
-// What the buffer a member is called on holds, handed over itself or by address.
+// What the buffer a member is called on holds, handed over itself or by address -- or, where it is a
+// frozen one, as the struct read through the reference that holds it: `k[0]` is `(*k).index(0)`.
 private buffer_core(ft: &FrameTrack, recv: TExpr) -> Option[string] = *recv.kind match
+    TDeref(x, ty) -> named_core(ft, if frozen_element(ty).is_some() then x else recv)
     TAddrOf(place, _) -> named_core(ft, place)
     TTempAddr(v, _) -> named_core(ft, v)
     _ -> named_core(ft, recv)
