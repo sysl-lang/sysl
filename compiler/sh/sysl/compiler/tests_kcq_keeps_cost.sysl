@@ -177,6 +177,147 @@ kcq_arms_cost()
     assert(twenty <= ten * 3, s"$ten moves worked out for ten arms, $twenty for twenty")
 end kcq_arms_cost
 
+// -- an address let out into a module variable ---------------------------------------------------
+
+// `ops` bodies that call one another through an object, each of them letting the address `vm.top` holds out into
+// a module variable nothing reads, between two such calls.
+private kcq_leaking(ops: int) -> string
+    var out = kcq_ops
+
+    for k in 0..<ops
+        out = out + s"struct Op$k\n    n: int\n\nimpl Op for Op$k\n    run(&self, vm: *Vm)\n" +
+            "        if vm.top.n > 3 then vm.op.run(vm)\n\n        launch(vm)\n\n" +
+            s"        if vm.top.n > 4 then vm.op.run(vm)\n    end run\n\nmake$k() -> &Op = Op$k($k)\n\n"
+
+    out + "go()\n    var x = Node(1)\n    var vm = Vm(make0(), &x)\n\n" + kcq_made(ops) + "    vm.op.run(&vm)\nend go\n\ngo()\n"
+end kcq_leaking
+
+private kcq_made(ops: int) -> string
+    var out = ""
+
+    for k in 1..<ops
+        out = out + s"    vm.op = make$k()\n"
+
+    out
+end kcq_made
+
+private const kcq_ops: string = raw"""
+    struct Node
+        n: int
+
+    struct Vm
+        op: &Op
+        top: *Node
+
+    trait Op
+        run(&self, vm: *Vm)
+
+    static var spare: Node = Node(7)
+    static var told: *Node = &spare
+
+    launch(vm: *Vm) = told = vm.top
+
+    """
+
+// How many bodies are walked for what they do with what a module variable holds, to settle every answer of `text`.
+private kcq_module_walks(text: string) -> usize
+    val done = typed_of(text)
+    val walks = module_walks_made()
+    val _ = settled_keeps(done.an, done.funcs, reached_vtables(done.an))
+
+    module_walks_made() - walks
+end kcq_module_walks
+
+@test("kcq: an address let out into a variable nothing reads is not looked for in every body that may come there")
+kcq_leak_cost()
+    val six = kcq_module_walks(kcq_leaking(6))
+    val twelve = kcq_module_walks(kcq_leaking(12))
+
+    assert(six > 0)
+    assert(twelve <= six, s"$six bodies walked for a leak among six, $twelve among twelve")
+
+    // Without asking first who moves what the variable holds, each of them is walked.
+    keeps_ask_first(false)
+
+    val every = kcq_module_walks(kcq_leaking(12))
+
+    keeps_ask_first(true)
+    assert(every >= 12, s"$every bodies walked for a leak among twelve")
+end kcq_leak_cost
+
+@test("kcq: an address let out by one of many bodies is refused, in the same words however it is looked for")
+kcq_leak_refused()
+    if xvr_no_library() then return
+
+    val asked = kcq_outcome(kcq_leaking(6))
+
+    keeps_ask_first(false)
+
+    val walked = kcq_outcome(kcq_leaking(6))
+
+    keeps_ask_first(true)
+
+    assert_eq(asked.1, -1, asked.0)
+    assert_eq(walked.1, -1, walked.0)
+    assert(asked.0.index_of("which lets what it reads through it out").is_some(), asked.0)
+    assert_eq(kcq_without_places(asked.0), kcq_without_places(walked.0))
+end kcq_leak_refused
+
+// What was said without the lines naming the directory it was built in, which no two builds share.
+private kcq_without_places(said: string) -> string
+    var out = ""
+
+    for line in said.lines()
+        if line.index_of("-->").is_none() then out = out + line + "\n"
+
+    out
+end kcq_without_places
+
+private const kcq_module: string = raw"""
+    struct Node
+        n: int
+
+    static var spare: Node = Node(7)
+    static var next: *Node = &spare
+    static var told: *Node = &spare
+    static var mid: *Node = &spare
+
+    """
+
+private kcq_through(moves: string, call: string) -> string =
+    kcq_module + moves + s"\ngo()\n    var x = Node(1)\n\n    next = &x\n    $call\n    next = &spare\nend go\n\ngo()\nprintln(told.n)\n"
+
+@test("kcq: an address moved by way of another variable, which holds it no longer, is followed there")
+kcq_moved_by_way()
+    val way = "by_way()\n    mid = next\n    along()\n    mid = &spare\nend by_way\n"
+
+    kcq_refused(kcq_through("along() = told = mid\n" + way, "by_way()"), "'&x'")
+    kcq_prints(kcq_through("along() = told = &spare\n" + way, "by_way()"), "7\n")
+end kcq_moved_by_way
+
+@test("kcq: an address moved behind a function pointer is followed there, from a body that names the variable itself")
+kcq_moved_by_pointer()
+    val call = "by_pointer(f: *extern(int) -> unit)\n    println(next.n)\n    f(1)\nend by_pointer\n"
+
+    kcq_refused(kcq_through("shift(n: int) = told = next\n" + call, "by_pointer(&shift)"), "'&x'")
+    kcq_prints(kcq_through("shift(n: int) = println(next.n + n)\n" + call, "by_pointer(&shift)"), "1\n2\n7\n")
+end kcq_moved_by_pointer
+
+@test("kcq: a body that only reads through a variable, or only stores there, leaves what it holds alone")
+kcq_left_alone()
+    kcq_prints(kcq_through("peek() -> int = next.n\nshow() = println(peek())\n", "show()"), "1\n7\n")
+    kcq_prints(kcq_through("reset() = next = &spare\nagain() = reset()\n", "again()"), "7\n")
+end kcq_left_alone
+
+@test("kcq: an address moved deep in a recursion is followed there")
+kcq_moved_in_a_ring()
+    kcq_refused(kcq_through(kcq_ring("told = next"), "round(3)"), "'&x'")
+    kcq_prints(kcq_through(kcq_ring("println(next.n)"), "round(3)"), "1\n7\n")
+end kcq_moved_in_a_ring
+
+private kcq_ring(last: string) -> string =
+    s"round(n: int)\n    if n > 0\n        again(n - 1)\n    else\n        $last\nend round\n\nagain(n: int) = round(n)\n"
+
 // -- what the arms still have to tell apart ------------------------------------------------------
 
 private kcq_two(first: string, second: string, after: string) -> string =
