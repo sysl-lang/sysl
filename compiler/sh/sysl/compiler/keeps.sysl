@@ -3274,9 +3274,35 @@ private answered(t: &Track, f: TFunc, failing: bool) -> KeptWhy
         if !holds_node(ans.seen, node_id(w.value)) && way_carries(t, ans, w) then keep(t, "", w.value.span)
 
     if t.why.kept && t.through then t.why = with_left(t, f, ans)
+    else if t.why.kept && value_walk(t) && !t.raw && !t.named && !failing then t.why = as_handed(t, f, ans)
 
     t.why
 end answered
+
+// The same answer, saying whether everything in it made of the argument is the argument as it was handed over
+// (`hands_plainly`).
+private as_handed(t: &Track, f: TFunc, ans: &Answers) -> KeptWhy
+    var locs: Buf[KeptAt] = buf()
+
+    t.moves = Some(moves_of(t.cx, t.org, f.body, true, p -> buf(), x -> false, 0))
+
+    val lefts = answer_lefts(t, ans)
+
+    t.moves = None
+
+    if lefts is Some(xs) && xs.len() == 1 && xs[0] == 0 then locs.push(KeptAt(AnsweredLoc, "", span_zero(), 0, 0, "", 0, true))
+
+    KeptWhy(true, t.why.how, t.why.at, locs)
+end as_handed
+
+// **Whether what `name` answers of its argument at `i` is that argument itself, or a struct built around it**, with
+// no pointer to storage of the callee's own in between: `fresh(pins) = Controller(0, pins)`. Whoever reads the
+// answer is as far from what the argument leads to as whoever reads the argument.
+hands_plainly(cx: &KeepsCx, name: string, i: usize) -> bool
+    val why = summary(cx, name, i, AnswersQ)
+
+    why.kept && why.locs.len() == 1 && why.locs[0].loc == AnsweredLoc && why.locs[0].exact
+end hands_plainly
 
 private param_at(f: TFunc, name: string) -> usize
     for i in 0..<f.params.len()
@@ -3708,6 +3734,17 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
                         named
 
                     if loc.starts_with("j:") && said_already(evs, loc, args[j]) then continue
+
+                    // What the callee keeps as it is handed it is held at each distance that may be at.
+                    if at < kept_n && item.exact && item.left == 0 && !loc.starts_with("l:")
+                        if handed_lefts(t, args[j], 0) is Some(xs) && !xs.is_empty()
+                            for left in xs
+                                evs.items.push(kept_ev(loc, how, args[j], item.back, slots_of(t, name, args, j), left, true))
+
+                            continue
+                        end if
+                    end if
+
                     if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j], item.back, slots_of(t, name, args, j),
                                                                            left_after(t, args[j], item, at < kept_n),
                                                                            exact_after(t, args[j], item, at < kept_n)))
@@ -3802,7 +3839,7 @@ private aliased_kept(t: &Track, evs: &EvBuf, name: string, args: Buf[TExpr])
 
             if !loc.starts_with("l:")
                 evs.items.push(kept_ev(loc, passed_how(callee_said(t.cx.an, name), true, item.how), args[j], 0, "",
-                                       left_of(t, args[j], 0)))
+                                       left_of(t, args[j], 0), exact_after(t, args[j], item, true)))
     end for
 end aliased_kept
 
@@ -5346,6 +5383,7 @@ private just_so_far(t: &Track, arg: TExpr, k: int) -> bool
 
     if !is_ptr_type(texpr_type(v)) then return false
     if chain_steps(t, v, 0) is Some(at) then return at == t.steps - k
+    if box_inside(v) is Some(b) then return holds_step_at(box_lefts(t, b), k)
 
     for part in struct_behind(t, v, 0)
         if chain_steps(t, made_from(t.org, part), 0) is Some(at) && at - 1 == t.steps - k then return true
@@ -5387,16 +5425,18 @@ private exact_left(t: &Track, v: TExpr) -> bool = lefts_at(t, v, 0) match
     Some(xs) -> xs.len() == 1 && xs[0] == left_of(t, v, 0)
     None -> false
 
-// **Every distance short of the value a raw pointer may be at** (`KeptAt.exact`), or none where it is not measured:
-// read from the parameter by a chain that says one place, through raw pointers alone; any of the values of a
-// branch; what a callee answers that says the same of each of its own ways out; or a local given one such value.
+// **Every distance short of the value `v` may be at** (`KeptAt.exact`), or none where it is not measured: read from
+// the parameter by a chain that says one place, through raw pointers alone; a pointer into a box such a chain leads
+// to (`box_lefts`); a struct or an enum all of whose parts are measured; any of the values of a branch; what a callee
+// answers that says the same of each of its own ways out; or a local given only such values.
 private lefts_at(t: &Track, v: TExpr, depth: int) -> Option[Buf[int]]
     // Asked at any depth, or of whatever is still reachable, a walk follows values at no one step.
-    if t.through && t.steps == 0 || t.steps > 64 || depth > 16 || !is_ptr_type(texpr_type(v)) then return None
+    if t.through && t.steps == 0 || t.steps > 64 || depth > 16 then return None
 
     var out: Buf[int] = buf()
 
     if !carries(t, v) then return Some(out)
+    if !may_measure(texpr_type(v)) then return None
 
     if chain_steps(t, v, 0) is Some(k)
         if k > t.steps then return None
@@ -5405,8 +5445,14 @@ private lefts_at(t: &Track, v: TExpr, depth: int) -> Option[Buf[int]]
         return Some(out)
     end if
 
+    if box_inside(v) is Some(b) then return box_lefts(t, b)
+
     *v.kind match
         TLoad(n, _) ->
+            // A local struct or enum may be given a part afterwards.
+            if !is_ptr_type(texpr_type(v)) && !boxed(texpr_type(v))
+                return if t.moves is Some(m) then any_lefts(t, given_by(m, n), depth) else None
+
             if stable_name(t.org, n) == "" then return None
 
             for item in t.decls
@@ -5414,12 +5460,68 @@ private lefts_at(t: &Track, v: TExpr, depth: int) -> Option[Buf[int]]
 
             None
         TCast(x, _) -> lefts_at(t, x, depth + 1)
+        TStructNew(_, args) -> any_lefts(t, args, depth)
+        TEnumNew(_, _, args) -> any_lefts(t, args, depth)
         TIf(_, _, _, _) -> any_lefts(t, leaves_of(v), depth)
         TMatch(_, _, _) -> any_lefts(t, leaves_of(v), depth)
         TBlockExpr(_) -> any_lefts(t, leaves_of(v), depth)
-        TCall(name, args, ty, _) -> if t.steps > 0 then call_lefts(t, name, args, ty, depth) else None
+        TCall(name, args, ty, _) -> call_lefts(t, name, args, ty, depth)
         _ -> None
 end lefts_at
+
+// A pointer, a box, and a value built of them in place. A view leads to any number of places.
+may_measure(ty: Type) -> bool = ty match
+    Ptr(_, _, _) -> true
+    Ref(_, _, _) -> true
+    Struct(_) -> true
+    Enum(_) -> true
+    _ -> false
+
+// The box a raw pointer to what it holds, or to a part of that, is made of: `&*b`, `&b.table`.
+private box_inside(v: TExpr) -> Option[TExpr] = *v.kind match
+    TAddrOf(place, _) -> box_around(place)
+    _ -> None
+
+private box_around(place: TExpr) -> Option[TExpr] = *place.kind match
+    TDeref(b, _) -> if boxed(texpr_type(b)) then Some(b) else None
+    TField(r, _, _) -> if boxed(texpr_type(r)) then Some(r) else box_around(r)
+    TIndex(r, _, _) -> if is_array_type(texpr_type(r)) then box_around(r) else None
+    _ -> None
+
+// **Every distance a pointer into the box `b` may be at**, where a chain of raw pointers leads to the box. What a box
+// holds is the box's own, and a step further for whoever reads it through a pointer, so the value may be that much
+// further from the pointer than from the box, for each box on the rest of the way: at any distance from the box's
+// own on. The pointer is on the way all the same, and so is every object it leads through.
+private box_lefts(t: &Track, b: TExpr) -> Option[Buf[int]]
+    if t.through && t.steps == 0 || t.steps > 64 then return None
+
+    val at = chain_steps(t, b, 0)
+
+    if at.is_none() || at.unwrap() > t.steps then return None
+
+    var out: Buf[int] = buf()
+
+    for left in t.steps - at.unwrap()..t.steps
+        out.push(left)
+
+    Some(out)
+end box_lefts
+
+// The same of what a call does with what it is handed: a callee may make a pointer into a box out of anything that
+// holds one, which is then at any distance from the box's own on.
+private handed_lefts(t: &Track, arg: TExpr, depth: int) -> Option[Buf[int]]
+    val xs = lefts_at(t, arg, depth)
+
+    if xs.is_none() || is_ptr_type(texpr_type(arg)) then return xs
+
+    var out: Buf[int] = buf()
+
+    for x in xs.unwrap()
+        for left in x..t.steps
+            push_step(&out, left)
+
+    Some(out)
+end handed_lefts
 
 private any_lefts(t: &Track, parts: Buf[TExpr], depth: int) -> Option[Buf[int]]
     var out: Buf[int] = buf()
@@ -5441,14 +5543,21 @@ private call_lefts(t: &Track, name: string, args: Buf[TExpr], ty: Type, depth: i
 
     for i in 0..<args.len()
         if !carries(t, args[i]) then continue
-        if answers_arg(t.cx, name, args, i, ty, false) then return None
 
-        val from = lefts_at(t, args[i], depth + 1)
+        val itself = answers_arg(t.cx, name, args, i, ty, false)
+
+        if itself && !hands_plainly(t.cx, name, i) then return None
+
+        val from = handed_lefts(t, args[i], depth + 1)
 
         if from.is_none() then return None
 
         for left in from.unwrap()
-            if left == 0 then return None
+            if itself then push_step(&out, left)
+
+            if left == 0
+                if itself then continue else return None
+            end if
 
             for path in hand_paths(t, args[i], left)
                 for item in answered_at(t.cx, name, i, left, path)

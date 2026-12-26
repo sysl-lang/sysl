@@ -456,6 +456,58 @@ hbo_cores_let_out_of_a_part()
     hbo_refused(hbo_cores("c.pair = Two(null, plain(c))\n    c.held = c.pair.b\n    out = c.held"), "'batch' ")
 end hbo_cores_let_out_of_a_part
 
+// A board whose write through the bus gives its other core a pointer into the memory the board boxes, or builds a
+// device again around what it held, and what a function does with the board once it has run.
+private hbo_board(write: string, after: string = "") -> string =
+    "struct N\n    x: *int\n\nstruct Memory\n    table: int\n    slot: *int\n    sub: *N\n\n" +
+        "struct Live\n    pins: *int\n    next: *N\n\nstruct Engine\n    n: int\n    live: Live\n\n" +
+        "struct Core\n    n: int\n    mem: *Memory\n    pages: *int\n    held: *int\n    peer: *Core\n\n" +
+        "struct M\n    memory: &Memory\n    engine: Engine\n    cores: [2]Core\n\n" +
+        "trait Bus\n    write(*self, c: *Core)\n\nstruct Wire\n    bus: *Bus\n\n" +
+        "static var zero = 0\nstatic var out: *int = &zero\n\n" +
+        "live(pins: *int, next: *N) -> Live = Live(pins, next)\nfresh(n: int, l: Live) -> Engine = Engine(n, l)\n\n" +
+        "reset(e: *Engine) = *e = fresh(e.n, live(e.live.pins, e.live.next))\n" +
+        "attach(c: *Core, b: &Memory) = c.mem = &*b\n\n" +
+        s"impl Bus for M\n    write(*self, c: *Core)\n        $write\n\n" +
+        "begin(c: *Core, w: *Wire)\n    val seen = c.pages\n\n" +
+        "    c.pages = if c.n == 1 then c.held else &c.mem.table\n    c.held = c.pages\n    c.pages = seen\n\n" +
+        "step(c: *Core, w: *Wire)\n    begin(c, w)\n    w.bus.write(c)\n    begin(c.peer, w)\n\n" +
+        "run(m: *M, k: int)\n    var w = Wire(m)\n\n    for i in 0..<3 do step(&m.cores[k], &w)\nend run\n\n" +
+        "batch(m: *M)\n    m.cores[0].peer = &m.cores[1]\n    m.cores[1].peer = &m.cores[0]\n    run(m, 0)\n" +
+        s"    run(m, 1)$after\nend batch\n\n" +
+        "s()\n    var x = 7\n    var n = N(&x)\n    val b: &Memory = Memory(5, &x, &n)\n" +
+        "    var m = M(b, Engine(1, Live(&x, &n)), [Core(0, null, &x, &x, null), Core(1, null, &x, &x, null)])\n\n" +
+        "    attach(&m.cores[0], m.memory)\n    attach(&m.cores[1], m.memory)\n    batch(&m)\n" +
+        "    println(*m.engine.live.pins)\nend s\n\ns()\n"
+
+// TODO: un-ignore when a caller's own check knows a value its callee put back in the object it read it out of
+// (`frame_read_locs`), and a store written through a pointer on the way says which object it is in (`stored`).
+@test(ignore: "what a callee moves within the peer of what it is handed is held to be let go")
+hbo_boxed_memory()
+    hbo_prints(hbo_board("attach(&self.cores[1], self.memory)"), "7\n")
+    hbo_prints(hbo_board("attach(&self.cores[1], self.memory)\n        self.cores[1].held = &self.cores[1].mem.table"), "7\n")
+end hbo_boxed_memory
+
+@test("the same, and what the memory leads to is let out")
+hbo_boxed_memory_let_out()
+    val give = "attach(&self.cores[1], self.memory)"
+
+    hbo_refused(hbo_board(s"$give\n        out = self.cores[1].mem.sub.x"), "'batch' ")
+    hbo_refused(hbo_board(s"$give\n        c.mem.slot = c.mem.sub.x\n        out = self.memory.slot"), "'batch' ")
+    hbo_refused(hbo_board(s"$give\n        c.held = c.mem.sub.x", "\n    out = m.cores[0].held"), "'batch' ")
+end hbo_boxed_memory_let_out
+
+// TODO: un-ignore with `hbo_boxed_memory`, for the same reason.
+@test(ignore: "what a callee moves within the peer of what it is handed is held to be let go")
+hbo_built_again() = hbo_prints(hbo_board("reset(&self.engine)"), "7\n")
+
+@test("the same, and a part of the struct is let out")
+hbo_built_again_let_out()
+    hbo_refused(hbo_board("reset(&self.engine)\n        out = self.engine.live.pins"), "'batch' ")
+    hbo_refused(hbo_board("reset(&self.engine)\n        out = self.engine.live.next.x"), "'batch' ")
+    hbo_refused(hbo_board("reset(&self.engine)", "\n    out = m.engine.live.next.x"), "'batch' ")
+end hbo_built_again_let_out
+
 // A machine that holds itself, or what it leads to, at `last`, and a callee that reads on from there.
 private hbo_read_on(put: string, read: string) -> string =
     "struct Two\n    a: *M\n    b: *M\n\n" +

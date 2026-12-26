@@ -527,10 +527,12 @@ end moved_afresh
 // (`KeptAt.exact`): `p`'s own place read whole, one of the values of a branch or a local, or what a callee
 // answers that says so.
 private exact_in(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int = 0) -> bool
-    if !p.exact || depth > 16 || !is_raw_pointer(texpr_type(e)) then return false
+    if !p.exact || depth > 16 || !may_measure(texpr_type(e)) then return false
     if reads_whole(m, e, p) then return true
 
     *e.kind match
+        TStructNew(_, args) -> all_exact(m, args, p, depth)
+        TEnumNew(_, _, args) -> all_exact(m, args, p, depth)
         TLoad(n, _) -> all_exact(m, given_by(m, n), p, depth)
         TCast(v, _) -> exact_in(m, v, p, depth + 1)
         TIf(_, _, _, _) -> all_exact(m, leaves_of(e), p, depth)
@@ -555,7 +557,13 @@ private answers_exact(m: &HeldMoves, name: string, args: Buf[TExpr], ty: Type, p
     var at = -1
 
     for j in 0..<args.len()
-        if carried(m, args[j], p, depth + 1) && answers_arg(m.cx, name, args, j, ty, false) then return false
+        // A pointer into a box is not at the box's own distance alone, and a callee may make one of a value holding one.
+        if carried(m, args[j], p, depth + 1) && answers_arg(m.cx, name, args, j, ty, false)
+            if !is_raw_pointer(texpr_type(args[j])) || !hands_plainly(m.cx, name, j) || !exact_in(m, args[j], p, depth + 1) then return false
+            if at >= 0 && at != p.left then return false
+
+            at = p.left
+        end if
 
         for r in reaches(m, args[j], p, depth + 1)
             for item in answered_at(m.cx, name, j, r.steps, r.path)
@@ -841,8 +849,15 @@ private moved_by(m: &HeldMoves, name: string, args: Buf[TExpr], first: usize, p:
             val left = left_in(m, args[j], p, 0)
             val exact = exact_in(m, args[j], p)
 
+            // A callee may make a pointer into a box out of anything that holds one (`handed_lefts`).
+            val far = if exact && m.any_depth && !is_raw_pointer(texpr_type(args[j])) then m.steps else left
+
             for item in keeps_of(m.cx, name, j).locs
-                put_moved(m, args, item, left, out, "", false, exact && item.exact)
+                if exact && item.exact
+                    for k in left..far do put_moved(m, args, item, k, out, "", false, true)
+                else
+                    put_moved(m, args, item, left, out)
+            end for
         end if
 
         for r in reaches(m, args[j], p, 0)
@@ -865,11 +880,13 @@ end moved_by
 // is where `p` was; and what it read past the place, out of an object the pointer held there leads to, and left in
 // that object never left it.
 private back_in(m: &HeldMoves, name: string, item: KeptAt, j: usize, r: Reach, p: KeptAt) -> int
-    if follows_all(m) || !m.any_depth || !r.on || item.left != 0 then return 0
+    if follows_all(m) || !m.any_depth || !r.on then return 0
 
     val back = back_of(m.cx, name, item, j, r.steps)
 
-    if back == r.past + 1 && p.left == r.past then p.back
+    // A pointer on the way is where the walk goes on from only in an object further back than what it points at.
+    if item.left != 0 && !(p.exact && item.exact && back > item.left) then 0
+    else if back == r.past + 1 && p.left == r.past then p.back
     else if back == 1 && r.past >= 1 then 1
 
     // Further back than that, the object is one on this walk's own way only where the place holds a pointer on it.
@@ -981,6 +998,9 @@ private only_moved_in(cx: &KeepsCx, name: string, j: usize, r: Reach, itself: bo
             if item.left > 0 then continue
 
             val back = back_of(cx, name, item, j, steps)
+
+            // Put back in the object it was just read out of, it is held where it was, whichever object that is.
+            if back == 1 then continue
 
             if back == 0 || steps - back != at && !(itself && steps - back == at + 1) then return false
         end for
