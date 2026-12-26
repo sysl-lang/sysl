@@ -1,0 +1,787 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **What a function reads through a pointer to its own local is what that local holds** (`keeps.sysl`,
+// `read_core`): with `val p = &c`, where `c.other` holds `&x`, `p.other` is `&x` and may not outlive the
+// function. `reference/memory.md § A borrowed pointer cannot escape` is the specification.
+//
+// The axes: **how the pointer leads to the local** (a `val`, a field of another local, a pointer to a
+// pointer, a pointer into a field or an element, a view, one chosen by a branch or moved on by a loop, one a
+// call handed back, one that may be the caller's, a box, a `ref`) x **how the value is taken out** (a field,
+// `*p`, the whole struct, a pattern, a `for` over a view, an iterator, the address of what is behind the
+// pointer) x **how it leaves** (a module variable, a return, a store through a caller's pointer, a call that
+// keeps it) x **how the local came to hold it** (where it was made, a store through a pointer, a callee).
+//
+// Each has its sound neighbour, which is built and run: another field of the same local, the same read
+// where the local holds only what outlives the function, and the same value used inside the function.
+//
+// Skipped cells, and why: a view of a local array is no borrowed address, since the array moves to the heap
+// (`evf_`), but one beside a borrowed address is here; closures are decided by their capture mode (`cul_`).
+
+private val rtp_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Core
+        pages: *int
+        other: *int
+
+        take(*self) -> *int = self.other
+
+    struct Box
+        core: *Core
+
+    struct Outer
+        pad: int
+        inner: Core
+
+    struct Pair
+        to: *Core
+        from: *Core
+
+    static var zero = 5
+    static var out: *int = &zero
+    static var kept: *Core = null
+    static var lasting = Core(&zero, &zero)
+
+    keep(p: *int) = out = p
+
+    pass(c: *Core) -> *Core = c
+
+    over(p: *Pair) = p.to.pages = p.from.other
+
+    put(b: *Core, p: *int) = b.pages = p
+
+
+    """
+
+private rtp_outcome(text: string, run: bool) -> (string, int)
+    val root = make_temp_dir("sysl-rtp").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", rtp_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = if run then capture(exe, [], "", [], true) else capture("true", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end rtp_outcome
+
+private rtp_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = rtp_outcome(text, true)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end rtp_prints
+
+// Each function's body, with `x` a local whose address must not get out, refused with `part` in the message.
+private rtp_refused(cells: []string, part: string)
+    if xvr_no_library() then return
+
+    for body in cells
+        val out = rtp_outcome(body, false)
+
+        assert_eq(out.1, -1, body)
+        assert(out.0.index_of(part).is_some(), body + out.0)
+    end for
+end rtp_refused
+
+private val rtp_out ="holds the address of a local of 's', and it is stored in 'out', which outlives 's'"
+
+// -- how the pointer leads to the local ---------------------------------------------------------------
+
+@test("a local's address read through a pointer to the local that holds it is refused where it is let out")
+rtp_through_a_pointer()
+    rtp_refused([raw"""
+        s()
+            var x = 7
+            var y = 8
+            var c = Core(&y, &x)
+            val p = &c
+
+            out = p.other
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var y = 8
+            var c = Core(&y, &x)
+            var b = Box(&c)
+
+            out = b.core.other
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var c = Core(&zero, &x)
+            val p = &c
+            val q = p.other
+
+            out = q
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var c = Core(&zero, &x)
+            val p = &c
+            ref q = p.other
+
+            out = q
+
+        s()
+        """], rtp_out)
+end rtp_through_a_pointer
+
+@test("and through a pointer to a pointer, into a field, into an element and through a view")
+rtp_pointer_shapes()
+    rtp_refused([raw"""
+        s()
+            var x = 7
+            var q = &x
+            val pp = &q
+
+            out = *pp
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var q = &x
+            var pp = &q
+            val ppp = &pp
+
+            out = **ppp
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var o = Outer(1, Core(&zero, &x))
+            val p = &o.inner
+
+            out = p.other
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var o = Outer(1, Core(&zero, &x))
+            val p = &o
+
+            out = p.inner.other
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var a = [&zero, &x]
+            val p = &a[1]
+
+            out = *p
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var a = [Core(&zero, &zero), Core(&zero, &x)]
+            val v = a[..]
+
+            out = v[1].other
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var t = (&zero, &x)
+            val p = &t
+
+            out = p.1
+
+        s()
+        """], rtp_out)
+end rtp_pointer_shapes
+
+@test("and through one chosen by a branch, moved on by a loop, handed back by a call, or maybe the caller's")
+rtp_pointer_chosen()
+    rtp_refused([raw"""
+        s(b: bool)
+            var x = 7
+            var c = Core(&zero, &zero)
+            var d = Core(&zero, &x)
+            val p = if b then &c else &d
+
+            out = p.other
+
+        s(true)
+        """, raw"""
+        s()
+            var x = 7
+            var c = Core(&zero, &zero)
+            var d = Core(&zero, &x)
+            var p = &c
+
+            for i in 0..<2
+                out = p.other
+                p = &d
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var c = Core(&zero, &x)
+
+            out = pass(&c).other
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var c = Core(&zero, &x)
+            val p = pass(&c)
+
+            out = p.other
+
+        s()
+        """, raw"""
+        s(q: *Core, b: bool)
+            var x = 7
+            var c = Core(&zero, &x)
+            val p = if b then q else &c
+
+            out = p.other
+
+        s(&lasting, true)
+        """], rtp_out)
+end rtp_pointer_chosen
+
+@test("and out of a box, and out of a box in a box")
+rtp_boxes()
+    rtp_refused([raw"""
+        s()
+            var x = 7
+            val r: &Core = Core(&zero, &x)
+
+            out = r.other
+
+        s()
+        """, raw"""
+        struct Host
+            core: &Core
+
+        s()
+            var x = 7
+            val c: &Core = Core(&zero, &x)
+            val h: &Host = Host(c)
+
+            out = h.core.other
+
+        s()
+        """], rtp_out)
+end rtp_boxes
+
+// -- how the value is taken out -----------------------------------------------------------------------
+
+@test("a pattern, a loop over a view and an iterator take out what the local behind the pointer holds")
+rtp_taken_out()
+    rtp_refused([raw"""
+        s()
+            var x = 7
+            var o: Option[*int] = Some(&x)
+            val p = &o
+
+            *p match
+                Some(q) -> out = q
+                None -> ()
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var a = [&zero, &x]
+
+            for q in a[..]
+                out = q
+
+        s()
+        """, raw"""
+        struct Walk
+            c: *Core
+            left: int
+
+        impl Iterate for Walk
+            type Item = *int
+
+            next(*self) -> Option[*int]
+                if self.left == 0 then return None
+
+                self.left -= 1
+                Some(self.c.other)
+            end next
+
+        s()
+            var x = 7
+            var c = Core(&zero, &x)
+
+            for q in Walk(&c, 2)
+                out = q
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var c = Core(&zero, &x)
+            val p = &c
+            var d = *p
+
+            out = d.other
+
+        s()
+        """], rtp_out)
+end rtp_taken_out
+
+@test("the address of a field behind a pointer to a local is an address of that local")
+rtp_address_behind()
+    rtp_refused([raw"""
+        s()
+            var o = Outer(1, Core(&zero, &zero))
+            val p = &o
+
+            kept = &p.inner
+
+        s()
+        """], "'&p.inner' is the address of a local of 's', and it is stored in 'kept', which outlives 's'")
+end rtp_address_behind
+
+// -- how it leaves ------------------------------------------------------------------------------------
+
+@test("what is read so is refused where it is returned, stored through a caller's pointer or kept by a call")
+rtp_ways_out()
+    rtp_refused([raw"""
+        s() -> *int
+            var x = 7
+            var c = Core(&zero, &x)
+            val p = &c
+
+            p.other
+
+        out = s()
+        """], "is returned, but it holds the address of a local of 's'")
+
+    rtp_refused([raw"""
+        s(into: *Core)
+            var x = 7
+            var c = Core(&zero, &x)
+            val p = &c
+
+            into.pages = p.other
+
+        s(&lasting)
+        """], "holds the address of a local of 's', and it is stored in 'into.pages', which outlives 's'")
+
+    rtp_refused([raw"""
+        s()
+            var x = 7
+            var c = Core(&zero, &x)
+            val p = &c
+
+            keep(p.other)
+
+        s()
+        """], "'keep' keeps its parameter 'p' (it is stored in 'out'), and 'other' holds the address of a local of 's'")
+
+    rtp_refused([raw"""
+        s()
+            var x = 7
+            var c = Core(&zero, &x)
+            val p = &c
+
+            lasting = *p
+
+        s()
+        """], "'*p' holds the address of a local of 's', and it is stored in 'lasting', which outlives 's'")
+end rtp_ways_out
+
+// -- how the local came to hold it --------------------------------------------------------------------
+
+@test("a local that was given the address through another pointer, or by a call, holds it")
+rtp_given_through()
+    rtp_refused([raw"""
+        s()
+            var x = 7
+            var y = 8
+            var c = Core(&y, &x)
+            var b = Box(&c)
+
+            b.core.pages = b.core.other
+            out = b.core.pages
+
+        s()
+        """, raw"""
+        near(b: *Box) = b.core.pages = b.core.other
+
+        s()
+            var x = 7
+            var y = 8
+            var c = Core(&y, &x)
+            var b = Box(&c)
+
+            near(&b)
+            out = b.core.pages
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var c = Core(&zero, &zero)
+            var d = Core(&zero, &x)
+            var p = Pair(&c, &d)
+
+            p.to.pages = p.from.other
+            out = c.pages
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var y = 8
+            var c = Core(null, null)
+            var d = Core(&y, &x)
+            var p = Pair(&c, &d)
+
+            over(&p)
+            out = p.to.pages
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var y = 8
+            var c = Core(null, null)
+            var d = Core(&y, &x)
+            var p = Pair(&c, &d)
+
+            over(&p)
+            out = c.pages
+
+        s()
+        """, raw"""
+        s()
+            var x = 7
+            var c = Core(&zero, &zero)
+            var d = Core(&zero, &x)
+            val q = &d
+
+            put(&c, q.other)
+            out = c.pages
+
+        s()
+        """], rtp_out)
+end rtp_given_through
+
+@test("a view of the frame's own pointers, and a struct holding a view beside an address, hold the address")
+rtp_view_beside()
+    rtp_refused([raw"""
+        struct Bag
+            items: []*int
+            at: *int
+
+        static var seen: []*int = []
+
+        s()
+            var x = 7
+            var a = [&x, &zero]
+            var b = Bag(a[..], &x)
+            val p = &b
+
+            seen = p.items
+
+        s()
+        """, raw"""
+        struct Bag
+            items: []int
+            at: *int
+
+        static var seen = Bag([], &zero)
+
+        s()
+            var x = 7
+            var a = [1, 2]
+            var b = Bag(a[..], &x)
+            val p = &b
+
+            seen = *p
+
+        s()
+        """], "holds the address of a local of 's', and it is stored in 'seen', which outlives 's'")
+end rtp_view_beside
+
+// -- the sound neighbours -----------------------------------------------------------------------------
+
+@test("another field of the same local, and a local that holds only what outlives the function, are let out")
+rtp_outliving_accepted()
+    rtp_prints(raw"""
+        other_field()
+            var x = 7
+            var c = Core(&zero, &x)
+            val p = &c
+            var b = Box(p)
+
+            out = p.pages
+            out = b.core.pages
+            *p.other += 1
+            println(*out + x)
+
+        inner_field()
+            var x = 7
+            var o = Outer(1, Core(&zero, &x))
+            val p = &o
+
+            out = p.inner.pages
+            println(*out)
+
+        lasting_only(q: *Core)
+            var c = Core(q.pages, q.other)
+            var b = Box(&c)
+            val pp = &b.core
+
+            b.core.pages = b.core.other
+            out = (*pp).pages
+            println(*out)
+
+        element()
+            var x = 7
+            var a = [Core(&zero, &x), Core(&zero, &x)]
+            val v = a[..]
+
+            out = v[1].pages
+            println(*out)
+
+        returned(q: *Core) -> *int
+            var x = 7
+            var c = Core(q.pages, &x)
+            val p = &c
+
+            p.pages
+
+        maybe(q: *Core, b: bool)
+            var c = Core(&zero, &zero)
+            val p = if b then q else &c
+
+            out = p.other
+            println(*out)
+
+        boxed()
+            var x = 7
+            val r: &Core = Core(&zero, &x)
+
+            out = r.pages
+            println(*out)
+
+        written_back(q: *Core)
+            var c = *q
+            val p = &c
+
+            p.pages = p.other
+            *q = *p
+            println(*q.pages)
+
+        other_field()
+        inner_field()
+        lasting_only(&lasting)
+        element()
+        println(*returned(&lasting))
+        maybe(&lasting, true)
+        maybe(&lasting, false)
+        boxed()
+        written_back(&lasting)
+        """, "13\n5\n5\n5\n5\n5\n5\n5\n5\n")
+end rtp_outliving_accepted
+
+@test("what is read through the pointer may be used, handed on and moved about among the function's own locals")
+rtp_inside_accepted()
+    rtp_prints(raw"""
+        add(p: *int) = *p += 1
+
+        used()
+            var x = 7
+            var c = Core(&zero, &x)
+            val p = &c
+            val q = p.other
+
+            add(p.other)
+            add(q)
+            println(x)
+
+        moved()
+            var x = 7
+            var c = Core(&zero, &zero)
+            var d = Core(&zero, &x)
+            var b = Box(&c)
+            var e = Box(&d)
+
+            b.core.pages = e.core.other
+            *b.core.pages = 3
+            println(x)
+
+        moved_by_call()
+            var x = 7
+            var c = Core(&zero, &zero)
+            var d = Core(&zero, &x)
+            val q = &d
+
+            put(&c, q.other)
+            *c.pages = 4
+            println(x)
+
+        moved_between()
+            var x = 7
+            var y = 8
+            var c = Core(null, null)
+            var d = Core(&y, &x)
+            var p = Pair(&c, &d)
+
+            over(&p)
+            *p.to.pages = 9
+            println(x)
+
+        copied()
+            var x = 7
+            var c = Core(&zero, &x)
+            val p = &c
+            var d = *p
+            val r = &d
+
+            *r = *p
+            *d.other = 2
+            println(x)
+
+        used()
+        moved()
+        moved_by_call()
+        moved_between()
+        copied()
+        """, "9\n3\n4\n9\n2\n")
+end rtp_inside_accepted
+
+@test("a list of the function's own locals is unlinked through their pointers")
+rtp_list_accepted()
+    rtp_prints(raw"""
+        struct Link
+            next: *Link
+            prev: *Link
+            n: int
+
+        join(a: *Link, b: *Link)
+            a.next = b
+            b.prev = a
+
+        s()
+            var a = Link(null, null, 1)
+            var b = Link(null, null, 2)
+            var c = Link(null, null, 3)
+
+            join(&a, &b)
+            join(&b, &c)
+
+            val mid = a.next
+
+            mid.prev.next = mid.next
+            mid.next.prev = mid.prev
+            println(a.next.n * 10 + c.prev.n)
+
+        s()
+        """, "31\n")
+end rtp_list_accepted
+
+@test("text, a view and a buffer beside a borrowed address are let out through a pointer to what holds them")
+rtp_beside_accepted()
+    rtp_prints(raw"""
+        struct Bag
+            name: string
+            items: []int
+            many: Buf[int]
+            at: *int
+
+        static var said = ""
+        static var seen: []int = []
+        static var all: Buf[int] = buf()
+
+        s(n: string)
+            var x = 7
+            var a = [1, 2]
+            var b = Bag(n, a[..], buf(), &x)
+            val p = &b
+
+            p.many.push(6)
+            said = p.name
+            seen = p.items
+            all = p.many
+
+            for t in [n, "b"][..]
+                said = said + t
+
+        s("a")
+        println(s"$said ${seen[1]} ${all[0]}")
+        """, "aab 2 6\n")
+end rtp_beside_accepted
+
+@test("a pattern and an iterator over what outlives the function are let out")
+rtp_patterns_accepted()
+    rtp_prints(raw"""
+        struct Bag
+            at: Option[*int]
+            on: Option[*int]
+
+        struct Walk
+            c: *Core
+            left: int
+
+        impl Iterate for Walk
+            type Item = *int
+
+            next(*self) -> Option[*int]
+                if self.left == 0 then return None
+
+                self.left -= 1
+                Some(self.c.other)
+            end next
+
+        s()
+            var x = 7
+            var b = Bag(Some(&x), Some(&zero))
+            val p = &b
+
+            p.on match
+                Some(q) -> out = q
+                None -> ()
+
+            println(*out)
+
+            var c = Core(&zero, &zero)
+
+            for q in Walk(&c, 2)
+                out = q
+
+            println(*out)
+
+        s()
+        """, "5\n5\n")
+end rtp_patterns_accepted

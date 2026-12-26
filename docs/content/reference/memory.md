@@ -734,6 +734,11 @@ leak(out: **int)
 '&n' is the address of a local of 'leak', and it is stored in '*out', which outlives 'leak' — store the value itself, or storage that lasts
 ```
 
+**What is read through a pointer into the frame's own storage is what that storage holds**: with
+`val p = &c`, where `c` is a local and `c.other` was given `&n`, `p.other` is `&n`, and may leave the
+function no more than `&n` may. It is judged by the field that is read, so another field of `c`, holding
+an address that outlives the function, may leave.
+
 **Storage the frame cannot show is its own is foreign.** A place reached through what a call answered
 — `current().p`, a chain of calls, a trait object's answer, a local bound to any of them, an element of
 a `Buf` — may be held by someone else long after the frame is gone. A call that answers its argument is
