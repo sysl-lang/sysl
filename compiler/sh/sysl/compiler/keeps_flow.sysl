@@ -240,7 +240,7 @@ end has_loc
 // one line differ by a column at most. So a keep is told by its node (`same_site`).
 private has_site(xs: Buf[KeptAt], k: KeptAt) -> bool
     for x in xs
-        if x.loc == k.loc && same_site(x, k) && x.how == k.how && x.home == k.home && x.left == k.left
+        if same_site(x, k) && x.left == k.left && x.home == k.home && x.loc == k.loc && x.how == k.how
             return true
 
     false
@@ -344,12 +344,16 @@ end apply_event
 // pointer, and what was overwritten there is no longer known to be. `what` is the pointer that may
 // have moved: `*` any read out of memory, `{T}` one of type `T` read out of memory, `@n` the local
 // `n` bound afresh.
+//
+// **A location that already names nothing known is not marked again** (`unknown_offset`): a pointer moved
+// on every way round a loop would otherwise make its locations one mark longer each time round, each a
+// new one, and the loop's head would never stop changing.
 private moved_pointer(st: &PathState, what: string)
     var pending: Buf[KeptAt] = buf()
     var cleared: Buf[string] = buf()
 
     for p in st.pending
-        pending.push(if moves(p.loc, what) then p with { loc = p.loc + "?" } else p)
+        pending.push(if moves(p.loc, what) then p with { loc = unknown_offset(p.loc) } else p)
 
     for c in st.cleared
         if !moves(c, what) then cleared.push(c)
@@ -696,12 +700,15 @@ private flow_loop(w: &FlowWalk, st: &PathState, body: Buf[TStmt], step: Buf[TStm
             next = join_states(next, x)
 
         rounds += 1
+        walked_rounds += 1
 
         if same_state(next, head) then break
 
         // **A loop given up on is walked once more with no copy held overwritten at its head**: a head
         // that had not settled may still claim one overwritten that a later round would bring back.
         if rounds > 8
+            given_up += 1
+
             if forgot || copies_gone(next.cleared).is_empty() then break
 
             forgot = true
@@ -722,6 +729,13 @@ private flow_loop(w: &FlowWalk, st: &PathState, body: Buf[TStmt], step: Buf[TStm
 
     assign_state(st, out)
 end flow_loop
+
+// How many times any loop's body has been walked, and how many of those left its head still changing
+// past the last round a loop is given. Read by the tests that hold the walks to a cost.
+private var walked_rounds: usize = 0
+private var given_up: usize = 0
+
+loop_rounds() -> (usize, usize) = (walked_rounds, given_up)
 
 private without_copies(s: &PathState) -> &PathState
     val out = copy_state(s)
@@ -1484,7 +1498,11 @@ translate_loc(o: &Origins, args: Buf[TExpr], callee_loc: string) -> string
             // a slice in a local struct may view any storage at all, so its slots are held anywhere.
             if base.starts_with("l:") && loc.index_of(SlotsMark).is_some() then return ""
 
-            return bounded_loc(base + loc[prefix.bytes.len..<loc.bytes.len])
+            // An offset nobody can name from one nobody can name is marked once, as `unknown_offset` does.
+            val rest = loc[prefix.bytes.len..<loc.bytes.len]
+            val known = if base.ends_with("?") && rest.starts_with("?") then rest[1..<rest.bytes.len] else rest
+
+            return bounded_loc(base + known)
         end if
 
     ""
