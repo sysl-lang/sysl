@@ -254,3 +254,137 @@ hbo_shorter_block()
         "    println(one.last.a)\nend run\n\nrun()\n"
 
     hbo_refused(hbo_machine(HboHome) + run, "a local of")
+
+// -- put in an object further back than the one it was read out of ---------------------------------
+//
+// `self.last = self.peer.peer` gives the value a new holder, the object two steps back. That is the machine
+// itself where the caller can say so: `m.other = m`, so the way through 'wire' to what 'm.peer' holds goes
+// through 'm.other', and the holder is the object 'm.other' is in (`keeps_moved.sysl`'s `put_back_in`).
+//
+// Axes: which object it is put in (the one the place is in; the one the place points at; another; the frame's
+// own; a second parameter's), and who reads it out of there afterwards (the method, the function between, a
+// further one, the caller, a callee of the caller), each by a store and by an answer.
+
+private hbo_back(poke: string, go: string, work: string, run: string) -> string =
+    "struct M\n    a: int\n    peer: *M\n    last: *M\n    other: *M\n\n" +
+        "trait Bus\n    poke(*self)\n    seen(*self) -> *M\n    set(*self, v: *M)\n\n" +
+        s"impl Bus for M\n    poke(*self)\n        $poke\n\n    seen(*self) -> *M = self.last\n\n" +
+        "    set(*self, v: *M)\n        self.last = v\n\n" +
+        "struct Wire\n    bus: *Bus\n    kept: *M\n\n" +
+        "machine(a: int) -> M = M(a, null, null, null)\n\n" +
+        s"static var spare = machine(0)\nstatic var out: *M = &spare\n\n$go\n\n" +
+        s"work(m: *M)\n    m.other = m\n    var wire = Wire(m, &spare)\n\n$work\n\n$run"
+
+private val HboTwo = "self.last = self.peer.peer"
+
+private val HboGo = "go(w: *Wire)\n    w.bus.poke()"
+
+private val HboCall = "    go(&wire)"
+
+private val HboLine = "run() -> int\n    var y = machine(3)\n    var x = machine(2)\n    var one = machine(1)\n\n" +
+    "    one.peer = &x\n    x.peer = &y\n    work(&one)\n    one.last.a\n\nprintln(run())\n"
+
+private val HboHeld = "is the address of a local of 'run'"
+
+@test("read two steps in and put in the object it was reached through")
+hbo_two_back() = hbo_prints(hbo_back(HboTwo, HboGo, HboCall, HboLine), "3\n")
+
+@test("the same round a ring, where it is the object's own address")
+hbo_two_back_ring()
+    val run = "run() -> int\n    var one = machine(4)\n    var x = machine(5)\n\n    one.peer = &x\n    x.peer = &one\n" +
+        "    work(&one)\n    one.last.a\n\nprintln(run())\n"
+
+    hbo_prints(hbo_back(HboTwo, HboGo, HboCall, run), "4\n")
+end hbo_two_back_ring
+
+@test("the same through one more function, and again and again")
+hbo_two_back_deeper()
+    val go = HboGo + "\n\ngo2(w: *Wire)\n    for k in 0..<2 do go(w)"
+
+    hbo_prints(hbo_back(HboTwo, go, "    go2(&wire)", HboLine), "3\n")
+end hbo_two_back_deeper
+
+@test("put back by the machine its own points at, which is itself")
+hbo_back_in_itself()
+    val go = "hop(m: *M)\n    m.last = m.peer\n\n" + HboGo
+
+    hbo_prints(hbo_back("hop(self.other)", go, HboCall, HboLine), "2\n")
+end hbo_back_in_itself
+
+@test("read two steps in and put in module storage")
+hbo_two_back_module() = hbo_refused(hbo_back("out = self.peer.peer", HboGo, HboCall, HboLine), HboHeld)
+
+@test("read two steps in and put in another object")
+hbo_two_back_another()
+    val run = HboLine.replace_all("    work(&one)\n", "    x.other = &spare\n    work(&one)\n")
+
+    hbo_refused(hbo_back("self.peer.other.last = self.peer.peer", HboGo, HboCall, run), HboHeld)
+end hbo_two_back_another
+
+@test("read two steps in and put in the object the function between holds beside it")
+hbo_two_back_beside()
+    val go = "go(w: *Wire)\n    w.kept.last = w.bus.seen()"
+
+    hbo_refused(hbo_back("()", go, "    m.last = m.peer\n" + HboCall, HboLine), HboHeld)
+end hbo_two_back_beside
+
+@test("put in the object, then read out of it by the function between")
+hbo_two_back_then_out() =
+    hbo_refused(hbo_back(HboTwo, HboGo + "\n    out = w.bus.seen()", HboCall, HboLine), HboHeld)
+
+@test("put in the object by a further function, then read out of it by the one between")
+hbo_two_back_then_out_further()
+    val go = HboGo + "\n\ngo2(w: *Wire)\n    go(w)\n    out = w.bus.seen()"
+
+    hbo_refused(hbo_back(HboTwo, go, "    go2(&wire)", HboLine), HboHeld)
+end hbo_two_back_then_out_further
+
+@test("put in the object, then answered by the function between")
+hbo_two_back_then_answered()
+    val go = "go(w: *Wire) -> *M\n    w.bus.poke()\n    w.bus.seen()"
+
+    hbo_refused(hbo_back(HboTwo, go, "    out = go(&wire)", HboLine), HboHeld)
+end hbo_two_back_then_answered
+
+@test("put in the object, then moved into what the function between was handed, and read out there")
+hbo_two_back_then_in_the_wire()
+    val go = HboGo + "\n    w.kept = w.bus.seen()"
+
+    hbo_refused(hbo_back(HboTwo, go, HboCall + "\n    out = wire.kept", HboLine), HboHeld)
+end hbo_two_back_then_in_the_wire
+
+@test("put in the object, then read out of it by the caller, by name, behind the object and in a callee")
+hbo_two_back_then_out_by_the_caller()
+    hbo_refused(hbo_back(HboTwo, HboGo, HboCall + "\n    out = m.last", HboLine), HboHeld)
+    hbo_refused(hbo_back(HboTwo, HboGo, HboCall + "\n    out = wire.bus.seen()", HboLine), HboHeld)
+
+    val go = HboGo + "\n\nstash(m: *M)\n    out = m.last"
+
+    hbo_refused(hbo_back(HboTwo, go, HboCall + "\n    stash(m)", HboLine), HboHeld)
+end hbo_two_back_then_out_by_the_caller
+
+@test("put in an object the function between made, then read out of that one")
+hbo_two_back_in_a_local()
+    val go = "step(w: *Wire)\n    w.bus.poke()\n\n" +
+        "go(w: *Wire)\n    var n = machine(0)\n\n    n.peer = w.kept\n\n    var inner = Wire(&n, w.kept)\n\n" +
+        "    step(&inner)\n    out = inner.bus.seen()"
+
+    hbo_refused(hbo_back(HboTwo, go, "    wire.kept = m\n" + HboCall, HboLine), HboHeld)
+end hbo_two_back_in_a_local
+
+@test("a second parameter's object, holding the first, is the one it is put in")
+hbo_two_back_second_parameter()
+    val go = HboGo + "\n\npair(m: *M, q: *M)\n    q.other = m\n\n    var wire = Wire(q, &spare)\n\n    go(&wire)\n    q.other = null"
+    val run = HboLine.replace_all("work(&one)\n    one.last.a", "pair(&one, &spare)\n    spare.last.a")
+
+    hbo_refused(hbo_back("self.last = self.other.peer", go, HboCall, run), HboHeld)
+end hbo_two_back_second_parameter
+
+@test("read two steps in and put in the object, which outlives what it points at")
+hbo_two_back_shorter_block()
+    val run = "run()\n    var x = machine(2)\n    var one = machine(1)\n\n    one.peer = &x\n\n    if one.a == 1\n" +
+        "        var y = machine(3)\n\n        x.peer = &y\n        work(&one)\n        x.peer = null\n    end if\n\n" +
+        "    println(one.last.a)\nend run\n\nrun()\n"
+
+    hbo_refused(hbo_back(HboTwo, HboGo, HboCall, run), "a local of")
+end hbo_two_back_shorter_block
