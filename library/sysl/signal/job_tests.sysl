@@ -4,6 +4,7 @@ module sysl.signal
 
 import sysl.fs.IoError
 import sysl.process.{Change, Children, Group, Status, spawn, try_wait_change, wait_change}
+import sysl.time.{millis, sleep}
 
 // Job control: `sysl.process`'s `wait_change` and `try_wait_change` seen through the signals that
 // stop, continue and end a job -- here rather than beside them because `sysl.process` may not depend on
@@ -28,6 +29,12 @@ private wc_is(got: (int, Change), pid: int, want: Change)
     assert_eq(got.0, pid)
     assert(got.1 == want, s"child $pid: ${got.1}, not $want")
 
+// Continues a child just seen stopped. macOS reports a stop a moment before the child has fully stopped,
+// and a continue sent in between is lost, from a C program as well; so this waits that moment out.
+private wc_continue(pid: int)
+    sleep(millis(50))
+    send(i64(pid), CONT).unwrap()
+
 // Asks without waiting until child `pid` changes, and answers how.
 private wc_polled(pid: int, stops: bool) -> Change
     loop
@@ -44,7 +51,7 @@ wc_stop_continue_exit()
 
     wc_is(wait_change(Children.Pid(child)).unwrap(), child, Change.Stopped(STOP))
 
-    send(i64(child), CONT).unwrap()
+    wc_continue(child)
     wc_is(wait_change(Children.Pid(child)).unwrap(), child, Change.Continued)
     wc_is(wait_change(Children.Pid(child)).unwrap(), child, Change.Ended(Status.Exited(7)))
 
@@ -69,7 +76,7 @@ wc_stops_off_waits_past()
     assert(wc_polled(child, true) == Change.Stopped(STOP), "the child did not stop")
     assert(try_wait_change(Children.Pid(child), stops = false).unwrap().is_none(), "a stopped child ended")
 
-    send(i64(child), CONT).unwrap()
+    wc_continue(child)
     wc_is(wait_change(Children.Pid(child), stops = false).unwrap(), child, Change.Ended(Status.Exited(3)))
 
 @test("try_wait_change answers None while nothing has changed, and the change once it has")
