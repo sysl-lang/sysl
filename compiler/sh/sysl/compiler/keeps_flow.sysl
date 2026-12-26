@@ -82,10 +82,18 @@ cleared_ev(loc: string, at: Span) -> FlowEv = FlowEv(true, loc, "", at, 0)
 kept_at(ev: FlowEv, loc: string) -> KeptAt = KeptAt(loc, ev.how, ev.at, ev.site, ev.home, ev.slots, ev.left)
 
 // What is held along one way through a body, and which locations have been overwritten on it.
+//
+// **A state is copied where a way splits, and most ways change nothing**: a copy shares both lists with what it
+// was copied from until one of the two is written (`own_state`), and each list carries a stamp that a write
+// changes, so two ways meeting with the lists they parted with are told to hold the same without reading them.
 struct PathState
     pending: Buf[KeptAt]
     cleared: Buf[string]
     dead: bool
+    shared: bool = false
+    held_stamp: usize = 0
+    cleared_stamp: usize = 0
+end PathState
 
 // The states a loop's body leaves by, gathered while it is walked: by a `break`, and back to its head.
 struct LoopEdges
@@ -164,7 +172,7 @@ end expr_events_at
 flow_body(w: &FlowWalk, body: TBlock, held: Option[KeptAt] = None)
     val st = fresh_state()
 
-    if held.is_some() then st.pending.push(held.unwrap())
+    if held.is_some() then hold(st, held.unwrap())
 
     flow_stmts(w, body.stmts, st, true)
 
@@ -178,22 +186,62 @@ private fresh_state() -> &PathState = PathState(buf(), buf(), false)
 private dead_state() -> &PathState = PathState(buf(), buf(), true)
 
 private copy_state(s: &PathState) -> &PathState
-    var pending: Buf[KeptAt] = buf()
-    var cleared: Buf[string] = buf()
-
-    for p in s.pending
-        pending.push(p)
-
-    for c in s.cleared
-        cleared.push(c)
-
-    PathState(pending, cleared, s.dead)
+    s.shared = true
+    PathState(s.pending, s.cleared, s.dead, true, s.held_stamp, s.cleared_stamp)
 end copy_state
 
 private assign_state(into: &PathState, from: &PathState)
     into.pending = from.pending
     into.cleared = from.cleared
     into.dead = from.dead
+    into.shared = from.shared
+    into.held_stamp = from.held_stamp
+    into.cleared_stamp = from.cleared_stamp
+end assign_state
+
+// The last stamp given to a list a state holds. An empty list no state has written is 0.
+private var stamps: usize = 0
+
+private fresh_stamp() -> usize
+    stamps += 1
+    stamps
+end fresh_stamp
+
+// Makes both lists `st`'s own, to be written in place.
+private own_state(st: &PathState)
+    if !st.shared then return
+
+    var pending: Buf[KeptAt] = buf()
+    var cleared: Buf[string] = buf()
+
+    for p in st.pending
+        pending.push(p)
+
+    for c in st.cleared
+        cleared.push(c)
+
+    st.pending = pending
+    st.cleared = cleared
+    st.shared = false
+end own_state
+
+// `k` is held on the way `st` is of, if it is not already (`add_kept`).
+private hold(st: &PathState, k: KeptAt)
+    if has_site(st.pending, k) then return
+
+    own_state(st)
+    st.pending.push(k)
+    st.held_stamp = fresh_stamp()
+end hold
+
+// What is held on the way `st` is of, and what it has overwritten, written anew.
+private hold_only(st: &PathState, pending: Buf[KeptAt])
+    st.pending = pending
+    st.held_stamp = fresh_stamp()
+
+private clear_only(st: &PathState, cleared: Buf[string])
+    st.cleared = cleared
+    st.cleared_stamp = fresh_stamp()
 
 // Two ways meeting: what either holds is held, and only what both overwrote is overwritten.
 private join_states(a: &PathState, b: &PathState) -> &PathState
@@ -202,10 +250,22 @@ private join_states(a: &PathState, b: &PathState) -> &PathState
 
     val out = copy_state(a)
 
-    for p in b.pending
-        add_kept(&out.pending, p)
+    // Two ways that parted hold what they parted with in one order, less what each has let go of, so each thing
+    // is looked for from just after the last one found.
+    if a.held_stamp != b.held_stamp
+        var from: usize = 0
 
-    out.cleared = intersect_cleared(a.cleared, b.cleared)
+        for i in 0..<b.pending.len()
+            val at = place_in(a.pending, b.pending[i], from)
+
+            if at < a.pending.len() then from = at + 1 else hold(out, b.pending[i])
+        end for
+    end if
+
+    if a.cleared_stamp != b.cleared_stamp then clear_only(out, intersect_cleared(a.cleared, b.cleared))
+
+    // What `intersect_cleared` answers may be one of the two lists itself.
+    out.shared = true
     out
 end join_states
 
@@ -214,11 +274,21 @@ private same_state(a: &PathState, b: &PathState) -> bool
         return false
     end if
 
-    for p in a.pending
-        if !has_site(b.pending, p) then return false
+    if a.held_stamp != b.held_stamp
+        var from: usize = 0
 
-    for c in a.cleared
-        if !holds_string(b.cleared, c) then return false
+        for i in 0..<a.pending.len()
+            val at = place_in(b.pending, a.pending[i], from)
+
+            if at == b.pending.len() then return false
+
+            from = at + 1
+        end for
+    end if
+
+    if a.cleared_stamp != b.cleared_stamp
+        for i in 0..<a.cleared.len()
+            if b.cleared[i] != a.cleared[i] && !holds_string(b.cleared, a.cleared[i]) then return false
 
     true
 end same_state
@@ -238,13 +308,25 @@ end has_loc
 // each of which escapes; read as one, every one after the first is laid in its frame and released
 // after the frame has gone. A chain's calls all start where its receiver does, and two closures on
 // one line differ by a column at most. So a keep is told by its node (`same_site`).
-private has_site(xs: Buf[KeptAt], k: KeptAt) -> bool
-    for x in xs
-        if same_site(x, k) && x.left == k.left && x.home == k.home && x.loc == k.loc && x.how == k.how
-            return true
+private has_site(xs: Buf[KeptAt], k: KeptAt) -> bool = place_in(xs, k, 0) < xs.len()
 
-    false
-end has_site
+// Where `xs` holds it, looking from `from` on and then before it, or how long `xs` is.
+private place_in(xs: Buf[KeptAt], k: KeptAt, from: usize) -> usize
+    val n = xs.len()
+
+    for step in 0..<n
+        val i = if from + step < n then from + step else from + step - n
+
+        // Told apart by their nodes alone, as nearly all are.
+        if xs[i].site != k.site && xs[i].site != 0 && k.site != 0 then continue
+        if same_keep(xs[i], k) then return i
+    end for
+
+    n
+end place_in
+
+private same_keep(x: KeptAt, k: KeptAt) -> bool =
+    same_site(x, k) && x.left == k.left && x.home == k.home && x.loc == k.loc && x.how == k.how
 
 // Whether two keeps were made by one node. A keep no node made -- an assumption -- is told by where it
 // points, which is all it has.
@@ -263,11 +345,13 @@ intersect_cleared(a: Buf[string], b: Buf[string]) -> Buf[string]
 
     var out: Buf[string] = buf()
 
-    for x in a
-        if holds_string(b, x) || covered_by(b, x) then out.push(x)
+    for i in 0..<a.len()
+        if i < b.len() && a[i] == b[i] || holds_string(b, a[i]) || covered_by(b, a[i]) then out.push(a[i])
 
-    for x in b
-        if !holds_string(out, x) && covered_by(a, x) then out.push(x)
+    for i in 0..<b.len()
+        if i < out.len() && out[i] == b[i] then continue
+        if !holds_string(out, b[i]) && covered_by(a, b[i]) then out.push(b[i])
+    end for
 
     out
 end intersect_cleared
@@ -283,11 +367,13 @@ end covered_by
 // it -- a whole struct written over its fields. Nothing takes back a location an offset was guessed
 // at, nor one that is anywhere at all.
 clears_loc(clear: string, loc: string) -> bool
+    if clear == "" || (clear != "*" && !loc.starts_with(clear)) then return false
     if loc == "" || loc.index_of("?").is_some() then return false
-    if clear == "*" then return true
-    if clear == "" || clear.index_of("?").is_some() then return false
+    if clear == "*" || loc.bytes.len == clear.bytes.len then return true
 
-    loc == clear || loc.starts_with(clear + ".") || loc.starts_with(clear + "[")
+    val next = loc.bytes[clear.bytes.len]
+
+    next == u8('.') || next == u8('[')
 end clears_loc
 
 // **A closure literal a clear takes back was still kept**, and is remembered in `taken_back`: a
@@ -309,35 +395,51 @@ private apply_event(w: &FlowWalk, st: &PathState, ev: FlowEv)
     end if
 
     if !ev.clear && ev.loc.starts_with(CopyMark)
+        if !holds_string(st.cleared, ev.loc) then return
+
         var cleared: Buf[string] = buf()
 
         for c in st.cleared
             if c != ev.loc then cleared.push(c)
 
-        st.cleared = cleared
+        clear_only(st, cleared)
         return
     end if
 
     // A second task started into a handle whose first is still unawaited leaves the first with nobody
     // to await it.
     if !ev.clear && ev.loc.starts_with("j:") && has_loc(st.pending, ev.loc)
-        add_kept(&st.pending, kept_at(ev, ""))
+        hold(st, kept_at(ev, ""))
         return
     end if
 
-    if ev.clear
+    if !ev.clear
+        hold(st, kept_at(ev, ev.loc))
+        return
+    end if
+
+    if clears_any(ev.loc, st.pending)
         var kept: Buf[KeptAt] = buf()
 
         for p in st.pending
             if clears_loc(ev.loc, p.loc) then note_taken_back(w, p) else kept.push(p)
 
-        st.pending = kept
+        hold_only(st, kept)
+    end if
 
-        if !holds_string(st.cleared, ev.loc) then st.cleared.push(ev.loc)
-    else
-        add_kept(&st.pending, kept_at(ev, ev.loc))
+    if !holds_string(st.cleared, ev.loc)
+        own_state(st)
+        st.cleared.push(ev.loc)
+        st.cleared_stamp = fresh_stamp()
     end if
 end apply_event
+
+private clears_any(clear: string, held: Buf[KeptAt]) -> bool
+    for p in held
+        if clears_loc(clear, p.loc) then return true
+
+    false
+end clears_any
 
 // **A location named through a pointer stops naming the same storage once that pointer may have
 // changed** (`deref_name`): what was stored there can no longer be taken back by a store through the
@@ -349,17 +451,32 @@ end apply_event
 // on every way round a loop would otherwise make its locations one mark longer each time round, each a
 // new one, and the loop's head would never stop changing.
 private moved_pointer(st: &PathState, what: string)
-    var pending: Buf[KeptAt] = buf()
-    var cleared: Buf[string] = buf()
+    var held = false
+    var gone = false
 
     for p in st.pending
-        pending.push(if moves(p.loc, what) then p with { loc = unknown_offset(p.loc) } else p)
+        if moves(p.loc, what) && unknown_offset(p.loc) != p.loc then held = true
 
     for c in st.cleared
-        if !moves(c, what) then cleared.push(c)
+        if moves(c, what) then gone = true
 
-    st.pending = pending
-    st.cleared = cleared
+    if held
+        var pending: Buf[KeptAt] = buf()
+
+        for p in st.pending
+            pending.push(if moves(p.loc, what) then p with { loc = unknown_offset(p.loc) } else p)
+
+        hold_only(st, pending)
+    end if
+
+    if gone
+        var cleared: Buf[string] = buf()
+
+        for c in st.cleared
+            if !moves(c, what) then cleared.push(c)
+
+        clear_only(st, cleared)
+    end if
 end moved_pointer
 
 private moves(loc: string, what: string) -> bool
@@ -481,9 +598,6 @@ end flow_stmt
 // only once the piece has finished and stored it, so a way out inside the piece -- `?`, or a `None`
 // arm's `return` -- leaves before there is a task to hold anything.
 private flow_piece(w: &FlowWalk, evs: Buf[FlowEv], st: &PathState, jumps: &Jumps)
-    kc_pieces += 1
-    if st.pending.len() > kc_wide then kc_wide = st.pending.len()
-
     if !jumps.exits && !jumps.loops
         for ev in evs
             apply_event(w, st, ev)
@@ -747,7 +861,7 @@ private without_copies(s: &PathState) -> &PathState
     for c in s.cleared
         if !c.starts_with(CopyMark) then cleared.push(c)
 
-    out.cleared = cleared
+    clear_only(out, cleared)
     out
 end without_copies
 

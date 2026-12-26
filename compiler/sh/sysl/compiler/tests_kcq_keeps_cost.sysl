@@ -1,0 +1,226 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// What the keeps questions cost, held by counts rather than by time (`calls_worked_out`,
+// `moves_worked_out`), on the two shapes a large program costs most in: a chain of calls each made on the
+// last one's answer through an object, and a body of many arms each storing at the places the others do.
+// Then what the walks still have to tell apart where the arms share what they hold.
+
+private kcq_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-kcq").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end kcq_outcome
+
+private kcq_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = kcq_outcome(text)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end kcq_prints
+
+// Refused, with `said` in the diagnostic.
+private kcq_refused(text: string, said: string)
+    if xvr_no_library() then return
+
+    val out = kcq_outcome(text)
+
+    assert_eq(out.1, -1, out.0)
+    assert(out.0.index_of(said).is_some(), out.0)
+end kcq_refused
+
+// The calls and the moves worked out to settle every answer of `text`.
+private kcq_work(text: string) -> (usize, usize)
+    val done = typed_of(text)
+
+    assert(done.reported.is_empty(), if done.reported.is_empty() then "" else done.reported[0].diag.message)
+
+    val calls = calls_worked_out()
+    val moves = moves_worked_out()
+    val _ = settled_keeps(done.an, done.funcs, reached_vtables(done.an))
+
+    (calls_worked_out() - calls, moves_worked_out() - moves)
+end kcq_work
+
+// -- a chain of calls through an object ----------------------------------------------------------
+
+private const kcq_views: string = raw"""
+    trait View
+        size(&self) -> int
+
+        pad(&self, n: int) -> &View
+
+    struct Text
+        n: int
+
+    struct Row
+        inner: &View
+        n: int
+
+    struct Card
+        inner: &View
+        n: int
+
+    impl View for Text
+        size(&self) -> int = self.n
+
+        pad(&self, n: int) -> &View = Row(self, n)
+
+    impl View for Row
+        size(&self) -> int = self.inner.size() + self.n
+
+        pad(&self, n: int) -> &View = Card(self, n)
+
+    impl View for Card
+        size(&self) -> int = self.inner.size() + self.n
+
+        pad(&self, n: int) -> &View = Row(self, n)
+
+    """
+
+// A body making `links` calls, each on what the one before it answered.
+private kcq_chain(links: int) -> string
+    var chain = "v"
+
+    for k in 0..<links
+        chain = chain + s".pad($k)"
+
+    kcq_views + s"tall(v: &View) -> int = $chain.size()\n\nprintln(tall(Text(1)))\n"
+end kcq_chain
+
+@test("kcq: a call through an object is worked out once, however long the chain it is part of")
+kcq_chain_cost()
+    val four = kcq_work(kcq_chain(4)).0
+    val eight = kcq_work(kcq_chain(8)).0
+
+    assert(four > 0)
+
+    // Each link is asked about at each depth of the question it is in, so the cost may grow as the square.
+    assert(eight <= four * 6, s"$four calls worked out for a chain of four, $eight for one of eight")
+end kcq_chain_cost
+
+@test("kcq: a chain through an object runs, and what it is made of is still followed")
+kcq_chain_runs()
+    kcq_prints(kcq_chain(8), "29\n")
+end kcq_chain_runs
+
+// -- many arms storing at the same places --------------------------------------------------------
+
+private const kcq_vm: string = raw"""
+    struct Node
+        n: int
+
+    struct Vm
+        top: *Node
+        low: *Node
+
+    swap(vm: *Vm)
+        val was = vm.top
+
+        vm.top = vm.low
+        vm.low = was
+    end swap
+
+    """
+
+// An interpreter's shape: `arms` arms, each storing at a place every other one stores at, and calling a function
+// that moves what is held there.
+private kcq_arms(arms: int) -> string
+    var lines = ""
+
+    for k in 0..<arms
+        lines = lines + s"        $k ->\n            vm.top = n\n            swap(vm)\n"
+
+    kcq_vm + "step(vm: *Vm, n: *Node, op: int)\n    op match\n" + lines + "        _ -> ()\n\n" +
+        s"    swap(vm)\n${kcq_repeat("    swap(vm)\n", arms)}end step\n"
+end kcq_arms
+
+private kcq_repeat(line: string, times: int) -> string
+    var out = ""
+
+    for _ in 0..<times
+        out = out + line
+
+    out
+end kcq_repeat
+
+@test("kcq: things held at one place are one question to each call, however many arms put them there")
+kcq_arms_cost()
+    val ten = kcq_work(kcq_arms(10)).1
+    val twenty = kcq_work(kcq_arms(20)).1
+
+    assert(ten > 0)
+
+    // Twice the arms are twice the calls and twice the things held, at the same two places.
+    assert(twenty <= ten * 3, s"$ten moves worked out for ten arms, $twenty for twenty")
+end kcq_arms_cost
+
+// -- what the arms still have to tell apart ------------------------------------------------------
+
+private kcq_two(first: string, second: string, after: string) -> string =
+    kcq_vm + "static var spare: Node = Node(7)\n\nstep(vm: *Vm, op: int)\n    var x = Node(1)\n    var y = Node(2)\n\n" +
+        s"    op match\n        0 ->\n${first}        1 ->\n${second}        _ -> ()\n\n${after}end step\n" + raw"""
+
+    var vm = Vm(&spare, &spare)
+
+    for op in 0..2
+        step(&vm, op)
+
+    println(vm.top.n, vm.low.n)
+    """
+
+private const kcq_x: string = "            vm.top = &x\n"
+private const kcq_y: string = "            vm.top = &y\n"
+private const kcq_back: string = "            vm.top = &spare\n"
+private const kcq_after: string = "    vm.top = &spare\n"
+
+@test("kcq: one arm taking an address back leaves the other arm's held")
+kcq_arms_apart()
+    kcq_prints(kcq_two(kcq_x + kcq_back, kcq_y + kcq_back, ""), "7 7\n")
+    kcq_refused(kcq_two(kcq_x + kcq_back, kcq_y, ""), "'y'")
+    kcq_refused(kcq_two(kcq_x, kcq_y + kcq_back, ""), "'x'")
+end kcq_arms_apart
+
+@test("kcq: two addresses held at one place are each refused, and each taken back")
+kcq_one_place()
+    kcq_refused(kcq_two(kcq_x, kcq_y, ""), "'x'")
+    kcq_refused(kcq_two(kcq_x, kcq_y, ""), "'y'")
+    kcq_prints(kcq_two(kcq_x, kcq_y, kcq_after), "7 7\n")
+end kcq_one_place
+
+@test("kcq: two addresses held at one place are both moved by a call that moves what is there")
+kcq_both_moved()
+    kcq_refused(kcq_two(kcq_x, kcq_y, "    swap(vm)\n" + kcq_after), "'x'")
+    kcq_refused(kcq_two(kcq_x, kcq_y, "    swap(vm)\n" + kcq_after), "'y'")
+    kcq_prints(kcq_two(kcq_x, kcq_y, "    swap(vm)\n" + kcq_after + "    vm.low = &spare\n"), "7 7\n")
+end kcq_both_moved
+
+@test("kcq: an address one arm stores and moves is held where that arm left it, and nowhere for the other")
+kcq_arm_moves()
+    val moved = kcq_x + "            swap(vm)\n"
+
+    kcq_refused(kcq_two(moved, kcq_y + kcq_back, kcq_after), "'x'")
+    kcq_prints(kcq_two(moved, kcq_y, kcq_after + "    vm.low = &spare\n"), "7 7\n")
+end kcq_arm_moves
