@@ -950,6 +950,62 @@ println(run())
 7
 ```
 
+**A callee may keep a pointer that leads to the place, and not what the place holds.** Whoever uses the
+former reads the place again, by then overwritten; so a context holding a pointer to the running call's
+frame may be parked, itself or behind something that points at it, before the frame is popped. How the
+callee spells the place it stores to (`c.carrier.after = w`, or through `val k = c.carrier`) makes no
+difference:
+
+```sysl
+struct Frame
+    prev: *Frame
+    n: int
+
+struct Waiter
+    owner: *Context
+
+struct Carrier
+    after: *Waiter
+
+struct Context
+    top: *Frame
+    carrier: *Carrier
+
+park(c: *Context, w: *Waiter)
+    val k = c.carrier
+
+    w.owner = c
+    k.after = w
+
+run(c: *Context, w: *Waiter)
+    var frame = Frame(c.top, 1)
+
+    c.top = &frame
+    park(c, w)
+    c.top = frame.prev
+end run
+
+var carrier = Carrier(null)
+var context = Context(null, &carrier)
+var waiter = Waiter(null)
+
+run(&context, &waiter)
+println(carrier.after.owner.top == null)
+```
+
+```output
+true
+```
+
+A callee storing `c.top` itself anywhere, alone or in one value beside `c`, is refused at the store of
+`&frame`.
+
+A call through a function pointer is asked the same: of the function itself where the body says which it is
+(`val f = &shift`), and otherwise of every function whose address the program takes at a type of those
+parameters and that answer. One doing `c.last = c.next` is refused as it is when called by name; one that
+puts back what it changed before it returns moves nothing. **A pointer that comes out of a `ptr_cast` names no function the compiler can see**, so what the
+function behind it moves within what it is handed is the program's own responsibility.
+
 A callee need not be handed the place to move what it holds: one that copies a module variable into another
 (`shift() = told = next`) moves the pointer too. Where two arguments of a call name one storage
 (`run(&o.cell, o)`), what the callee stores through one parameter and moves on through the other is
