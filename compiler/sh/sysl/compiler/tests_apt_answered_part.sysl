@@ -1,6 +1,7 @@
 module sh.sysl.compiler
 @tests
 
+import sysl.buf.{Buf, buf}
 import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
 import sysl.process.capture
 
@@ -837,6 +838,120 @@ apt_frame_unnamed_pointer()
             println(cell == &bytes[0])
         end main
         """, "true\ntrue\n")
+
+// Bodies that keep their objects as bytes, one of them made by a function pointer handed `c`, which may have
+// answered `c` itself.
+private const apt_byte_frames: string = raw"""
+    import sysl.raw.ptr_cast
+
+    struct Frame
+        prev: *Frame
+        n: int
+
+    struct Root
+        frame: Frame
+        object: *u8
+
+    struct Ctx
+        top: *Frame
+        at: *u8
+
+    struct Holder
+        c: *Ctx
+
+    var bytes: [64]u8 = [0; 64]
+    var context = Ctx(null, null)
+    var cell: *u8 = null
+    var kept: *Ctx = null
+    var held = Holder(null)
+    var hidden: *u8 = null
+
+    elements(p: *u8) -> *u8 = ptr_cast(usize(p) + 8)
+
+    """
+
+// A body that pushes a frame, does `what`, pops it and answers `answer`.
+private apt_byte_body(name: string, params: string, what: string, answer: string) -> string =
+    s"\n$name(c: *Ctx$params) -> *u8\n    var root = Root(Frame(c.top, 1), null)\n\n    c.top = ptr_cast(&root)\n" +
+        s"    root.object = c.at\n    $what\n    c.top = root.frame.prev\n    $answer\nend $name\n"
+
+// The same, storing what `call` answers at the address `at`.
+private apt_byte_store(name: string, call: string, at: string) -> string =
+    apt_byte_body(name, ", ds: *const *u8", s"val x: *u8 = $call\n    val p: **u8 = ptr_cast($at)\n    p[0] = x", "root.object")
+
+private const apt_byte_made: string = "val f: *extern(*Ctx, *u8) -> *u8 = ptr_cast(ds[1])\n    val made = f(c, root.object)"
+
+@test("what a function pointer answered, stored through a raw pointer, however many frames further in")
+apt_frame_pointer_chain()
+    val each = "for i in 0..<2\n        val x: *u8 = three(c, ds)\n        val e: **u8 = ptr_cast(elements(root.object))\n" +
+        s"        e[i] = x\n    $apt_byte_made"
+
+    apt_prints(apt_byte_frames + apt_byte_body("one", ", ds: *const *u8", apt_byte_made, "made") +
+        apt_byte_store("two", "one(c, ds)", "usize(root.object)") +
+        apt_byte_store("three", "two(c, ds)", "elements(root.object)") +
+        apt_byte_body("four", ", ds: *const *u8", each, "made") +
+        apt_byte_store("five", "four(c, ds)", "usize(root.object) + 8usize") +
+        apt_byte_store("six", "five(c, ds)", "usize(root.object)") + raw"""
+
+        finish(c: *Ctx, p: *u8) -> *u8 = p
+
+        main()
+            var ds: [2]*u8 = [null, ptr_cast(&finish)]
+
+            context.at = &bytes[0]
+            println(six(&context, &ds[0]) == &bytes[0])
+            println(context.top == null)
+        end main
+        """, "true\ntrue\n")
+
+// Each of these keeps `c` where a later body finds it, and moves the caller's frame into the object answered.
+@test("a body that keeps the pointer where another may read the frame through it is refused")
+apt_frame_pointer_kept()
+    var text = apt_byte_frames + raw"""
+        same(c: *Ctx) -> *Ctx = c
+
+        as_bytes(c: *Ctx) -> *u8 = ptr_cast(c)
+
+        where() -> **u8 = &hidden
+
+        keep(c: *Ctx) = kept = c
+
+        keep_on(c: *Ctx) = keep(c)
+
+        keep_held(c: *Ctx) = held = Holder(c)
+
+        keep_same(c: *Ctx) = kept = same(c)
+
+        keep_raw(c: *Ctx)
+            val p: **Ctx = ptr_cast(usize(&kept))
+
+            p[0] = c
+        end keep_raw
+
+        keep_bytes(c: *Ctx) = hidden = ptr_cast(c)
+
+        keep_there(c: *Ctx) = where()[0] = as_bytes(c)
+
+        lift(c: *Ctx)
+            val r: *Root = ptr_cast(c.top)
+
+            r.object = ptr_cast(r.frame.prev)
+        end lift
+
+        """
+    var names: Buf[string] = buf()
+    val ways = ["keep(c)\n    lift(kept)", "keep_on(c)\n    lift(kept)", "keep_held(c)\n    lift(held.c)",
+                "keep_same(c)\n    lift(kept)", "keep_raw(c)\n    lift(kept)", "keep_bytes(c)\n    lift(ptr_cast(hidden))",
+                "keep_there(c)\n    lift(ptr_cast(hidden))", "hidden = ptr_cast(c)\n    lift(ptr_cast(hidden))",
+                "where()[0] = as_bytes(c)\n    lift(ptr_cast(hidden))"]
+
+    for i in 0..<ways.len
+        text = text + apt_byte_body(s"b$i", "", ways[i], "root.object") + apt_frame_outer(s"o$i", "", s"b$i(c)")
+        names.push(s"o$i")
+    end for
+
+    apt_refused_in(text, names[..])
+end apt_frame_pointer_kept
 
 // -- by way of another field ----------------------------------------------------------------------------
 

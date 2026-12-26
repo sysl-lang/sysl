@@ -866,6 +866,10 @@ private val ObjectsQ = ":"
 // `same(c) = c` answers no `c.top`, though whoever is answered `c` may read it (`answers_past_pointer`).
 private val PastQ = ","
 
+// Whether a body keeps its parameter anywhere at a type that leads back to one field of what it points at
+// (`shows_itself`).
+private val ShownQ = "("
+
 // **What stands between the field a read question asks about and the type of the object the parameter
 // is** (`#1<.items|Has>`): a body handed an object whose type its caller knows is asked what it does with
 // one of that type, so a call it makes through the object lands in that type's bodies alone.
@@ -1249,6 +1253,7 @@ private answer(cx: &KeepsCx, name: string, i: usize, asked: string) -> KeptWhy
     val read_answering = q.starts_with(ReadAnswersQ)
     val deep = q.starts_with(DeepQ)
     val through_answering = q.starts_with(ThroughAnswersQ)
+    val showing = q.starts_with(ShownQ)
     val through = q == ThroughQ || through_answering || reading || read_answering || deep
 
     cx.settled.get(key) match
@@ -1274,7 +1279,7 @@ private answer(cx: &KeepsCx, name: string, i: usize, asked: string) -> KeptWhy
     if found.is_none()
         if keeping || q == ThroughQ || reading || deep then return extern_kept(cx, name, i)
         if q == ClearsQ then return not_kept()
-        if q == WritesQ then return unseen_answer()
+        if q == WritesQ || showing then return unseen_answer()
         if q == BorrowQ then return KeptWhy(false, s"'$name' has no body in sight", span_zero(), buf())
 
         val said = extern_answers(cx, name, i)
@@ -1345,6 +1350,7 @@ private answer(cx: &KeepsCx, name: string, i: usize, asked: string) -> KeptWhy
     else if q == BorrowQ then walk_borrow(cx, f, i)
     else if q == VesselQ then walk_vessel(cx, f, i)
     else if q == WritesQ then walk_writes(cx, f, i)
+    else if showing then walk_shown(cx, f, i, path_of(q))
     else if q == ThroughQ then walk_through(cx, f, i)
     else if deep then walk_deep(cx, f, i, path_of(q))
     else if through_answering then walk_answers_through(cx, f, i, path_of(q), failing)
@@ -5151,7 +5157,7 @@ private answer_left(t: &Track, name: string, args: Buf[TExpr], ty: Type, depth: 
         val last = if t.steps == 0 || on_the_way(t, args[i], 0) then left else t.steps
 
         for k in left..last
-            for path in hand_paths(t, args[i], k)
+            for path in hand_paths(t, args[i], if t.steps == 0 then 0 else k)
                 val said = answered_left(t.cx, name, i, if t.steps == 0 then CycleStep else k, path)
 
                 if said < 0 then continue
@@ -5169,7 +5175,7 @@ end answer_left
 // or -1 where it is made of nothing read on the way there.
 answered_left(cx: &KeepsCx, name: string, i: usize, steps: int, path: string) -> int
     val along = if path == "" then "" else s"<$path>"
-    val why = summary(cx, name, i, if reads_past(cx, name, i, steps) then ThroughAnswersQ else s"$ReadAnswersQ$steps$along")
+    val why = summary(cx, name, i, if reads_past(cx, name, i, steps) then through_answers_asked(path) else s"$ReadAnswersQ$steps$along")
 
     if !why.kept then -1 else if why.locs.is_empty() then 0 else why.locs[0].left
 end answered_left
@@ -6086,9 +6092,9 @@ private call_moves_lent(t: &Track, name: string, args: Buf[TExpr], paths: Buf[st
 end call_moves_lent
 
 private lets_lent_out(t: &Track, name: string, k: usize, paths: Buf[string], far: int) -> bool
-    if !keeps_of(t.cx, name, k).locs.is_empty() then return true
-
     val own = with_path(paths, t.path)
+
+    if !keeps_of(t.cx, name, k).locs.is_empty() && shows_along(t.cx, name, k, own) then return true
 
     for path in own
         if t.steps == 0
@@ -6107,12 +6113,99 @@ private lets_lent_out(t: &Track, name: string, k: usize, paths: Buf[string], far
 end lets_lent_out
 
 private lets_lent_at(t: &Track, name: string, k: usize, steps: int, path: string, own: Buf[string]) -> bool
-    // What it puts back in such a field, as a body popping a frame of its own does, is asked about there.
+    // What it puts back in such a field, as a body popping a frame of its own does, is asked about there. What
+    // is as many steps short of the value read as the parameter is the parameter itself (`KeptAt.left`).
     for item in read_path_of(t.cx, name, k, steps, path).locs
-        if !is_place_among(item.loc, k, own) then return true
+        if is_place_among(item.loc, k, own) then continue
+        if item.left < steps || shows_along(t.cx, name, k, own) then return true
+    end for
 
     answers_past_pointer(t.cx, name, k, steps, path)
 end lets_lent_at
+
+private shows_along(cx: &KeepsCx, name: string, k: usize, paths: Buf[string]) -> bool
+    for path in paths
+        if shows_itself(cx, name, k, path) then return true
+
+    false
+end shows_along
+
+// **Whether a body keeps its parameter at `i` anywhere at a type that leads back to the field `path` of what it
+// points at** (`hides_along`): `cells[0] = made`, where `made` is the `*u8` a function pointer handed `ctx` answered,
+// holds nothing anybody reads a frame through, and neither does a body handing `ctx` to one that does so. A body
+// out of sight, and a keep that is neither a store of the pointer nor such a call, may.
+private shows_itself(cx: &KeepsCx, name: string, i: usize, path: string) -> bool =
+    summary(cx, name, i, s"$ShownQ<$path>").kept
+
+private walk_shown(cx: &KeepsCx, f: TFunc, i: usize, path: string) -> KeptWhy
+    val marks = f.marks
+
+    if marks.is_async() || !marks.scoped.is_empty() || crossing_kept(f, i).is_some() then return unseen_answer()
+
+    // The stores are found as the keeps are (`walk_kept`), and what is stored is asked about along the field.
+    val t = track(cx, f, i, false)
+    val along = track_along(cx, f, i, false, true, 0, path)
+    val shown: Buf[bool] = buf()
+
+    walk_block_stmts(f.body, with_effects(cx.drops, true, TWalk(false,
+        e -> if shown.is_empty() && expr_shows(t, along, e, path) then shown.push(true),
+        w -> if shown.is_empty() && store_shows(t, along, w.place, w.value, path) then shown.push(true), s -> ())))
+
+    if shown.is_empty() then not_kept() else unseen_answer()
+end walk_shown
+
+private store_shows(t: &Track, along: &Track, place: TExpr, v: TExpr, path: string) -> bool
+    val evs: &EvBuf = EvBuf(buf())
+
+    stored(t, evs, place, v)
+    !evs.items.is_empty() && !(at_a_number(t.cx, t.org, place) && hides_along(along, v, path))
+end store_shows
+
+private expr_shows(t: &Track, along: &Track, e: TExpr, path: string) -> bool
+    val evs: &EvBuf = EvBuf(buf())
+
+    *e.kind match
+        TStore(place, v, _, _) -> return store_shows(t, along, place, v, path)
+        TCall(name, args, _, _) -> return call_shows(t, name, args, path)
+        _ -> ()
+
+    kept_at(t, evs, e)
+    !evs.items.is_empty()
+end expr_shows
+
+private call_shows(t: &Track, name: string, args: Buf[TExpr], path: string) -> bool
+    val evs: &EvBuf = EvBuf(buf())
+
+    handed_closures_kept(t, evs, args)
+    aliased_kept(t, evs, name, args)
+
+    if !evs.items.is_empty() then return true
+
+    for j in 0..<args.len()
+        if !hands_on(t, args[j]) then continue
+        if lends_vessel(t, args[j]) then return true
+        if track_call_locs(t, name, j, args[j]).is_empty() then continue
+        if !is_param_pointer(t, args[j], 0) || !takes_type(t.cx, name, j, param_type(t)) then return true
+        if shows_itself(t.cx, name, j, path) then return true
+    end for
+
+    false
+end call_shows
+
+private takes_type(cx: &KeepsCx, name: string, j: usize, ty: Option[Type]) -> bool
+    val g = cx.find(name)
+
+    if g.is_none() || ty.is_none() || j >= g.unwrap().params.len() then return false
+
+    type_eq(underlying(g.unwrap().params[j].1), underlying(ty.unwrap()))
+end takes_type
+
+private param_type(t: &Track) -> Option[Type]
+    for p in t.func.params
+        if p.0 == t.param then return Some(p.1)
+
+    None
+end param_type
 
 private is_place_among(loc: string, k: usize, paths: Buf[string]) -> bool
     for path in paths
@@ -6158,8 +6251,8 @@ private store_moves_lent(t: &Track, place: TExpr, v: TExpr, paths: Buf[string]) 
     if local_root(t.refs, place).is_some() then return false
 
     first_path(t, place) match
-        Some(p) -> carries(t, v) && !holds_string(paths, p) && !hides_param(t, v, paths)
-        None -> (carries(t, v) && !hides_param(t, v, paths)) || (stepped_through(place) match
+        Some(p) -> carries(t, v) && !holds_string(paths, p)
+        None -> (carries(t, v) && !(at_a_number(t.cx, t.org, place) && hides_param(t, v, paths))) || (stepped_through(place) match
             Some(x) -> through_lent(t, x)
             None -> true)
 end store_moves_lent
@@ -6168,19 +6261,52 @@ end store_moves_lent
 // the locals were lent to** (`reads_again`): what a function pointer answered as a `*u8` may be the `ctx` it was
 // handed, and nobody reads a frame through that.
 private hides_param(t: &Track, v: TExpr, paths: Buf[string]) -> bool
-    if !only_the_pointer(t, v, 0) then return false
+    for path in with_path(paths, t.path)
+        if !hides_along(t, v, path) then return false
 
-    for p in t.func.params
-        if p.0 != t.param then continue
-
-        for path in with_path(paths, t.path)
-            if reads_again(texpr_type(v), p.1, path) then return false
-
-        return true
-    end for
-
-    false
+    true
 end hides_param
+
+// The same of one field.
+private hides_along(t: &Track, v: TExpr, path: string) -> bool = param_type(t) match
+    Some(ty) -> only_the_pointer(t, v, 0) && !reads_again(texpr_type(v), ty, path)
+    None -> false
+
+// **Whether a place is reached through an address worked out as a number**: `p[0]`, where `p` is
+// `ptr_cast(usize(root.object) + 8usize)`, or what a body in sight answers made so. What is put there is the
+// program's own responsibility to read back. A place with a name -- `kept = ptr_cast(ctx)` -- is one any body may
+// read, and cast back.
+private at_a_number(cx: &KeepsCx, org: &Origins, place: TExpr) -> bool = stepped_through(place) match
+    Some(x) -> made_of_number(cx, org, x, 0)
+    None -> false
+
+private made_of_number(cx: &KeepsCx, org: &Origins, x: TExpr, depth: int) -> bool
+    if depth > 8 then return false
+
+    *x.kind match
+        TCast(v, _) -> is_integer_type(texpr_type(v)) || made_of_number(cx, org, v, depth + 1)
+        TLoad(n, _) -> stable_name(org, n) != "" && (org.inits.get(n) match
+            Some(init) -> made_of_number(cx, org, init, depth + 1)
+            None -> false)
+        TCall(name, _, _, _) ->
+            val g = cx.find(name)
+
+            if g.is_none() then return false
+
+            val ans: &Answers = Answers(buf(), buf(), false)
+
+            for w in ways_answered(g.unwrap())
+                if w.failure.is_some() then return false
+
+                answer_leaves(w.value, ans)
+            end for
+
+            for w in ans.items
+                if !made_of_number(cx, origins_of(cx, g.unwrap()), w.value, depth + 1) then return false
+
+            !ans.items.is_empty()
+        _ -> false
+end made_of_number
 
 // The pointer the last step to a place goes through.
 private stepped_through(place: TExpr) -> Option[TExpr] = *place.kind match
