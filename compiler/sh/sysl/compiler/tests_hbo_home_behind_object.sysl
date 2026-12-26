@@ -267,9 +267,8 @@ hbo_shorter_block()
 
 private hbo_back(poke: string, go: string, work: string, run: string) -> string =
     "struct M\n    a: int\n    peer: *M\n    last: *M\n    other: *M\n\n" +
-        "trait Bus\n    poke(*self)\n    seen(*self) -> *M\n    set(*self, v: *M)\n\n" +
+        "trait Bus\n    poke(*self)\n    seen(*self) -> *M\n\n" +
         s"impl Bus for M\n    poke(*self)\n        $poke\n\n    seen(*self) -> *M = self.last\n\n" +
-        "    set(*self, v: *M)\n        self.last = v\n\n" +
         "struct Wire\n    bus: *Bus\n    kept: *M\n\n" +
         "machine(a: int) -> M = M(a, null, null, null)\n\n" +
         s"static var spare = machine(0)\nstatic var out: *M = &spare\n\n$go\n\n" +
@@ -306,9 +305,9 @@ end hbo_two_back_deeper
 
 @test("put back by the machine its own points at, which is itself")
 hbo_back_in_itself()
-    val go = "hop(m: *M)\n    m.last = m.peer\n\n" + HboGo
+    val go = "hop(m: *M)\n    m.last = m.peer\n\ngo(w: *Wire)\n    hop(w.kept.other)"
 
-    hbo_prints(hbo_back("hop(self.other)", go, HboCall, HboLine), "2\n")
+    hbo_prints(hbo_back(HboTwo, go, "    var both = Wire(m, m)\n\n    go(&both)", HboLine), "2\n")
 end hbo_back_in_itself
 
 // The method written as one expression, whose value is a store's and nobody's answer.
@@ -334,13 +333,20 @@ hbo_two_back_direct_then_out()
 end hbo_two_back_direct_then_out
 
 @test("read two steps in and put in module storage")
-hbo_two_back_module() = hbo_refused(hbo_back("out = self.peer.peer", HboGo, HboCall, HboLine), HboHeld)
+hbo_two_back_module()
+    val go = "go(w: *Wire)\n    out = w.bus.seen().peer"
+
+    hbo_refused(hbo_back(HboTwo, go, "    m.last = m.peer\n" + HboCall, HboLine), HboHeld)
+    hbo_refused(hbo_back("out = self.peer.peer", HboGo, HboCall, HboLine), "through its parameter 'self' outlive")
+end hbo_two_back_module
 
 @test("read two steps in and put in another object")
 hbo_two_back_another()
     val run = HboLine.replace_all("    work(&one)\n", "    x.other = &spare\n    work(&one)\n")
 
-    hbo_refused(hbo_back("self.peer.other.last = self.peer.peer", HboGo, HboCall, run), HboHeld)
+    val go = "go(w: *Wire)\n    val x = w.kept.peer\n\n    x.other.last = x.peer"
+
+    hbo_refused(hbo_back(HboTwo, go, "    var both = Wire(m, m)\n\n    go(&both)", run), HboHeld)
 end hbo_two_back_another
 
 @test("read two steps in and put in the object the function between holds beside it")
