@@ -1,6 +1,7 @@
 module sh.sysl.compiler
 
 import sh.sysl.parsing.*
+import sysl.buf.Buf
 
 // **An `opaque struct` withholds its layout from every module but the one declaring it**
 // (`reference/ffi.md § opaque`). Outside, the type is incomplete exactly as C's `struct foo;` is, and
@@ -100,12 +101,12 @@ end stride_known
 // none.
 //
 // **A body read at type arguments has the layout of whatever they stand for**, so a generic such as
-// `Buf` serves the module that declares an opaque type; what the body wrote out itself was refused
-// when it was read at its definition. A struct with no fields has no layout to have.
+// `Buf` serves the module that declares an opaque type. One the body names itself, at arguments that
+// have nothing to do with it, is refused as anywhere. A struct with no fields has no layout to have.
 private hidden_at_instance(cx: &Analyzer, ty: Type) -> Option[&StructType] = underlying(ty) match
     Array(_, elem, _) -> hidden_at_instance(cx, *elem)
     Struct(d) ->
-        if opaque_outside(cx.an, cx.scope, d.base) && !at_type_arguments(cx) then Some(d)
+        if opaque_outside(cx.an, cx.scope, d.base) && !came_as_argument(cx, d.base) then Some(d)
         else fieldless_part(ty, 0)
     other -> fieldless_part(other, 0)
 
@@ -137,11 +138,29 @@ private fieldless_part(ty: Type, depth: int) -> Option[&StructType]
     None
 end fieldless_part
 
-// Whether the body being read is an instance's: a method's own `Self` is no argument, and neither is a
-// parameter standing for itself, as each does where the body is read at its definition.
-private at_type_arguments(cx: &Analyzer) -> bool
+// Whether the struct `base` reached the body being read through a type argument. A method's own `Self` is
+// no argument, the method having been written about that one type.
+private came_as_argument(cx: &Analyzer, base: string) -> bool
     for b in cx.subst
-        if b.name != "Self" && !mentions_abstract(b.ty) then return true
+        if b.name != "Self" && mentions_struct(b.ty, base) then return true
 
     false
-end at_type_arguments
+end came_as_argument
+
+private mentions_struct(t: Type, base: string) -> bool = t match
+    Struct(d) -> d.base == base || any_mentions_struct(d.targs, base)
+    Enum(d) -> any_mentions_struct(d.targs, base)
+    Ptr(inner, _, _) -> mentions_struct(*inner, base)
+    Ref(inner, _, _) -> mentions_struct(*inner, base)
+    Weak(inner) -> mentions_struct(*inner, base)
+    Array(_, elem, _) -> mentions_struct(*elem, base)
+    Slice(elem, _) -> mentions_struct(*elem, base)
+    Volatile(inner) -> mentions_struct(*inner, base)
+    _ -> false
+
+private any_mentions_struct(ts: Buf[Type], base: string) -> bool
+    for t in ts
+        if mentions_struct(t, base) then return true
+
+    false
+end any_mentions_struct
