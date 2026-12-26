@@ -2416,7 +2416,9 @@ a '*extern(@keeps *int) -> unit' may keep its parameter 1 past the call, and a '
 ```
 
 What a call through a `@lets_out` type may be handed is in
-[memory](/reference/memory/#a-callable-that-keeps-what-it-is-handed).
+[memory](/reference/memory/#a-callable-that-keeps-what-it-is-handed). An object that a function behind
+a `@lets_out` pointer adopts with `from_raw` is its own, and
+[may be kept](/reference/memory/#a-counted-reference-given-up-as-a-pointer).
 
 ### A parameter passed by name
 

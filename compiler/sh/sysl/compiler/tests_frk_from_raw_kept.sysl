@@ -1,0 +1,364 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A body behind a `@lets_out` function pointer may keep the object it adopts with `from_raw`**
+// (`reference/memory.md § A counted reference given up as a pointer`): the pointer brought a count with
+// it, so what is kept is a reference that owns the object, not an address somebody lent. A thread's entry
+// is the usual one -- `spawn(&entry, obj.into_raw())` -- and `spawn` marks its body `@lets_out`.
+//
+// The matrix crosses how the body lets go of the object (stored whole, pushed, what it holds pushed out of
+// a buffer behind a lock, kept by a callee that adopts, kept in an endless loop) with how the body is
+// reached (`spawn`, `spawn_on`, a pointer of the program's own, by name) and with what it was handed (an
+// object given up, a local's address, an object whose field holds a local's address, a parameter the
+// caller handed on).
+//
+// Skipped cells, and why: a trait's method and a closure (neither is started on a pointer `into_raw` gave
+// away: the declaration's `@keeps` says what they keep); an `extern` taking the pointer beside the function (its
+// declaration is trusted, `@keeps` among it).
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private frk_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-frk").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", frk_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end frk_outcome
+
+private frk_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = frk_outcome(text)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+
+private frk_refused(text: string, part: string)
+    if xvr_no_library() then return
+
+    val out = frk_outcome(text)
+
+    assert_eq(out.1, -1, out.0)
+    assert(out.0.index_of(part).is_some(), out.0)
+
+private const frk_prelude: string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.raw.from_raw
+    import sysl.threads.*
+
+    struct Core
+        n: int
+        p: *int
+
+    impl Drop for Core
+        drop(self) = println("dropped", self.n)
+
+    static var spare = 0
+    static var kept: Buf[&sync Core] = buf()
+    static var raw: *Core = null
+    static var at: *int = &spare
+    var room: [131072]u8 = [0; 131072]
+
+    core(n: int) -> &sync Core = Core(n, &spare)
+
+    """
+
+// -- accepted ------------------------------------------------------------------------------------
+
+@test("a thread's body keeps the object it adopts, which lives as long as it is kept")
+frk_spawn_keeps()
+    frk_prints(raw"""
+        entry(p: *Core)
+            val c: &sync Core = from_raw(p)
+            kept.push(c)
+
+        main()
+            spawn(&entry, core(42).into_raw()).unwrap().join()
+            println(kept[0].n)
+            kept = buf()
+            println("end")
+        """, "42\ndropped 42\nend\n")
+
+@test("a body started by spawn_on keeps the object it adopts")
+frk_spawn_on_keeps()
+    frk_prints(raw"""
+        entry(p: *Core)
+            kept.push(from_raw(p))
+
+        main()
+            spawn_on(room[..], &entry, core(42).into_raw()).unwrap().join()
+            println(kept[0].n)
+            kept = buf()
+        """, "42\ndropped 42\n")
+
+@test("a thread's body keeps what it takes out of a queue behind the adopted object's lock")
+frk_queue_behind_lock()
+    frk_prints(raw"""
+        struct Queue
+            reqs: Buf[&sync Core]
+
+        struct Db
+            m: Mutex[Queue]
+
+        entry(p: *Db)
+            val db: &sync Db = from_raw(p)
+            val s = db.m.lock_raw()
+            val reqs = s.reqs
+
+            s.reqs = buf()
+            db.m.unlock_raw()
+
+            for c in reqs
+                kept.push(c)
+
+        main()
+            val b = buf[&sync Core]()
+
+            b.push(core(42))
+
+            val db: &sync Db = Db(Mutex.new(Queue(b)))
+
+            spawn(&entry, db.into_raw()).unwrap().join()
+            println(kept[0].n)
+        """, "42\n")
+
+@test("a thread's body whose callee adopts and keeps the object")
+frk_callee_adopts()
+    frk_prints(raw"""
+        adopt(q: *Core)
+            val c: &sync Core = from_raw(q)
+            kept.push(c)
+
+        entry(p: *Core) = adopt(p)
+
+        main()
+            spawn(&entry, core(42).into_raw()).unwrap().join()
+            println(kept[0].n)
+        """, "42\n")
+
+@test("a function pointer of the program's own marked @lets_out reaches a body that keeps what it adopts")
+frk_own_pointer()
+    frk_prints(raw"""
+        entry(p: *Core)
+            kept.push(from_raw(p))
+
+        call(f: *extern(@lets_out *Core) -> unit, p: *Core) = f(p)
+
+        main()
+            call(&entry, core(42).into_raw())
+            println(kept[0].n)
+        """, "42\n")
+
+@test("a body that keeps what it adopts is called by name with an object given up")
+frk_by_name()
+    frk_prints(raw"""
+        entry(p: *Core)
+            kept.push(from_raw(p))
+
+        main()
+            entry(core(41).into_raw())
+            spawn(&entry, core(42).into_raw()).unwrap().join()
+            println(kept[0].n + kept[1].n)
+        """, "83\n")
+
+// -- refused -------------------------------------------------------------------------------------
+
+@test("a body that keeps the pointer beside the object it adopts is refused")
+frk_pointer_kept_too()
+    frk_refused(raw"""
+        entry(p: *Core)
+            val c: &sync Core = from_raw(p)
+            raw = p
+            kept.push(c)
+
+        main()
+            spawn(&entry, core(42).into_raw()).unwrap().join()
+        """, "'entry' keeps its parameter 'p' (it is stored in 'raw')")
+
+@test("a body that keeps the pointer through a callee that also adopts it is refused, the two calling each other")
+frk_pointer_kept_by_callee()
+    frk_refused(raw"""
+        one(a: *Core, b: *Core, n: int)
+            if n == 0
+                raw = a
+            else
+                two(b, a, n - 1)
+
+        two(a: *Core, b: *Core, n: int) = one(a, b, n)
+
+        entry(p: *Core)
+            two(&other, p, 1)
+            kept.push(from_raw(p))
+
+        var other = Core(1, &spare)
+
+        main()
+            spawn(&entry, core(42).into_raw()).unwrap().join()
+        """, "'entry' keeps its parameter 'p'")
+
+@test("spawn of a local's address is refused, whatever the body adopts")
+frk_spawn_local()
+    frk_refused(raw"""
+        entry(p: *Core)
+            kept.push(from_raw(p))
+
+        main()
+            var c = Core(42, &spare)
+            spawn(&entry, &c).unwrap().join()
+        """, "'spawn' keeps its parameter 'arg' (it reaches another concurrency domain), and '&c' is the address of a local of 'main'")
+
+@test("spawn of an object whose field holds a local's address is refused")
+frk_spawn_holding_local()
+    frk_refused(raw"""
+        entry(p: *Core)
+            kept.push(from_raw(p))
+
+        main()
+            var n = 5
+            val c: &sync Core = Core(42, &n)
+            spawn(&entry, c.into_raw()).unwrap().join()
+        """, "holds the address of a local of 'main'")
+
+@test("a local's address handed through a @lets_out pointer a body behind which adopts and keeps is refused")
+frk_pointer_local()
+    frk_refused(raw"""
+        entry(p: *Core)
+            kept.push(from_raw(p))
+
+        call(f: *extern(@lets_out *Core) -> unit)
+            var c = Core(42, &spare)
+            f(&c)
+
+        main() = call(&entry)
+        """, "'&c' is the address of a local of 'call'")
+
+@test("a wrapper handing its parameter to such a pointer keeps it")
+frk_pointer_wrapper()
+    frk_refused(raw"""
+        entry(p: *Core)
+            kept.push(from_raw(p))
+
+        call(f: *extern(@lets_out *Core) -> unit, q: *Core) = f(q)
+
+        main()
+            var c = Core(42, &spare)
+            call(&entry, &c)
+        """, "'call' keeps its parameter 'q'")
+
+@test("an object whose field holds a local's address, handed to such a pointer, is refused")
+frk_pointer_holding_local()
+    frk_refused(raw"""
+        entry(p: *Core)
+            kept.push(from_raw(p))
+
+        call(f: *extern(@lets_out *Core) -> unit)
+            var n = 5
+            val c: &sync Core = Core(42, &n)
+            f(c.into_raw())
+
+        main() = call(&entry)
+        """, "holds the address of a local of 'call'")
+
+@test("a body called by name with a local's address is refused where it keeps what it adopts")
+frk_by_name_local()
+    frk_refused(raw"""
+        entry(p: *Core)
+            kept.push(from_raw(p))
+
+        go()
+            var c = Core(42, &spare)
+            entry(&c)
+
+        main()
+            spawn(&entry, core(42).into_raw()).unwrap().join()
+            go()
+        """, "'entry' keeps its parameter 'p'")
+
+// -- a method putting what it reads out of its object in a buffer the object holds ------------------
+//
+// A `Buf` is a handle, and the one an object holds may be a module variable's: what is pushed there may
+// outlive the object. `self.running` below is `all`, and the element pushed holds the address of a local.
+
+private const frk_exec: string = raw"""
+    struct Txn
+        p: *int
+
+    static var all: Buf[&Txn] = buf()
+
+    struct Conn
+        open: Buf[&Txn]
+        running: Buf[&Txn]
+
+        find(self) -> &Txn = self.open[0]
+
+    impl Exec for Conn
+        start(*self) = self.running.push(self.find())
+
+    go(e: &Exec) = e.start()
+
+    """
+
+@test("a method pushing what it reads out of its object into a buffer the object holds is refused")
+frk_shared_buffer()
+    frk_refused(raw"""
+        trait Exec
+            start(*self)
+        """ + "\n" + frk_exec + raw"""
+        frame()
+            var n = 42
+            val t: &Txn = Txn(&spare)
+            val c: &Conn = Conn(buf(), all)
+
+            c.open.push(t)
+            t.p = &n
+            go(c)
+
+        main()
+            frame()
+            println(*all[0].p)
+        """, "writing '@keeps(self)' above the declaration of 'start' in 'Exec'")
+
+@test("the same method is accepted where the trait declares it @keeps(self)")
+frk_shared_buffer_declared()
+    frk_prints(raw"""
+        trait Exec
+            @keeps(self)
+            start(*self)
+        """ + "\n" + frk_exec + raw"""
+        main()
+            val c: &Conn = Conn(buf(), all)
+
+            c.open.push(Txn(&spare))
+            go(c)
+            println(*all[0].p)
+        """, "0\n")
+
+@test("a body behind an unmarked pointer that keeps what it adopts is refused, and told of the mark")
+frk_unmarked()
+    frk_refused(raw"""
+        entry(p: *Core)
+            kept.push(from_raw(p))
+
+        call(f: *extern(*Core) -> unit) = f(core(42).into_raw())
+
+        main() = call(&entry)
+        """, "marking the parameter '@lets_out' in the function pointer type its address is taken at: '*extern(@lets_out *Core) -> unit'")

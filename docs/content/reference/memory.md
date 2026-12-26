@@ -5165,6 +5165,66 @@ the count back twice. The header sits a fixed distance before the payload whiche
 box has — the count alone, or the count, the destructor and the weak count beside a `weak` — so a type
 that is weakened, destroyed or neither round-trips the same.
 
+**A function reached through a pointer may keep the object it adopts** where the pointer's type marks the
+parameter [`@lets_out`](/reference/types/#what-the-callable-reads-may-outlive-the-call-lets_out), as
+`sysl.threads.spawn` marks a thread's body: the count came with the pointer, so what is kept owns the
+object, and the mark lets out what the object holds. Keeping the pointer itself is still refused. A call
+through such a pointer is held to it: where a function the pointer may hold keeps what it adopts, the
+argument is taken as kept, and the address of a local is refused.
+
+```sysl
+import sysl.buf.{Buf, buf}
+import sysl.raw.from_raw
+import sysl.threads.spawn
+
+struct Job
+    n: int
+    out: *int
+
+static var spare = 0
+static var finished: Buf[&sync Job] = buf()
+
+work(p: *Job)
+    val job: &sync Job = from_raw(p)
+
+    finished.push(job)
+
+val job: &sync Job = Job(7, &spare)
+
+spawn(&work, job.into_raw()).unwrap().join()
+println(finished[0].n)
+```
+
+```output
+7
+```
+
+```sysl
+import sysl.raw.from_raw
+
+struct Job
+    n: int
+    out: *int
+
+static var spare = 0
+static var last: Option[&Job] = None
+
+work(p: *Job)
+    last = Some(from_raw(p))
+
+run(f: *extern(@lets_out *Job) -> unit)
+    var job = Job(7, &spare)
+
+    f(&job)
+end run
+
+run(&work)
+```
+
+```error
+may reach 'work', which keeps its parameter 'p' (it is stored in 'last'), and '&job' is the address of a local of 'run'
+```
+
 ```sysl
 struct Db
     n: int

@@ -183,6 +183,9 @@ struct KeepsCx
     // answered it (`passes_object_answer`).
     passes: Map[string, bool]
 
+    // Every function whose address is taken, with each type it is taken at (`pointer_keeps`).
+    taken_at: Buf[(string, Type)] = buf()
+
     // What the questions about storage a body names for itself gather (`keeps_named.sysl`).
     named: &NamedStorage = NamedStorage()
 
@@ -329,6 +332,8 @@ private note_addressed(cx: &KeepsCx, e: TExpr)
         TFuncAddr(name, _, ty) ->
             val marks = pointer_marks(ty)
 
+            cx.taken_at.push((name, ty))
+
             // Each parameter keeps the weaker of the two marks: `@lets_out` where one taking says
             // `@keeps` and the other `@lets_out`, nothing where either says nothing.
             if cx.addressed.has(name)
@@ -398,7 +403,38 @@ end through_param
 // kept anywhere, with everything read through it, by whatever function the pointer holds. A parameter
 // marked `@lets_out` is borrowed for the call, and only what is read through it may be kept anywhere
 // (`pointer_through`).
-pointer_keeps(cx: &KeepsCx, callee: TExpr, j: usize) -> Buf[(string, KeptAt)] = pointer_marked(callee, j, false)
+//
+// **What a function behind a `@lets_out` pointer adopts with `from_raw`, it may keep**
+// (`refuse_promised`), and the mark says only that what is read through the parameter may be. So the
+// argument is taken as kept wherever a function the pointer may hold does that: `from_raw` of an address
+// that is a local's is then refused where the local is handed over, as it is at a call by name.
+pointer_keeps(cx: &KeepsCx, callee: TExpr, j: usize) -> Buf[(string, KeptAt)]
+    val out = pointer_marked(callee, j, false)
+    val ty = texpr_type(callee)
+
+    if !out.is_empty() || !marks_lets_out(pointer_marks(ty), j) then return out
+
+    for item in cx.taken_at
+        if !same_parameters(item.1, ty) || !pointer_reads_licensed(cx, item.0, j) then continue
+
+        val body = endless_keeps_of(cx, item.0, j)
+
+        if body.kept
+            out.push((item.0, KeptAt("", body.how, span_zero(), 0)))
+            return out
+        end if
+    end for
+
+    out
+end pointer_keeps
+
+// Whether a pointer of one function type may hold a function whose address was taken at the other: the marks
+// a type carries are a promise, and choose no function.
+private same_parameters(a: Type, b: Type) -> bool = underlying(a) match
+    CFn(aps, ar, _) -> underlying(b) match
+        CFn(bps, br, _) -> types_eq(aps, bps) && type_eq(*ar, *br)
+        _ -> false
+    _ -> false
 
 // What a call through a function pointer keeps at its argument `j` -- or, `reads`, of what it reads
 // through it: anywhere where its type marks it, `@keeps` for the argument itself, `@lets_out` or
@@ -735,6 +771,11 @@ private ask_every_question(cx: &KeepsCx, f: TFunc)
         answers_of(cx, f.name, i)
         raw_answers_of(cx, f.name, i)
         borrow_of(cx, f.name, i)
+
+        if pointer_reads_licensed(cx, f.name, i)
+            endless_keeps_of(cx, f.name, i)
+            unadopted_keeps_of(cx, f.name, i)
+        end if
 end ask_every_question
 
 // The functions `f`'s body calls by name, in the order they are written, a name once for each call.
@@ -780,6 +821,10 @@ private val WritesQ = "*"
 // What a body keeps where a `loop` nothing leaves is one more way out (`walk_kept_endless`): asked of a
 // body a starter may run past its own return, and of every callee such a body hands the parameter to.
 private val EndlessQ = ";"
+
+// The same, of a body reached through a `@lets_out` function pointer, leaving out what it keeps only as the
+// counted reference `from_raw` made of the parameter (`unadopted_keeps_of`).
+private val UnadoptedQ = "-"
 
 // What a body does with what a module variable holds as it begins (`module_moves_of`): the mark, how many
 // steps through it is asked about, and the location.
@@ -827,6 +872,11 @@ keeps_of(cx: &KeepsCx, name: string, i: usize) -> KeptWhy = summary(cx, name, i,
 // never returns holds what its endless loop holds for as long as that body runs, which is past the call
 // that started it.
 private endless_keeps_of(cx: &KeepsCx, name: string, i: usize) -> KeptWhy = summary(cx, name, i, EndlessQ)
+
+// **The same, but for what is adopted**: `from_raw(p)` takes over the count `into_raw` gave away with the
+// pointer, so the reference it answers owns the object, and keeping that keeps no borrowed address. What
+// is read out of the object is another question (`deep_of`), which the type's `@lets_out` answers.
+private unadopted_keeps_of(cx: &KeepsCx, name: string, i: usize) -> KeptWhy = summary(cx, name, i, UnadoptedQ)
 
 // **What the body of `name` itself keeps of the argument at `i`, with no promise in the way.** A
 // parameter a call keeps by promise (`lent_by_rule`) is answered `not kept` to every caller, and the
@@ -1150,7 +1200,7 @@ private answer(cx: &KeepsCx, name: string, i: usize, asked: string) -> KeptWhy
     val rest = if failing then asked[FailsQ.bytes.len..<asked.bytes.len] else asked
     val objects = rest.starts_with(ObjectsQ)
     val q = if objects then rest[ObjectsQ.bytes.len..<rest.bytes.len] else rest
-    val keeping = q == KeepsQ || q == EndlessQ
+    val keeping = q == KeepsQ || q == EndlessQ || q == UnadoptedQ
     val reading = q.starts_with(ReadQ)
     val read_answering = q.starts_with(ReadAnswersQ)
     val deep = q.starts_with(DeepQ)
@@ -1242,6 +1292,7 @@ private answer(cx: &KeepsCx, name: string, i: usize, asked: string) -> KeptWhy
 
     val walked = if objects then walk_object_answers(cx, f, i, q, failing)
     else if q == EndlessQ then walk_kept_endless(cx, f, i)
+    else if q == UnadoptedQ then walk_unadopted(cx, f, i)
     else if keeping then walk_kept(cx, f, i)
     else if q == ClearsQ then walk_clears(cx, f)
     else if q.starts_with(ModuleQ) then walk_module(cx, f, q)
@@ -1778,8 +1829,9 @@ private lent_by_rule(cx: &KeepsCx, f: TFunc, i: usize) -> bool
     if trait_of(cx, f.name).is_some() then return true
 
     // A function whose address is only ever taken at a type marking the parameter `@keeps` was
-    // promised nothing about it either.
-    cx.addressed.has(f.name) && !pointer_licensed(cx, f.name, i)
+    // promised nothing about it either, and one taken at a type marking it `@lets_out` may keep what it
+    // adopts of it (`pointer_keeps`), so a call that sees the body is held to what the body keeps.
+    cx.addressed.has(f.name) && !pointer_licensed(cx, f.name, i) && !pointer_reads_licensed(cx, f.name, i)
 end lent_by_rule
 
 // **Whether the trait method `f` implements declares its parameter `i` `@keeps`** (`keeping`) or
@@ -2590,6 +2642,10 @@ struct Track
     // The locals whose fields may be moved by something the walk does not see (`loose_locals`), once asked.
     loose: Option[Buf[string]]
 
+    // A walk that does not follow the counted reference `from_raw` makes of what is tracked, nor lets a
+    // callee do so (`unadopted_keeps_of`).
+    unadopted: bool = false
+
     holds(self, name: string) -> bool = holds_string(if self.named then self.direct else self.held, name)
 
     // Whether a local holds what is tracked at the piece being asked.
@@ -2608,11 +2664,12 @@ private track(cx: &KeepsCx, f: TFunc, i: usize, raw: bool) -> &Track = track_as(
 private track_as(cx: &KeepsCx, f: TFunc, i: usize, raw: bool, through: bool, steps: int) -> &Track =
     track_along(cx, f, i, raw, through, steps, "")
 
-private track_along(cx: &KeepsCx, f: TFunc, i: usize, raw: bool, through: bool, steps: int, path: string) -> &Track
+private track_along(cx: &KeepsCx, f: TFunc, i: usize, raw: bool, through: bool, steps: int, path: string,
+                    unadopted: bool = false) -> &Track
     val org = origins_of(cx, f)
     val t: &Track = Track(cx, func_home(cx.an, plain_name(f.name)), buf(), buf(), false, not_kept(), org, raw, through,
                           steps, buf(), buf(), false, round_handles(cx, org, f), f, false, field_of(path), "", buf(), false,
-                          buf(), buf(), false, buf(), buf(), buf(), false, None, own_of(path), buf(), None)
+                          buf(), buf(), false, buf(), buf(), buf(), false, None, own_of(path), buf(), None, unadopted)
 
     if i < f.params.len()
         t.fields.push((f.params[i].0, ""))
@@ -2686,6 +2743,11 @@ private walk_kept(cx: &KeepsCx, f: TFunc, i: usize) -> KeptWhy = walk_kept_as(cx
 // sees it, whose frame lasts as long; but a pointer may be handed to a starter -- `Context.start`,
 // `spawn` -- that returns while the body runs on, so there the loop is one more way out.
 private walk_kept_endless(cx: &KeepsCx, f: TFunc, i: usize) -> KeptWhy = walk_track(track(cx, f, i, false), i, true)
+
+// The same, leaving out what is kept only as the reference `from_raw` made of the parameter
+// (`unadopted_keeps_of`).
+private walk_unadopted(cx: &KeepsCx, f: TFunc, i: usize) -> KeptWhy =
+    walk_track(track_along(cx, f, i, false, false, 0, "", true), i, true)
 
 private walk_kept_as(cx: &KeepsCx, f: TFunc, i: usize, promised: bool) -> KeptWhy
     val t = track(cx, f, i, false)
@@ -3427,7 +3489,9 @@ private value_read_in(t: &Track, arg: TExpr) -> bool =
 // What a callee keeps of the argument at `j`, asked as the walk is: where a `loop` nothing leaves is a
 // way out of the walk, it is one out of the callee too (`endless_keeps_of`).
 private track_kept_of(t: &Track, name: string, j: usize) -> KeptWhy =
-    if t.endless then endless_keeps_of(t.cx, name, j) else keeps_of(t.cx, name, j)
+    if t.unadopted then unadopted_keeps_of(t.cx, name, j)
+    else if t.endless then endless_keeps_of(t.cx, name, j)
+    else keeps_of(t.cx, name, j)
 
 private track_call_locs(t: &Track, name: string, j: usize, arg: TExpr) -> Buf[KeptAt]
     val kept = track_kept_of(t, name, j).locs
@@ -5175,7 +5239,7 @@ private carries(t: &Track, e: TExpr) -> bool = *e.kind match
     // A pointer `into_raw` answered is made of the reference it came from, as a box is of its
     // payload, and one adopted back is made of the pointer.
     TIntoRaw(v, _) -> carries(t, v)
-    TFromRaw(p, _) -> carries(t, p)
+    TFromRaw(p, _) -> !t.unadopted && carries(t, p)
 
     // **An address as an integer is a number**: `usize(p)` holds nothing the analysis follows, and a
     // `ptr_cast` that makes a pointer of it again is unchecked.
@@ -8942,11 +9006,21 @@ private refuse_promised(cx: &KeepsCx, faults: &KeepFaults, f: TFunc)
             // A function pointer or an erased closure may be what a starter hands to a fiber or a
             // thread, which runs on after the starter returns (`walk_kept_endless`).
             val started = if closure then cx.erased.has(f.name) else addressed
-            val w = if started then walk_kept_endless(cx, f, i) else walk_kept(cx, f, i)
+
+            // **An object the body adopts of a `@lets_out` parameter with `from_raw` is its own to keep**: the
+            // count came with the pointer, and the mark answers for what the object holds. A caller handing
+            // a pointer no count came with is held to what the body keeps (`pointer_keeps`).
+            val adopts = !closure && pointer_reads_licensed(cx, f.name, i)
+
+            val w = if adopts then unadopted_keeps_of(cx, f.name, i)
+            else if started then walk_kept_endless(cx, f, i)
+            else walk_kept(cx, f, i)
 
             if w.kept
                 faults.items.push((scope, w.at, promise_broken(cx, f, f.params[i].0, w.how, closure, trait_name) +
-                                   (if closure then marked_hint(f, i) else keeps_hint(cx, f, i, trait_name))))
+                                   (if closure then marked_hint(f, i)
+                                    else if !adopts && adopts_all(cx, f, i, trait_name) then pointer_hint(f, i, "@lets_out")
+                                    else keeps_hint(cx, f, i, trait_name))))
                 continue
             end if
         end if
@@ -8976,6 +9050,11 @@ private refuse_promised(cx: &KeepsCx, faults: &KeepFaults, f: TFunc)
             faults.items.push((scope, f.span, answers_broken(cx, f, f.params[i].0, trait_name.unwrap())))
         end if
 end refuse_promised
+
+// Whether a function reached through a pointer keeps its parameter only as the reference `from_raw` made of
+// it, which a type marking the parameter `@lets_out` lets it do.
+private adopts_all(cx: &KeepsCx, f: TFunc, i: usize, trait_name: Option[string]) -> bool =
+    trait_name.is_none() && cx.addressed.has(f.name) && !unadopted_keeps_of(cx, f.name, i).kept
 
 // **The way a trait's implementation may keep what it is handed**: the trait's own declaration of the
 // method says so, with `@keeps` naming the parameter.
