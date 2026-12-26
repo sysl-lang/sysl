@@ -2705,6 +2705,9 @@ struct Track
     // Whether an answer that is only the parameter's own pointer is none (`PastQ`).
     past: bool = false
 
+    // What the calls inside the question under way have answered (`calls_asked`), or none between questions.
+    asked: Option[&CallsAsked] = None
+
     holds(self, name: string) -> bool = holds_string(if self.named then self.direct else self.held, name)
 
     // Whether a local holds what is tracked at the piece being asked.
@@ -2927,7 +2930,7 @@ private walk_track(t: &Track, i: usize, endless: bool = false) -> KeptWhy
     if !t.promised && !promises_to_finish(f, i) then t.moves = Some(moves)
 
     w.sees = st ->
-        moves.now = st.pending
+        moves.on_way(st)
 
         if copied then t.gone = copies_gone(st.cleared)
 
@@ -3049,7 +3052,7 @@ private walk_module(cx: &KeepsCx, f: TFunc, q: string) -> KeptWhy
                       (x, p, matched) -> arm_clears(t.hs, x, p, matched))
 
     t.moves = Some(moves)
-    w.sees = st -> moves.now = st.pending
+    w.sees = st -> moves.on_way(st)
     flow_body(w, f.body, Some(seed))
     t.moves = None
 
@@ -4629,7 +4632,104 @@ private pointed_into(t: &Track, e: TExpr, depth: int) -> Option[(string, string)
         _ -> None
 end pointed_into
 
+// **What the calls inside one question have answered**: whether each carries what is tracked, and the steps each
+// hands a pointer at, by the node of the call, which is held so that its address is nobody else's.
+//
+// A call is asked about for each of its own reasons -- does it carry it, is it a pointer on the way, how far --
+// and an object's call once for each body it may land in, every one asking the same of what the call is handed.
+// Asked afresh each time, a chain of calls each made on the last one's answer (`text(s).padding(4).border(1)`)
+// costs that many times more with every link.
+//
+// The answers stand while the question does: nothing is bound in between, and what else a question reads --
+// which copies are gone, which locals are being asked about -- is what these were asked with (`gone`, `asking`).
+struct CallsAsked
+    gone: Buf[string]
+    asking: Buf[string]
+    carried: Map[string, (TExpr, bool)] = map()
+    steps: Map[string, (TExpr, Buf[int])] = map()
+end CallsAsked
+
+// The answers to be used and added to now: the question's own, or a new lot where none is under way or it was
+// asked with other copies gone. Whoever asks puts back what was there before.
+private calls_asked(t: &Track) -> &CallsAsked
+    if t.asked is Some(now)
+        if alike(now.gone, t.gone) && alike(now.asking, t.asking) then return now
+    end if
+
+    var asking: Buf[string] = buf()
+
+    for n in t.asking
+        asking.push(n)
+
+    CallsAsked(t.gone, asking)
+end calls_asked
+
+// How many times a call has been worked out rather than found answered. Read by the tests that hold the
+// questions to a cost.
+private var worked_calls: usize = 0
+
+calls_worked_out() -> usize = worked_calls
+
+private alike(a: Buf[string], b: Buf[string]) -> bool
+    if a.len() != b.len() then return false
+
+    for i in 0..<a.len()
+        if a[i] != b[i] then return false
+
+    true
+end alike
+
+private is_call(e: TExpr) -> bool = *e.kind match
+    TCall(_, _, _, _) -> true
+    TVCall(_, _, _, _, _) -> true
+    TCallPtr(_, _, _, _) -> true
+    _ -> false
+
+private call_carries_it(t: &Track, e: TExpr) -> bool
+    val was = t.asked
+    val now = calls_asked(t)
+    val key = s"${node_id(e)}|${t.named}"
+
+    if now.carried.get(key) is Some(known) then return known.1
+
+    t.asked = Some(now)
+    worked_calls += 1
+
+    val out = carries_afresh(t, e)
+
+    t.asked = was
+    now.carried.put(key, (e, out))
+    out
+end call_carries_it
+
+private call_steps_of(t: &Track, e: TExpr, depth: int) -> Buf[int]
+    val was = t.asked
+    val now = calls_asked(t)
+    val key = s"${node_id(e)}|$depth|${t.named}"
+
+    if now.steps.get(key) is Some(known) then return known.1
+
+    var out: Buf[int] = buf()
+
+    t.asked = Some(now)
+    worked_calls += 1
+    steps_afresh(t, e, &out, depth)
+    t.asked = was
+    now.steps.put(key, (e, out))
+    out
+end call_steps_of
+
 private gather_steps(t: &Track, e: TExpr, out: *Buf[int], depth: int)
+    if !is_call(e) || depth > 64
+        steps_afresh(t, e, out, depth)
+        return
+    end if
+
+    for s in call_steps_of(t, e, depth)
+        push_step(out, s)
+end gather_steps
+
+private steps_afresh(t: &Track, e: TExpr, out: *Buf[int], depth: int)
     // An expression nested past what is followed may be a pointer at any step on the way.
     if depth > 64
         for s in 0..<t.steps
@@ -4710,7 +4810,7 @@ private gather_steps(t: &Track, e: TExpr, out: *Buf[int], depth: int)
         _ ->
             for v in value_parts(e)
                 gather_steps(t, v, out, depth + 1)
-end gather_steps
+end steps_afresh
 
 // **A view or a pointer read out of a buffer holding what is tracked is the address of its slots**, as
 // a view of a literal is the address of its elements: `group(b.view())`, `b` holding a copy of the
@@ -5993,7 +6093,9 @@ end local_root
 // **Only a value that can hold an address carries one** -- a number, a flag, an enum or a struct with
 // no pointer inside is never made of the argument, whatever it was computed from. A raw walk is the
 // one exception: it follows an address through the integers it is computed with.
-private carries(t: &Track, e: TExpr) -> bool = *e.kind match
+private carries(t: &Track, e: TExpr) -> bool = if is_call(e) then call_carries_it(t, e) else carries_afresh(t, e)
+
+private carries_afresh(t: &Track, e: TExpr) -> bool = *e.kind match
     TLoad(n, ty) -> t.holds_here(n) && (t.raw || may_hold_pointer(t.cx, ty))
 
     // An address INTO the pointee is the same pointer moved along; the address of a local that holds
@@ -7038,10 +7140,10 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
     val w = flow_walk(ft.org, s -> frame_stmt_events(ft, s), e -> frame_expr_events(ft, e),
                       (x, p, matched) -> arm_clears(ft.hs, x, p, matched))
 
-    val moves = moves_of(cx, org, f.body, false, p -> let_go_steps(ft, p), x -> frame_own_place(ft, x))
+    val moves = moves_of(cx, org, f.body, false, p -> let_go_steps(ft, p), x -> frame_own_place(ft, x), 0, false)
 
     ft.moves = Some(moves)
-    w.sees = st -> moves.now = st.pending
+    w.sees = st -> moves.on_way(st)
     flow_body(w, f.body)
     ft.moves = None
 
