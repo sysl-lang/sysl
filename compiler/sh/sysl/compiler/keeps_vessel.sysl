@@ -71,6 +71,146 @@ private made_local(cx: &KeepsCx, f: TFunc, n: string, depth: int) -> bool
     ok
 end made_local
 
+// **Slot storage a local makes for itself, held as a view, is a literal still being filled**: `var
+// items: []T = slot_storage(n)` and then `slot_place(items, i, v)` leaves in the frame what `val items:
+// []T = [v]` does, so what is placed is the local's, and goes where the local goes -- answered, stored,
+// read back out of it. The local whose slots a place form fills, where that holds:
+//
+// - every value the local is ever given is a `slot_storage` written there -- a second name's storage, or
+//   a callee's, may be somebody else's too;
+// - nothing else can give it one (`LocalUses.other`);
+// - neither it nor a second name of it is put inside another value, stored outside the frame's locals or
+//   handed to a call (`let_out`): what is placed afterwards would be held there too, and the walk of the
+//   place asks only where the value goes from then on. Answering it is the last thing a body does.
+//
+// A run cut from it, and a second name given it once, are the same slots.
+frame_slots(cx: &KeepsCx, f: TFunc, o: &Origins, storage: TExpr) -> Option[string] = *storage.kind match
+    TSlice(base, _, _, _, _) -> frame_slots(cx, f, o, base)
+    TLoad(n, Slice(_, _)) ->
+        if made_slots(cx, f, n) then return Some(n)
+        if stable_name(o, n) == "" || uses_of(cx, f, n).other then return None
+
+        o.inits.get(n) match
+            Some(init) -> frame_slots(cx, f, o, init)
+            None -> None
+    _ -> None
+
+private uses_of(cx: &KeepsCx, f: TFunc, n: string) -> &LocalUses
+    val refs = refs_of(f)
+    val u: &LocalUses = LocalUses(n, buf(), false, false, buf())
+
+    walk_block_stmts(f.body, with_effects(cx.drops, false, TWalk(false, e -> use_expr(cx, u, refs, e),
+                                                                 w -> use_store(u, refs, w.place, w.value),
+                                                                 s -> use_stmt(u, refs, s))))
+    u
+end uses_of
+
+private made_slots(cx: &KeepsCx, f: TFunc, n: string) -> bool
+    val key = s"[${f.name}|$n"
+
+    cx.made.get(key) match
+        Some(v) -> return v
+        None -> ()
+
+    cx.made.put(key, false)
+
+    for p in f.params
+        if p.0 == n then return false
+
+    val u = uses_of(cx, f, n)
+    var ok = u.declared && !u.other
+
+    for v in u.values
+        val fresh = *v.kind match
+            TSlots(op, _, _, _) -> op == "slot_storage"
+            _ -> false
+
+        if !fresh then ok = false
+    end for
+
+    ok = ok && !let_out(f, n)
+    cx.made.put(key, ok)
+    ok
+end made_slots
+
+// Whether a view, by any name a local gives it, is put inside another value, stored anywhere but in a
+// local, handed to a call, or bound by a pattern. A cut of it is the view; an element read out of it is not.
+private let_out(f: TFunc, n: string) -> bool
+    val names: Buf[string] = buf()
+
+    names.push(n)
+
+    val named = (m: string, v: TExpr) -> if names_view(names, v) && !holds_string(names, m) then names.push(m)
+    var before: usize = 0
+
+    while names.len() != before
+        before = names.len()
+
+        val stores = (place: TExpr, v: TExpr) -> *place.kind match
+            TLoad(m, _) -> named(m, v)
+            _ -> ()
+
+        walk_block_stmts(f.body, TWalk(false, e -> *e.kind match
+            TStore(place, v, _, _) -> stores(place, v)
+            _ -> (), w -> stores(w.place, w.value), s -> s match
+            TVarDecl(m, _, init, _) -> named(m, init)
+            _ -> ()))
+    end while
+
+    val out: Buf[bool] = buf()
+    val within = (args: Buf[TExpr]) ->
+        for a in args
+            if names_view(names, a) then out.push(true)
+
+    val stored = (place: TExpr, v: TExpr) -> *place.kind match
+        TLoad(_, _) -> ()
+        _ -> if names_view(names, v) then out.push(true)
+
+    val tested = (cond: Buf[TCondTerm]) ->
+        for term in cond
+            term match
+                TCondIs(subject, _, _) -> if names_view(names, subject) then out.push(true)
+                _ -> ()
+
+    walk_block_stmts(f.body, TWalk(false, e -> *e.kind match
+        TStore(place, v, _, _) -> stored(place, v)
+        TStructNew(_, args) -> within(args)
+        TEnumNew(_, _, args) -> within(args)
+        TArrayLit(args, _) -> within(args)
+        TBufLit(args, _) -> within(args)
+        TArrayFill(_, _) -> within(value_parts(e))
+        TBufFill(_, _, _) -> within(value_parts(e))
+        TBox(_, _) -> within(value_parts(e))
+        TTempAddr(_, _) -> within(value_parts(e))
+        TErase(_, _, _) -> within(value_parts(e))
+        // A slot filled with the view itself holds it; a run placed from it copies its elements out.
+        TSlots(op, args, _, _) ->
+            if op != "slot_place_run" && args.len() > 1 && names_view(names, args[args.len() - 1]) then out.push(true)
+        TCall(_, args, _, _) -> within(args)
+        TCallPtr(_, args, _, _) -> within(args)
+        TVCall(_, _, args, _, _) -> within(args)
+        TMatch(subject, _, _) -> if names_view(names, subject) then out.push(true)
+        TIf(cond, _, _, _) -> tested(cond)
+        TWhile(cond, _, _, _) -> tested(cond)
+        _ -> (), w -> stored(w.place, w.value), s -> ()))
+
+    !out.is_empty()
+end let_out
+
+// Whether a value is one of the named views, or may be: a cut of one, a branch that yields one.
+private names_view(names: Buf[string], v: TExpr) -> bool = *v.kind match
+    TLoad(m, _) -> holds_string(names, m)
+    TSlice(base, _, _, _, _) -> names_view(names, base)
+    TConstView(base, _) -> names_view(names, base)
+    TViewAs(base, _) -> names_view(names, base)
+    TIndex(_, _, _) | TCall(_, _, _, _) -> false
+    _ ->
+        for part in value_parts(v)
+            if names_view(names, part) then return true
+
+        false
+end names_view
+
 private refs_of(f: TFunc) -> Buf[(string, TExpr)]
     val out: Buf[(string, TExpr)] = buf()
 
@@ -116,6 +256,18 @@ private use_expr(cx: &KeepsCx, u: &LocalUses, refs: Buf[(string, TExpr)], e: TEx
                             _ -> ()
                     _ -> ()
         TAddrOf(place, _) -> if roots_at(refs, place, u.name) && !has_span(u.lent, e.span) then u.other = true
+
+        // **A view's own address seen as one of its words gives the view nothing that is followed**: what is
+        // read there is a number, and what a store there names is the program's own responsibility, as any
+        // pointer `ptr_cast` makes of a number is. `val raw: *[3]usize = ptr_cast(&items)` is how
+        // `freeze()` takes a view's one share out of a local.
+        TCast(v, ty) ->
+            *v.kind match
+                TAddrOf(place, _) ->
+                    *place.kind match
+                        TLoad(m, Slice(_, _)) -> if m == u.name && points_at_words(ty) then u.lent.push(v.span)
+                        _ -> ()
+                _ -> ()
         TMatch(_, arms, _) ->
             for arm in arms
                 for p in arm.patterns
@@ -137,6 +289,13 @@ private use_expr(cx: &KeepsCx, u: &LocalUses, refs: Buf[(string, TExpr)], e: TEx
             end if
         _ -> ()
 end use_expr
+
+// Whether a type is a pointer to an array of integers.
+private points_at_words(ty: Type) -> bool = ty match
+    Ptr(seen, _, _) -> *seen match
+        Array(_, elem, _) -> is_integer_type(*elem)
+        _ -> false
+    _ -> false
 
 private use_terms(u: &LocalUses, cond: Buf[TCondTerm])
     for term in cond

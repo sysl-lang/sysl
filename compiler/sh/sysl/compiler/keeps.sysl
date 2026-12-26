@@ -3489,8 +3489,10 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
 
             val placed = slot_value(op, args, elem)
 
+            // Placed in storage this frame made for itself, it is the local's (`bind_placed`).
             if placed.is_some() && carries(t, placed.unwrap())
-                evs.items.push(kept_ev(slot_loc(t.org, args[0]), "it is stored in a buffer's slot", placed.unwrap()))
+                if frame_slots(t.cx, t.func, t.org, args[0]).is_none()
+                    evs.items.push(kept_ev(slot_loc(t.org, args[0]), "it is stored in a buffer's slot", placed.unwrap()))
             else if op == "slot_put" && args.len() == 2 && carries(t, args[1])
                 kept_hard(evs, "it is stored in a buffer's slot", args[1])
         TAtomic(_, _, ops, _, _, _) ->
@@ -5365,6 +5367,7 @@ private bind_expr(t: &Track, e: TExpr)
     *e.kind match
         TStore(place, v, _, _) -> bind_store(t, place, v)
         TCall(name, args, _, _) -> bind_call(t, name, args)
+        TSlots(op, args, elem, _) -> if slot_value(op, args, elem) is Some(v) then bind_placed(t, args[0], v)
         TCallPtr(callee, args, _, _) -> bind_ptr_call(t, callee, args)
         TVCall(recv, slot, args, _, _) ->
             if value_walk(t) || (t.through && t.steps > 0)
@@ -5408,6 +5411,20 @@ private bind_expr(t: &Track, e: TExpr)
             end if
         _ -> ()
 end bind_expr
+
+// **A value placed in slot storage a local made for itself is held by the local** (`frame_slots`), one
+// step through it, as the elements of a literal it is given are.
+private bind_placed(t: &Track, storage: TExpr, v: TExpr)
+    if !carries(t, v) then return
+
+    if frame_slots(t.cx, t.func, t.org, storage) is Some(n)
+        var steps: Buf[int] = buf()
+
+        element_steps(t, v, &steps, 0)
+        bind_steps(t, n, steps)
+        bind_name(t, n, carries_named(t, v))
+    end if
+end bind_placed
 
 // The steps an element of a sequence is read at: those of an array itself, one further through a view
 // or a pointer.
@@ -5984,7 +6001,13 @@ private holds_it(t: &Track, e: TExpr) -> bool = t.raw || may_hold_pointer(t.cx, 
 private holds_local(t: &Track, place: TExpr) -> bool = *place.kind match
     TLoad(n, _) -> t.holds_here(n)
     TField(_, _, _) -> value_walk(t) && part_held(t, place)
-    TIndex(_, _, _) -> value_walk(t) && part_held(t, place)
+
+    // The address of a slot this frame filled (`frame_slots`) leads to what was placed there, in every
+    // walk that follows the element -- and so does the address of an element of a literal's view, in a
+    // walk of the value itself, as a view cut from it does.
+    TIndex(r, _, _) ->
+        if is_array_type(texpr_type(r)) then value_walk(t) && part_held(t, place)
+        else (at_the_value(t, r) || frame_slots(t.cx, t.func, t.org, r).is_some()) && carries(t, place)
     _ -> false
 
 private value_walk(t: &Track) -> bool = !t.through && t.steps == 0
@@ -6088,7 +6111,9 @@ private vessel_slot(t: &Track, x: TExpr) -> bool = *x.kind match
         value_walk(t) && (reads_vessel(t, args) || (is_buffer_member(name) && !args.is_empty() && carries(t, args[0])))
     _ -> false
 
-private is_buffer_member(name: string) -> bool = name.starts_with(module_qualify("sysl.buf", "Buf") + ".")
+// A member of `Buf`, or of the `Frozen` it freezes into, whose elements are read the same way.
+private is_buffer_member(name: string) -> bool =
+    name.starts_with(module_qualify("sysl.buf", "Buf") + ".") || name.starts_with(frozen_base() + ".")
 
 // **Whether a call is a buffer's own member, on a buffer that itself carries what is tracked** -- a
 // callee's answer, a field of one, a parameter. What it answers out of the buffer's slots, an element or
@@ -8384,7 +8409,7 @@ end probe_answer
 // `handed(f)[0]` is `*index_place(handed(f), 0)`, and the closure the answered buffer holds is in
 // that slot.
 reads_buffer_slots(cx: &KeepsCx, name: string, ty: Type) -> bool =
-    may_hold_pointer(cx, ty) && name.starts_with(module_qualify("sysl.buf", "Buf") + ".")
+    may_hold_pointer(cx, ty) && is_buffer_member(name)
 
 // **A call answering with a value it read through a pointer or a view it was handed answers with the
 // closures that argument reaches** (for a probe): `first([f, g])`, `get(&s)`.
@@ -8520,8 +8545,10 @@ private held_buffer_core(ft: &FrameTrack, name: string, args: Buf[TExpr], ty: Ty
     if args.is_empty() || !reads_buffer_slots(ft.cx, name, ty) then None
     else buffer_core(ft, args[0])
 
-// What the buffer a member is called on holds, handed over itself or by address.
+// What the buffer a member is called on holds, handed over itself or by address -- or, where it is a
+// frozen one, as the struct read through the reference that holds it: `k[0]` is `(*k).index(0)`.
 private buffer_core(ft: &FrameTrack, recv: TExpr) -> Option[string] = *recv.kind match
+    TDeref(x, ty) -> named_core(ft, if frozen_element(ty).is_some() then x else recv)
     TAddrOf(place, _) -> named_core(ft, place)
     TTempAddr(v, _) -> named_core(ft, v)
     _ -> named_core(ft, recv)
