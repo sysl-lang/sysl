@@ -2295,7 +2295,8 @@ no dictionary passed at run time.
   level's thunk being a new callable; forwarding the parameter itself is fine.
 - **A struct or an enum that holds itself at a new type at every level is refused** by the same limits,
   counted over the types being laid out around it: `struct H[T]` with a field `p: *H[H[T]]`, two
-  generics growing by turns, or a value parameter that counts up, `*F[N + 1]`. It is refused behind a
+  generics growing by turns, or a value parameter that counts up, `*F[N + 1]`. In a chain of more than
+  512 types, 8 instantiations of one generic are the most rather than 64. It is refused behind a
   pointer too, though the field is one address: no function could follow it, because one that did would
   ask for itself at a new type at every level. A chain that ends is fine, such as a ring of values,
   `*F[(N + 1) % 8]`.
