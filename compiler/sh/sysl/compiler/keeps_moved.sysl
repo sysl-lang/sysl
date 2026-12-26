@@ -196,7 +196,7 @@ private places_held(m: &HeldMoves) -> &PlacesHeld
     var at: Map[string, usize] = map()
 
     for p in m.now
-        val key = s"${p.left}|${p.loc}"
+        val key = place_key(p)
         val known = at.get(key)
         val k = known.unwrap_or(out.firsts.len())
 
@@ -219,7 +219,7 @@ private move_by_place(m: &HeldMoves, ops: Buf[MoveOp], evs: &EvBuf, held: Buf[(K
     if m.now.is_empty() then return
 
     val places = places_held(m)
-    var moving: Buf[Buf[(usize, Buf[(string, int)])]] = buf()
+    var moving: Buf[Buf[(usize, Buf[Put])]] = buf()
     var any = false
 
     for k in 0..<places.firsts.len()
@@ -239,26 +239,28 @@ end move_by_place
 
 // Holds what `p` does wherever `movers` put it, unless it is known to be there. `by` is which of the piece's own
 // calls and stores put `p` where it is, or -1 for the way to the piece.
-private put_on(m: &HeldMoves, movers: Buf[(usize, Buf[(string, int)])], p: KeptAt, by: int, evs: &EvBuf,
+private put_on(m: &HeldMoves, movers: Buf[(usize, Buf[Put])], p: KeptAt, by: int, evs: &EvBuf,
                held: Buf[(KeptAt, int)])
     for one in movers
         for put in one.1
-            val loc = put.0
-            val left = if m.any_depth then put.1 else 0
-            val moved = KeptAt(loc, p.how, p.at, p.site, 0, "", left)
+            val loc = put.loc
+            val left = if m.any_depth then put.left else 0
+            val exact = m.any_depth && put.exact
+            val back = if loc == "" then put.back else 0
+            val moved = KeptAt(loc, p.how, p.at, p.site, back, "", left, exact)
 
             if loc == p.loc && by == -1 && !op_clears(evs, loc) then continue
             if holds_move(held, moved) && by != -1 then continue
             if holds_event(evs, moved) then continue
 
-            evs.items.push(FlowEv(false, loc, p.how, p.at, p.site, 0, "", left))
+            evs.items.push(FlowEv(false, loc, p.how, p.at, p.site, back, "", left, exact))
             held.push((moved, int(one.0)))
         end for
 end put_on
 
 // Which of `ops` put what `p` holds somewhere, in order, each with where.
-private movers_of(m: &HeldMoves, ops: Buf[MoveOp], p: KeptAt, by: int) -> Buf[(usize, Buf[(string, int)])]
-    var out: Buf[(usize, Buf[(string, int)])] = buf()
+private movers_of(m: &HeldMoves, ops: Buf[MoveOp], p: KeptAt, by: int) -> Buf[(usize, Buf[Put])]
+    var out: Buf[(usize, Buf[Put])] = buf()
     val place = if m.steady then place_number(m, p) else 0
 
     for k in 0..<ops.len()
@@ -288,18 +290,22 @@ end holds_place
 
 private holds_move(held: Buf[(KeptAt, int)], k: KeptAt) -> bool
     for h in held
-        if h.1 >= 0 && h.0.loc == k.loc && h.0.how == k.how && h.0.left == k.left && same_site(h.0, k) then return true
+        if h.1 >= 0 && h.0.loc == k.loc && h.0.how == k.how && same_hold(h.0, k) && same_site(h.0, k) then return true
 
     false
 end holds_move
 
 private holds_event(evs: &EvBuf, k: KeptAt) -> bool
     for ev in evs.items
-        if !ev.clear && ev.loc == k.loc && ev.how == k.how && ev.left == k.left && same_site(kept_at(ev, ev.loc), k)
+        if !ev.clear && ev.loc == k.loc && ev.how == k.how && same_hold(kept_at(ev, ev.loc), k) &&
+                same_site(kept_at(ev, ev.loc), k)
             return true
+        end if
 
     false
 end holds_event
+
+private same_hold(a: KeptAt, b: KeptAt) -> bool = a.left == b.left && a.exact == b.exact && a.back == b.back
 
 // Which of a piece's calls and stores made a keep, by the node it is told by.
 private maker_of(ops: Buf[MoveOp], site: usize) -> int
@@ -376,13 +382,21 @@ private nodes_within(es: Buf[TExpr]) -> Buf[usize]
     out
 end nodes_within
 
-// Every place `op` puts what `p` holds, each with how far short of the tracked value what it puts there is
-// (`KeptAt.left`).
+// A place something is put at, with how far short of the tracked value what is put there is, whether it is just
+// that far, and which object on the way to the value it is in where the place has no name (`KeptAt`).
+struct Put
+    loc: string
+    left: int
+    exact: bool = false
+    back: int = 0
+end Put
+
+// Every place `op` puts what `p` holds.
 //
 // **Asked once for each thing held, however many ways and rounds of a loop bring it back** to the same call
 // or store: the answer is made of the body, of what `p` is, and of answers that stand still while one walk
 // is under way.
-private moved_to(m: &HeldMoves, op: MoveOp, known: &OpPuts, p: KeptAt, place: usize) -> Buf[(string, int)]
+private moved_to(m: &HeldMoves, op: MoveOp, known: &OpPuts, p: KeptAt, place: usize) -> Buf[Put]
     if known.puts.get(place) is Some(puts) then return puts
 
     worked_moves += 1
@@ -403,7 +417,7 @@ moves_worked_out() -> usize = worked_moves
 // It holds the call or store itself, which keeps the nodes it is known by from becoming anybody else's.
 struct OpPuts
     op: MoveOp
-    puts: Map[usize, Buf[(string, int)]]
+    puts: Map[usize, Buf[Put]]
 end OpPuts
 
 private puts_of(m: &HeldMoves, op: MoveOp) -> &OpPuts
@@ -419,10 +433,13 @@ private puts_of(m: &HeldMoves, op: MoveOp) -> &OpPuts
     out
 end puts_of
 
-// The number the walk gives where `p` is held and how far short of the tracked value: all of it that says what a
-// call or a store does with it.
+// All of a thing held that says what a call or a store does with it: where it is, how far short of the tracked
+// value and whether just that far, and which object on the way it was put in.
+private place_key(p: KeptAt) -> string = s"${p.left}|${if p.exact then "!" else ""}|${p.back}|${p.loc}"
+
+// The number the walk gives what `place_key` says of `p`.
 private place_number(m: &HeldMoves, p: KeptAt) -> usize
-    val key = s"${p.left}|${p.loc}"
+    val key = place_key(p)
 
     if m.numbers.get(key) is Some(known) then return known
 
@@ -432,8 +449,8 @@ private place_number(m: &HeldMoves, p: KeptAt) -> usize
     out
 end place_number
 
-private moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[(string, int)]
-    var out: Buf[(string, int)] = buf()
+private moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[Put]
+    var out: Buf[Put] = buf()
 
     if op.value.is_some()
         if !carried(m, op.value.unwrap(), p, 0) then return out
@@ -441,7 +458,7 @@ private moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[(string, int)]
         val left = left_in(m, op.value.unwrap(), p, 0)
 
         if op.place.is_none()
-            out.push((s"l:${op.name}", left))
+            out.push(Put(s"l:${op.name}", left, exact_in(m, op.value.unwrap(), p)))
             return out
         end if
 
@@ -450,9 +467,9 @@ private moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[(string, int)]
         val place = op.place.unwrap()
 
         if (m.own_place)(place)
-            if own_box(place) is Some(n) then out.push((s"l:$n", left))
+            if own_box(place) is Some(n) then out.push(Put(s"l:$n", left))
         else
-            out.push((place_loc(m.org, place), left))
+            out.push(Put(place_loc(m.org, place), left, raw_place(place) && exact_in(m, op.value.unwrap(), p)))
         end if
 
         return out
@@ -505,6 +522,66 @@ private moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[(string, int)]
 
     out
 end moved_afresh
+
+// Whether the value of `e`, which `carried` found to hold what `p` does, is the one pointer `p` holds
+// (`KeptAt.exact`): `p`'s own place read whole, one of the values of a branch or a local, or what a callee
+// answers that says so.
+private exact_in(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int = 0) -> bool
+    if !p.exact || depth > 16 || !may_measure(texpr_type(e)) then return false
+    if reads_whole(m, e, p) then return true
+
+    *e.kind match
+        TStructNew(_, args) -> all_exact(m, args, p, depth)
+        TEnumNew(_, _, args) -> all_exact(m, args, p, depth)
+        TLoad(n, _) -> all_exact(m, given_by(m, n), p, depth)
+        TCast(v, _) -> exact_in(m, v, p, depth + 1)
+        TIf(_, _, _, _) -> all_exact(m, leaves_of(e), p, depth)
+        TMatch(_, _, _) -> all_exact(m, leaves_of(e), p, depth)
+        TBlockExpr(_) -> all_exact(m, leaves_of(e), p, depth)
+        TCall(name, args, ty, _) -> answers_exact(m, name, args, ty, p, depth)
+        _ -> false
+end exact_in
+
+private all_exact(m: &HeldMoves, parts: Buf[TExpr], p: KeptAt, depth: int) -> bool
+    for x in parts
+        if carried(m, x, p, depth + 1) && !exact_in(m, x, p, depth + 1) then return false
+
+    !parts.is_empty()
+end all_exact
+
+// The same of what a call answers of what it reads out of `p`'s place: one distance, and that measured. What is
+// further from the value than the place is only a pointer on the way to it.
+private answers_exact(m: &HeldMoves, name: string, args: Buf[TExpr], ty: Type, p: KeptAt, depth: int) -> bool
+    if follows_all(m) || !m.any_depth || has_loc(module_moves(m, name, p), AnsweredLoc) then return false
+
+    var at = -1
+
+    for j in 0..<args.len()
+        // A pointer into a box is not at the box's own distance alone, and a callee may make one of a value holding one.
+        if carried(m, args[j], p, depth + 1) && answers_arg(m.cx, name, args, j, ty, false)
+            if !is_raw_pointer(texpr_type(args[j])) || !hands_plainly(m.cx, name, j) || !exact_in(m, args[j], p, depth + 1) then return false
+            if at >= 0 && at != p.left then return false
+
+            at = p.left
+        end if
+
+        for r in reaches(m, args[j], p, depth + 1)
+            for item in answered_at(m.cx, name, j, r.steps, r.path)
+                if !item.exact then return false
+                if item.left > r.past then continue
+                if at >= 0 && at != item.left then return false
+
+                at = item.left
+            end for
+        end for
+    end for
+
+    at >= 0
+end answers_exact
+
+private is_raw_pointer(t: Type) -> bool = t match
+    Ptr(_, _, _) -> true
+    _ -> false
 
 // The functions a call through the pointer `callee` may land in: the one whose address it is, written there or
 // given to the one local that names it, and otherwise every one of its type.
@@ -756,7 +833,7 @@ private steps_said(m: &HeldMoves, p: KeptAt) -> string
     out
 end steps_said
 
-private moved_in_module(m: &HeldMoves, name: string, args: Buf[TExpr], p: KeptAt, out: *Buf[(string, int)])
+private moved_in_module(m: &HeldMoves, name: string, args: Buf[TExpr], p: KeptAt, out: *Buf[Put])
     for item in module_moves(m, name, p)
         if item.loc != AnsweredLoc then put_moved(m, args, item, if item.left == AnyLeft then p.left else 0, out)
 
@@ -766,13 +843,21 @@ private moved_in_module(m: &HeldMoves, name: string, args: Buf[TExpr], p: KeptAt
 // reads the place whenever it is next used, by which time it has been overwritten or is refused. The
 // callee's own walk says which it holds (`KeptAt.left`), whatever name it stored it under: what is further
 // from the tracked value than the place itself is a pointer on the way to the place.
-private moved_by(m: &HeldMoves, name: string, args: Buf[TExpr], first: usize, p: KeptAt, out: *Buf[(string, int)])
+private moved_by(m: &HeldMoves, name: string, args: Buf[TExpr], first: usize, p: KeptAt, out: *Buf[Put])
     for j in first..<args.len()
         if carried(m, args[j], p, 0)
             val left = left_in(m, args[j], p, 0)
+            val exact = exact_in(m, args[j], p)
+
+            // A callee may make a pointer into a box out of anything that holds one (`handed_lefts`).
+            val far = if exact && m.any_depth && !is_raw_pointer(texpr_type(args[j])) then m.steps else left
 
             for item in keeps_of(m.cx, name, j).locs
-                put_moved(m, args, item, left, out)
+                if exact && item.exact
+                    for k in left..far do put_moved(m, args, item, k, out, "", false, true)
+                else
+                    put_moved(m, args, item, left, out)
+            end for
         end if
 
         for r in reaches(m, args[j], p, 0)
@@ -783,11 +868,31 @@ private moved_by(m: &HeldMoves, name: string, args: Buf[TExpr], first: usize, p:
                 if item.left > r.past then continue
 
                 put_moved(m, args, item, if follows_all(m) then 0 else item.left, out,
-                          put_back_in(m, name, args[j], item, j, r, p), erased_trait(texpr_type(args[j])).is_some())
+                          put_back_in(m, name, args[j], item, j, r, p), erased_trait(texpr_type(args[j])).is_some(),
+                          p.exact && item.exact, back_in(m, name, item, j, r, p))
             end for
         end for
     end for
 end moved_by
+
+// **Which object on the way to the value a callee's place this body has no name for is in** (`KeptAt.back`), where
+// what is put there was read out of the place `p` holds. What the callee puts back in the object `p` itself is in
+// is where `p` was; and what it read past the place, out of an object the pointer held there leads to, and left in
+// that object never left it.
+private back_in(m: &HeldMoves, name: string, item: KeptAt, j: usize, r: Reach, p: KeptAt) -> int
+    if follows_all(m) || !m.any_depth || !r.on then return 0
+
+    val back = back_of(m.cx, name, item, j, r.steps)
+
+    // A pointer on the way is where the walk goes on from only in an object further back than what it points at.
+    if item.left != 0 && !(p.exact && item.exact && back > item.left) then 0
+    else if back == r.past + 1 && p.left == r.past then p.back
+    else if back == 1 && r.past >= 1 then 1
+
+    // Further back than that, the object is one on this walk's own way only where the place holds a pointer on it.
+    else if p.exact && back <= r.past then back
+    else 0
+end back_in
 
 // Whether the walk follows what is read at any depth, so that a callee is asked about every step at once.
 private follows_all(m: &HeldMoves) -> bool = m.any_depth && m.steps == 0
@@ -894,6 +999,9 @@ private only_moved_in(cx: &KeepsCx, name: string, j: usize, r: Reach, itself: bo
 
             val back = back_of(cx, name, item, j, steps)
 
+            // Put back in the object it was just read out of, it is held where it was, whichever object that is.
+            if back == 1 then continue
+
             if back == 0 || steps - back != at && !(itself && steps - back == at + 1) then return false
         end for
     end for
@@ -907,17 +1015,17 @@ private in_own_object(loc: string) -> bool = loc.starts_with("p") && loc.ends_wi
 // A task holds what it was handed until it is awaited, which the pointer it was handed already says.
 // `unnamed` is where it is where this body has no name for the callee's place, or "" for anywhere at all. A place
 // named by a local that is an `object` (`val b: *Bus = m`) is no name: it says nothing of whose storage that is.
-private put_moved(m: &HeldMoves, args: Buf[TExpr], item: KeptAt, left: int, out: *Buf[(string, int)],
-                  unnamed: string = "", object: bool = false)
+private put_moved(m: &HeldMoves, args: Buf[TExpr], item: KeptAt, left: int, out: *Buf[Put],
+                  unnamed: string = "", object: bool = false, exact: bool = false, back: int = 0)
     if item.loc.starts_with("j") then return
 
     val named = translate_loc(m.org, args, item.loc)
     val loc = if named == "" || object && unnamed != "" && named.starts_with("d:@") then unnamed else named
 
     for o in *out
-        if o.0 == loc && o.1 == left then return
+        if o.loc == loc && o.left == left && o.exact == exact && o.back == back then return
 
-    out.push((loc, left))
+    out.push(Put(loc, left, exact, back))
 end put_moved
 
 private calls_closure(recv: TExpr) -> bool = erased_trait(texpr_type(recv)) match
@@ -1279,13 +1387,15 @@ private struct Reach
 end Reach
 
 // How many steps past a place what is tracked may be read. A walk of what is read so many steps in knows how
-// far short of the value what is held there is (`KeptAt.left`), or may be any distance at all.
+// far short of the value what is held there is (`KeptAt.left`), or may be any distance at all. **One pointer just
+// that far short (`KeptAt.exact`) leads to the value there and nowhere else**: what is read further on is not what
+// the walk follows, and whoever asks about that asks with a walk of its own.
 private past_place(m: &HeldMoves, p: KeptAt) -> Buf[int]
     if !m.any_depth then return m.deeper(p)
 
     var out: Buf[int] = buf()
 
-    for k in p.left..m.steps
+    for k in p.left..(if p.exact then p.left else m.steps)
         out.push(k)
 
     out
