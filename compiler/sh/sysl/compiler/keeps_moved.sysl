@@ -45,6 +45,9 @@ struct HeldMoves
     // gathered with `givers`.
     stores: Buf[(string, TExpr)]
     lent: Buf[string]
+
+    // The parameter (`p0:`) whose own pointee the walk follows everything read out of, or "".
+    followed: string = ""
 end HeldMoves
 
 moves_of(cx: &KeepsCx, org: &Origins, body: TBlock, any_depth: bool, deeper: &Fn(KeptAt) -> Buf[int],
@@ -105,6 +108,10 @@ moved_events(m: &HeldMoves, walk: &Fn(&TWalk) -> unit, evs: &EvBuf)
         // except that what is held somewhere in a parameter's own object is no keep by itself, and is one
         // once it is read out of there.
         if p.loc == "" || p.loc.starts_with("j") || (p.loc.index_of("?").is_some() && !in_own_object(p.loc)) then continue
+
+        // A walk of whatever is read one step through that parameter follows what is read out of there itself,
+        // and knows better than the place does which of it is put back.
+        if m.followed != "" && in_own_object(p.loc) && p.loc.starts_with(m.followed) then continue
 
         // **What a scope holds until its 'scope' call returns is the scope's to move**: where it puts what
         // it runs -- a slot, a queue, a thread it joins -- is let go by then, which is what `@scoped`
@@ -592,12 +599,12 @@ private follows_all(m: &HeldMoves) -> bool = m.any_depth && m.steps == 0
 // place in what a parameter points at, with no pointer on the way to it, and only where nothing further
 // in than the place is followed: a value read past it came out of another object, and went home there.
 //
-// It is said of the object whole (`OwnMark`): what is read out of any place in it later may be this.
+// It is said of the object whole (`WithinMark`): what is read out of any place in it later may be this.
 private own_object(m: &HeldMoves, p: KeptAt) -> string
     if !p.loc.starts_with("p") || p.loc.index_of(">").is_some() || !m.deeper(p).is_empty() then return ""
 
     p.loc.index_of(":") match
-        Some(k) -> p.loc[0..k] + OwnMark
+        Some(k) -> p.loc[0..k] + WithinMark
         None -> ""
 end own_object
 
@@ -640,7 +647,7 @@ private put_back_home(m: &HeldMoves, name: string, arg: TExpr, item: KeptAt, j: 
 end put_back_home
 
 // A place somewhere in a part of what a parameter points at (`own_object`), which is all that is known of it.
-private in_own_object(loc: string) -> bool = loc.starts_with("p") && loc.ends_with(OwnMark)
+private in_own_object(loc: string) -> bool = loc.starts_with("p") && loc.ends_with(WithinMark)
 
 // A task holds what it was handed until it is awaited, which the pointer it was handed already says.
 // `unnamed` is where it is where this body has no name for the callee's place, or "" for anywhere at all.
