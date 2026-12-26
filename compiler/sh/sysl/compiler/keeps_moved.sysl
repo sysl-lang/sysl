@@ -271,7 +271,7 @@ private moved_to(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[Put]
         val left = left_in(m, op.value.unwrap(), p, 0)
 
         if op.place.is_none()
-            out.push(Put(s"l:${op.name}", left))
+            out.push(Put(s"l:${op.name}", left, exact_in(m, op.value.unwrap(), p)))
             return out
         end if
 
@@ -336,14 +336,53 @@ private moved_to(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[Put]
     out
 end moved_to
 
-// Whether the value of `e` is the one pointer `p` holds (`KeptAt.exact`): `p`'s own place read whole.
-private exact_in(m: &HeldMoves, e: TExpr, p: KeptAt) -> bool = p.exact && is_raw_pointer(texpr_type(e)) && (*e.kind match
-    TLoad(_, _) -> reads_whole(m, e, p)
-    TGlobal(_, _, _) -> reads_whole(m, e, p)
-    TDeref(_, _) -> reads_whole(m, e, p)
-    TField(_, _, _) -> reads_whole(m, e, p)
-    TCast(v, _) -> exact_in(m, v, p)
-    _ -> false)
+// Whether the value of `e`, which `carried` found to hold what `p` does, is the one pointer `p` holds
+// (`KeptAt.exact`): `p`'s own place read whole, one of the values of a branch or a local, or what a callee
+// answers that says so.
+private exact_in(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int = 0) -> bool
+    if !p.exact || depth > 16 || !is_raw_pointer(texpr_type(e)) then return false
+    if reads_whole(m, e, p) then return true
+
+    *e.kind match
+        TLoad(n, _) -> all_exact(m, given_by(m, n), p, depth)
+        TCast(v, _) -> exact_in(m, v, p, depth + 1)
+        TIf(_, _, _, _) -> all_exact(m, leaves_of(e), p, depth)
+        TMatch(_, _, _) -> all_exact(m, leaves_of(e), p, depth)
+        TBlockExpr(_) -> all_exact(m, leaves_of(e), p, depth)
+        TCall(name, args, ty, _) -> answers_exact(m, name, args, ty, p, depth)
+        _ -> false
+end exact_in
+
+private all_exact(m: &HeldMoves, parts: Buf[TExpr], p: KeptAt, depth: int) -> bool
+    for x in parts
+        if carried(m, x, p, depth + 1) && !exact_in(m, x, p, depth + 1) then return false
+
+    !parts.is_empty()
+end all_exact
+
+// The same of what a call answers of what it reads out of `p`'s place: one distance, and that measured. What is
+// further from the value than the place is only a pointer on the way to it.
+private answers_exact(m: &HeldMoves, name: string, args: Buf[TExpr], ty: Type, p: KeptAt, depth: int) -> bool
+    if follows_all(m) || !m.any_depth || has_loc(module_moves(m, name, p), AnsweredLoc) then return false
+
+    var at = -1
+
+    for j in 0..<args.len()
+        if carried(m, args[j], p, depth + 1) && answers_arg(m.cx, name, args, j, ty, false) then return false
+
+        for r in reaches(m, args[j], p, depth + 1)
+            for item in answered_at(m.cx, name, j, r.steps, r.path)
+                if !item.exact then return false
+                if item.left > r.past then continue
+                if at >= 0 && at != item.left then return false
+
+                at = item.left
+            end for
+        end for
+    end for
+
+    at >= 0
+end answers_exact
 
 private is_raw_pointer(t: Type) -> bool = t match
     Ptr(_, _, _) -> true

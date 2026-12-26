@@ -3401,10 +3401,45 @@ private with_left(t: &Track, f: TFunc, ans: &Answers) -> KeptWhy
         if left < least then least = left
     end for
 
+    val lefts = answer_lefts(t, ans)
+
     t.moves = None
-    locs.push(KeptAt(AnsweredLoc, "", span_zero(), 0, 0, "", if some then least else 0))
+    if !some then least = 0
+
+    locs.push(KeptAt(AnsweredLoc, "", span_zero(), 0, 0, "", least, holds_step_at(lefts, least)))
+
+    // Every other way out that is measured is said beside the nearest (`answered_at`).
+    if lefts is Some(xs) then for x in xs do if x != least then locs.push(locs[0] with { left = x, exact = true })
+
     KeptWhy(true, t.why.how, t.why.at, locs)
 end with_left
+
+// How far short of the value read each way out is, or none where one of them is not measured (`lefts_at`).
+private answer_lefts(t: &Track, ans: &Answers) -> Option[Buf[int]]
+    var out: Buf[int] = buf()
+
+    if ans.failing then return None
+
+    for w in ans.items
+        if !way_carries(t, ans, w) then continue
+        if w.failure.is_some() then return None
+
+        lefts_at(t, w.value, 0) match
+            Some(xs) -> for x in xs do push_step(&out, x)
+            None -> return None
+    end for
+
+    Some(out)
+end answer_lefts
+
+private holds_step_at(xs: Option[Buf[int]], n: int) -> bool
+    if xs is Some(ks)
+        for k in ks
+            if k == n then return true
+    end if
+
+    false
+end holds_step_at
 
 // What a body answers (`answered`), the ones the walk of its ways has asked, and whether only the
 // failures among them count.
@@ -4947,8 +4982,16 @@ private stored(t: &Track, evs: &EvBuf, place: TExpr, v: TExpr)
     // `ptr_cast` that turns one back into a pointer is the program's own responsibility.
     if !carries(t, v) || is_integer_type(texpr_type(v)) then return
 
-    evs.items.push(kept_ev(loc, s"it is stored in '${place_said(t.scope, place)}'", v, 0, slots_written(t.org, place),
-                           left_of(t, v, 0), raw_place(place) && exact_left(t, v)))
+    val how = s"it is stored in '${place_said(t.scope, place)}'"
+
+    // What may be at any of several distances is held at each.
+    if raw_place(place) && lefts_at(t, v, 0) is Some(xs) && !xs.is_empty()
+        for left in xs do evs.items.push(kept_ev(loc, how, v, 0, "", left, true))
+
+        return
+    end if
+
+    evs.items.push(kept_ev(loc, how, v, 0, slots_written(t.org, place), left_of(t, v, 0)))
 end stored
 
 // **How many steps short of what a walk of what is read follows `v` is** (`KeptAt.left`): 0 for the value
@@ -5072,11 +5115,29 @@ end answer_left
 // **How far short of what is read `steps` through the parameter at `i` the answer of `name` is** (`KeptAt.left`),
 // or -1 where it is made of nothing read on the way there.
 answered_left(cx: &KeepsCx, name: string, i: usize, steps: int, path: string) -> int
-    val along = if path == "" then "" else s"<$path>"
-    val why = summary(cx, name, i, if reads_past(cx, name, i, steps) then ThroughAnswersQ else s"$ReadAnswersQ$steps$along")
+    val why = answered_why(cx, name, i, steps, path)
 
     if !why.kept then -1 else if why.locs.is_empty() then 0 else why.locs[0].left
 end answered_left
+
+private answered_why(cx: &KeepsCx, name: string, i: usize, steps: int, path: string) -> KeptWhy
+    val along = if path == "" then "" else s"<$path>"
+
+    summary(cx, name, i, if reads_past(cx, name, i, steps) then ThroughAnswersQ else s"$ReadAnswersQ$steps$along")
+end answered_why
+
+// The same, with every distance the answer may be at where all of them are measured (`KeptAt.exact`), and one that
+// is not where any is not.
+answered_at(cx: &KeepsCx, name: string, i: usize, steps: int, path: string) -> Buf[KeptAt]
+    val why = answered_why(cx, name, i, steps, path)
+    var out: Buf[KeptAt] = buf()
+
+    if !why.kept then return out
+    if !why.locs.is_empty() then return why.locs
+
+    out.push(KeptAt(AnsweredLoc, "", span_zero(), 0))
+    out
+end answered_at
 
 // **What a trait's declaration says a method keeps is said of all it reads through the argument**, so where the
 // program sees every body the call may land in, they say how much of that is a pointer on the way.
@@ -5160,14 +5221,85 @@ end left_after
 private exact_after(t: &Track, arg: TExpr, item: KeptAt, itself: bool) -> bool =
     item.exact && exact_left(t, arg) && (itself || t.steps > 0 && left_of(t, arg, 0) > 0)
 
-// **Whether `left_of` measures `v`** (`KeptAt.exact`): a raw pointer read from the parameter by a chain that says
-// one place, through raw pointers alone, exactly as many steps in as that leaves.
-private exact_left(t: &Track, v: TExpr) -> bool =
+// **Whether `left_of` measures `v`** (`KeptAt.exact`), and it is only that far short of the value.
+private exact_left(t: &Track, v: TExpr) -> bool = lefts_at(t, v, 0) match
+    Some(xs) -> xs.len() == 1 && xs[0] == left_of(t, v, 0)
+    None -> false
+
+// **Every distance short of the value a raw pointer may be at** (`KeptAt.exact`), or none where it is not measured:
+// read from the parameter by a chain that says one place, through raw pointers alone; any of the values of a
+// branch; what a callee answers that says the same of each of its own ways out; or a local given one such value.
+private lefts_at(t: &Track, v: TExpr, depth: int) -> Option[Buf[int]]
     // Asked at any depth, or of whatever is still reachable, a walk follows values at no one step.
-    if t.through && t.steps == 0 || t.steps > 64 || !is_ptr_type(texpr_type(v)) then false
-    else chain_steps(t, v, 0) match
-        Some(k) -> k == t.steps - left_of(t, v, 0)
-        None -> false
+    if t.through && t.steps == 0 || t.steps > 64 || depth > 16 || !is_ptr_type(texpr_type(v)) then return None
+
+    var out: Buf[int] = buf()
+
+    if !carries(t, v) then return Some(out)
+
+    if chain_steps(t, v, 0) is Some(k)
+        if k > t.steps then return None
+
+        out.push(t.steps - k)
+        return Some(out)
+    end if
+
+    *v.kind match
+        TLoad(n, _) ->
+            if stable_name(t.org, n) == "" then return None
+
+            for item in t.decls
+                if item.0 == n then return lefts_at(t, item.1, depth + 1)
+
+            None
+        TCast(x, _) -> lefts_at(t, x, depth + 1)
+        TIf(_, _, _, _) -> any_lefts(t, leaves_of(v), depth)
+        TMatch(_, _, _) -> any_lefts(t, leaves_of(v), depth)
+        TBlockExpr(_) -> any_lefts(t, leaves_of(v), depth)
+        TCall(name, args, ty, _) -> if t.steps > 0 then call_lefts(t, name, args, ty, depth) else None
+        _ -> None
+end lefts_at
+
+private any_lefts(t: &Track, parts: Buf[TExpr], depth: int) -> Option[Buf[int]]
+    var out: Buf[int] = buf()
+
+    if parts.is_empty() then return None
+
+    for x in parts
+        lefts_at(t, x, depth + 1) match
+            Some(xs) -> for k in xs do push_step(&out, k)
+            None -> return None
+
+    Some(out)
+end any_lefts
+
+// The same of what a call answers of what it reads through a pointer on the way. An answer made of the argument
+// itself may be anything built around it.
+private call_lefts(t: &Track, name: string, args: Buf[TExpr], ty: Type, depth: int) -> Option[Buf[int]]
+    var out: Buf[int] = buf()
+
+    for i in 0..<args.len()
+        if !carries(t, args[i]) then continue
+        if answers_arg(t.cx, name, args, i, ty, false) then return None
+
+        val from = lefts_at(t, args[i], depth + 1)
+
+        if from.is_none() then return None
+
+        for left in from.unwrap()
+            if left == 0 then return None
+
+            for path in hand_paths(t, args[i], left)
+                for item in answered_at(t.cx, name, i, left, path)
+                    if !item.exact then return None
+
+                    push_step(&out, item.left)
+                end for
+        end for
+    end for
+
+    Some(out)
+end call_lefts
 
 // How many raw pointers a chain that says one place steps through on its way from the parameter: `on_the_way`,
 // counted, and none where a step is through anything else -- a box, a view, a call.

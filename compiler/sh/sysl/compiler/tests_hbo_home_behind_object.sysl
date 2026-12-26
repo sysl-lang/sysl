@@ -401,6 +401,89 @@ hbo_two_back_then_out_by_the_caller()
     hbo_refused(hbo_back(HboTwo, go, HboCall + "\n    stash(m)", HboLine), HboHeld)
 end hbo_two_back_then_out_by_the_caller
 
+// A machine of two cores that hold each other, each running on one table or another of the machine's, and what a
+// core does with those as it begins. What a core holds is then read out of it a round later, and by its peer.
+private hbo_cores(begin: string, after: string = "") -> string =
+    "struct Mem\n    table: int\n    tables: [2]*int\n\n" +
+        "struct Core\n    n: int\n    live: bool\n    mem: *Mem\n    pages: *int\n    other: *int\n    held: *int\n" +
+        "    peer: *Core\n    pair: Two\n\n" +
+        "struct Two\n    a: *int\n    b: *int\n\n" +
+        "struct M\n    cores: [2]Core\n    mem: Mem\n\n" +
+        "trait Bus\n    at(*self, k: int) -> *Core\n\n" +
+        "impl Bus for M\n    at(*self, k: int) -> *Core = &self.cores[k]\n\n" +
+        "struct Wire\n    bus: *Bus\n\n" +
+        "static var zero = 0\nstatic var out: *int = &zero\nstatic var last: *Core = null\n\n" +
+        "plain(c: *Core) -> *int = if c.live then c.mem.tables[0] else &c.mem.table\n\n" +
+        s"begin(c: *Core, w: *Wire)\n    $begin\n\n" +
+        "step(c: *Core, w: *Wire)\n    begin(c, w)\n    begin(w.bus.at(1 - c.n), w)\n\n" +
+        "run(m: *M, k: int)\n    var w = Wire(m)\n\n    for i in 0..<3 do step(&m.cores[k], &w)\nend run\n\n" +
+        "batch(m: *M)\n    m.cores[0].peer = &m.cores[1]\n    m.cores[1].peer = &m.cores[0]\n    run(m, 0)\n" +
+        s"    run(m, 1)$after\nend batch\n\n" +
+        "core(k: int, x: *int) -> Core = Core(k, k == 1, null, x, x, null, null, Two(null, null))\n\n" +
+        "s()\n    var x = 7\n    var one = M([core(0, &x), core(1, &x)], Mem(5, [&x, &x]))\n\n" +
+        "    one.cores[0].mem = &one.mem\n    one.cores[1].mem = &one.mem\n    batch(&one)\n" +
+        "    println(*one.cores[1].pages)\nend s\n\ns()\n"
+
+@test("two cores that hold each other, each keeping in itself what it read out of itself")
+hbo_cores_in_place()
+    hbo_prints(hbo_cores("c.held = c.pages\n    c.pages = c.held"), "7\n")
+    hbo_prints(hbo_cores("val seen = c.pages\n\n    c.pages = c.other\n    c.pages = seen"), "7\n")
+    hbo_prints(hbo_cores("if c.peer != null then c.peer.held = c.peer.pages"), "7\n")
+end hbo_cores_in_place
+
+@test("the same where what a core keeps is one value or another, by a branch, a local and a callee's answer")
+hbo_cores_by_branch()
+    hbo_prints(hbo_cores("c.pages = if c.live then c.other else &c.mem.table\n    c.held = c.pages"), "7\n")
+    hbo_prints(hbo_cores("val t = if c.live then c.other else &c.mem.table\n\n    c.pages = t\n    c.held = c.pages"), "7\n")
+    hbo_prints(hbo_cores("c.pages = plain(c)\n    c.held = c.pages"), "7\n")
+end hbo_cores_by_branch
+
+@test("two cores that hold each other, and what one of them holds is let out")
+hbo_cores_let_out()
+    val held = "'batch' "
+
+    hbo_refused(hbo_cores("c.held = c.pages\n    out = c.held"), held)
+    hbo_refused(hbo_cores("c.pages = plain(c)\n    out = c.pages"), held)
+    hbo_refused(hbo_cores("val t = if c.live then c.other else &c.mem.table\n\n    c.held = t\n    out = w.bus.at(0).held"), held)
+    hbo_refused(hbo_cores("last = c.peer"), held)
+    hbo_refused(hbo_cores("c.held = c.pages\n    out = c.peer.held"), held)
+    hbo_refused(hbo_cores("c.pages = plain(c)", "\n    out = m.cores[1].pages"), held)
+end hbo_cores_let_out
+
+@test("held as part of a struct, which is read a part at a time, and then let out")
+hbo_cores_let_out_of_a_part()
+    hbo_refused(hbo_cores("c.pair = Two(c.pages, null)\n    out = c.pair.a"), "'batch' ")
+    hbo_refused(hbo_cores("c.pair = Two(null, plain(c))\n    c.held = c.pair.b\n    out = c.held"), "'batch' ")
+end hbo_cores_let_out_of_a_part
+
+// A machine that holds itself, or what it leads to, at `last`, and a callee that reads on from there.
+private hbo_read_on(put: string, read: string) -> string =
+    "struct Two\n    a: *M\n    b: *M\n\n" +
+        "struct M\n    a: int\n    peer: *M\n    last: *M\n    other: *M\n    two: *Two\n\n" +
+        "struct Wire\n    m: *M\n\n" +
+        "machine(n: int) -> M = M(n, null, null, null, null)\n\n" +
+        "static var spare = M(0, null, null, null, null)\nstatic var out: *M = &spare\n\n" +
+        "pick(m: *M) -> *M = if m.a == 1 then m.peer else m\n\n" +
+        s"go(w: *Wire) = out = $read\n\n" +
+        s"work(m: *M)\n    $put\n    var w = Wire(m)\n\n    go(&w)\nend work\n\n" +
+        "run()\n    var y = machine(3)\n    var x = machine(2)\n    var one = machine(1)\n\n" +
+        "    one.peer = &x\n    x.peer = &y\n    work(&one)\nend run\n\nrun()\nprintln(out.a)\n"
+
+@test("a pointer held in the machine, and what it leads to let out by a callee reading on from it")
+hbo_read_on_from_the_place()
+    hbo_refused(hbo_read_on("m.last = m", "w.m.last.peer"), "'work' ")
+    hbo_refused(hbo_read_on("m.last = m", "w.m.last.peer.peer"), "'work' ")
+    hbo_refused(hbo_read_on("m.last = m.peer", "w.m.last.peer"), "'work' ")
+end hbo_read_on_from_the_place
+
+@test("the same, held as one of several, by a callee's answer, and behind the address of a struct")
+hbo_read_on_from_one_of_several()
+    hbo_refused(hbo_read_on("m.last = if m.a == 1 then m else m.peer", "w.m.last.peer"), "'work' ")
+    hbo_refused(hbo_read_on("m.last = pick(m)", "w.m.last"), "'work' ")
+    hbo_refused(hbo_read_on("m.last = m\n    m.other = pick(m.last)", "w.m.other.peer"), "'work' ")
+    hbo_refused(hbo_read_on("var t = Two(m.peer, m)\n    m.two = &t", "w.m.two.a"), "'work' ")
+end hbo_read_on_from_one_of_several
+
 @test("put in an object the function between made, then read out of that one")
 hbo_two_back_in_a_local()
     val go = "step(w: *Wire)\n    w.bus.poke()\n\n" +
