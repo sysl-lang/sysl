@@ -53,6 +53,9 @@ struct HeldMoves
     // Whether what `deeper` and `own_place` answer stands still while the body is walked.
     steady: bool
 
+    // The parameter (`p0:`) whose own pointee the walk follows everything read out of, or "".
+    followed: string = ""
+
     // Which state of the way `now` is (`PathState.held_stamp`), and what that one holds by place.
     stamp: usize = 0
     places: Option[&PlacesHeld] = None
@@ -132,7 +135,7 @@ moved_events(m: &HeldMoves, walk: &Fn(&TWalk) -> unit, evs: &EvBuf)
         move_by_place(m, ops, evs, held)
     else
         for p in m.now
-            if stays_put(p) then continue
+            if stays_put(m, p) then continue
 
             put_on(m, movers_of(m, ops, p, -1), p, -1, evs, held)
         end for
@@ -145,7 +148,7 @@ moved_events(m: &HeldMoves, walk: &Fn(&TWalk) -> unit, evs: &EvBuf)
 
         at += 1
 
-        if stays_put(p) then continue
+        if stays_put(m, p) then continue
 
         put_on(m, movers_of(m, ops, p, by), p, by, evs, held)
     end while
@@ -161,9 +164,12 @@ end moved_events
 // a slot, a queue, a thread it joins -- is let go by then, which is what `@scoped` promises (`keeps.sysl`'s
 // `scope_held`). It is held at the scope whole, a place no field names, so another call on the scope would
 // otherwise read as moving it.
-private stays_put(p: KeptAt) -> bool =
+//
+// A walk of whatever is read one step through a parameter (`HeldMoves.followed`) follows what is read out of its
+// pointee itself, and knows better than the place does which of it is put back.
+private stays_put(m: &HeldMoves, p: KeptAt) -> bool =
     p.loc == "" || p.loc.starts_with("j") || (p.loc.index_of("?").is_some() && !in_own_object(p.loc)) ||
-        p.how.ends_with(SCOPE_HOW)
+        (m.followed != "" && in_own_object(p.loc) && p.loc.starts_with(m.followed)) || p.how.ends_with(SCOPE_HOW)
 
 // What a way holds, by where: the first thing held at each place at each distance, which place each thing is
 // at, and whether anything there may be moved.
@@ -199,7 +205,7 @@ private places_held(m: &HeldMoves) -> &PlacesHeld
 
         out.place.push(k)
 
-        if !stays_put(p) then out.movable[k] = true
+        if !stays_put(m, p) then out.movable[k] = true
     end for
 
     m.places = Some(out)
@@ -224,7 +230,7 @@ private move_by_place(m: &HeldMoves, ops: Buf[MoveOp], evs: &EvBuf, held: Buf[(K
     for i in 0..<m.now.len()
         val movers = moving[places.place[i]]
 
-        if !movers.is_empty() && !stays_put(m.now[i]) then put_on(m, movers, m.now[i], -1, evs, held)
+        if !movers.is_empty() && !stays_put(m, m.now[i]) then put_on(m, movers, m.now[i], -1, evs, held)
     end for
 end move_by_place
 
@@ -488,7 +494,7 @@ private moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[(string, int)]
             // handed** (`cx.other = cx.top`): every function the program takes the address of at such a type
             // is asked, as every body an object's call may land in is, or the one function the pointer is where
             // the body says which.
-            for name in called_through(m, callee, 0)
+            for name in called_through(m.cx, m.org, callee, 0)
                 moved_by(m, name, args, 0, p, &out)
                 moved_in_module(m, name, args, p, &out)
             end for
@@ -499,7 +505,7 @@ end moved_afresh
 
 // The functions a call through the pointer `callee` may land in: the one whose address it is, written there or
 // given to the one local that names it, and otherwise every one of its type.
-private called_through(m: &HeldMoves, callee: TExpr, depth: int) -> Buf[string]
+called_through(cx: &KeepsCx, org: &Origins, callee: TExpr, depth: int) -> Buf[string]
     *callee.kind match
         TFuncAddr(name, _, _) ->
             var out: Buf[string] = buf()
@@ -507,13 +513,13 @@ private called_through(m: &HeldMoves, callee: TExpr, depth: int) -> Buf[string]
             out.push(name)
             return out
         TLoad(n, _) ->
-            if depth < 8 && stable_name(m.org, n) != ""
-                m.org.inits.get(n) match
-                    Some(init) -> return called_through(m, init, depth + 1)
+            if depth < 8 && stable_name(org, n) != ""
+                org.inits.get(n) match
+                    Some(init) -> return called_through(cx, org, init, depth + 1)
                     None -> ()
         _ -> ()
 
-    taken_as(m.cx, texpr_type(callee))
+    taken_as(cx, texpr_type(callee))
 end called_through
 
 // Every function whose address the program takes at a type a call through `ty` may be made at. The marks a
@@ -561,6 +567,18 @@ private left_in(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> int
         TMatch(_, _, _) -> branch_left(m, e, p, depth)
         TBlockExpr(_) -> branch_left(m, e, p, depth)
         TCall(name, args, ty, _) -> answer_in(m, name, args, ty, p, depth)
+        TCallPtr(callee, args, _, ty) ->
+            var least = least_in(m, value_parts(e), p, depth)
+
+            for name in called_through(m.cx, m.org, callee, 0)
+                if !answers_moved(m, name, args, ty, p, depth) then continue
+
+                val left = answer_in(m, name, args, ty, p, depth)
+
+                if left < least then least = left
+            end for
+
+            least
         _ -> 0
 end left_in
 
@@ -777,12 +795,12 @@ private follows_all(m: &HeldMoves) -> bool = m.any_depth && m.steps == 0
 // place in what a parameter points at, with no pointer on the way to it, and only where nothing further
 // in than the place is followed: a value read past it came out of another object, and went home there.
 //
-// It is said of the object whole (`OwnMark`): what is read out of any place in it later may be this.
+// It is said of the object whole (`WithinMark`): what is read out of any place in it later may be this.
 private own_object(m: &HeldMoves, p: KeptAt) -> string
     if !p.loc.starts_with("p") || p.loc.index_of(">").is_some() || !m.deeper(p).is_empty() then return ""
 
     p.loc.index_of(":") match
-        Some(k) -> p.loc[0..k] + OwnMark
+        Some(k) -> p.loc[0..k] + WithinMark
         None -> ""
 end own_object
 
@@ -825,7 +843,7 @@ private put_back_home(m: &HeldMoves, name: string, arg: TExpr, item: KeptAt, j: 
 end put_back_home
 
 // A place somewhere in a part of what a parameter points at (`own_object`), which is all that is known of it.
-private in_own_object(loc: string) -> bool = loc.starts_with("p") && loc.ends_with(OwnMark)
+private in_own_object(loc: string) -> bool = loc.starts_with("p") && loc.ends_with(WithinMark)
 
 // A task holds what it was handed until it is awaited, which the pointer it was handed already says.
 // `unnamed` is where it is where this body has no name for the callee's place, or "" for anywhere at all.
@@ -939,6 +957,17 @@ private carried(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
                 if answers_moved(m, name, handed, ty, p, depth) then return true
 
             false
+
+        // **The type of a function pointer says nothing of what the call answers**, so every function it may
+        // hold is asked, and whatever was handed over may be the answer besides.
+        TCallPtr(callee, args, _, ty) ->
+            for x in value_parts(e)
+                if carried(m, x, p, depth + 1) then return true
+
+            for name in called_through(m.cx, m.org, callee, 0)
+                if answers_moved(m, name, args, ty, p, depth) then return true
+
+            false
         _ ->
             for x in value_parts(e)
                 if carried(m, x, p, depth + 1) then return true
@@ -1006,9 +1035,11 @@ private pointee_of(t: Type) -> Option[Type] = underlying(t) match
 // **Whether a value of type `ty` may lead back to the place at `path` in what a pointer of type `from` points
 // at**, read through as its type says: it holds, at any depth, a pointer to what the pointer points at, or to
 // one of the parts of it the place is in or is.
-private reads_again(ty: Type, from: Type, path: string) -> bool
+reads_again(ty: Type, from: Type, path: string) -> bool
     var parts: Buf[Type] = buf()
     var seen: Buf[string] = buf()
+
+    if pointee_of(from).is_none() then return true
 
     place_types(pointee_of(from).unwrap(), "", path, &parts)
     leads_to(ty, parts, &seen, 0)
