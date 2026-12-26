@@ -3890,7 +3890,7 @@ private track_call_locs(t: &Track, name: string, j: usize, arg: TExpr) -> Buf[Ke
         if lent
             for f in fields_reached(t, arg, 0)
                 for item in read_path_of(t.cx, name, j, 1, f).locs
-                    if item.back != 1 then out.push(item with { back = 0 })
+                    if item.back != 1 then out.push(item with { back = 0, exact = false })
         end if
 
         for k in reads
@@ -3911,7 +3911,10 @@ private track_call_locs(t: &Track, name: string, j: usize, arg: TExpr) -> Buf[Ke
     for k in steps_left(t, arg)
         for path in hand_paths(t, arg, k)
             for item in read_path_of(t.cx, name, j, k, path).locs
-                if !stays_in_local(t, item.loc, j, arg) then out.push(item with { back = back_along(t, name, item, j, k, arg) })
+                if stays_in_local(t, item.loc, j, arg) then continue
+
+                out.push(item with { back = back_along(t, name, item, j, k, arg),
+                                     exact = item.exact && just_so_far(t, arg, k) })
     end for
 
     out
@@ -4103,7 +4106,8 @@ private track_vcall_locs(t: &Track, recv: TExpr, slot: int, k: usize, arg: TExpr
             for item in bodies_reads(t.cx, recv, slot, own, k, left, path)
                 if stays_in_local(t, item.1.loc, k, arg) then continue
 
-                out.push((item.0, item.1 with { back = back_along(t, item.0, item.1, k, left, arg) }))
+                out.push((item.0, item.1 with { back = back_along(t, item.0, item.1, k, left, arg),
+                                                exact = item.1.exact && just_so_far(t, arg, left) }))
     end for
 
     if t.steps == 0
@@ -4150,7 +4154,7 @@ private track_pointer_locs(t: &Track, callee: TExpr, j: usize, arg: TExpr) -> Bu
 
     for left in steps_left(t, arg)
         for item in pointer_reads(t.cx, callee, j, left, hand_path(t, arg, left))
-            out.push(item)
+            out.push((item.0, item.1 with { exact = item.1.exact && just_so_far(t, arg, left) }))
 
     out
 end track_pointer_locs
@@ -4752,6 +4756,13 @@ private steps_afresh(t: &Track, e: TExpr, out: *Buf[int], depth: int)
             for s in inner
                 push_step(out, s - 1)
 
+            // The address of a place behind a pointer on the way (`&m.cores[k]`) is at that pointer's step alone.
+            // What is read through that pointer carries what is tracked at any step, so asking it would say one
+            // step short of the value too, however far off that is.
+            val at = chain_steps(t, e, 0)
+
+            if at is Some(k) && k < t.steps && !inner.is_empty() then return
+
             if carries(t, place) then push_step(out, t.steps - 1)
         TDeref(x, _) -> steps_on(t, x, out, depth)
         TField(r, _, _) -> if path_ok(t, e) && !in_other_field(t, e) then gather_steps(t, r, out, depth + 1)
@@ -5311,15 +5322,65 @@ private behind_pointer(place: TExpr) -> bool = *place.kind match
 // `KeptAt.left` of what a call does with `arg`: where the callee keeps the argument itself, the argument's
 // own, and where it lets out what it reads through it, what the callee's walk said of that.
 private left_after(t: &Track, arg: TExpr, item: KeptAt, itself: bool) -> int
+    if exact_after(t, arg, item, itself) && !itself then return item.left
+
     val left = left_of(t, arg, 0)
 
     if itself || left == 0 || item.left == AnyLeft then left else item.left
 end left_after
 
 // `KeptAt.exact` of the same. What is let out of what is read through the argument is measured from the value
-// the callee's walk follows, which is this one's only where the argument is itself a pointer on the way.
+// the callee's walk follows, which is this one's where the argument leads to it in just so many steps
+// (`just_so_far`, asked as the callee is).
 private exact_after(t: &Track, arg: TExpr, item: KeptAt, itself: bool) -> bool =
-    item.exact && exact_left(t, arg) && (itself || t.steps > 0 && left_of(t, arg, 0) > 0)
+    item.exact && (if itself then exact_left(t, arg) else t.through && t.steps > 0 && item.left != AnyLeft)
+
+// **Whether what a callee reads `k` steps through `arg` is what this walk follows**, and not something short of it:
+// `arg` is a pointer on the way, by a chain that says one place, or the address of a local struct built around
+// one, a step further out. The callee is asked about every distance the argument may lead there at
+// (`steps_left`), and one asked for another reason, as what the struct holds itself is, measures nothing.
+private just_so_far(t: &Track, arg: TExpr, k: int) -> bool
+    if !t.through || t.steps == 0 || t.steps > 64 then return false
+
+    val v = made_from(t.org, arg)
+
+    if !is_ptr_type(texpr_type(v)) then return false
+    if chain_steps(t, v, 0) is Some(at) then return at == t.steps - k
+
+    for part in struct_behind(t, v, 0)
+        if chain_steps(t, made_from(t.org, part), 0) is Some(at) && at - 1 == t.steps - k then return true
+
+    false
+end just_so_far
+
+// What the local struct `v` is the address of was built around, or nothing.
+private struct_behind(t: &Track, v: TExpr, depth: int) -> Buf[TExpr]
+    val none: Buf[TExpr] = buf()
+
+    if depth > 8 then return none
+
+    *v.kind match
+        TLoad(n, _) ->
+            if stable_name(t.org, n) == "" then return none
+
+            for item in t.decls
+                if item.0 == n then return struct_behind(t, item.1, depth + 1)
+
+            none
+        TAddrOf(place, _) -> *place.kind match
+            TLoad(n, _) ->
+                for item in t.decls
+                    if item.0 != n then continue
+
+                    *item.1.kind match
+                        TStructNew(_, args) -> return args
+                        _ -> return none
+                end for
+
+                none
+            _ -> none
+        _ -> none
+end struct_behind
 
 // **Whether `left_of` measures `v`** (`KeptAt.exact`), and it is only that far short of the value.
 private exact_left(t: &Track, v: TExpr) -> bool = lefts_at(t, v, 0) match
