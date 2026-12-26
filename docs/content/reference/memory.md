@@ -4711,7 +4711,9 @@ stays `&p[n]`**: `p + n` is not spelled, and `p + q` names no address. Two point
 the ordinary matching-types rule, and **a `&T` has no arithmetic of its own**: an operator reads it
 through to its referent ([generics](/reference/generics/#operators-see-through-a-reference)), so two
 `&Point`s subtract only where `Point` does, and the refusal names `Point`. Whether two pointers into
-unrelated objects may be subtracted is the programmer's business.
+unrelated objects may be subtracted is the programmer's business. A pointer to an `opaque` struct
+whose size is not known where the arithmetic is written has none
+([foreign interface](/reference/ffi/#opaque--withholding-a-layout)).
 
 ```sysl
 var buf: [8]int = [10, 20, 30, 40, 50, 60, 70, 80]

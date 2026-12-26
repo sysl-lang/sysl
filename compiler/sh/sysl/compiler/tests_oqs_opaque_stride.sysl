@@ -1,0 +1,353 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.remove_dir_all
+import sysl.process.capture
+import sysl.text.Search
+
+// **A pointer steps by the size of what it points at, so one to a type whose size is not known here
+// does not step** (`opaque_layout.sysl`'s `stride_known`, `reference/ffi.md § opaque`). C refuses
+// arithmetic on a pointer to an incomplete type for the same reason.
+//
+// The axes: the spelling (`p - q`, `p[i]` read, written and addressed, `p[a..<b]`, `sizeof`); why the
+// size is hidden (no fields at all, or another module's); how the pointee is reached (written, through
+// an alias, `const`, `nonnull`, a type parameter); and which module's generic the arithmetic is in.
+
+// What a project of these files prints, or what the build had to say about it.
+private oqs_out(files: Buf[(string, string, string)]) -> string
+    val root = im_write(files)
+    val exe = root + "/built"
+
+    val said = build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) -> failure_text(why)
+        Ok(_) -> capture(exe, [], "", [], true) match
+            Err(_) -> "the program that was built could not be run"
+            Ok(out) -> out.text
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end oqs_out
+
+private oqs_one(main: string) -> string
+    var fs = im_files()
+
+    fs.push(("", "main.sysl", main))
+    oqs_out(fs)
+end oqs_one
+
+// A module whose opaque type has fields, one whose generics know nothing of it, and an entry file.
+private oqs_three(main: string) -> string
+    var fs = im_files()
+
+    fs.push(("", "main.sysl", main))
+    fs.push(("net", "net.sysl", oqs_net()))
+    fs.push(("gen", "gen.sysl", "module gen\n\ngap[T](p: *T, q: *T) -> isize = p - q\n\n" +
+             "at[T](p: *T, i: isize) -> *T = &p[i]\n\nrun[T](p: *T, n: usize) -> usize = p[0..<n].len\n\n" +
+             "wide[T](p: *T) -> usize = sizeof(T)\n\nsame[T](p: *T, q: *T) -> bool = p == q\n"))
+    oqs_out(fs)
+end oqs_three
+
+private oqs_net() -> string = raw"""
+    module net
+
+    import sysl.buf.{Buf, buf}
+
+    opaque struct Conn
+        fd: int
+
+    var cs: [4]Conn = [Conn(1), Conn(2), Conn(3), Conn(4)]
+
+    first() -> *Conn = &cs[0]
+
+    last() -> *Conn = &cs[3]
+
+    fd(c: *Conn) -> int = c.fd
+
+    inside(p: *Conn, q: *Conn) -> isize = p - q
+
+    stepped(p: *Conn) -> int = p[1].fd + (&p[2]).fd + p[0..<4][3].fd
+
+    through(p: *Conn, q: *Conn) -> isize = gen.gap(p, q)
+
+    walked(p: *Conn) -> int = fd(gen.at(p, 2)) + int(gen.run(p, 3)) + int(gen.wide(p))
+
+    held() -> int
+        var b: Buf[Conn] = buf()
+
+        b.push(Conn(5))
+        b.push(Conn(6))
+
+        var n = b[1].fd
+
+        for c in b
+            n += c.fd
+
+        n
+    """
+
+// The refusal of `what` over a pointer to a `Dir`, which declares no fields.
+private oqs_bare(what: string) -> string =
+    s"error: '$what' over a '*Dir' needs the size of 'Dir', which is not known here — it is an opaque " +
+    "struct with no fields. Count in bytes instead, through the '*u8' that 'ptr_cast' makes of the pointer"
+
+// The same over another module's `Conn`.
+private oqs_away(what: string) -> string =
+    s"error: '$what' over a '*net.Conn' needs the size of 'net.Conn', which is not known here — it is " +
+    "opaque outside 'net'. Count in bytes instead, through the '*u8' that 'ptr_cast' makes of the pointer"
+
+// The refusal of every use that would lay a `Dir` down.
+private oqs_shut() -> string =
+    "error: 'Dir' is an opaque struct with no fields, so its layout is not known anywhere — it may be " +
+    "named as '*Dir' and passed to the functions that take one, but not built, held by value, laid " +
+    "out inside another type, taken apart, or measured"
+
+// `line` beside a bodyless `opaque struct Dir` is refused with `want`, and with nothing else.
+private oqs_refused(line: string, want: string)
+    val said = oqs_one(s"opaque struct Dir\n\ntype DirAlias = Dir\n\ntype DirPtr = *Dir\n\n$line\n\nprintln(1)\n")
+
+    assert(said.contains(want), s"$line\n$said")
+    assert_eq(said.count_of("error: "), 1)
+end oqs_refused
+
+// -- a type with no fields, in the module that declares it --------------------------------------------
+
+@test("the distance between two pointers to one is refused, however the pointer type is spelled")
+oqs_difference_refused()
+    if im_can_run() then return
+
+    for ty in ["*Dir", "*DirAlias", "DirPtr", "*const Dir", "*nonnull Dir"]
+        oqs_refused(s"f(p: $ty, q: $ty) -> isize = p - q", oqs_bare("p - q"))
+end oqs_difference_refused
+
+@test("so is every subscript, zero among them: its address, its value and a write through it")
+oqs_subscript_refused()
+    if im_can_run() then return
+
+    oqs_refused("f(p: *Dir) -> *Dir = &p[1]", oqs_bare("p[i]"))
+    oqs_refused("f(p: *Dir) -> *Dir = &p[0]", oqs_bare("p[i]"))
+    oqs_refused("f(p: *Dir) -> *Dir = &p[-1]", oqs_bare("p[i]"))
+    oqs_refused("f(p: *const Dir) -> *const Dir = &p[1]", oqs_bare("p[i]"))
+    oqs_refused("f(p: *Dir)\n    val x = p[1]", oqs_bare("p[i]"))
+    oqs_refused("f(p: *Dir, q: **Dir)\n    p[1] = *q[0]", oqs_bare("p[i]"))
+    oqs_refused("struct Pair\n    p: *Dir\n\n    next(self) -> *Dir = &self.p[1]", oqs_bare("p[i]"))
+end oqs_subscript_refused
+
+@test("and a view of a run of them")
+oqs_view_refused()
+    if im_can_run() then return
+
+    oqs_refused("f(p: *Dir) -> usize = p[0..<3].len", oqs_bare("p[a..<b]"))
+    oqs_refused("f(p: *const Dir) -> usize = p[1..2].len", oqs_bare("p[a..<b]"))
+end oqs_view_refused
+
+@test("an offset spelled '+', '-' or '+=' is refused as it is over any pointer")
+oqs_plus_refused()
+    if im_can_run() then return
+
+    oqs_refused("f(p: *Dir, n: isize) -> *Dir = p + n", "'+' needs matching types, got *Dir and isize")
+    oqs_refused("f(p: *Dir, n: isize) -> *Dir = p - n", "'-' needs matching types, got *Dir and isize")
+    oqs_refused("f(p: *Dir, n: isize)\n    var q = p\n    q += n", "'+' needs matching types, got *Dir and isize")
+end oqs_plus_refused
+
+@test("nothing measures one, builds one or reads one")
+oqs_layout_refused()
+    if im_can_run() then return
+
+    oqs_refused("f() -> usize = sizeof(Dir)", oqs_shut())
+    oqs_refused("f() -> usize = alignof(Dir)", oqs_shut())
+    oqs_refused("f() -> usize = sizeof(DirAlias)", oqs_shut())
+    oqs_refused("f() -> usize = sizeof([3]Dir)", oqs_shut())
+    oqs_refused("struct Holder\n    n: int\n    d: Dir\n\nf() -> usize = sizeof(Holder)", oqs_shut())
+    oqs_refused("f()\n    val d = Dir()", oqs_shut())
+    oqs_refused("f(p: *Dir)\n    val d = *p", oqs_shut())
+end oqs_layout_refused
+
+@test("a type holding one in place has no size either, so a pointer to it does not step")
+oqs_holder_refused()
+    if im_can_run() then return
+
+    val holder = "struct Holder\n    n: int\n    d: Dir\n\n"
+
+    oqs_refused(holder + "f(p: *Holder, q: *Holder) -> isize = p - q",
+                "'p - q' over a '*Holder' needs the size of 'Dir', which is not known here")
+    oqs_refused(holder + "f(p: *Holder) -> *Holder = &p[1]",
+                "'p[i]' over a '*Holder' needs the size of 'Dir', which is not known here")
+    oqs_refused("f(p: *[3]Dir, q: *[3]Dir) -> isize = p - q",
+                "'p - q' over a '*[3]Dir' needs the size of 'Dir', which is not known here")
+    oqs_refused("f(p: *[3]Dir) -> *Dir = &p[1]",
+                "'p[i]' over a '*[3]Dir' needs the size of 'Dir', which is not known here")
+    oqs_refused("f(p: *Option[Dir], q: *Option[Dir]) -> isize = p - q",
+                "needs the size of 'Dir', which is not known here")
+    oqs_refused("f(p: *(Dir, int)) -> usize = p[0..<2].len",
+                "needs the size of 'Dir', which is not known here")
+end oqs_holder_refused
+
+@test("naming one lays nothing out: an alias, and an 'impl' with a '*self' member")
+oqs_naming_accepted()
+    if im_can_run() then return
+
+    assert_eq(oqs_one(raw"""
+        import sysl.raw.ptr_cast
+
+        opaque struct Dir
+
+        type DirAlias = Dir
+
+        trait Tag
+            tag(*self) -> int
+
+        impl Tag for Dir
+            tag(*self) -> int = 7
+
+        var b: [8]u8 = [0u8; 8]
+        val d: *DirAlias = ptr_cast(&b[0])
+
+        println(d.tag())
+        """), "7\n")
+end oqs_naming_accepted
+
+// -- through a generic --------------------------------------------------------------------------------
+
+@test("a generic body stepping a '*T' is refused at 'T' with no fields, naming the instance and its call")
+oqs_generic_refused()
+    if im_can_run() then return
+
+    val generics = "gap[T](p: *T, q: *T) -> isize = p - q\n\nat[T](p: *T) -> *T = &p[1]\n\n" +
+                   "run[T](p: *T) -> usize = p[0..<3].len\n\n"
+
+    oqs_refused(generics + "f(p: *Dir) -> isize = gap(p, p)", oqs_bare("p - q") + " (in 'gap[Dir]', called from ")
+    oqs_refused(generics + "f(p: *Dir) -> *Dir = at(p)", oqs_bare("p[i]") + " (in 'at[Dir]', called from ")
+    oqs_refused(generics + "f(p: *Dir) -> usize = run(p)", oqs_bare("p[a..<b]") + " (in 'run[Dir]', called from ")
+end oqs_generic_refused
+
+@test("and one measuring 'T', in a value and in an array's length, or reading a '*T'")
+oqs_generic_measure_refused()
+    if im_can_run() then return
+
+    oqs_refused("wide[T](p: *T) -> usize = sizeof(T)\n\nf(p: *Dir) -> usize = wide(p)",
+                oqs_shut() + " (in 'wide[Dir]', called from ")
+    oqs_refused("room[T](p: *T) -> usize\n    var b: [sizeof(T)]u8 = [0u8; sizeof(T)]\n\n    b.len\n\n" +
+                "f(p: *Dir) -> usize = room(p)", oqs_shut())
+    oqs_refused("read[T](p: *T)\n    val x = *p\n\nf(p: *Dir) = read(p)",
+                oqs_shut() + " (in 'read[Dir]', called from ")
+end oqs_generic_measure_refused
+
+@test("a member of a generic struct holding the pointer is refused the same way")
+oqs_generic_member_refused()
+    if im_can_run() then return
+
+    oqs_refused("struct Hold[T]\n    p: *T\n\n    next(self) -> *T = &self.p[1]\n\n" +
+                "f(p: *Dir) -> *Dir = Hold(p).next()", oqs_bare("p[i]") + " (in ")
+end oqs_generic_member_refused
+
+@test("a generic that only passes, stores or compares the pointer is accepted, and an uncalled step costs nothing")
+oqs_generic_accepted()
+    if im_can_run() then return
+
+    assert_eq(oqs_one(raw"""
+        import sysl.raw.ptr_cast
+
+        opaque struct Dir
+
+        same[T](p: *T, q: *T) -> bool = p == q
+
+        struct Hold[T]
+            p: *T
+
+            is(self, q: *T) -> bool = same(self.p, q)
+            next(self) -> *T = &self.p[1]
+
+        var b: [8]u8 = [0u8; 8]
+        val d: *Dir = ptr_cast(&b[0])
+
+        println(same(d, d), Hold(d).is(null), Hold(d).p == d)
+        """), "true false true\n")
+end oqs_generic_accepted
+
+// -- what stays ---------------------------------------------------------------------------------------
+
+@test("the pointer is compared, converted, stepped in bytes, and stepped over where it is the element")
+oqs_accepted()
+    if im_can_run() then return
+
+    assert_eq(oqs_one(raw"""
+        import sysl.raw.ptr_cast
+
+        opaque struct Dir
+
+        struct Slot
+            d: *Dir
+
+        var bytes: [64]u8 = [0u8; 64]
+        val d: *Dir = ptr_cast(&bytes[0])
+        val e: *Dir = ptr_cast(&bytes[16])
+
+        println(d == e, d != null, usize(e) - usize(d), isize(d) - isize(e))
+
+        val db: *u8 = ptr_cast(d)
+        val eb: *u8 = ptr_cast(e)
+        val moved: *Dir = ptr_cast(&db[16])
+
+        println(eb - db, moved == e)
+
+        var row: [3]*Dir = [d, e, null]
+        val pp: **Dir = &row[0]
+
+        println(&row[2] - pp, pp[1] == e, pp[0..<3].len, sizeof(*Dir) == sizeof(usize))
+
+        var ss: [2]Slot = [Slot(d), Slot(e)]
+        val sp = &ss[0]
+
+        println(&sp[1] - sp, sp[1].d == e)
+        """), "false true 16 -16\n16 true\n2 true 3 true\n1 true\n")
+end oqs_accepted
+
+// -- a type with fields, inside its module and outside ------------------------------------------------
+
+@test("inside its own module one with fields steps, there and through a generic of another module")
+oqs_inside_accepted()
+    if im_can_run() then return
+
+    assert_eq(oqs_three("val a = net.first()\nval b = net.last()\n\n" +
+                        "println(net.inside(b, a), net.stepped(a), net.through(b, a), net.walked(a), net.held())\n" +
+                        "println(gen.same(a, b), a == b)\n"),
+              "3 9 3 10 17\nfalse false\n")
+end oqs_inside_accepted
+
+@test("outside it, the same steps are refused, and say whose size it is")
+oqs_outside_refused()
+    if im_can_run() then return
+
+    val cases = [("println(net.last() - net.first())", "p - q"),
+                 ("println(net.fd(&net.first()[1]))", "p[i]"),
+                 ("println(net.first()[0..<2].len)", "p[a..<b]"),
+                 ("f[T](x: T, p: *net.Conn) -> *net.Conn = &p[1]\n\nprintln(net.fd(f(1, net.first())))", "p[i]")]
+
+    for c in cases
+        val said = oqs_three(c.0 + "\n")
+
+        assert(said.contains(oqs_away(c.1)), said)
+        assert_eq(said.count_of("error: "), 1)
+
+    // A pointer to the module's own array of them steps by the same size.
+    val row = oqs_three("println(&net.cs - &net.cs)\n")
+
+    assert(row.contains("'p - q' over a '*[4]net.Conn' needs the size of 'net.Conn', which is not known here"), row)
+    assert_eq(row.count_of("error: "), 1)
+end oqs_outside_refused
+
+@test("one with no fields has no size outside its module either, and is not said to have one inside")
+oqs_bare_from_outside()
+    if im_can_run() then return
+
+    var fs = im_files()
+
+    fs.push(("", "main.sysl", "f(p: *lib.Bare) -> *lib.Bare = &p[1]\n\nprintln(1)\n"))
+    fs.push(("lib", "lib.sysl", "module lib\n\nopaque struct Bare\n"))
+
+    val said = oqs_out(fs)
+
+    assert(said.contains("needs the size of 'lib.Bare', which is not known here — it is an opaque struct with no fields"),
+           said)
+end oqs_bare_from_outside
