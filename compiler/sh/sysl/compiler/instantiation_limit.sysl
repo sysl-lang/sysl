@@ -165,6 +165,14 @@ past_instantiation_limit(a: &Analysis, job: PendingInst) -> bool
     true
 end past_instantiation_limit
 
+// Whether `e` calls a member whose place was not read because its chain never ends. The refusal of the
+// chain is the one mistake, and a level that found no place to answer adds nothing to it.
+calls_endless_place(a: &Analysis, e: TExpr) -> bool = *e.kind match
+    TCall(name, _, _, _) ->
+        !a.endless_places.is_empty() &&
+            holds_string(a.endless_places, a.tables.members.func_origin.get(name).unwrap_or(name))
+    _ -> false
+
 // Whether `newer` is `older` with a value argument nearer zero and nothing else changed but values.
 private counts_down(older: Option[Buf[Binding]], newer: Buf[Binding]) -> bool
     if older.is_none() || older.unwrap().len() != newer.len() then return false
@@ -203,11 +211,13 @@ end all_differ_by_value
 // -- a type's -------------------------------------------------------------------------------------
 
 // One generic struct or enum whose fields are being resolved: its declaration, what it is filed under
-// and the arguments it is being made real at.
+// and the arguments it is being made real at. `outer` is where the same declaration was entered last
+// before it (`Analysis.unfolded_at`), so a chain is followed without asking the types in between.
 struct Unfolding
     key: string
     inst: string
     targs: Buf[Type]
+    outer: Option[usize]
 
 // Opens the resolution of `key`'s fields at `targs`, inside whatever is being laid out around it.
 // Answers `false`, with nothing opened, where the chain is past the limit; the field that asked is
@@ -222,15 +232,26 @@ struct Unfolding
 enter_unfolding(a: &Analysis, scope: Scope, span: Span, key: string, inst: string, targs: Buf[Type]) -> bool
     if a.unfolding.is_empty() then a.endless_types.truncate(0)
 
+    val outer = a.unfolded_at.get(key)
+
     if !targs.is_empty()
         var levels = 1
-        var began: Buf[string] = buf()
+        // The two outermost of the declaration's in the chain, which show how it grows.
+        var began: Buf[usize] = buf()
+        var at = outer
 
-        for u in a.unfolding
-            if u.key == key && u.inst.len <= inst.len
+        while at.is_some()
+            val u = a.unfolding[at.unwrap()]
+
+            if u.inst.len <= inst.len
                 levels += 1
 
-                if began.len() < 2 then began.push(clipped(qualified(qualified_name(key), u.targs), 120))
+                began.insert(0, at.unwrap())
+                began.truncate(2)
+            end if
+
+            at = u.outer
+        end while
 
         if levels > 1 && (holds_string(a.endless_types, key) || refused_already(a, scope, key)) then return false
         if levels > StandInLevels && any_stands_in(targs) then return false
@@ -240,12 +261,18 @@ enter_unfolding(a: &Analysis, scope: Scope, span: Span, key: string, inst: strin
 
             if !holds_string(a.refused_types, key) then a.refused_types.push(key)
 
-            refuse_endless_type(a, scope, span, key, targs, levels, began)
+            var shown: Buf[string] = buf()
+
+            for i in began
+                shown.push(clipped(qualified(qualified_name(key), a.unfolding[i].targs), 120))
+
+            refuse_endless_type(a, scope, span, key, targs, levels, shown)
             return false
         end if
     end if
 
-    a.unfolding.push(Unfolding(key, inst, targs))
+    a.unfolded_at.put(key, a.unfolding.len())
+    a.unfolding.push(Unfolding(key, inst, targs, outer))
     true
 end enter_unfolding
 
@@ -256,7 +283,17 @@ private refused_already(a: &Analysis, scope: Scope, key: string) -> bool =
     holds_string(a.refused_types, key) &&
         a.said_opening(scope, LimitSaid, endless_type_said(qualified_name(key)))
 
-leave_unfolding(a: &Analysis) = a.unfolding.truncate(a.unfolding.len() - 1)
+// Closes the resolution `enter_unfolding` opened last.
+leave_unfolding(a: &Analysis)
+    val last = a.unfolding.len() - 1
+    val u = a.unfolding[last]
+
+    u.outer match
+        Some(at) -> a.unfolded_at.put(u.key, at)
+        None -> a.unfolded_at.remove(u.key)
+
+    a.unfolding.truncate(last)
+end leave_unfolding
 
 // How many levels the walk of a declaration at its own value parameters goes.
 private val StandInLevels = 4
