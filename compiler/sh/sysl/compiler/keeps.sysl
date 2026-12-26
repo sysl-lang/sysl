@@ -194,6 +194,10 @@ struct KeepsCx
     // pointer may land in (`keeps_moved.sysl`'s `taken_as`, `pointer_keeps`).
     taken: Buf[(string, Type)] = buf()
 
+    // Whether the open answers have been settled (`settled_keeps`): one asked for afterwards that leans on an
+    // assumption is not worked out again.
+    done: bool = false
+
     find(self, name: string) -> Option[TFunc] = self.index.get(name) match
         Some(i) -> Some(self.funcs[i])
         None -> self.named.aliased.get(name) match
@@ -295,6 +299,7 @@ settled_keeps(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], vals: Buf[
         end if
     end if
 
+    cx.done = true
     cx
 end settled_keeps
 
@@ -850,6 +855,10 @@ private val UnadoptedQ = "-"
 // What a body does with what a module variable holds as it begins (`module_moves_of`): the mark, how many
 // steps through it is asked about, and the location.
 private val ModuleQ = "/"
+
+// Put after the mark of the same question, it asks what the body does itself, taking whatever it calls to leave
+// the place alone (`moves_itself`).
+private val OwnMoves = "."
 
 // **Put before a question of what a body answers, it asks only of the answers that are failures** --
 // what a `?` on the call hands back. `first(p: *Node) -> Result[*Node, &Error] = Ok(p)` answers `p`,
@@ -3024,14 +3033,36 @@ end walk_clears
 module_moves_of(cx: &KeepsCx, name: string, steps: string, loc: string) -> Buf[KeptAt] =
     summary(cx, name, 0, s"$ModuleQ$steps|$loc").locs
 
+// **Whether the body `name` moves what `loc` holds by itself**, whatever it calls being taken to leave `loc`
+// alone (`may_move`). Until the answers are settled an open answer is worked out again with whatever leaned on
+// it; afterwards one that leans on an assumption says nothing, and is taken for a yes.
+moves_itself(cx: &KeepsCx, name: string, steps: string, loc: string) -> bool
+    val q = s"$ModuleQ$OwnMoves$steps|$loc"
+    val key = s"$q$name|0"
+
+    if cx.done && holds_string(cx.busy, key) then return true
+
+    summary(cx, name, 0, q).kept || (cx.done && !cx.settled.has(key))
+end moves_itself
+
+// How many bodies have been walked for what they do with what a module variable holds. Read by the tests that hold
+// the walks to a cost.
+private var module_walks: usize = 0
+
+module_walks_made() -> usize = module_walks
+
 // Where `module_moves_of` says a body answers what the place held.
 val AnsweredLoc = "="
 
 // The body's ways are walked with the place held from the start and nothing else tracked, so what is left
 // at a way out is what the body moved (`keeps_moved.sysl`).
 private walk_module(cx: &KeepsCx, f: TFunc, q: string) -> KeptWhy
+    module_walks += 1
+
     val at = q.index_of("|").unwrap()
-    val any_depth = q[1..<at] == "*"
+    val itself = q[1..<q.bytes.len].starts_with(OwnMoves)
+    val first: usize = if itself then 2 else 1
+    val any_depth = q[first..<at] == "*"
 
     // Asked at any depth, the place holds a value the question says nothing of, so what holds just that
     // value is told from what holds something read through it (`KeptAt.left`).
@@ -3040,12 +3071,15 @@ private walk_module(cx: &KeepsCx, f: TFunc, q: string) -> KeptWhy
     var steps: Buf[int] = buf()
 
     if !any_depth
-        for b in q.bytes[1..<at]
+        for b in q.bytes[first..<at]
             steps.push(int(b) - int(u8('0')))
     end if
 
     val t = track(cx, f, f.params.len(), false)
     val moves = moves_of(cx, t.org, f.body, any_depth, p -> steps, x -> made_here(t.org, x))
+
+    if itself then moves.left_alone = seed.loc
+
     val ans: &Answers = Answers(buf(), buf(), false)
 
     for w in ways_answered(f)

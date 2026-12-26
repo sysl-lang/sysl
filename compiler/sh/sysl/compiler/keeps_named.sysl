@@ -29,6 +29,14 @@ struct NamedStorage
     // The functions that name a module variable, themselves or through what they call.
     naming: Map[string, Map[string, bool]] = map()
 
+    // The bodies that name the module variable each location is in themselves (`bodies_naming`); from each
+    // function, those that take its address or call a pointer that may hold it (`note_pointers`); and every
+    // function that may come to each body asked about, itself among them (`coming_to`).
+    named_by: Map[string, Buf[string]] = map()
+    pointed: Map[string, Buf[string]] = map()
+    pointers: Map[string, bool] = map()
+    coming: Map[string, Map[string, bool]] = map()
+
     // Bodies read with some of their parameters naming one storage, under the name `aliased_name` gives,
     // with the location each of those parameters stands for.
     aliased: Map[string, (TFunc, Buf[(usize, string)])] = map()
@@ -75,6 +83,80 @@ names_module(cx: &KeepsCx, name: string, loc: string) -> bool
     false
 end names_module
 
+// **Whether `name` may move what the module variable place `loc` holds**: it comes, by whatever it calls, to a
+// body that names the variable and moves what is there by itself.
+//
+// A body moves what a place holds by reading it, or by calling one that moves it. So where every body that names
+// the variable leaves the place alone when whatever it calls does, all of them do, and so does everything that
+// calls them. A variable an address is only ever stored in is the plain case: an interpreter's every body may come
+// to the one that stores there through the objects it calls, and each of them would be walked to be told that none
+// reads it.
+//
+// A variable many bodies name is not looked into: `MostNaming` walks and their callers are what it may cost.
+may_move(cx: &KeepsCx, name: string, steps: string, loc: string) -> bool
+    if !asking_first then return true
+
+    val bodies = bodies_naming(cx, loc)
+
+    if bodies.len() > MostNaming then return true
+
+    for body in bodies
+        if coming_to(cx, body).has(name) && moves_itself(cx, body, steps, loc) then return true
+
+    false
+end may_move
+
+private val MostNaming: usize = 32
+
+// Whether `may_move` looks; off only for a test holding the answers and the walks to those made without it.
+private var asking_first: bool = true
+
+keeps_ask_first(on: bool)
+    asking_first = on
+
+private bodies_naming(cx: &KeepsCx, loc: string) -> Buf[string]
+    if cx.named.named_by.get(loc) is Some(known) then return known
+
+    gather_names(cx)
+
+    val whole = if loc.starts_with("d:") then loc[4..<loc.bytes.len] else loc[2..<loc.bytes.len]
+    var out: Buf[string] = buf()
+
+    for i in 1..whole.bytes.len
+        if i < whole.bytes.len
+            val next = whole.bytes[i]
+
+            if next != u8('.') && next != u8('[') && next != u8('>') then continue
+        end if
+
+        for body in cx.named.mentions.get(whole[0..<i]).unwrap_or(buf())
+            if !holds_string(out, body) then out.push(body)
+    end for
+
+    cx.named.named_by.put(loc, out)
+    out
+end bodies_naming
+
+private coming_to(cx: &KeepsCx, body: string) -> Map[string, bool]
+    if cx.named.coming.get(body) is Some(known) then return known
+
+    var out: Map[string, bool] = map()
+    var todo: Buf[string] = buf()
+
+    todo.push(body)
+
+    while todo.pop() is Some(name)
+        if out.has(name) then continue
+
+        out.put(name, true)
+        todo.extend(cx.named.callers.get(name).unwrap_or(buf())[..])
+        todo.extend(cx.named.pointed.get(name).unwrap_or(buf())[..])
+    end while
+
+    cx.named.coming.put(body, out)
+    out
+end coming_to
+
 private functions_naming(cx: &KeepsCx, symbol: string) -> Map[string, bool]
     cx.named.naming.get(symbol) match
         Some(m) -> return m
@@ -111,6 +193,8 @@ private note_names(cx: &KeepsCx, name: string, e: TExpr)
         TField(_, _, _) -> note_entry(cx, name, e)
         TDeref(_, _) -> note_entry(cx, name, e)
         TCall(callee, _, _, _) -> file_under(&cx.named.callers, callee, name)
+        TFuncAddr(taken, _, _) -> file_under(&cx.named.pointed, taken, name)
+        TCallPtr(callee, _, _, _) -> note_pointers(cx, name, texpr_type(callee))
         TVCall(recv, slot, _, _, _) ->
             val key = s"$slot of ${type_show(texpr_type(recv))}"
 
@@ -124,6 +208,19 @@ private note_names(cx: &KeepsCx, name: string, e: TExpr)
             end if
         _ -> ()
 end note_names
+
+private note_pointers(cx: &KeepsCx, name: string, ty: Type)
+    val key = s"pointer ${type_show(ty)}"
+
+    file_under(&cx.named.pointed, key, name)
+
+    if cx.named.pointers.has(key) then return
+
+    cx.named.pointers.put(key, true)
+
+    for body in taken_as(cx, ty)
+        file_under(&cx.named.pointed, body, key)
+end note_pointers
 
 private note_entry(cx: &KeepsCx, name: string, e: TExpr)
     entry_slot_of(cx.an.tables, e) match
