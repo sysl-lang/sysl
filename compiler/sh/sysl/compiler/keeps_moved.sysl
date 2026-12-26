@@ -517,18 +517,137 @@ private carried(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
             false
 end carried
 
+//
+// **An answer that is only the pointer the place is reached through is not what the place holds**, as that
+// pointer written in the body itself is not: whoever is answered `c` reads `c.top` again when it is used, by
+// which time it has been overwritten or is refused. So a callee handed that pointer is asked for the answers
+// that are something it read there (`answers_past_pointer`) -- unless the place can be read again through a
+// value of the answer's type, which this body may do before it overwrites the place.
 private answers_moved(m: &HeldMoves, name: string, args: Buf[TExpr], ty: Type, p: KeptAt, depth: int) -> bool
     for j in 0..<args.len()
         if carried(m, args[j], p, depth + 1) && answers_arg(m.cx, name, args, j, ty, false) then return true
 
-        for r in reaches(m, args[j], p, depth + 1)
-            if m.any_depth
-                if through_answers_of(m.cx, name, j) then return true
-            else if read_answers_path_of(m.cx, name, j, r.0, r.1) then return true
+        val ways = reaches(m, args[j], p, depth + 1)
+
+        if ways.is_empty() then continue
+
+        val past = holds_place_itself(m, args[j], p) match
+            Some(path) -> !reads_again(ty, texpr_type(args[j]), path)
+            None -> false
+
+        for r in ways
+            val answered = if past then answers_past_pointer(m.cx, name, j, if m.any_depth then 0 else r.0, r.1)
+            else if m.any_depth then through_answers_of(m.cx, name, j)
+            else read_answers_path_of(m.cx, name, j, r.0, r.1)
+
+            if answered then return true
+        end for
     end for
 
     has_loc(module_moves(m, name, p), AnsweredLoc)
 end answers_moved
+
+// The path to the place `p` is held at within what `arg` points at, where `arg` is a pointer known to lead
+// straight there: one a parameter or a module variable names.
+private holds_place_itself(m: &HeldMoves, arg: TExpr, p: KeptAt) -> Option[string]
+    if pointee_of(texpr_type(arg)).is_none() then return None
+
+    var one: Buf[TExpr] = buf()
+
+    one.push(arg)
+
+    val base = translate_loc(m.org, one, "p0:")
+
+    if base == "" then return None
+
+    val from = named(m, base, 0)
+    val root = if from.starts_with("d:") then from[2..<from.bytes.len] else from
+
+    if !root.starts_with("p") && !root.starts_with("g:") then return None
+
+    apart(from, named(m, p.loc, 0)) match
+        Some(d) -> if d.0 == 0 && d.1 == 0 then Some(d.2) else None
+        None -> None
+end holds_place_itself
+
+private pointee_of(t: Type) -> Option[Type] = underlying(t) match
+    Ptr(inner, _, _) -> Some(*inner)
+    _ -> None
+
+// **Whether a value of type `ty` may lead back to the place at `path` in what a pointer of type `from` points
+// at**, read through as its type says: it holds, at any depth, a pointer to what the pointer points at, or to
+// one of the parts of it the place is in or is.
+private reads_again(ty: Type, from: Type, path: string) -> bool
+    var parts: Buf[Type] = buf()
+    var seen: Buf[string] = buf()
+
+    place_types(pointee_of(from).unwrap(), "", path, &parts)
+    leads_to(ty, parts, &seen, 0)
+end reads_again
+
+private place_types(t: Type, at: string, path: string, out: *Buf[Type])
+    if !paths_overlap(at, path) then return
+
+    out.push(t)
+
+    underlying(t) match
+        Struct(d) ->
+            for i in 0..<d.fields.len()
+                place_types(d.fields[i].1, field_step(at, t, int(i)), path, out)
+        Array(_, elem, _) -> place_types(*elem, element_step(at), path, out)
+        Enum(d) ->
+            for v in d.variants
+                for i in 0..<v.fields.len()
+                    place_types(v.fields[i].1, field_step(at, t, int(i)), path, out)
+        _ -> ()
+end place_types
+
+private leads_to(t: Type, parts: Buf[Type], seen: *Buf[string], depth: int) -> bool
+    if depth > 32 then return true
+
+    underlying(t) match
+        Ptr(inner, _, _) -> points_at(*inner, parts, seen, depth)
+        Ref(inner, _, _) -> points_at(*inner, parts, seen, depth)
+        Weak(inner) -> points_at(*inner, parts, seen, depth)
+        Slice(elem, _) -> points_at(*elem, parts, seen, depth)
+        Array(_, elem, _) -> leads_to(*elem, parts, seen, depth + 1)
+        Trait(_, _, _) -> true
+        Struct(d) ->
+            if first_seen(t, seen)
+                for item in d.fields
+                    if leads_to(item.1, parts, seen, depth + 1) then return true
+
+            false
+        Results(d) ->
+            for item in d.fields
+                if leads_to(item.1, parts, seen, depth + 1) then return true
+
+            false
+        Enum(d) ->
+            if first_seen(t, seen)
+                for v in d.variants
+                    for item in v.fields
+                        if leads_to(item.1, parts, seen, depth + 1) then return true
+
+            false
+        _ -> false
+end leads_to
+
+private points_at(inner: Type, parts: Buf[Type], seen: *Buf[string], depth: int) -> bool
+    for part in parts
+        if type_eq(underlying(part), underlying(inner)) then return true
+
+    leads_to(inner, parts, seen, depth + 1)
+end points_at
+
+private first_seen(t: Type, seen: *Buf[string]) -> bool
+    val key = type_show(t)
+
+    if holds_string(*seen, key) then return false
+
+    seen.push(key)
+    true
+end first_seen
 
 // Whether a local a pattern or a loop binds was taken out of what `p` holds: such a name has no store
 // for the walk to see.
