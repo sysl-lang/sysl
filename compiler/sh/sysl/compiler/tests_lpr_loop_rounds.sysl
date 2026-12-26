@@ -1,0 +1,195 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A loop's body is walked until what is held at its head stops changing (`keeps_flow.sysl`'s
+// `flow_loop`). A store through a pointer the loop itself moves is held at a place nobody can name from
+// the first time round, and must be said the same way every time after, or the head never settles and every
+// loop inside another multiplies the walks by the most rounds a loop is given.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private lpr_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-lpr").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end lpr_outcome
+
+private lpr_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = lpr_outcome(text)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end lpr_prints
+
+private lpr_refused(text: string)
+    if xvr_no_library() then return
+
+    val out = lpr_outcome(text)
+
+    assert_eq(out.1, -1, out.0)
+    assert(out.0.index_of("is the address of a local of").is_some(), out.0)
+end lpr_refused
+
+// -- what a walk costs ----------------------------------------------------------------------------
+
+private const lpr_types: string = raw"""
+    struct Node
+        next: *Node
+        n: int
+
+    struct Heap
+        top: *Node
+        low: *Node
+
+    struct Vm
+        heap: *Heap
+        a: *Node
+        b: *Node
+        c: *Node
+        d: *Node
+
+    """
+
+// `lines` inside `depth` loops, one in another, each going round while its own counter is below two.
+private lpr_nested(depth: int, lines: string) -> string
+    var out = ""
+    var pad = "    "
+
+    for k in 0..<depth
+        out = out + s"${pad}var i$k = 0\n\n${pad}while i$k < 2\n$pad    i$k += 1\n"
+        pad = pad + "    "
+
+    for line in lines.lines()
+        out = out + (if line == "" then "\n" else pad + line + "\n")
+
+    out
+end lpr_nested
+
+// A body storing what it is handed through pointers its loops move, `stores` times over.
+private lpr_moving(depth: int, stores: int) -> string
+    var lines = ""
+
+    for k in 0..<stores
+        lines = lines + "vm.heap.top = n\nvm.heap.low = n\nvm.heap = other\n"
+
+    lpr_types + "fill(vm: *Vm, n: *Node, other: *Heap)\n" + lpr_nested(depth, lines) + "end fill\n"
+end lpr_moving
+
+// The rounds the walks of `text`'s bodies take, and how many of them left a loop unsettled.
+private lpr_rounds(text: string) -> (usize, usize)
+    val done = typed_of(text)
+
+    assert(done.reported.is_empty(), if done.reported.is_empty() then "" else done.reported[0].diag.message)
+
+    val before = loop_rounds()
+    val _ = settled_keeps(done.an, done.funcs, reached_vtables(done.an))
+    val after = loop_rounds()
+
+    (after.0 - before.0, after.1 - before.1)
+end lpr_rounds
+
+@test("lpr: a loop storing through a pointer it moves settles, and none is given up on")
+lpr_settles()
+    for depth in 1..3
+        val (rounds, unsettled) = lpr_rounds(lpr_moving(depth, 2))
+
+        assert(rounds > 0)
+        assert_eq(unsettled, 0)
+    end for
+end lpr_settles
+
+@test("lpr: loops inside loops cost rounds as their depth does, not multiplied by each other")
+lpr_nested_cost()
+    val three = lpr_rounds(lpr_moving(3, 2)).0
+    val (six, unsettled) = lpr_rounds(lpr_moving(6, 2))
+
+    assert_eq(unsettled, 0)
+    assert(six <= three * 5, s"$three rounds three deep, $six six deep")
+end lpr_nested_cost
+
+@test("lpr: a pointer moved many times in one body of loops costs no more rounds")
+lpr_many_stores()
+    val few = lpr_rounds(lpr_moving(2, 2)).0
+    val (many, unsettled) = lpr_rounds(lpr_moving(2, 40))
+
+    assert_eq(unsettled, 0)
+    assert_eq(many, few)
+end lpr_many_stores
+
+// -- what is still refused ------------------------------------------------------------------------
+
+private lpr_program(depth: int, lines: string, after: string) -> string =
+    lpr_types + "static var spare: Node = Node(null, 7)\n\n" +
+        "fill(vm: *Vm, other: *Heap, stop: bool)\n    var x = Node(null, 3)\n\n" + lpr_nested(depth, lines) +
+        "\n" + after + "end fill\n" + raw"""
+
+    var h = Heap(&spare, &spare)
+    var h2 = Heap(&spare, &spare)
+    var vm = Vm(&h, &spare, &spare, &spare, &spare)
+
+    fill(&vm, &h2, false)
+    println(vm.a.n, vm.b.n, vm.c.n, vm.d.n)
+    """
+
+@test("lpr: an address stored in the innermost loop through a pointer it then moves is refused")
+lpr_moved_escapes()
+    lpr_refused(lpr_program(3, "vm.heap.top = &x\nvm.heap = other\n", ""))
+
+    // Storing at the same field afterwards writes another heap's.
+    lpr_refused(lpr_program(3, "vm.heap.top = &x\nvm.heap = other\n", "    vm.heap.top = &spare\n"))
+end lpr_moved_escapes
+
+@test("lpr: one taken back before the pointer moves is not")
+lpr_taken_back() =
+    lpr_prints(lpr_program(3, "vm.heap.top = &x\nvm.heap.top = &spare\nvm.heap = other\n", ""), "7 7 7 7\n")
+
+// What the first place holds reaches the last only on the fourth time round.
+private const lpr_chain: string = "vm.d = vm.c\nvm.c = vm.b\nvm.b = vm.a\nvm.a = &x\n"
+
+private const lpr_three_cleared: string = "    vm.a = &spare\n    vm.b = &spare\n    vm.c = &spare\n"
+
+@test("lpr: an address that reaches a place on a late time round is refused there")
+lpr_late_round()
+    lpr_refused(lpr_program(1, lpr_chain, lpr_three_cleared))
+    lpr_refused(lpr_program(3, lpr_chain, lpr_three_cleared))
+    lpr_prints(lpr_program(1, lpr_chain, lpr_three_cleared + "    vm.d = &spare\n"), "7 7 7 7\n")
+    lpr_prints(lpr_program(3, lpr_chain, lpr_three_cleared + "    vm.d = &spare\n"), "7 7 7 7\n")
+end lpr_late_round
+
+private lpr_jumping(jump: string) -> string = s"vm.a = &x\n\nif stop then $jump\n\nvm.a = &spare\nvm.heap = other\n"
+
+@test("lpr: an address held where a break or a continue leaves the innermost loop is refused")
+lpr_jumps()
+    lpr_refused(lpr_program(3, lpr_jumping("break"), ""))
+    lpr_refused(lpr_program(3, lpr_jumping("continue"), ""))
+    lpr_prints(lpr_program(3, lpr_jumping("break"), "    vm.a = &spare\n"), "7 7 7 7\n")
+    lpr_prints(lpr_program(3, lpr_jumping("continue"), "    vm.a = &spare\n"), "7 7 7 7\n")
+end lpr_jumps
+
+@test("lpr: one held through a moved pointer where a break or a continue leaves is refused")
+lpr_moved_jumps()
+    for jump in ["break", "continue"]
+        lpr_refused(lpr_program(3, s"vm.heap.top = &x\n\nif stop then $jump\n\nvm.heap.top = &spare\nvm.heap = other\n", ""))
+end lpr_moved_jumps
