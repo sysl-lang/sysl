@@ -861,6 +861,11 @@ private val FailsQ = "?"
 // (`passes_object_answer`).
 private val ObjectsQ = ":"
 
+// **Put before a question of what a body answers of what it reads through its parameter, it asks only of
+// the answers that may be something read there**, and not the pointer the parameter is (`only_the_pointer`):
+// `same(c) = c` answers no `c.top`, though whoever is answered `c` may read it (`answers_past_pointer`).
+private val PastQ = ","
+
 // **What stands between the field a read question asks about and the type of the object the parameter
 // is** (`#1<.items|Has>`): a body handed an object whose type its caller knows is asked what it does with
 // one of that type, so a call it makes through the object lands in that type's bodies alone.
@@ -1007,6 +1012,17 @@ read_answers_path_of(cx: &KeepsCx, name: string, i: usize, steps: int, path: str
     if reads_past(cx, name, i, steps) then through_answers_of(cx, name, i)
     else if path == "" then read_answers_of(cx, name, i, steps)
     else summary(cx, name, i, s"$ReadAnswersQ$steps<$path>").kept
+
+// **The same, where the pointer handed over does not count as an answer**, only what the body reads through it:
+// a pointer kept past the call reads its place again when it is used, by which time the place holds something
+// else (`keeps_moved.sysl`'s `answers_moved`). At 0 steps, of anything read at any depth.
+answers_past_pointer(cx: &KeepsCx, name: string, i: usize, steps: int, path: string) -> bool
+    val q = if steps == 0 || reads_past(cx, name, i, steps) then ThroughAnswersQ
+    else if path == "" then s"$ReadAnswersQ$steps"
+    else s"$ReadAnswersQ$steps<$path>"
+
+    summary(cx, name, i, PastQ + q).kept
+end answers_past_pointer
 
 // **The step a frame asks about where its own storage holds a cycle** (`read_cores`): from there on
 // every step reaches what it already reached, so the callee is asked what it lets out of anything it
@@ -1219,7 +1235,10 @@ private answer(cx: &KeepsCx, name: string, i: usize, asked: string) -> KeptWhy
     val failing = asked.starts_with(FailsQ)
     val rest = if failing then asked[FailsQ.bytes.len..<asked.bytes.len] else asked
     val objects = rest.starts_with(ObjectsQ)
-    val q = if objects then rest[ObjectsQ.bytes.len..<rest.bytes.len] else rest
+    val past = rest.starts_with(PastQ)
+    val q = if objects then rest[ObjectsQ.bytes.len..<rest.bytes.len]
+    else if past then rest[PastQ.bytes.len..<rest.bytes.len]
+    else rest
     val keeping = q == KeepsQ || q == EndlessQ || q == UnadoptedQ
     val reading = q.starts_with(ReadQ)
     val read_answering = q.starts_with(ReadAnswersQ)
@@ -1311,6 +1330,7 @@ private answer(cx: &KeepsCx, name: string, i: usize, asked: string) -> KeptWhy
     cx.taint = false
 
     val walked = if objects then walk_object_answers(cx, f, i, q, failing)
+    else if past then walk_answers_past(cx, f, i, q)
     else if q == EndlessQ then walk_kept_endless(cx, f, i)
     else if q == UnadoptedQ then walk_unadopted(cx, f, i)
     else if keeping then walk_kept(cx, f, i)
@@ -2666,6 +2686,18 @@ struct Track
     // callee do so (`unadopted_keeps_of`).
     unadopted: bool = false
 
+    // The locals whose fields a callee may move among themselves without this walk being told
+    // (`unfollowed_locals`), once asked.
+    unfollowed: Option[Buf[string]] = None
+
+    // Each local whose address is put in a field of what the parameter points at (`lent_places`), once asked,
+    // and the ones being asked whether anything is moved through it (`lent_unmoved`).
+    lent: Option[Buf[(string, string)]] = None
+    asking: Buf[string] = buf()
+
+    // Whether an answer that is only the parameter's own pointer is none (`PastQ`).
+    past: bool = false
+
     holds(self, name: string) -> bool = holds_string(if self.named then self.direct else self.held, name)
 
     // Whether a local holds what is tracked at the piece being asked.
@@ -2854,6 +2886,14 @@ end walk_deep
 // Whether what `f` answers can be made of a value it reads through its parameter at `i`.
 private walk_answers_through(cx: &KeepsCx, f: TFunc, i: usize, failing: bool) -> KeptWhy =
     answered(track_as(cx, f, i, false, true, 0), f, failing)
+
+// The same, or of a value read some steps in, not counting the parameter's own pointer (`PastQ`).
+private walk_answers_past(cx: &KeepsCx, f: TFunc, i: usize, q: string) -> KeptWhy
+    val t = if q == ThroughAnswersQ then track_as(cx, f, i, false, true, 0) else read_track(cx, f, i, q)
+
+    t.past = true
+    answered(t, f, false)
+end walk_answers_past
 
 // `endless` makes a `loop` nothing leaves a way out (`FlowWalk.endless`).
 private walk_track(t: &Track, i: usize, endless: bool = false) -> KeptWhy
@@ -3247,8 +3287,102 @@ private struct Answers
 
 // Whether what leaves by one way out is made of what is tracked.
 private way_carries(t: &Track, ans: &Answers, w: WayOut) -> bool = w.failure match
-    Some(f) -> (t.raw || may_hold_pointer(t.cx, f.error)) && fails_with(t, w.value) && converted(t.cx, f.convert)
-    None -> if ans.failing then fails_with(t, w.value) else carries(t, w.value)
+    Some(f) ->
+        (t.raw || may_hold_pointer(t.cx, f.error)) && fails_with(t, w.value) && converted(t.cx, f.convert) &&
+            !(t.past && f.convert.is_none() && only_the_pointer(t, w.value, 0))
+    None ->
+        if ans.failing then fails_with(t, w.value)
+        else carries(t, w.value) && !(t.past && only_the_pointer(t, w.value, 0))
+
+// **Whether nothing in a value may be what is read through the parameter, only the pointer the parameter
+// is**: that pointer, one moved along inside what it points at, a value built of them, or a call's answer
+// made of no more. **A call through a function pointer may answer with anything it was handed, and what it
+// reads through that is what the type would mark** (`reference/memory.md § Where no body is in sight, the
+// call borrows`), so its answer is no more than its arguments are. Anything this cannot place may be
+// something read.
+private only_the_pointer(t: &Track, e: TExpr, depth: int) -> bool
+    if !carries(t, e) then return true
+    if depth > 16 then return false
+    if is_param_pointer(t, e, 0) then return true
+
+    *e.kind match
+        TLoad(n, ty) ->
+            // Only a pointer is what it was bound to for good: a struct may have a field written since.
+            if !is_ptr_type(ty) || stable_name(t.org, n) == "" then return false
+
+            t.org.inits.get(n) match
+                Some(init) -> only_the_pointer(t, init, depth + 1)
+                None -> false
+        TCast(v, _) -> only_the_pointer(t, v, depth + 1)
+        TStructNew(_, args) -> only_pointers(t, args, depth)
+        TEnumNew(_, _, args) -> only_pointers(t, args, depth)
+        TArrayLit(elems, _) -> only_pointers(t, elems, depth)
+        TIf(_, _, _, _) | TMatch(_, _, _) | TBlockExpr(_) | TSeq(_) -> only_pointers(t, value_parts(e), depth)
+        TCall(name, args, ty, _) -> answers_only_pointer(t, name, args, ty, depth)
+        TVCall(recv, slot, args, ty, _) ->
+            val handed = with_receiver(recv, args)
+            val bodies = if t.cx.an.closed then landing(t.cx, recv, slot) else buf()
+
+            for name in bodies
+                if !answers_only_pointer(t, name, handed, ty, depth) then return false
+
+            !bodies.is_empty()
+        TCallPtr(callee, args, _, _) ->
+            for j in 0..<args.len()
+                if !pointer_through(t.cx, callee, j).is_empty() then return false
+
+            only_the_pointer(t, callee, depth + 1) && only_pointers(t, args, depth)
+        _ -> false
+end only_the_pointer
+
+private only_pointers(t: &Track, es: Buf[TExpr], depth: int) -> bool
+    for x in es
+        if !only_the_pointer(t, x, depth + 1) then return false
+
+    true
+end only_pointers
+
+// The same of what a call of a body in sight answers.
+private answers_only_pointer(t: &Track, name: string, args: Buf[TExpr], ty: Type, depth: int) -> bool
+    if reads_vessel(t, args) || reads_held_buffer(t, name, args) || closure_answers(t, name, args) then return false
+
+    for i in 0..<args.len()
+        if !carries(t, args[i]) then continue
+        if answers_arg(t.cx, name, args, i, ty, false) && !only_the_pointer(t, args[i], depth + 1) then return false
+
+        if is_param_pointer(t, args[i], 0)
+            for path in hand_paths(t, args[i], t.steps)
+                if answers_past_pointer(t.cx, name, i, t.steps, path) then return false
+        else if reads_on(t, args[i]) && answers_read(t, name, args, i, false)
+            return false
+        end if
+    end for
+
+    true
+end answers_only_pointer
+
+// Whether a value is the pointer the parameter is, or the address of something in place in what it points at.
+private is_param_pointer(t: &Track, e: TExpr, depth: int) -> bool
+    if depth > 16 || !is_ptr_type(texpr_type(e)) then return false
+
+    *e.kind match
+        TLoad(n, _) ->
+            if param_load(t, e) then return true
+            if stable_name(t.org, n) == "" then return false
+
+            t.org.inits.get(n) match
+                Some(init) -> is_param_pointer(t, init, depth + 1)
+                None -> false
+        TCast(v, _) -> is_param_pointer(t, v, depth + 1)
+        TAddrOf(place, _) -> in_param_pointee(t, place, depth + 1)
+        _ -> false
+end is_param_pointer
+
+private in_param_pointee(t: &Track, place: TExpr, depth: int) -> bool = *place.kind match
+    TDeref(x, _) -> is_param_pointer(t, x, depth)
+    TField(r, _, _) -> in_param_pointee(t, r, depth)
+    TIndex(r, _, _) -> is_array_type(texpr_type(r)) && in_param_pointee(t, r, depth)
+    _ -> false
 
 // **Whether the failure in a result is made of what is tracked**: a result built as a success holds
 // none, and a call's is what the callee's own failures are made of (`fails_of`). A local bound once
@@ -4309,9 +4443,9 @@ private gather_steps(t: &Track, e: TExpr, out: *Buf[int], depth: int)
 
             if carries(t, place) then push_step(out, t.steps - 1)
         TDeref(x, _) -> steps_on(t, x, out, depth)
-        TField(r, _, _) -> if path_ok(t, e) then gather_steps(t, r, out, depth + 1)
+        TField(r, _, _) -> if path_ok(t, e) && !in_other_field(t, e) then gather_steps(t, r, out, depth + 1)
         TIndex(r, _, _) -> texpr_type(r) match
-            Array(_, _, _) -> if path_ok(t, e) then gather_steps(t, r, out, depth + 1)
+            Array(_, _, _) -> if path_ok(t, e) && !in_other_field(t, e) then gather_steps(t, r, out, depth + 1)
             _ -> steps_on(t, r, out, depth)
         TCast(v, _) -> gather_steps(t, v, out, depth + 1)
         TSlice(base, _, _, _, _) -> view_steps(t, base, out, depth)
@@ -5359,9 +5493,7 @@ private value_fields(t: &Track, value: TExpr, depth: int) -> Buf[string]
                             out.push(field_join(at, f))
                     end for
                 end if
-            TLoad(n, _) ->
-                for item in t.fields
-                    if item.0 == n then out.push(item.1)
+            TLoad(n, _) -> out = followed_fields(t, n)
             _ -> ()
     end if
 
@@ -5536,13 +5668,13 @@ private carries(t: &Track, e: TExpr) -> bool = *e.kind match
     // body. A field read through a pointer is somebody else's storage -- but one read out of a box
     // that carries it is the box's own, and for a walk of what is read through a parameter, anything
     // read through what carries it is what is followed.
-    TField(r, _, ty) -> may_hold_pointer(t.cx, ty) && path_ok(t, e) && carries(t, r)
+    TField(r, _, ty) -> may_hold_pointer(t.cx, ty) && path_ok(t, e) && carries(t, r) && !in_other_field(t, e)
     TDeref(x, ty) ->
         may_hold_pointer(t.cx, ty) &&
             (steps_in(t, x) || boxed(texpr_type(x)) || at_the_value(t, x) || vessel_slot(t, x)) && carries(t, x)
     TIndex(r, _, ty) ->
         may_hold_pointer(t.cx, ty) && (steps_in(t, r) || is_array_type(texpr_type(r)) || at_the_value(t, r)) &&
-            path_ok(t, e) && carries(t, r)
+            path_ok(t, e) && carries(t, r) && !in_other_field(t, e)
 
     // A view cut from, or seen as, what is read through is read through as well. A view of an array
     // holding it is a pointer to it, as the address of a local holding it is, and so is a view cut from
@@ -5557,6 +5689,260 @@ private carries(t: &Track, e: TExpr) -> bool = *e.kind match
     // Everything else that is made of other values holds what they do: what a `?` reads out, a branch,
     // a loop's `break`s. One read out of storage nothing above follows has no parts.
     _ -> holds_it(t, e) && any_carries(t, value_parts(e))
+
+// **Whether a field or an element in place, of a value that carries what is tracked, is apart from every one
+// that holds it**: `p.byte`, after `var p = Pair(c.top, &byte)`, is what was built into `.byte`. A local's own
+// fields are followed (`Track.fields`) through every store, copy and call that names the local; one that
+// something else may write holds it anywhere.
+private in_other_field(t: &Track, e: TExpr) -> bool
+    if t.raw then return false
+
+    var held: Buf[string] = buf()
+
+    *in_place_root(e).kind match
+        TStructNew(_, _) -> held = value_fields(t, in_place_root(e), 0)
+        TLoad(_, _) -> local_root(t.refs, e) match
+            Some(n) -> held = followed_fields(t, n)
+            None -> return false
+        _ -> return false
+
+    val at = local_path(t.refs, e)
+
+    for h in held
+        if paths_overlap(h, at) then return false
+
+    !held.is_empty()
+end in_other_field
+
+private in_place_root(e: TExpr) -> TExpr = *e.kind match
+    TField(r, _, _) -> in_place_root(r)
+    TIndex(r, _, _) -> if is_array_type(texpr_type(r)) then in_place_root(r) else e
+    _ -> e
+
+// The fields of a local that hold what is tracked, or none where the walk is not told of all that moves there.
+private followed_fields(t: &Track, n: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if is_unfollowed(t, n) || (is_loose(t, n) && !lent_unmoved(t, n)) then return out
+
+    for item in t.fields
+        if item.0 == n then out.push(item.1)
+
+    out
+end followed_fields
+
+// **Whether nothing moves what is tracked from one field of a local into another through the parameter, where
+// that is the only other way to the local**: `ctx.top = &root` puts the local's address in what the parameter
+// points at, and from then on every body handed `ctx` may read the local's fields and write them. Each such body
+// is asked what it lets out of what it reads along that field of the parameter, as far in as the local's
+// fields are, and must let out nothing at all: a value put anywhere may be put in the local by the next one.
+//
+// Asked again while it is being worked out, it says yes: what moves first is found by the question under way.
+private lent_unmoved(t: &Track, n: string) -> bool
+    if t.steps == 0 || !t.through || bound_step(t, n) then return false
+
+    val paths = lent_paths(t)
+
+    if !lent_only(t, n) then return false
+    if holds_string(t.asking, n) then return true
+
+    val gone = t.gone
+
+    t.gone = buf()
+    t.asking.push(n)
+
+    val far = int(lent_locals(t).len()) + 1
+    val moves: Buf[bool] = buf()
+
+    walk_block_stmts(t.func.body, with_effects(t.cx.drops, true, TWalk(false,
+        e -> if moves.is_empty() && expr_moves_lent(t, e, paths, far) then moves.push(true),
+        w -> if moves.is_empty() && store_moves_lent(t, w.place, w.value, paths) then moves.push(true), s -> ())))
+
+    t.asking.truncate(t.asking.len() - 1)
+    t.gone = gone
+    moves.is_empty()
+end lent_unmoved
+
+private expr_moves_lent(t: &Track, e: TExpr, paths: Buf[string], far: int) -> bool = *e.kind match
+    TCall(name, args, _, _) -> call_moves_lent(t, name, args, paths, far)
+    TVCall(recv, _, args, _, _) -> any_leads(t, with_receiver(recv, args))
+    TCallPtr(callee, args, _, _) -> pointer_moves_lent(t, callee, args, paths, far)
+    TStore(place, v, _, _) -> store_moves_lent(t, place, v, paths)
+
+    // What the body reads through the pointer it put there itself is the local's own, which nothing follows.
+    TDeref(x, _) -> through_lent(t, x)
+    TIndex(r, _, _) -> !is_array_type(texpr_type(r)) && through_lent(t, r)
+    _ -> false
+
+private through_lent(t: &Track, x: TExpr) -> bool = carries(t, x) && !is_param_pointer(t, x, 0)
+
+private any_leads(t: &Track, args: Buf[TExpr]) -> bool
+    for a in args
+        if is_param_pointer(t, a, 0) || carries(t, a) then return true
+
+    false
+end any_leads
+
+// A call hands on the parameter, or something tracked. A body handed the local's own address is followed
+// into its fields already (`bind_call`).
+private call_moves_lent(t: &Track, name: string, args: Buf[TExpr], paths: Buf[string], far: int) -> bool
+    for k in 0..<args.len()
+        if is_param_pointer(t, args[k], 0)
+            if lets_lent_out(t, name, k, paths, far) then return true
+        else if carries(t, args[k]) && !own_address(t, args[k])
+            return true
+        end if
+    end for
+
+    false
+end call_moves_lent
+
+private lets_lent_out(t: &Track, name: string, k: usize, paths: Buf[string], far: int) -> bool
+    if !keeps_of(t.cx, name, k).locs.is_empty() then return true
+
+    for path in paths
+        for steps in 1..far
+            // What it puts back in that field, as a body popping a frame of its own does, is asked about there.
+            for item in read_path_of(t.cx, name, k, steps, path).locs
+                if item.loc != s"p$k:$path" then return true
+
+            if answers_past_pointer(t.cx, name, k, steps, path) then return true
+        end for
+
+    false
+end lets_lent_out
+
+// **What a call through a function pointer may land in is every function the program takes the address of**:
+// its type promises to let nothing out, and says nothing of a move inside what it is handed.
+private pointer_moves_lent(t: &Track, callee: TExpr, args: Buf[TExpr], paths: Buf[string], far: int) -> bool
+    for k in 0..<args.len()
+        if !pointer_through(t.cx, callee, k).is_empty() then return true
+
+        if !is_param_pointer(t, args[k], 0)
+            if carries(t, args[k]) then return true
+
+            continue
+        end if
+
+        for f in t.cx.funcs
+            if t.cx.addressed.has(f.name) && lets_lent_out(t, f.name, k, paths, far) then return true
+    end for
+
+    false
+end pointer_moves_lent
+
+// A store of something tracked is one only into a local, or back where the local's address was put -- and no
+// store goes through that address.
+private store_moves_lent(t: &Track, place: TExpr, v: TExpr, paths: Buf[string]) -> bool
+    if local_root(t.refs, place).is_some() then return false
+
+    first_path(t, place) match
+        Some(p) -> carries(t, v) && !holds_string(paths, p)
+        None -> carries(t, v) || (stepped_through(place) match
+            Some(x) -> through_lent(t, x)
+            None -> true)
+end store_moves_lent
+
+// The pointer the last step to a place goes through.
+private stepped_through(place: TExpr) -> Option[TExpr] = *place.kind match
+    TDeref(x, _) -> Some(x)
+    TField(r, _, _) -> stepped_through(r)
+    TIndex(r, _, _) -> if is_array_type(texpr_type(r)) then stepped_through(r) else Some(r)
+    TGlobal(_, _, _) -> Some(place)
+    _ -> None
+
+private own_address(t: &Track, arg: TExpr) -> bool = *direct_pointer(arg).kind match
+    TAddrOf(place, _) -> local_root(t.refs, place).is_some()
+    _ -> false
+
+// Every store of a local's address straight into a field of what the parameter points at, with the field.
+private lent_places(t: &Track) -> Buf[(string, string)]
+    if t.lent is Some(known) then return known
+
+    val out: Buf[(string, string)] = buf()
+
+    walk_block_stmts(t.func.body, TWalk(false, e -> *e.kind match
+        TStore(place, v, _, _) -> note_lent(t, place, v, out)
+        _ -> (), w -> note_lent(t, w.place, w.value, out), s -> ()))
+
+    t.lent = Some(out)
+    out
+end lent_places
+
+private note_lent(t: &Track, place: TExpr, v: TExpr, out: Buf[(string, string)])
+    *cast_from(v).kind match
+        TAddrOf(from, _) -> *from.kind match
+            TLoad(n, _) ->
+                if first_path(t, place) is Some(p) && !holds_ref(t.refs, n) && p != "" && !p.ends_with("#")
+                    out.push((n, p))
+            _ -> ()
+        _ -> ()
+end note_lent
+
+private cast_from(e: TExpr) -> TExpr = *e.kind match
+    TCast(v, _) -> cast_from(v)
+    _ -> e
+
+private lent_paths(t: &Track) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for item in lent_places(t)
+        if !holds_string(out, item.1) then out.push(item.1)
+
+    out
+end lent_paths
+
+private lent_locals(t: &Track) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for item in lent_places(t)
+        if !holds_string(out, item.0) then out.push(item.0)
+
+    out
+end lent_locals
+
+// Whether a local's address is taken for such a store and for nothing else.
+private lent_only(t: &Track, n: string) -> bool
+    var stored = 0
+    val taken: Buf[string] = buf()
+
+    for item in lent_places(t)
+        if item.0 == n then stored += 1
+
+    if stored == 0 then return false
+
+    walk_block_stmts(t.func.body, with_effects(t.cx.drops, false, TWalk(false, e -> *e.kind match
+        TAddrOf(place, _) -> loosen(t, place, taken)
+        TSlice(base, _, _, _, _) -> loosen(t, base, taken)
+        TConstView(v, _) -> loosen(t, v, taken)
+        TViewAs(v, _) -> loosen(t, v, taken)
+        _ -> (), w -> (), s -> ())))
+
+    times(taken, n) == stored
+end lent_only
+
+private is_unfollowed(t: &Track, n: string) -> bool
+    if t.unfollowed.is_none() then t.unfollowed = Some(unfollowed_locals(t))
+
+    holds_string(t.unfollowed.unwrap(), n)
+end is_unfollowed
+
+// **The locals whose fields a callee may move among themselves unseen by a walk of what is read through the
+// parameter**: one a part of which is handed over by its address, which that walk takes for no pointer to
+// what is tracked (`holds_local`), and, at any depth, one an object's method may be handed (`bind_expr`).
+private unfollowed_locals(t: &Track) -> Buf[string]
+    val out: Buf[string] = buf()
+
+    if !t.through then return out
+
+    walk_block_stmts(t.func.body, with_effects(t.cx.drops, false, TWalk(false, e -> *e.kind match
+        TAddrOf(place, _) -> *place.kind match
+            TLoad(_, _) -> if t.steps == 0 then loosen(t, place, out)
+            _ -> loosen(t, place, out)
+        _ -> (), w -> (), s -> ())))
+
+    out
+end unfollowed_locals
 
 // Whether a view of `base` leads to what is tracked.
 private views_it(t: &Track, base: TExpr) -> bool =
@@ -8385,7 +8771,7 @@ end local_path
 // One field further along a path. **A union's fields share its storage**, so every one of them is the
 // union whole: the path stops at it, marked `#` so that nothing further in is told apart either -- as
 // it does at a field of anything but a plain struct.
-private field_step(path: string, t: Type, index: int) -> string
+field_step(path: string, t: Type, index: int) -> string
     if path.ends_with("#") then return path
 
     t match
@@ -8396,7 +8782,7 @@ private field_step(path: string, t: Type, index: int) -> string
 end field_step
 
 // One element further along a path: every element alike.
-private element_step(path: string) -> string = if path.ends_with("#") then path else s"$path[]"
+element_step(path: string) -> string = if path.ends_with("#") then path else s"$path[]"
 
 // The forms that put a value somewhere this frame's storage can be read: a store, a call, a pattern's
 // names, a loop's, and storage made in place -- a value whose address is taken, a box, a view's
