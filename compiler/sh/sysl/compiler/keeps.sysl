@@ -53,6 +53,9 @@ struct KeptWhy
         for item in self.locs
             out = out + (if item.home then ";=" else ";") + item.loc + (if item.slots == "" then "" else "@" + item.slots)
 
+            if item.left != 0 then out = out + s"^${item.left}"
+        end for
+
         out
     end sig
 end KeptWhy
@@ -186,6 +189,10 @@ struct KeepsCx
     // What the questions about storage a body names for itself gather (`keeps_named.sysl`).
     named: &NamedStorage = NamedStorage()
 
+    // Every function whose address is taken, with each type it is taken at: what a call through a function
+    // pointer may land in (`keeps_moved.sysl`'s `taken_as`).
+    taken: Buf[(string, Type)] = buf()
+
     find(self, name: string) -> Option[TFunc] = self.index.get(name) match
         Some(i) -> Some(self.funcs[i])
         None -> self.named.aliased.get(name) match
@@ -202,7 +209,7 @@ end KeepFaults
 
 // Holds every call in the program to the rule, and every body a default promised for to its promise.
 check_keeps(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], vals: Buf[TVal], fx: &Fpa)
-    val cx = settled_keeps(a, funcs, vtables)
+    val cx = settled_keeps(a, funcs, vtables, vals)
 
     // **Under `SYSL_FPA_COMPARE=1` the field-path analysis is held to these answers** (`fpa.sysl`),
     // each disagreement said on standard error with its kind, and a count of each kind.
@@ -218,7 +225,7 @@ check_keeps(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], vals: Buf[TV
 end check_keeps
 
 // Every keeps answer, settled: the whole program's questions asked and worked out to a fixed point.
-settled_keeps(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable]) -> &KeepsCx
+settled_keeps(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], vals: Buf[TVal] = buf()) -> &KeepsCx
     var index: Map[string, usize] = map()
 
     for i in 0..<funcs.len()
@@ -261,6 +268,15 @@ settled_keeps(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable]) -> &KeepsC
         if mistaken(f) then cx.mistaken.put(f.name, true)
 
         walk_block_stmts(f.body, TWalk(false, e -> note_addressed(cx, e), w -> (), s -> ()))
+    end for
+
+    // A module's own storage may be laid out with a function's address in it: a table of them.
+    for v in vals
+        if v.init is Some(init)
+            walk_texpr(init, expr_walk(true, e -> *e.kind match
+                TFuncAddr(name, _, ty) -> note_taken(cx, name, ty)
+                _ -> ()))
+    end for
 
     // The first round asks every question, and settles every answer that leaned on no assumption.
     // The ones it left open are settled a component at a time, callees first; a walk that strays
@@ -329,6 +345,8 @@ private note_addressed(cx: &KeepsCx, e: TExpr)
         TFuncAddr(name, _, ty) ->
             val marks = pointer_marks(ty)
 
+            note_taken(cx, name, ty)
+
             // Each parameter keeps the weaker of the two marks: `@lets_out` where one taking says
             // `@keeps` and the other `@lets_out`, nothing where either says nothing.
             if cx.addressed.has(name)
@@ -347,6 +365,13 @@ private note_addressed(cx: &KeepsCx, e: TExpr)
             cx.addressed.put(name, true)
         _ -> ()
 end note_addressed
+
+private note_taken(cx: &KeepsCx, name: string, ty: Type)
+    for item in cx.taken
+        if item.0 == name && type_eq(item.1, ty) then return
+
+    cx.taken.push((name, ty))
+end note_taken
 
 // The `@keeps` and `@lets_out` marks a function pointer type carries, none for any other type.
 private pointer_marks(ty: Type) -> Buf[(string, Type)] = underlying(ty) match
@@ -2787,7 +2812,7 @@ private walk_track(t: &Track, i: usize, endless: bool = false) -> KeptWhy
     t.copies = copy_locals(t)
 
     val copied = !t.copies.is_empty()
-    val moves = moves_of(t.cx, t.org, f.body, t.through, p -> buf(), x -> false)
+    val moves = moves_of(t.cx, t.org, f.body, t.through, p -> buf(), x -> false, t.steps)
 
     // A body that promised to let go of what this parameter runs (`@scoped`, `@bounded`) keeps it where it
     // likes until then, and moves it as it likes.
@@ -2889,8 +2914,12 @@ val AnsweredLoc = "="
 // at a way out is what the body moved (`keeps_moved.sysl`).
 private walk_module(cx: &KeepsCx, f: TFunc, q: string) -> KeptWhy
     val at = q.index_of("|").unwrap()
-    val seed = KeptAt(q[at + 1..<q.bytes.len], "it is moved out of module storage", span_zero(), 0)
     val any_depth = q[1..<at] == "*"
+
+    // Asked at any depth, the place holds a value the question says nothing of, so what holds just that
+    // value is told from what holds something read through it (`KeptAt.left`).
+    val seed = KeptAt(q[at + 1..<q.bytes.len], "it is moved out of module storage", span_zero(), 0, false, "",
+                      if any_depth then AnyLeft else 0)
     var steps: Buf[int] = buf()
 
     if !any_depth
@@ -3125,8 +3154,32 @@ private answered(t: &Track, f: TFunc, failing: bool) -> KeptWhy
     for w in ans.items
         if !holds_node(ans.seen, node_id(w.value)) && way_carries(t, ans, w) then keep(t, "", w.value.span)
 
+    if t.why.kept && t.through then t.why = with_left(t, f, ans)
+
     t.why
 end answered
+
+// The same answer, saying how far short of the value read the nearest of the ways out is (`KeptAt.left`).
+private with_left(t: &Track, f: TFunc, ans: &Answers) -> KeptWhy
+    var least = AnyLeft
+    var some = false
+    var locs: Buf[KeptAt] = buf()
+
+    t.moves = Some(moves_of(t.cx, t.org, f.body, true, p -> buf(), x -> false, t.steps))
+
+    for w in ans.items
+        if !way_carries(t, ans, w) then continue
+
+        val left = if w.failure.is_some() || ans.failing then 0 else left_of(t, w.value, 0)
+
+        some = true
+        if left < least then least = left
+    end for
+
+    t.moves = None
+    locs.push(KeptAt(AnsweredLoc, "", span_zero(), 0, false, "", if some then least else 0))
+    KeptWhy(true, t.why.how, t.why.at, locs)
+end with_left
 
 // What a body answers (`answered`), the ones the walk of its ways has asked, and whether only the
 // failures among them count.
@@ -3294,7 +3347,8 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
                         named
 
                     if loc.starts_with("j:") && said_already(evs, loc, args[j]) then continue
-                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j], item.home, slots_of(t, name, args, j)))
+                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j], item.home, slots_of(t, name, args, j),
+                                                                           left_after(t, args[j], item, at < kept_n)))
 
                 // **A buffer holding what is tracked, lent by address, lets out whatever the callee
                 // lets out of what it reads through the pointer** -- the handle copied somewhere, an
@@ -3336,7 +3390,8 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
 
                     val how = passed_how(callee_said(t.cx.an, item.0), at < kept_n, item.1.how)
 
-                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, all[k]))
+                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, all[k], false, "",
+                                                                           left_after(t, all[k], item.1, at < kept_n)))
         TCallPtr(callee, args, _, _) ->
             for j in 0..<args.len()
                 if !hands_on(t, args[j]) then continue
@@ -3355,7 +3410,8 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
                         s"it is passed through a function pointer to '${shown_name(t.cx.an, item.0)}', " +
                             (if at < kept_n then "which keeps it" else "which lets what it reads through it out")
 
-                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j]))
+                    if !loc.starts_with("l:") then evs.items.push(kept_ev(loc, how, args[j], false, "",
+                                                                           left_after(t, args[j], item.1, at < kept_n)))
         _ -> ()
 end kept_at
 
@@ -3377,7 +3433,8 @@ private aliased_kept(t: &Track, evs: &EvBuf, name: string, args: Buf[TExpr])
             val loc = track_loc(t, args, item.loc)
 
             if !loc.starts_with("l:")
-                evs.items.push(kept_ev(loc, passed_how(callee_said(t.cx.an, name), true, item.how), args[j]))
+                evs.items.push(kept_ev(loc, passed_how(callee_said(t.cx.an, name), true, item.how), args[j], false, "",
+                                       left_of(t, args[j], 0)))
     end for
 end aliased_kept
 
@@ -3635,12 +3692,12 @@ private track_vcall_locs(t: &Track, recv: TExpr, slot: int, k: usize, arg: TExpr
 
     if t.steps == 0
         for item in (if t.deep then vcall_deep(t.cx, recv, slot, k) else vcall_through(t.cx, recv, slot, k))
-            out.push(item)
+            out.push((item.0, item.1 with { left = declared_left(t, recv, slot, k, arg) }))
     end if
 
     if !steps_left(t, arg).is_empty()
         for item in vcall_reads(t.cx, recv, slot, k)
-            out.push(item)
+            out.push((item.0, item.1 with { left = declared_left(t, recv, slot, k, arg) }))
     end if
 
     out
@@ -4512,8 +4569,218 @@ private stored(t: &Track, evs: &EvBuf, place: TExpr, v: TExpr)
     // `ptr_cast` that turns one back into a pointer is the program's own responsibility.
     if !carries(t, v) || is_integer_type(texpr_type(v)) then return
 
-    evs.items.push(kept_ev(loc, s"it is stored in '${place_said(t.scope, place)}'", v, false, slots_written(t.org, place)))
+    evs.items.push(kept_ev(loc, s"it is stored in '${place_said(t.scope, place)}'", v, false, slots_written(t.org, place),
+                           left_of(t, v, 0)))
 end stored
+
+// **How many steps short of what a walk of what is read follows `v` is** (`KeptAt.left`): 0 for the value
+// itself and for anything the walk cannot place. A value built of several is as short as its shortest part
+// that carries anything tracked. Every other form answers 0, which holds the value to have been let go.
+private left_of(t: &Track, v: TExpr, depth: int) -> int
+    if !t.through || depth > 8 then return 0
+
+    if on_the_way(t, v, 0)
+        if t.steps == 0 then return if is_param_pointer(t, v, 0) then AnyLeft else 0
+
+        val steps = ptr_steps(t, v)
+
+        return if steps.len() == 1 && steps[0] < t.steps then t.steps - steps[0] else 0
+    end if
+
+    *v.kind match
+        TLoad(n, _) -> t.moves match
+            Some(m) -> least_left(t, given_by(m, n), depth)
+            None -> 0
+
+        // A part of a value is no shorter than the value's shortest.
+        TField(r, _, _) -> left_of(t, r, depth + 1)
+        TStructNew(_, args) -> least_left(t, args, depth)
+        TEnumNew(_, _, args) -> least_left(t, args, depth)
+        TArrayLit(elems, _) -> least_left(t, elems, depth)
+        TArrayFill(x, _) -> left_of(t, x, depth + 1)
+        TConstView(x, _) -> left_of(t, x, depth + 1)
+        TErase(x, _, _) -> left_of(t, x, depth + 1)
+        TCast(x, _) -> left_of(t, x, depth + 1)
+        TIf(_, _, _, _) -> least_left(t, leaves_of(v), depth)
+        TMatch(_, _, _) -> least_left(t, leaves_of(v), depth)
+        TBlockExpr(_) -> least_left(t, leaves_of(v), depth)
+        TCall(name, args, ty, _) -> answer_left(t, name, args, ty, depth)
+        TVCall(recv, slot, args, ty, _) ->
+            val handed = with_receiver(recv, args)
+            val bodies = object_bodies(t.cx, recv, slot, own_type(t, recv))
+            var least = if bodies.is_empty() then 0 else AnyLeft
+
+            for name in bodies
+                val left = answer_left(t, name, handed, ty, depth)
+
+                if left < least then least = left
+            end for
+
+            least
+        _ -> 0
+end left_of
+
+// The values an expression may be the value of, a branch taken apart.
+leaves_of(v: TExpr) -> Buf[TExpr]
+    val ans: &Answers = Answers(buf(), buf(), false)
+    var out: Buf[TExpr] = buf()
+
+    answer_leaves(v, ans)
+
+    for w in ans.items
+        if node_id(w.value) != node_id(v) then out.push(w.value)
+
+    out
+end leaves_of
+
+// The same for what a call answers: the argument itself, or what the callee reads so many steps through it.
+private answer_left(t: &Track, name: string, args: Buf[TExpr], ty: Type, depth: int) -> int
+    var least = AnyLeft
+    var some = false
+
+    for i in 0..<args.len()
+        if !carries(t, args[i]) then continue
+
+        val left = left_of(t, args[i], depth + 1)
+        val itself = answers_arg(t.cx, name, args, i, ty, false)
+        val reads = asks_through(t.cx, texpr_type(args[i]))
+
+        if left == 0 && (itself || reads) then return 0
+
+        if itself
+            some = true
+            if left < least then least = left
+        end if
+
+        if !reads then continue
+
+        // A chain from the parameter is just so far from the value; what is built of several may hold a part
+        // further from it than the nearest.
+        val last = if t.steps == 0 || on_the_way(t, args[i], 0) then left else t.steps
+
+        for k in left..last
+            for path in hand_paths(t, args[i], k)
+                val said = answered_left(t.cx, name, i, if t.steps == 0 then CycleStep else k, path)
+
+                if said < 0 then continue
+
+                some = true
+                if said < least then least = said
+            end for
+        end for
+    end for
+
+    if some then least else 0
+end answer_left
+
+// **How far short of what is read `steps` through the parameter at `i` the answer of `name` is** (`KeptAt.left`),
+// or -1 where it is made of nothing read on the way there.
+answered_left(cx: &KeepsCx, name: string, i: usize, steps: int, path: string) -> int
+    val along = if path == "" then "" else s"<$path>"
+    val why = summary(cx, name, i, if reads_past(cx, name, i, steps) then ThroughAnswersQ else s"$ReadAnswersQ$steps$along")
+
+    if !why.kept then -1 else if why.locs.is_empty() then 0 else why.locs[0].left
+end answered_left
+
+// **What a trait's declaration says a method keeps is said of all it reads through the argument**, so where the
+// program sees every body the call may land in, they say how much of that is a pointer on the way.
+private declared_left(t: &Track, recv: TExpr, slot: int, k: usize, arg: TExpr) -> int
+    val left = left_of(t, arg, 0)
+    val bodies = object_bodies(t.cx, recv, slot, own_type(t, recv))
+
+    if left == 0 || bodies.is_empty() then return 0
+
+    var least = left
+
+    for name in bodies
+        for path in hand_paths(t, arg, left)
+            val lets = if t.steps == 0 then deep_path_of(t.cx, name, k, path) else read_path_of(t.cx, name, k, left, path)
+
+            for item in lets.locs
+                if item.left < least then least = item.left
+    end for
+
+    least
+end declared_left
+
+private least_left(t: &Track, parts: Buf[TExpr], depth: int) -> int
+    var least = AnyLeft
+    var some = false
+
+    for x in parts
+        if !carries(t, x) then continue
+
+        val left = left_of(t, x, depth + 1)
+
+        some = true
+        if left < least then least = left
+    end for
+
+    if some then least else 0
+end least_left
+
+// Whether `v` is read from the parameter by a chain that says one place: fields, elements and steps
+// through pointers, from the parameter or a pointer bound to one value, neither ever written again.
+private on_the_way(t: &Track, v: TExpr, depth: int) -> bool
+    if depth > 24 then return false
+
+    *v.kind match
+        TLoad(n, ty) ->
+            if param_load(t, v) then return true
+
+            // A local struct may have one field written after it was bound, so only a pointer counts.
+            if !is_ptr_type(ty) || stable_name(t.org, n) == "" then return false
+
+            for item in t.decls
+                if item.0 == n then return on_the_way(t, item.1, depth + 1)
+
+            false
+        TField(r, _, _) -> on_the_way(t, r, depth + 1)
+        TIndex(r, _, _) -> on_the_way(t, r, depth + 1)
+        TDeref(x, _) -> is_ptr_type(texpr_type(x)) && on_the_way(t, x, depth + 1)
+        TCast(x, _) -> on_the_way(t, x, depth + 1)
+        TConstView(x, _) -> on_the_way(t, x, depth + 1)
+        TAddrOf(place, _) -> behind_pointer(place) && on_the_way(t, place, depth + 1)
+        _ -> false
+end on_the_way
+
+// Whether a place is reached through a pointer, so that its address points at no storage of this frame.
+private behind_pointer(place: TExpr) -> bool = *place.kind match
+    TDeref(_, _) -> true
+    TField(r, _, _) -> behind_pointer(r)
+    TIndex(r, _, _) -> !is_array_type(texpr_type(r)) || behind_pointer(r)
+    _ -> false
+
+// Whether `v` is the parameter, or the address of something in place in what it points at.
+private is_param_pointer(t: &Track, v: TExpr, depth: int) -> bool
+    if depth > 24 || !is_ptr_type(texpr_type(v)) then return false
+
+    *v.kind match
+        TLoad(n, _) ->
+            if param_load(t, v) then return true
+
+            for item in t.decls
+                if item.0 == n then return stable_name(t.org, n) != "" && is_param_pointer(t, item.1, depth + 1)
+
+            false
+        TCast(x, _) -> is_param_pointer(t, x, depth + 1)
+        TAddrOf(place, _) -> in_param_pointee(t, place, depth + 1)
+        _ -> false
+end is_param_pointer
+
+private in_param_pointee(t: &Track, place: TExpr, depth: int) -> bool = *place.kind match
+    TDeref(x, _) -> is_param_pointer(t, x, depth)
+    TField(r, _, _) -> in_param_pointee(t, r, depth)
+    TIndex(r, _, _) -> is_array_type(texpr_type(r)) && in_param_pointee(t, r, depth)
+    _ -> false
+
+// `KeptAt.left` of what a call does with `arg`: where the callee keeps the argument itself, the argument's
+// own, and where it lets out what it reads through it, what the callee's walk said of that.
+private left_after(t: &Track, arg: TExpr, item: KeptAt, itself: bool) -> int
+    val left = left_of(t, arg, 0)
+
+    if itself || left == 0 || item.left == AnyLeft then left else item.left
+end left_after
 
 // A place as the reader wrote it, rebuilt from the tree: module storage by its name, a field after
 // what it is a field of, a step through a pointer as the dot that wrote it.

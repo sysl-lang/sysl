@@ -1,0 +1,632 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// Between a body storing a local's address in what it was handed and taking it back, a callee may keep
+// a pointer that leads back to that place: it reads the place again, by then overwritten. It may not keep
+// what the place holds. Which of the two a callee keeps is `KeptAt.left` (`keeps_flow.sysl`), and it does not
+// turn on how the place it stores to is written.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private kow_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-kow").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end kow_outcome
+
+private kow_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = kow_outcome(text)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end kow_prints
+
+private kow_refused(text: string)
+    if xvr_no_library() then return
+
+    val out = kow_outcome(text)
+
+    assert_eq(out.1, -1, out.0)
+    assert(out.0.index_of("is the address of a local of").is_some(), out.0)
+end kow_refused
+
+// -- a context, the carrier it runs on, and a waiter that leads back to it -----------------------------
+
+private const kow_types: string = raw"""
+    struct Fr
+        prev: *Fr
+        n: int
+
+    struct Wt
+        cx: *Cx
+        fr: *Fr
+
+    struct Two
+        on: *Cx
+        fr: *Fr
+
+    struct Ka
+        after: *Wt
+        on: *Cx
+        maybe: Option[*Cx]
+        fr: *Fr
+        two: Two
+
+    struct Cx
+        top: *Fr
+        k: *Ka
+        other: *Fr
+
+    static var spare: *Fr = null
+    static var lasting: *Cx = null
+    static var saved: *Cx = null
+
+    """
+
+private const kow_main: string = raw"""
+
+    var base = Fr(null, 0)
+    var k = Ka(null, null, None, null, Two(null, null))
+    var c = Cx(&base, &k, null)
+    var c2 = Cx(&base, &k, null)
+    var w = Wt(null, null)
+
+    lasting = &c2
+    outer(&c, &w)
+    println(c.top.n, k.after == null, k.on == null)
+    """
+
+// `wait` closes the cycle, and `park` keeps the waiter: `body` is what `park` does.
+private kow_parked(body: string) -> string = kow_types + raw"""
+    park(cx: *Cx, w: *Wt)
+    """ + "\n" + body + raw"""
+
+    wait(cx: *Cx, w: *Wt)
+        w.cx = cx
+        park(cx, w)
+
+    outer(cx: *Cx, w: *Wt)
+        var r = Fr(cx.top, 4)
+
+        cx.top = &r
+        wait(cx, w)
+        cx.top = r.prev
+    end outer
+    """ + kow_main
+
+@test
+kow_through_a_val() = kow_prints(kow_parked("    val k = cx.k\n\n    k.after = w\n"), "0 false true\n")
+
+@test
+kow_through_the_field() = kow_prints(kow_parked("    cx.k.after = w\n"), "0 false true\n")
+
+@test
+kow_through_a_var() = kow_prints(kow_parked("    var k = cx.k\n\n    k.after = w\n"), "0 false true\n")
+
+@test
+kow_through_a_ref() = kow_prints(kow_parked("    ref k = *cx.k\n\n    k.after = w\n"), "0 false true\n")
+
+@test
+kow_the_context_itself() = kow_prints(kow_parked("    val k = cx.k\n\n    k.on = cx\n"), "0 true false\n")
+
+@test
+kow_what_the_waiter_holds() = kow_prints(kow_parked("    val k = cx.k\n\n    k.on = w.cx\n"), "0 true false\n")
+
+@test
+kow_what_the_place_holds() = kow_refused(kow_parked("    val k = cx.k\n\n    k.fr = cx.top\n"))
+
+@test
+kow_read_through_the_waiter() = kow_refused(kow_parked("    val k = cx.k\n\n    k.fr = w.cx.top\n"))
+
+@test
+kow_another_field() = kow_refused(kow_parked("    cx.other = cx.top\n"))
+
+@test
+kow_module_storage() = kow_refused(kow_parked("    spare = cx.top\n"))
+
+@test
+kow_another_context() = kow_refused(kow_parked("    lasting.other = cx.top\n"))
+
+@test
+kow_left_in_the_waiter() = kow_refused(kow_parked("    val k = cx.k\n\n    w.fr = cx.top\n    k.after = w\n"))
+
+// -- one node that keeps both, and two stores no caller can tell apart ------------------------------
+
+@test
+kow_both_in_one_value() = kow_refused(kow_parked("    cx.k.two = Two(cx, cx.top)\n"))
+
+@test
+kow_both_through_a_val() = kow_refused(kow_parked("    val k = cx.k\n\n    k.two = Two(cx, cx.top)\n"))
+
+@test
+kow_only_the_pointer_in_a_value() = kow_prints(kow_parked("    val k = cx.k\n\n    k.two = Two(cx, null)\n"), "0 true true\n")
+
+@test
+kow_two_stores() = kow_refused(kow_parked("    val k = cx.k\n\n    k.two.on = cx\n    k.two.fr = cx.top\n"))
+
+@test
+kow_two_stores_the_other_way() = kow_refused(kow_parked("    val k = cx.k\n\n    k.two.fr = cx.top\n    k.two.on = cx\n"))
+
+@test
+kow_a_built_value_in_a_local() = kow_refused(kow_parked("    var t = Two(cx, null)\n\n    t.fr = cx.top\n    cx.k.two = t\n"))
+
+@test
+kow_a_context_copied_whole() = kow_refused(kow_parked("    *lasting = *cx\n"))
+
+// -- further calls, and every way out ---------------------------------------------------------------
+
+private kow_program(decls: string) -> string = kow_types + decls + kow_main
+
+@test
+kow_three_deep_and_recursive() = kow_prints(kow_program(raw"""
+    put(k: *Ka, w: *Wt)
+        k.after = w
+
+    park(cx: *Cx, w: *Wt)
+        val k = cx.k
+        put(k, w)
+
+    mid(cx: *Cx, w: *Wt) = park(cx, w)
+
+    wait(cx: *Cx, w: *Wt)
+        w.cx = cx
+        mid(cx, w)
+
+    nest(cx: *Cx, w: *Wt, n: int)
+        var r = Fr(cx.top, n)
+
+        cx.top = &r
+        wait(cx, w)
+
+        if n > 0 then nest(cx, w, n - 1)
+
+        cx.top = cx.top.prev
+    end nest
+
+    outer(cx: *Cx, w: *Wt) = nest(cx, w, 3)
+    """), "0 false true\n")
+
+@test
+kow_two_stores_behind_a_call() = kow_refused(kow_program(raw"""
+    keep2(cx: *Cx)
+        val k = cx.k
+
+        k.two.on = cx
+        k.two.fr = cx.top
+    end keep2
+
+    mid(cx: *Cx) = keep2(cx)
+
+    outer(cx: *Cx, w: *Wt)
+        var r = Fr(cx.top, 4)
+
+        cx.top = &r
+        mid(cx)
+        cx.top = r.prev
+    end outer
+    """))
+
+@test
+kow_through_module_storage() = kow_prints(kow_program(raw"""
+    park(cx: *Cx, w: *Wt)
+        saved = cx
+        cx.k.on = saved
+
+    outer(cx: *Cx, w: *Wt)
+        var r = Fr(cx.top, 4)
+
+        cx.top = &r
+        park(cx, w)
+        cx.top = r.prev
+    end outer
+    """), "0 true false\n")
+
+@test
+kow_a_match_binding() = kow_prints(kow_program(raw"""
+    park(cx: *Cx, w: *Wt)
+        val k = cx.k
+
+        k.maybe = Some(cx)
+        k.maybe match
+            Some(c) -> k.on = c
+            None -> ()
+    end park
+
+    outer(cx: *Cx, w: *Wt)
+        var r = Fr(cx.top, 4)
+
+        cx.top = &r
+        park(cx, w)
+        cx.top = r.prev
+    end outer
+    """), "0 true false\n")
+
+@test
+kow_a_binding_of_a_local() = kow_prints(kow_parked(raw"""
+        val m = Some(cx)
+
+        m match
+            Some(c) -> cx.k.on = c
+            None -> ()
+    """), "0 true false\n")
+
+@test
+kow_a_binding_of_what_the_place_holds() = kow_refused(kow_parked(raw"""
+        val m = if cx.top == null then None else Some(cx.top)
+
+        m match
+            Some(f) -> cx.k.fr = f
+            None -> ()
+    """))
+
+@test
+kow_a_built_value_never_written() =
+    kow_prints(kow_parked("    val t = Two(cx, null)\n\n    cx.k.two = t\n    cx.k.on = t.on\n"), "0 true false\n")
+
+@test
+kow_a_part_of_a_built_value() =
+    kow_refused(kow_parked("    val t = Two(cx, cx.top)\n\n    cx.k.fr = t.fr\n"))
+
+@test
+kow_answered_by_a_call() = kow_prints(kow_program(raw"""
+    owner(w: *Wt) -> *Cx = w.cx
+
+    same(cx: *Cx) -> *Cx = cx
+
+    two_of(cx: *Cx) -> Two = Two(cx, null)
+
+    park(cx: *Cx, w: *Wt)
+        val x = same(cx)
+
+        w.cx = cx
+        cx.k.on = x
+        cx.k.on = owner(w)
+        cx.k.two = two_of(cx)
+    end park
+
+    outer(cx: *Cx, w: *Wt)
+        var r = Fr(cx.top, 4)
+
+        cx.top = &r
+        park(cx, w)
+        cx.top = r.prev
+    end outer
+    """), "0 true false\n")
+
+private kow_answering(body: string) -> string = kow_program(raw"""
+    frame_of(w: *Wt) -> *Fr = w.cx.top
+
+    top_of(cx: *Cx) -> *Fr = cx.top
+
+    both_of(cx: *Cx) -> Two = Two(cx, cx.top)
+
+    park(cx: *Cx, w: *Wt)
+        w.cx = cx
+    """ + "\n    " + body + raw"""
+
+
+    outer(cx: *Cx, w: *Wt)
+        var r = Fr(cx.top, 4)
+
+        cx.top = &r
+        park(cx, w)
+        cx.top = r.prev
+    end outer
+    """)
+
+@test
+kow_answered_the_value() = kow_refused(kow_answering("cx.k.fr = top_of(cx)"))
+
+@test
+kow_answered_the_value_through_the_waiter() = kow_refused(kow_answering("cx.k.fr = frame_of(w)"))
+
+@test
+kow_answered_both() = kow_refused(kow_answering("cx.k.two = both_of(cx)"))
+
+@test
+kow_a_written_local() = kow_prints(kow_parked("    var x = cx\n\n    x = cx\n    cx.k.on = x\n"), "0 true false\n")
+
+@test
+kow_a_field_written_later() =
+    kow_prints(kow_parked("    var t = Two(null, null)\n\n    t.on = cx\n    cx.k.two = t\n"), "0 true true\n")
+
+@test
+kow_a_written_local_given_the_value() =
+    kow_refused(kow_parked("    var x = cx.top.prev\n\n    x = cx.top\n    cx.k.fr = x\n"))
+
+@test
+kow_a_branch() = kow_prints(kow_parked("    cx.k.on = if w == null then null else cx\n"), "0 true false\n")
+
+@test
+kow_a_branch_with_the_value() =
+    kow_refused(kow_parked("    cx.k.two = if w == null then Two(cx, null) else Two(cx, cx.top)\n"))
+
+// A trait's '@keeps' is said of all a method reads through the argument, and the bodies say how much.
+private kow_an_object(what: string) -> string = kow_program(raw"""
+    trait Parker
+        @keeps(c)
+        go(&self, c: *Cx)
+
+    struct Pa
+        n: int
+
+    impl Parker for Pa
+        go(&self, c: *Cx)
+            val k = c.k
+    """ + "\n        " + what + raw"""
+
+
+    park(cx: *Cx, w: *Wt)
+        val p: &Parker = Pa(1)
+
+        p.go(cx)
+
+    outer(cx: *Cx, w: *Wt)
+        var r = Fr(cx.top, 4)
+
+        cx.top = &r
+        park(cx, w)
+        cx.top = r.prev
+    end outer
+    """)
+
+@test
+kow_through_an_object() = kow_prints(kow_an_object("k.on = c"), "0 true false\n")
+
+@test
+kow_through_an_object_the_value() = kow_refused(kow_an_object("k.fr = c.top"))
+
+@test
+kow_two_contexts() = kow_prints(kow_program(raw"""
+    park(cx: *Cx, w: *Wt)
+        val k = cx.k
+        k.after = w
+
+    outer(cx: *Cx, w: *Wt)
+        var r = Fr(cx.top, 4)
+        var s = Fr(lasting.top, 5)
+        val b = lasting
+
+        cx.top = &r
+        b.top = &s
+        w.cx = cx
+        park(b, w)
+        b.top = s.prev
+        cx.top = r.prev
+    end outer
+    """), "0 false true\n")
+
+private kow_way_out(ending: string) -> string = kow_program(raw"""
+    park(cx: *Cx, w: *Wt)
+        val k = cx.k
+        k.after = w
+
+    outer(cx: *Cx, w: *Wt)
+        var r = Fr(cx.top, 4)
+
+        w.cx = cx
+        cx.top = &r
+        park(cx, w)
+    """ + "\n" + ending)
+
+@test
+kow_a_way_out_that_skips_it() =
+    kow_refused(kow_way_out("    if w.fr != null then return\n\n    cx.top = r.prev\n"))
+
+@test
+kow_put_back_to_the_wrong_value() = kow_refused(kow_way_out("    cx.top = &r\n"))
+
+@test
+kow_a_callee_leaves_its_own() = kow_refused(kow_program(raw"""
+    park(cx: *Cx, w: *Wt)
+        var mine = Fr(cx.top, 9)
+        val k = cx.k
+
+        k.after = w
+        cx.top = &mine
+    end park
+
+    outer(cx: *Cx, w: *Wt)
+        var r = Fr(cx.top, 4)
+
+        cx.top = &r
+        park(cx, w)
+        cx.top = r.prev
+    end outer
+    """))
+
+// -- a function behind an unmarked pointer --------------------------------------------------------------
+
+private kow_behind(decls: string) -> string = kow_types + decls + raw"""
+
+    run(cx: *Cx, f: *extern(*Cx) -> unit)
+        var r = Fr(cx.top, 42)
+
+        cx.top = &r
+        f(cx)
+        cx.top = r.prev
+    end run
+
+    var base = Fr(null, 0)
+    var k = Ka(null, null, None, null, Two(null, null))
+    var c = Cx(&base, &k, &base)
+
+    run(&c, &work)
+    println(c.other.n, c.top.n)
+    """
+
+@test
+kow_behind_a_pointer() = kow_prints(kow_behind(raw"""
+    work(cx: *Cx) -> unit = println(cx.top.n)
+    """), "42\n0 0\n")
+
+@test
+kow_behind_a_pointer_moved() = kow_refused(kow_behind(raw"""
+    work(cx: *Cx) -> unit
+        cx.other = cx.top
+    """))
+
+@test
+kow_behind_a_pointer_moved_further_in() = kow_refused(kow_behind(raw"""
+    shift(cx: *Cx)
+        val c = cx
+        c.other = c.top
+
+    work(cx: *Cx) -> unit = shift(cx)
+    """))
+
+// What a function links and unlinks, or copies and takes back, before it returns, it has moved nowhere.
+@test
+kow_behind_a_pointer_linked() = kow_prints(kow_behind(raw"""
+    work(cx: *Cx) -> unit
+        var mine = Fr(cx.top, 7)
+
+        cx.top = &mine
+        println(cx.top.prev.n)
+        cx.top = mine.prev
+    end work
+    """), "42\n0 0\n")
+
+@test
+kow_behind_a_pointer_copied_and_cleared() = kow_prints(kow_behind(raw"""
+    static var kept = Two(null, null)
+
+    fill(t: *Two) = t.on = null
+
+    work(cx: *Cx) -> unit
+        val t = &kept
+
+        t.fr = cx.top
+        cx.top = null
+        fill(t)
+        cx.top = t.fr
+        t.fr = null
+    end work
+    """), "0 0\n")
+
+@test
+kow_behind_a_pointer_not_cleared_every_way() = kow_refused(kow_behind(raw"""
+    static var kept = Two(null, null)
+
+    work(cx: *Cx) -> unit
+        val t = &kept
+
+        t.fr = cx.top
+        if cx.k == null then return
+        t.fr = null
+    end work
+    """))
+
+// Where the body says which function the pointer is, only that one is asked.
+private kow_known(which: string) -> string = kow_types + raw"""
+    shift(cx: *Cx) -> unit
+        cx.other = cx.top
+
+    show(cx: *Cx) -> unit = println(cx.top.n)
+
+    static var any: *extern(*Cx) -> unit = &shift
+
+    run(cx: *Cx)
+        val f: *extern(*Cx) -> unit = """ + which + raw"""
+
+        var r = Fr(cx.top, 42)
+
+        cx.top = &r
+        f(cx)
+        cx.top = r.prev
+    end run
+
+    var base = Fr(null, 0)
+    var c = Cx(&base, null, &base)
+
+    run(&c)
+    println(c.other.n)
+    """
+
+@test
+kow_a_known_pointer() = kow_prints(kow_known("&show"), "42\n0\n")
+
+@test
+kow_a_known_pointer_that_moves() = kow_refused(kow_known("&shift"))
+
+@test
+kow_an_unknown_pointer() = kow_refused(kow_known("any"))
+
+@test
+kow_a_table_of_pointers() = kow_refused(kow_types + raw"""
+    shift(cx: *Cx) -> unit
+        cx.other = cx.top
+
+    show(cx: *Cx) -> unit = println(cx.top.n)
+
+    static var table: [2]*extern(*Cx) -> unit = [&show, &shift]
+
+    run(cx: *Cx, i: int)
+        var r = Fr(cx.top, 42)
+
+        cx.top = &r
+        table[i](cx)
+        cx.top = r.prev
+    end run
+
+    var base = Fr(null, 0)
+    var c = Cx(&base, null, &base)
+
+    run(&c, 1)
+    """)
+
+// The type a function is taken at says which calls may land in it.
+@test
+kow_behind_a_pointer_of_another_type() = kow_prints(kow_behind(raw"""
+    other(cx: *Cx) -> int
+        cx.other = cx.top
+        1
+
+    val taken: *extern(*Cx) -> int = &other
+
+    work(cx: *Cx) -> unit = println(cx.top.n)
+    """), "42\n0 0\n")
+
+@test
+kow_behind_a_pointer_from_a_cast() = kow_prints(kow_types + raw"""
+    import sysl.raw.ptr_cast
+
+    work(cx: *Cx) -> unit = println(cx.top.n)
+
+    run(cx: *Cx, raw: *u8)
+        val f: *extern(*Cx) -> unit = ptr_cast(raw)
+        var r = Fr(cx.top, 42)
+
+        cx.top = &r
+        f(cx)
+        cx.top = r.prev
+    end run
+
+    var base = Fr(null, 0)
+    var c = Cx(&base, null, &base)
+
+    run(&c, ptr_cast(&work))
+    println(c.top.n)
+    """, "42\n0\n")
