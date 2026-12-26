@@ -32,9 +32,13 @@ import sysl.math.bigint.{BigInt, add, cmp, from_int}
 // point a reader, and `site` which node did it (`tast.sysl`'s `node_id`), or 0 for a keep no one
 // expression made -- an assumption, a signature's answer, a thread's handle.
 //
-// **`home` says what is held never left the object it was read out of** (`keeps.sysl`'s `goes_home`):
-// `self.b = self.a`, or a list filtered into a new buffer put back in the field it came from. Whoever
-// reached that object reached the value before, so the call let nothing out, wherever the object is.
+// **`back` says which object on the way to the value it was put in**, by how many steps short of the value
+// the pointer to that object is, or 0 where it is in none of them or nobody knows (`keeps.sysl`'s `back_of`).
+//
+// At 1 what is held never left the object it was read out of: `self.b = self.a`, or a list filtered into a
+// new buffer put back in the field it came from. Whoever reached that object reached the value before, so
+// the call let nothing out, wherever the object is. Further back (`self.last = self.peer.peer`, at 2) it has
+// a new holder, and only a caller that can say which object that one is knows whether it lasts longer.
 //
 // **`slots` is the buffer it was put in, where that one sits in what a parameter points at**
 // (`p0:.items`), and empty otherwise. The buffer may be shared, so the location itself stays one nobody
@@ -50,7 +54,7 @@ struct KeptAt
     how: string
     at: Span
     site: usize
-    home: bool = false
+    back: int = 0
     slots: string = ""
     left: int = 0
 end KeptAt
@@ -59,27 +63,27 @@ end KeptAt
 val AnyLeft: int = 1 << 30
 
 // One thing a statement does to what is held: stores what is tracked at a location, or overwrites a
-// location with something else. `site`, `home`, `slots` and `left` are as `KeptAt` holds them.
+// location with something else. `site`, `back`, `slots` and `left` are as `KeptAt` holds them.
 struct FlowEv
     clear: bool
     loc: string
     how: string
     at: Span
     site: usize
-    home: bool = false
+    back: int = 0
     slots: string = ""
     left: int = 0
 end FlowEv
 
 // A store of what is tracked at `loc`, by the expression `by`.
-kept_ev(loc: string, how: string, by: TExpr, home: bool = false, slots: string = "", left: int = 0) -> FlowEv =
-    FlowEv(false, loc, how, by.span, node_id(by), home, slots, left)
+kept_ev(loc: string, how: string, by: TExpr, back: int = 0, slots: string = "", left: int = 0) -> FlowEv =
+    FlowEv(false, loc, how, by.span, node_id(by), back, slots, left)
 
 // An overwrite of `loc`. What is cleared is a location, so where it was done identifies nothing.
 cleared_ev(loc: string, at: Span) -> FlowEv = FlowEv(true, loc, "", at, 0)
 
 // The keep an event makes, at the location `loc`.
-kept_at(ev: FlowEv, loc: string) -> KeptAt = KeptAt(loc, ev.how, ev.at, ev.site, ev.home, ev.slots, ev.left)
+kept_at(ev: FlowEv, loc: string) -> KeptAt = KeptAt(loc, ev.how, ev.at, ev.site, ev.back, ev.slots, ev.left)
 
 // What is held along one way through a body, and which locations have been overwritten on it.
 struct PathState
@@ -240,7 +244,7 @@ end has_loc
 // one line differ by a column at most. So a keep is told by its node (`same_site`).
 private has_site(xs: Buf[KeptAt], k: KeptAt) -> bool
     for x in xs
-        if same_site(x, k) && x.left == k.left && x.home == k.home && x.loc == k.loc && x.how == k.how
+        if same_site(x, k) && x.left == k.left && x.back == k.back && x.loc == k.loc && x.how == k.how
             return true
 
     false
