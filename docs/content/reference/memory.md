@@ -5675,6 +5675,24 @@ println(s.next(s.next(s)).count, sizeof(Step) == 2 * sizeof(*u8))
 2 true
 ```
 
+**A generic that reaches itself at a bigger type is refused**, whatever stands between: its instances
+would never end, so an indirection does not help.
+
+```sysl
+struct Nested[T]
+    value: T
+    next: *Nested[Option[T]]
+
+println(1)
+```
+
+```error
+the type here asks for 'Nested' at a new type at every level
+```
+
+[Monomorphization](/reference/generics/#monomorphization) gives the rule and its limit, which is the
+one a function that calls itself at a bigger type is held to.
+
 ## What a count costs
 
 None of this section changes what a program prints or when a destructor runs; it is where counts are

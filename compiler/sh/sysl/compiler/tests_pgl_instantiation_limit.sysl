@@ -241,6 +241,317 @@ pgl_counter_past_the_limit()
     assert(pgl_built(pgl_counter(64), []).contains("65 levels deep"))
 end pgl_counter_past_the_limit
 
+// A function that counts a value down and grows no type: finite, however many digits the value has.
+private pgl_countdown(n: int) -> string = s"""
+sum[const N: int]() -> int
+    if const N == 0
+        0
+    else
+        N + sum[N - 1]()
+
+println(sum[$n]())
+"""
+
+@test("a recursion that counts a value down to a constant 'if' is not counted as growing, up to 1023")
+pgl_countdown_runs()
+    if xvr_no_library() || !clang_available() then return
+
+    assert_eq(pgl_built(pgl_countdown(200), []), "20100\n")
+    assert_eq(pgl_built(pgl_countdown(1023), []), "523776\n")
+end pgl_countdown_runs
+
+@test("counting down past the countdown limit, and past zero for ever, are refused", timeout: 60)
+pgl_countdown_refused()
+    if xvr_no_library() then return
+
+    pgl_refused(pgl_countdown(5000), [], "sum", "5:16")
+
+    val endless = raw"""
+        f[const N: int](n: int) -> int = if n == 0 then 0 else f[N - 1](n - 1)
+
+        println(f[20](3))
+        """
+
+    pgl_refused(endless, [], "f", "1:57")
+end pgl_countdown_refused
+
+@test("two values counted down at once make each instance once", timeout: 60)
+pgl_two_countdowns()
+    if xvr_no_library() || !clang_available() then return
+
+    val text = raw"""
+        fib[const N: int]() -> int
+            if const N < 2
+                N
+            else
+                fib[N - 1]() + fib[N - 2]()
+
+        println(fib[40]())
+        """
+
+    assert_eq(pgl_built(text, []), "102334155\n")
+end pgl_two_countdowns
+
+@test("a generic asking for itself at two growing types is refused once, not after every pair of branches", timeout: 60)
+pgl_two_growing_calls()
+    if xvr_no_library() then return
+
+    val text = raw"""
+        f[T](n: int, x: T) -> int = if n == 0 then 0 else f(n - 1, Some(x)) + f(n - 1, (x, 1))
+
+        println(f(3, 1))
+        """
+    val said = pgl_built(text, [])
+
+    pgl_refused(text, [], "f", "1:51")
+    assert_eq(pgl_times(said, "reached the instantiation limit"), 1)
+end pgl_two_growing_calls
+
+@test("a generic nested function asking for itself at a growing type is refused, by the name it was written with", timeout: 60)
+pgl_nested_function()
+    if xvr_no_library() then return
+
+    val text = raw"""
+        f[T](x: T) -> int
+            g[U](n: int, u: U) -> int = if n == 0 then 0 else 1 + g(n - 1, Some(u))
+
+            g(3, x)
+
+        println(f(1))
+        """
+
+    pgl_refused(text, [], "g", "2:59")
+    assert(pgl_built(text, []).contains("while instantiating 'g[Option[Option["))
+end pgl_nested_function
+
+// -- a type that holds itself at a bigger one -------------------------------------------------------
+//
+// The same limit, asked of the types being laid out around a struct or an enum rather than of the
+// calls. Before, every one of these ran until the machine did, so each test has a limit of its own.
+//
+// Cells: struct and enum; the field a pointer, a reference, a view, held by value, inside another
+// generic, in a function pointer's signature, in a closure's; one constructor a level, doubling, two
+// growing fields; two structs by turns; a parameter's default; a value that counts up and down; used,
+// unused, and used at two types; a destructor. Accepted: chains that end, at the limit too.
+
+private pgl_times(text: string, what: string) -> int
+    var n = 0
+    var rest = text
+
+    loop
+        val at = rest.index_of(what)
+
+        if at.is_none() then return n
+
+        n += 1
+        rest = rest[at.unwrap() + what.len..]
+    end loop
+end pgl_times
+
+// Refused at `line_col` for `name`, once and with nothing beside it.
+private pgl_type_refused(text: string, name: string, line_col: string)
+    val said = pgl_built(text, [])
+
+    assert(said.starts_with("refused: "), said)
+    assert(said.contains("reached the instantiation limit while instantiating '"), said)
+    assert(said.contains(s"the type here asks for '$name' at a new type at every level"), said)
+    assert(said.contains("so its instantiations would never end"), said)
+    assert(said.contains(s"main.sysl:$line_col"), said)
+    assert_eq(pgl_times(said, "error: "), 1)
+end pgl_type_refused
+
+@test("a struct pointing at itself at a bigger type is refused at the field, used or not", timeout: 60)
+pgl_struct_pointer()
+    if xvr_no_library() then return
+
+    val decl = "struct H[T]\n    v: T\n    p: *H[H[T]]\n\n"
+
+    pgl_type_refused(decl + "var h: H[int]\nprintln(h.v)\n", "H", "3:9")
+    pgl_type_refused(decl + "println(1)\n", "H", "3:9")
+    pgl_type_refused(decl + "var h: H[int]\nvar i: H[string]\nprintln(h.v)\n", "H", "3:9")
+end pgl_struct_pointer
+
+@test("the refusal shows how the type grows", timeout: 60)
+pgl_struct_growth_shown()
+    if xvr_no_library() then return
+
+    val said = pgl_built("struct H[T]\n    v: T\n    p: *H[H[T]]\n\nprintln(1)\n", [])
+
+    assert(said.contains("(the chain began 'H[T]', 'H[H[T]]')"), said)
+    assert(said.contains("65 levels deep"), said)
+end pgl_struct_growth_shown
+
+@test("so is one held by reference, by view, by value, inside another generic, or in a signature", timeout: 120)
+pgl_struct_other_fields()
+    if xvr_no_library() then return
+
+    for field in ["&H[Option[T]]", "[]H[Option[T]]", "H[Option[T]]", "[2]H[Option[T]]",
+                  "*Option[H[Option[T]]]", "(int, &H[(T, int)])", "*extern(*H[Option[T]]) -> int",
+                  "&Fn(H[Option[T]]) -> int", "&Fn(int) -> H[Option[T]]", "*H[(T, T)]"]
+        val said = pgl_built(s"struct H[T]\n    v: T\n    p: $field\n\nprintln(1)\n", [])
+
+        assert(said.contains("the type here asks for 'H' at a new type at every level"), s"$field: $said")
+        assert(said.contains("main.sysl:3:"), s"$field: $said")
+        assert_eq(pgl_times(said, "error: "), 1)
+end pgl_struct_other_fields
+
+@test("an enum whose payload holds it at a bigger type is refused", timeout: 60)
+pgl_enum_payload()
+    if xvr_no_library() then return
+
+    val text = raw"""
+        enum Nest[T]
+            Nil
+            Cons(v: T, rest: &Nest[(T, T)])
+
+        val n: Nest[int] = Nil
+
+        println(1)
+        """
+
+    pgl_type_refused(text, "Nest", "3:23")
+end pgl_enum_payload
+
+@test("two generic structs growing by turns are refused", timeout: 60)
+pgl_structs_by_turns()
+    if xvr_no_library() then return
+
+    val text = raw"""
+        struct A[T]
+            v: T
+            b: *B[Option[T]]
+
+        struct B[T]
+            v: T
+            a: *A[T]
+
+        var h: A[int]
+
+        println(h.v)
+        """
+    val said = pgl_built(text, [])
+
+    assert(said.contains("at a new type at every level"), said)
+    assert(said.contains("reached the instantiation limit"), said)
+end pgl_structs_by_turns
+
+@test("a struct with four growing fields is refused once, not after every path through them", timeout: 60)
+pgl_struct_many_fields()
+    if xvr_no_library() then return
+
+    val text = raw"""
+        struct H[T]
+            v: T
+            a: *H[Option[T]]
+            b: *H[(T, int)]
+            c: *H[[2]T]
+            d: *H[*T]
+
+        struct G[T]
+            x: &H[T]
+
+        var h: G[int]
+        var i: G[string]
+
+        println(1)
+        """
+
+    pgl_type_refused(text, "H", "3:9")
+end pgl_struct_many_fields
+
+@test("a struct growing through a parameter's default, and one with a destructor, are refused", timeout: 60)
+pgl_struct_default_and_drop()
+    if xvr_no_library() then return
+
+    pgl_type_refused("struct D[T, U = Option[T]]\n    v: T\n    p: *D[U]\n\nprintln(1)\n", "D", "3:9")
+
+    val dropping = raw"""
+        struct H[T]
+            v: T
+            p: Option[&H[Option[T]]]
+
+        impl[T] Drop for H[T]
+            drop(*self)
+                ()
+
+        val h = H(1, None)
+
+        println(h.v)
+        """
+    val said = pgl_built(dropping, [])
+
+    assert(said.contains("the type here asks for 'H' at a new type at every level"), said)
+end pgl_struct_default_and_drop
+
+@test("a struct whose value argument counts up or down for ever is refused where it is used", timeout: 30)
+pgl_struct_value_growth()
+    if xvr_no_library() then return
+
+    pgl_type_refused("struct F[const N: int]\n    v: int\n    p: *F[N + 1]\n\nvar h: F[0]\nprintln(h.v)\n", "F", "3:9")
+    pgl_type_refused("struct F[const N: int]\n    v: int\n    p: *F[N - 1]\n\nvar h: F[5]\nprintln(h.v)\n", "F", "3:9")
+end pgl_struct_value_growth
+
+// A ring of `n` instances, each pointing at the next.
+private pgl_ring(n: int) -> string = s"""
+struct F[const N: int]
+    v: int
+    p: *F[(N + 1) % $n]
+
+var h: F[0]
+var g: F[1]
+
+g.v = 7
+h.p = &g
+
+println(h.p.v)
+"""
+
+@test("a chain of types that ends compiles: a ring of values, and arguments that shift out", timeout: 60)
+pgl_struct_chains_that_end()
+    if xvr_no_library() || !clang_available() then return
+
+    assert_eq(pgl_built(pgl_ring(8), []), "7\n")
+    assert_eq(pgl_built(pgl_ring(64), []), "7\n")
+
+    val shifting = raw"""
+        struct S[A, B, C, D]
+            a: A
+            p: *S[B, C, D, Option[int]]
+
+        var s: S[int, u8, u16, u32]
+
+        s.a = 4
+
+        println(s.a)
+        """
+
+    assert_eq(pgl_built(shifting, []), "4\n")
+end pgl_struct_chains_that_end
+
+@test("a ring of values one past the limit is refused", timeout: 30)
+pgl_struct_ring_past_the_limit()
+    if xvr_no_library() then return
+
+    pgl_type_refused(pgl_ring(65), "F", "3:9")
+end pgl_struct_ring_past_the_limit
+
+@test("a method that answers its type at a bigger one is as long as the calls the program wrote")
+pgl_growing_by_calls()
+    if xvr_no_library() || !clang_available() then return
+
+    val text = raw"""
+        struct H[T]
+            v: T
+
+        impl[T] H[T]
+            up(self) -> H[Option[T]] = H(Some(self.v))
+
+        println(H(1).up().up().v.is_some())
+        """
+
+    assert_eq(pgl_built(text, []), "true\n")
+end pgl_growing_by_calls
+
 @test("a generic recursing at its own type, any depth at run time, is one instantiation")
 pgl_fixed_instantiation()
     if xvr_no_library() then return

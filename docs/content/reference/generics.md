@@ -2293,6 +2293,20 @@ no dictionary passed at run time.
   type that doubles at every level reaches first. The same holds of a [by-name
   parameter](/reference/types/#a-parameter-passed-by-name) forwarded as a new expression, each
   level's thunk being a new callable; forwarding the parameter itself is fine.
+- **A struct or an enum that holds itself at a new type at every level is refused** by the same limits,
+  counted over the types being laid out around it: `struct H[T]` with a field `p: *H[H[T]]`, two
+  generics growing by turns, or a value parameter that counts up, `*F[N + 1]`. It is refused behind a
+  pointer too, though the field is one address: no function could follow it, because one that did would
+  ask for itself at a new type at every level. A chain that ends is fine, such as a ring of values,
+  `*F[(N + 1) % 8]`.
+- **A function that only counts a value down is not growing**: `sum[N]` calling `sum[N - 1]` until a
+  [constant `if`](#if-const--the-arm-each-instance-takes) stops it may go 1024 instantiations deep. A
+  larger count is work for a loop, since each level is one more function to compile.
+
+Why 64: a chain that ends does so within a few levels, one for each type parameter or for each value it
+runs through. The compiler's own source reaches 1 level and the standard library's tests 3, so 64 is
+far past what a program means to write, and small enough that a chain without an end is refused at once.
+The refusal points at the call, or at the field, that makes the type grow:
 
 ```sysl
 nest[T](n: int, x: T) -> int = if n == 0 then 0 else 1 + nest(n - 1, (x, x))
