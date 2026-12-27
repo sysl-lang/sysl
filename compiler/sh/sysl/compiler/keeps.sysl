@@ -7444,6 +7444,10 @@ struct FrameTrack
     by_call: Buf[string]
     asking: Buf[string]
 
+    // Whether the body stores an address of its own in a box it made, so that its boxes are followed besides
+    // (`keeps_boxes.sysl`).
+    boxes: bool = false
+
     // What a local holds. **A probe joins everything it was bound to**, since each closure a local
     // may hold is decided on its own; the rule's own walk names the first thing, as its refusal does.
     core_of(self, name: string) -> Option[string]
@@ -7603,14 +7607,27 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
 
     ft.moves = Some(moves)
     w.sees = st -> moves.on_way(st)
+
+    // Each address of the frame's still in a box something outside it holds at a way out.
+    val let_out: Buf[KeptAt] = buf()
+
+    if !probe && fills_own_box(ft)
+        ft.boxes = true
+        moves.boxes = true
+        w.leaves = Some((st, answer) -> boxes_leave(cx, f, w, moves, st, answer, let_out))
+    end if
+
     flow_body(w, f.body)
     ft.moves = None
 
     // An address held at several places at once was let go once.
     var said: Buf[KeptAt] = buf()
 
+    for item in let_out
+        w.out_pending.push(item)
+
     for item in w.out_pending
-        if said_once(said, item) then continue
+        if is_box_mark(item) || said_once(said, item) then continue
 
         said.push(item)
         ft.faults.items.push((ft.scope, item.at, item.how))
@@ -7632,6 +7649,28 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
 
     w.taken_back
 end frame_walk
+
+// Whether a body stores an address of its own storage in a box it made, once what each local holds is settled.
+private fills_own_box(ft: &FrameTrack) -> bool
+    for item in ft.stores
+        if in_own_box(box_loc(ft.org, place_loc(ft.org, item.0))) == "" then continue
+        if in_made_box(ft.org, item.0) && frame_core(ft, item.1).is_some() then return true
+    end for
+
+    false
+end fills_own_box
+
+// Adds what a way out lets go of in a box: one held outside the frame there, or one the way answers.
+private boxes_leave(cx: &KeepsCx, f: TFunc, w: &FlowWalk, m: &HeldMoves, st: &PathState, answer: Option[TExpr],
+                    out: Buf[KeptAt])
+    val answered = answer.is_some() && may_hold_pointer(cx, f.ret_ty)
+
+    m.on_way(st)
+
+    for item in boxes_let_out(st.pending, k -> mark_outlasts(k) || answered && answers_held(m, answer.unwrap(), k),
+                              k -> !put_back_on_leaving(w, k.loc))
+        out.push(item)
+end boxes_leave
 
 private said_once(said: Buf[KeptAt], k: KeptAt) -> bool
     for x in said
@@ -8112,6 +8151,7 @@ private frame_stmt_events(ft: &FrameTrack, s: TStmt) -> Buf[FlowEv]
                                                        w -> frame_stored(ft, evs, w.place, w.value), x -> ())))
 
     if ft.moves is Some(m) then moved_events(m, v -> walk_stmt(s, with_effects(ft.cx.drops, true, v)), evs)
+    if ft.boxes then mark_box(ft.org, evs, s)
 
     ft.hs.at = ""
     evs.items
@@ -8153,7 +8193,7 @@ private frame_clear_store(ft: &FrameTrack, evs: &EvBuf, place: TExpr, v: TExpr)
 
     if loc != "" && !loc.starts_with("l:") then evs.items.push(cleared_ev(loc, v.span))
 
-    val held = in_own_box(loc)
+    val held = in_own_box(box_loc(ft.org, loc))
 
     if held != "" then evs.items.push(cleared_ev(held, v.span))
 end frame_clear_store
@@ -8551,9 +8591,9 @@ end frame_stored
 // (`r.p = &x`, then `told = r.p` or `hand_out(r)`), so it is held at the local naming the object, which is
 // no place anything outlives the call at, and moves are followed from there (`keeps_moved.sysl`).
 private own_box_holds(ft: &FrameTrack, evs: &EvBuf, place: TExpr, v: TExpr, loc: string, core: string)
-    if !made_here(ft.org, place) then return
+    if !in_made_box(ft.org, place) then return
 
-    val held = in_own_box(loc)
+    val held = in_own_box(box_loc(ft.org, loc))
 
     if held != ""
         let_go_at(ft, evs, held, s"${argument_said(ft, v, core)}, and '${ft.owner}' lets it out of " +
@@ -10953,7 +10993,7 @@ private flat_local(ft: &FrameTrack, name: string) -> bool
 end flat_local
 
 // The parameter a callee location is reached through (`p2:.f`, `d:p0:.s>{*S}.f`), or -1.
-private param_of_loc(loc: string) -> int
+param_of_loc(loc: string) -> int
     val rest = if loc.starts_with("d:") then loc["d:".bytes.len..<loc.bytes.len] else loc
 
     if !rest.starts_with("p") then return -1

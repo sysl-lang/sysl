@@ -71,6 +71,12 @@ struct HeldMoves
     numbers: Map[string, usize] = map()
     piece: Buf[&OpPuts] = buf()
 
+    // Whether the walk follows the boxes the body made besides (`keeps_boxes.sysl`).
+    boxes: bool = false
+
+    // Whether what is being asked about is such a box, rather than an address.
+    marking: bool = false
+
     // Where each expression is, what each pointer points at, and each location's pieces, once worked out
     // (`place_at`, `pointed_at`, `cut`).
     spots: Map[usize, (TExpr, string)] = map()
@@ -270,7 +276,14 @@ private movers_of(m: &HeldMoves, ops: Buf[MoveOp], p: KeptAt, by: int) -> Buf[(u
         // What a call stores itself, and what is stored once it has answered, it did not read.
         if by == int(k) || (by >= 0 && comes_before(ops[k], ops[usize(by)])) then continue
 
-        val puts = if m.steady then moved_to(m, ops[k], m.piece[k], p, place) else moved_afresh(m, ops[k], p)
+        var puts = if m.steady then moved_to(m, ops[k], m.piece[k], p, place) else moved_afresh(m, ops[k], p)
+
+        // An address in a box is read through whatever holds the box, too.
+        if m.boxes
+            for through in addresses_through(m.org, m.now, p)
+                for put in moved_afresh(m, ops[k], through)
+                    puts.push(put)
+        end if
 
         if !puts.is_empty() then out.push((k, puts))
 
@@ -455,8 +468,26 @@ end place_number
 private moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[Put]
     var out: Buf[Put] = buf()
 
+    m.marking = is_box_mark(p)
+
     if op.value.is_some()
         if !carried(m, op.value.unwrap(), p, 0) then return out
+
+        // A box is held in the very field it is stored in, which another store there takes it out of.
+        if is_box_mark(p)
+            if op.place.is_some()
+                out.push(Put(place_loc(m.org, op.place.unwrap()), 0))
+                return out
+            end if
+
+            struct_fields_of(op.value.unwrap()) match
+                Some(fields) ->
+                    for item in fields
+                        if carried(m, item.1, p, 0) then out.push(Put(s"d:@${op.name}${item.0}", 0))
+                None -> out.push(Put(s"l:${op.name}", 0))
+
+            return out
+        end if
 
         val left = left_in(m, op.value.unwrap(), p, 0)
 
@@ -766,7 +797,8 @@ private own_box(place: TExpr) -> Option[string] = *place.kind match
 // Whether a place is inside a box whose local holds what `p` holds: all the local holds, or one field of
 // the box, which only that field and the box whole are.
 private in_held_box(m: &HeldMoves, e: TExpr, p: KeptAt) -> bool
-    val at = if p.loc.starts_with("l:") then p.loc else held_in_made(m, p.loc)
+    val boxed = if is_box_mark(p) then in_own_box(p.loc) else held_in_made(m, p.loc)
+    val at = if p.loc.starts_with("l:") then p.loc else boxed
 
     if at == "" then return false
 
@@ -801,6 +833,11 @@ private held_in_made(m: &HeldMoves, loc: string) -> string =
 // Whether a place is in a box the body made and names by one local.
 made_here(o: &Origins, place: TExpr) -> bool = own_box(place) match
     Some(n) -> made_local(o, n)
+    None -> false
+
+// The same, or in one named by another name of that local.
+in_made_box(o: &Origins, place: TExpr) -> bool = own_box(place) match
+    Some(n) -> box_named(o, n) != ""
     None -> false
 
 private made_local(o: &Origins, n: string) -> bool
@@ -1027,7 +1064,8 @@ private put_moved(m: &HeldMoves, args: Buf[TExpr], item: KeptAt, left: int, out:
     if item.loc.starts_with("j") then return
 
     val named = translate_loc(m.org, args, item.loc)
-    val loc = if named == "" || object && unnamed != "" && named.starts_with("d:@") then unnamed else named
+    val at = if named == "" || object && unnamed != "" && named.starts_with("d:@") then unnamed else named
+    val loc = if m.marking && (at == "" || at.index_of("?").is_some()) then holder_loc(m.org, args, item.loc) else at
 
     for o in *out
         if o.loc == loc && o.left == left && o.exact == exact && o.back == back then return
@@ -1105,6 +1143,11 @@ end made_type
 private carried(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
     if depth > 24 then return true
     if is_integer_type(texpr_type(e)) || !may_hold_pointer(m.cx, texpr_type(e)) then return false
+
+    if is_box_mark(p)
+        if mark_carried(m.org, e, p) is Some(said) then return said
+    end if
+
     if in_held_box(m, e, p) then return true
 
     *e.kind match

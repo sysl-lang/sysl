@@ -1,0 +1,241 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+
+// **A box put into another box before it is given an address** (`reference/memory.md § A borrowed pointer
+// cannot escape`): `c.open.push(t)`, then `t.p = &n`, then `held = c` leaves the frame's `n` reachable from
+// `held`, though nothing ever read `t.p`. An address stored in a box the frame made is held at the local naming
+// the box (`own_box_holds`), so what is wanted besides is where the BOX is.
+//
+// So a body that stores an address of its own in a box it made has each of its boxes followed as an address is:
+// a **mark** says that the box a local names is held at a place, and the walk of what a piece moves
+// (`keeps_moved.sysl`) carries marks to wherever the box itself goes. A mark is no keep. At each way out, the
+// boxes that something outside the frame holds, and every box one of those holds in turn, are asked whether an
+// address of the frame's is still in them (`boxes_let_out`): an address overwritten first, in the box or by
+// taking the box out of its holder, is not.
+//
+// A body with no such store pays for none of this.
+
+// What a mark's reason opens with, before the name of the local; no reason a refusal says holds it.
+val BoxMark = "\u{1}box "
+
+is_box_mark(k: KeptAt) -> bool = k.how.starts_with(BoxMark)
+
+private marked_box(k: KeptAt) -> string = k.how[BoxMark.bytes.len..<k.how.bytes.len]
+
+// The local whose box a stable local names: itself, or the one it was made another name of (`val u = t`); `""`
+// for a local that names no one object.
+box_named(o: &Origins, n: string, depth: int = 0) -> string
+    if depth > 8 || stable_name(o, n) == "" then return ""
+
+    o.inits.get(n) match
+        Some(init) -> *init.kind match
+            TBox(_, _) -> n
+            TLoad(m, _) -> box_named(o, m, depth + 1)
+            _ -> ""
+        None -> ""
+end box_named
+
+// A location in a box, said by the local the box was made at (`d:@u.p` is `d:@t.p` after `val u = t`).
+box_loc(o: &Origins, loc: string) -> string
+    if !loc.starts_with("d:@") then return loc
+
+    val n = local_of(loc[1..<loc.bytes.len])
+    val made = box_named(o, n)
+
+    if made == "" || made == n then loc else s"d:@$made" + loc["d:@".bytes.len + n.bytes.len..<loc.bytes.len]
+end box_loc
+
+// The mark a declaration of a stable local that holds a reference makes: a new object, held at the local. A box
+// made again by a loop's next round is another box, so the marks of the last one go first.
+mark_box(o: &Origins, evs: &EvBuf, s: TStmt)
+    s match
+        TVarDecl(n, Ref(_, _, _), init, _) ->
+            if stable_name(o, n) == "" then return
+
+            evs.items.push(cleared_ev(BoxMark + n, init.span))
+            evs.items.push(kept_ev(s"l:$n", BoxMark + n, init))
+        _ -> ()
+end mark_box
+
+// Whether a mark is the one its box's own local holds.
+private is_own_mark(p: KeptAt) -> bool = p.loc == "l:" + marked_box(p)
+
+// Whether the value of `e` is, or holds, the box `p` marks, as far as its type and the local's own name say:
+// nothing where the place it is read from has to be asked (`carried`).
+mark_carried(o: &Origins, e: TExpr, p: KeptAt) -> Option[bool]
+    val name = marked_box(p)
+
+    if o.inits.get(name) is Some(init)
+        if texpr_type(init) is Ref(inner, _, _)
+            var seen: Buf[string] = buf()
+
+            if !holds_box(texpr_type(e), *inner, &seen, 0) then return Some(false)
+        end if
+    end if
+
+    if !is_own_mark(p) then return None
+
+    // What is read out of the box is not the box.
+    *e.kind match
+        TLoad(n, _) -> Some(n == name)
+        TField(_, _, _) -> Some(false)
+        TIndex(_, _, _) -> Some(false)
+        TDeref(_, _) -> Some(false)
+        _ -> None
+end mark_carried
+
+// Whether a value of `t` may keep an object of type `inner` alive, or point at one. A `weak` reference does not.
+private holds_box(t: Type, inner: Type, seen: *Buf[string], depth: int) -> bool
+    if depth > 32 then return true
+
+    val shown = type_show(t)
+
+    underlying(t) match
+        Weak(_) -> false
+        Ptr(at, _, _) -> type_eq(underlying(*at), underlying(inner)) || holds_box(*at, inner, seen, depth + 1)
+        Ref(at, _, _) -> type_eq(underlying(*at), underlying(inner)) || holds_box(*at, inner, seen, depth + 1)
+        Slice(elem, _) -> holds_box(*elem, inner, seen, depth + 1)
+        Array(_, elem, _) -> holds_box(*elem, inner, seen, depth + 1)
+        Trait(_, _, _) -> true
+        Struct(d) ->
+            if holds_string(*seen, shown) then return false
+
+            seen.push(shown)
+
+            for item in d.fields
+                if holds_box(item.1, inner, seen, depth + 1) then return true
+
+            false
+        Results(d) ->
+            for item in d.fields
+                if holds_box(item.1, inner, seen, depth + 1) then return true
+
+            false
+        Enum(d) ->
+            if holds_string(*seen, shown) then return false
+
+            seen.push(shown)
+
+            for v in d.variants
+                for item in v.fields
+                    if holds_box(item.1, inner, seen, depth + 1) then return true
+
+            false
+        _ -> false
+end holds_box
+
+// The fields of a box made in place that a mark is put in (`Hd(t)` puts `t` in `.t`), or nothing where the value
+// is not one.
+struct_fields_of(init: TExpr) -> Option[Buf[(string, TExpr)]] = *init.kind match
+    TBox(v, _) -> *v.kind match
+        TStructNew(_, args) ->
+            val ty = texpr_type(v)
+            var out: Buf[(string, TExpr)] = buf()
+
+            for i in 0..<args.len()
+                out.push((field_step("", ty, int(i)), args[i]))
+
+            Some(out)
+        _ -> None
+    _ -> None
+
+// **What an address in a box is held as where the box is itself in another**: `t.p` is `h.t>{&Tx}.p` while `h.t`
+// holds `t`, so what reads it through `h` is found by the place it reads.
+addresses_through(o: &Origins, now: Buf[KeptAt], p: KeptAt, depth: int = 0) -> Buf[KeptAt]
+    var out: Buf[KeptAt] = buf()
+
+    if depth > 3 || is_box_mark(p) then return out
+
+    val on_local = p.loc.starts_with("l:")
+
+    if !on_local && !p.loc.starts_with("d:@") then return out
+
+    val root = if on_local then local_of(p.loc) else local_of(p.loc[1..<p.loc.bytes.len])
+    val rest = p.loc[(if on_local then usize(2) else 3) + root.bytes.len..<p.loc.bytes.len]
+
+    for k in now
+        if !is_box_mark(k) || marked_box(k) != root || is_own_mark(k) || !k.loc.starts_with("d:@") then continue
+
+        val through = p with { loc = s"${k.loc}>{${box_shown(o, k)}}$rest" }
+
+        out.push(through)
+
+        for further in addresses_through(o, now, through, depth + 1)
+            out.push(further)
+    end for
+
+    out
+end addresses_through
+
+// The type of the reference a mark's holder reads the box by, as a location says it.
+private box_shown(o: &Origins, k: KeptAt) -> string = o.inits.get(marked_box(k)) match
+    Some(init) -> type_show(texpr_type(init))
+    None -> ""
+
+// **Where a callee puts a box in storage this body has no name for** (`c.open.push(t)`, a buffer's slot): in the
+// local, or the box a local names, that the argument was reached through, which holds what is anywhere inside it.
+// Nothing, which is somebody else's storage, where the argument is reached through no local of the body's own.
+holder_loc(o: &Origins, args: Buf[TExpr], callee_loc: string) -> string
+    val i = param_of_loc(callee_loc)
+
+    if i < 0 || usize(i) >= args.len() then "" else root_loc(o, args[usize(i)])
+end holder_loc
+
+private root_loc(o: &Origins, e: TExpr) -> string = *e.kind match
+    TLoad(n, ty) ->
+        if o.inits.get(n).is_none() then return ""
+
+        ty match
+            Ref(_, _, _) -> s"d:@$n"
+            _ -> s"l:$n"
+    TAddrOf(place, _) -> root_loc(o, place)
+    TField(r, _, _) -> root_loc(o, r)
+    TIndex(r, _, _) -> root_loc(o, r)
+    TDeref(x, _) -> root_loc(o, x)
+    TCast(v, _) -> root_loc(o, v)
+    TErase(v, _, _) -> root_loc(o, v)
+    _ -> ""
+
+// Whether what is held at `p` is inside the box the local `n` names.
+private in_box(p: KeptAt, n: string) -> bool
+    if p.loc.starts_with("l:") then return local_of(p.loc) == n && !(is_box_mark(p) && is_own_mark(p))
+
+    p.loc.starts_with("d:@") && local_of(p.loc[1..<p.loc.bytes.len]) == n
+end in_box
+
+// Every address still in a box that is held outside the frame at a way out. `out_there` says whether a mark is let
+// out by that way, and `lasts` whether nothing the way still runs overwrites a place.
+boxes_let_out(held: Buf[KeptAt], out_there: &Fn(KeptAt) -> bool, lasts: &Fn(KeptAt) -> bool) -> Buf[KeptAt]
+    var out: Buf[KeptAt] = buf()
+    var boxes: Buf[string] = buf()
+
+    for p in held
+        if is_box_mark(p) && !holds_string(boxes, marked_box(p)) && lasts(p) && out_there(p)
+            boxes.push(marked_box(p))
+        end if
+
+    var at: usize = 0
+
+    while at < boxes.len()
+        val n = boxes[at]
+
+        at += 1
+
+        for p in held
+            if !in_box(p, n) || !lasts(p) then continue
+
+            if is_box_mark(p)
+                if !holds_string(boxes, marked_box(p)) then boxes.push(marked_box(p))
+            else if p.loc.starts_with("l:")
+                out.push(p)
+            end if
+        end for
+    end while
+
+    out
+end boxes_let_out
+
+// Whether a mark is at a place that outlasts the frame: neither one of its locals nor a box one of them names.
+mark_outlasts(p: KeptAt) -> bool = !p.loc.starts_with("l:") && !p.loc.starts_with("d:@")

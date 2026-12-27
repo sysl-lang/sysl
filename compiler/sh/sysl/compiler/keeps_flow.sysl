@@ -147,6 +147,10 @@ struct FlowWalk
     // locals' copies every way to it has overwritten (`c:<local>` in `cleared`, `copies_gone`), so a
     // piece handing over a local whose copy is gone hands nothing over (`keeps.sysl`'s `walk_track`).
     sees: &Fn(&PathState) -> unit
+
+    // Told the state of a way out, with what it answers where it answers something, before anything held there
+    // is added to `out_pending` (`keeps_boxes.sysl`). Set only for a body whose boxes are followed.
+    leaves: Option[&Fn(&PathState, Option[TExpr]) -> unit] = None
 end FlowWalk
 
 flow_walk(org: &Origins, stmt_events: &Fn(TStmt) -> Buf[FlowEv], expr_events: &Fn(TExpr) -> Buf[FlowEv],
@@ -194,8 +198,11 @@ flow_body(w: &FlowWalk, body: TBlock, held: Option[KeptAt] = None)
 
     if body.result.is_some() && !st.dead then flow_expr(w, body.result.unwrap(), st)
 
-    flow_exit(w, st)
+    flow_exit(w, st, body.result)
 end flow_body
+
+// Whether a `defer` that runs at every way out overwrites a location.
+put_back_on_leaving(w: &FlowWalk, loc: string) -> bool = covered_by(w.deferred_clears, loc)
 
 private fresh_state() -> &PathState = PathState(buf(), buf(), false)
 
@@ -410,6 +417,19 @@ private apply_event(w: &FlowWalk, st: &PathState, ev: FlowEv)
         return
     end if
 
+    // A local made another box: every place still holds the last one, which nothing is stored in through the
+    // local any more (`keeps_boxes.sysl`).
+    if ev.clear && ev.loc.starts_with(BoxMark)
+        var kept: Buf[KeptAt] = buf()
+
+        for p in st.pending
+            if p.how != ev.loc then kept.push(p)
+
+        if kept.len() != st.pending.len() then hold_only(st, kept)
+
+        return
+    end if
+
     if !ev.clear && ev.loc.starts_with(CopyMark)
         if !holds_string(st.cleared, ev.loc) then return
 
@@ -509,8 +529,10 @@ private moves(loc: string, what: string) -> bool
 end moves
 
 // A way out: what is held there, less what a `defer` overwrites on the way, is held past the call.
-private flow_exit(w: &FlowWalk, st: &PathState)
+private flow_exit(w: &FlowWalk, st: &PathState, answer: Option[TExpr] = None)
     if st.dead then return
+
+    if w.leaves is Some(leaves) then leaves(st, answer)
 
     // What a local of the body's own holds ends with it (`keeps_moved.sysl`).
     for p in st.pending
@@ -571,7 +593,7 @@ private flow_stmt(w: &FlowWalk, s: TStmt, st: &PathState, top: bool)
         TReturn(v) ->
             if v.is_some() then flow_piece(w, expr_events_at(w, v.unwrap(), st), st, expr_jumps(v.unwrap()))
 
-            flow_exit(w, st)
+            flow_exit(w, st, v)
             st.dead = true
         TBecome(call) ->
             flow_piece(w, expr_events_at(w, call, st), st, expr_jumps(call))
