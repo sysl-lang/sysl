@@ -1,0 +1,619 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **An object that already holds a local's address when it is put somewhere** (`keeps_opened.sysl`): `t.p = &n`, then
+// `c.open.push(t)`, is fine while nothing outside the frame holds `t` at a way out. And **an address in an object is
+// read by whatever leads to the object** (`c.open[0].p`), whether it was stored before the put or after.
+// `reference/memory.md § A borrowed pointer cannot escape` is the specification.
+//
+// The axes: **who puts it** (a store, a constructor, a push, a callee, a method, a map) x **what the callee does with
+// it** (passes it on, looks inside) x **what takes it back** (a pop, a store over the holder's field, one over the
+// address) x **how it leaves** (the holder kept, answered, captured, handed back by `?`, kept by a `defer`; the
+// address read out through an element, a name, a pattern, a callee) x **the order** of the store and the put.
+//
+// Every program refused here leaves a pointer into a frame that has gone, and ASan says so with the check off.
+
+private val puh_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.{Map, map}
+
+    static var zero = 0
+
+    struct Tx
+        p: *int
+
+    struct Tq
+        p: *int
+        q: *int
+
+    struct Cn
+        open: Buf[&Tx]
+
+    struct Hd
+        t: &Tx
+
+    struct Two
+        t: &Tx
+        v: &Tx
+
+    struct Wk
+        w: weak Tx
+
+    struct Cc
+        c: &Cn
+
+    struct Cp
+        open: Buf[&Tx]
+        ptrs: Buf[*int]
+
+    static var kt: Option[&Tx] = None
+    static var kc: Option[&Cn] = None
+    static var kh: Option[&Hd] = None
+    static var kw: Option[&Wk] = None
+    static var kcp: Option[&Cp] = None
+    static var kf: Option[&Fn() -> int] = None
+    static var kp = &zero
+    static var kv: Option[Tx] = None
+
+    put(c: &Cn, t: &Tx) = c.open.push(t)
+    same(t: &Tx) -> &Tx = t
+    around(t: &Tx) -> &Hd = Hd(t)
+    look(c: &Cn) -> usize = c.open.len()
+
+    """
+
+private val puh_said =
+    "'&n' is the address of a local of 'run', and 'run' lets it out of 't.p' — store the value itself, or storage that lasts"
+
+private puh_outcome(text: string, run: bool) -> (string, int)
+    val root = make_temp_dir("sysl-puh").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", puh_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = if run then capture(exe, [], "", [], true) else capture("true", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end puh_outcome
+
+private puh_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = puh_outcome(text, true)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end puh_prints
+
+private puh_refuses(text: string, why: string)
+    val out = puh_outcome(text, false)
+
+    assert_eq(out.1, -1, why)
+    assert(out.0.index_of(puh_said).is_some(), why + out.0)
+end puh_refuses
+
+// Each cell is what comes before `run` and the end of its body, which has a local `n`, an object `t` it made and a
+// buffer's holder `c`. The address is in `t` when the cell begins.
+private puh_refused(cells: [](string, string))
+    if xvr_no_library() then return
+
+    for cell in cells
+        puh_refuses(cell.0 + raw"""
+    run()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        t.p = &n
+    """ + cell.1 + raw"""
+
+    run()
+    """, cell.1)
+end puh_refused
+
+// The same where the address is stored between the two pieces of the cell.
+private puh_refused_after(cells: [](string, string))
+    if xvr_no_library() then return
+
+    for cell in cells
+        puh_refuses(raw"""
+    grab(t: &Tx) = kp = t.p
+    grab_in(o: Option[&Tx])
+        if o is Some(t) then kp = t.p
+    end grab_in
+    at(t: &Tx) -> *int = t.p
+
+    run()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+    """ + s"\n    ${cell.0}\n    t.p = &n\n    ${cell.1}\n\nrun()\n", s"${cell.0} / ${cell.1}")
+end puh_refused_after
+
+// -- put while it holds the address ----------------------------------------------------------------------
+
+@test("an object that already holds a local's address may be put in another the frame owns")
+puh_put_here()
+    puh_prints(raw"""
+    pushed()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        t.p = &n
+        c.open.push(t)
+        println(look(c), *c.open[0].p)
+    end pushed
+
+    by_a_callee()
+        var n = 2
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        t.p = &n
+        put(c, t)
+        println(look(c), *t.p)
+    end by_a_callee
+
+    in_a_map()
+        var n = 3
+        val t: &Tx = Tx(&zero)
+        var m: Map[string, &Tx] = map()
+
+        t.p = &n
+        m.put("a", t)
+        println(*t.p)
+    end in_a_map
+
+    each_round()
+        var n = 4
+        val c: &Cn = Cn(buf())
+
+        for i in 0..<3
+            val t: &Tx = Tx(&zero)
+
+            t.p = &n
+            c.open.push(t)
+        end for
+
+        println(look(c), *c.open[2].p)
+    end each_round
+
+    pushed()
+    by_a_callee()
+    in_a_map()
+    each_round()
+    """, "1 1\n1 2\n3\n3 4\n")
+
+@test("the holder may be kept once the object is out of it")
+puh_taken_back()
+    puh_prints(raw"""
+    popped()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        t.p = &n
+        c.open.push(t)
+
+        val u = c.open.pop()
+
+        println(*u.unwrap().p)
+        kc = Some(c)
+    end popped
+
+    field_overwritten()
+        var n = 2
+        val t: &Tx = Tx(&zero)
+        val u: &Tx = Tx(&zero)
+
+        t.p = &n
+
+        val h: &Hd = Hd(t)
+        val g: &Hd = Hd(t)
+
+        println(*h.t.p)
+        h.t = u
+        g.t = u
+        kh = Some(h)
+        kh = Some(g)
+    end field_overwritten
+
+    address_overwritten()
+        var n = 3
+        val t: &Tx = Tx(&zero)
+
+        t.p = &n
+
+        val h: &Hd = Hd(t)
+
+        println(*h.t.p)
+        t.p = &zero
+        kh = Some(h)
+    end address_overwritten
+
+    moved_on()
+        var n = 4
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+        val d: &Cn = Cn(buf())
+
+        t.p = &n
+        c.open.push(t)
+
+        if c.open.pop() is Some(u) then d.open.push(u)
+
+        println(look(d))
+        kc = Some(c)
+    end moved_on
+
+    popped()
+    println(look(kc.unwrap()))
+    field_overwritten()
+    println(*kh.unwrap().t.p)
+    address_overwritten()
+    println(*kh.unwrap().t.p)
+    moved_on()
+    println(look(kc.unwrap()))
+    """, "1\n0\n2\n0\n3\n0\n1\n0\n")
+
+@test("what holds the object only weakly, or holds another beside it, may be kept")
+puh_not_held()
+    puh_prints(raw"""
+    weakly()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+
+        t.p = &n
+
+        val h: &Wk = Wk(t)
+
+        println(*t.p)
+        kw = Some(h)
+    end weakly
+
+    beside()
+        var n = 2
+        val t: &Tx = Tx(&zero)
+        val v: &Tx = Tx(&zero)
+
+        t.p = &n
+
+        val w: &Two = Two(t, v)
+
+        println(*w.t.p)
+        kt = Some(w.v)
+    end beside
+
+    other_answered() -> Option[&Tx]
+        var n = 3
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+        val d: &Cn = Cn(buf())
+
+        t.p = &n
+        c.open.push(t)
+        d.open.push(Tx(&zero))
+        d.open.pop()
+    end other_answered
+
+    other_field()
+        var n = 4
+        val t: &Tq = Tq(&zero, &zero)
+
+        t.p = &n
+
+        val u = t
+
+        println(*u.p)
+        kp = u.q
+    end other_field
+
+    weakly()
+    println(kw.unwrap().w.get().is_none())
+    beside()
+    println(*kt.unwrap().p)
+    println(*other_answered().unwrap().p)
+    other_field()
+    println(*kp)
+    """, "1\ntrue\n2\n0\n0\n4\n0\n")
+
+@test("the holder still holding the object may not be kept")
+puh_holder_kept()
+    puh_refused([
+        ("", raw"""
+        c.open.push(t)
+        kc = Some(c)
+    """),
+        ("", raw"""
+        put(c, t)
+        kc = Some(c)
+    """),
+        ("", raw"""
+        kc = Some(c)
+        c.open.push(t)
+    """),
+        ("", raw"""
+        val d = c
+
+        c.open.push(t)
+        kc = Some(d)
+    """),
+        ("", raw"""
+        kh = Some(Hd(t))
+    """),
+        ("", raw"""
+        val h = around(t)
+
+        kh = Some(h)
+    """),
+        ("", raw"""
+        val h: &Hd = Hd(t)
+        val g: &Hd = Hd(t)
+
+        h.t = Tx(&zero)
+        kh = Some(g)
+    """),
+        ("", raw"""
+        val h: &Hd = Hd(t)
+
+        kf = Some(() -> *h.t.p)
+    """),
+        ("", raw"""
+        defer kc = Some(c)
+
+        c.open.push(t)
+    """),
+        ("", raw"""
+        kc = Some(c)
+        defer c.open.push(t)
+    """)
+    ])
+
+@test("nor where a callee or a third object put it somewhere that lasts")
+puh_put_outside()
+    puh_refused([
+        ("static var mb: Buf[&Tx] = buf()\n", raw"""
+        mb.push(t)
+    """),
+        ("static val mc: &Cn = Cn(buf())\nwhose() -> &Cn = mc\n", raw"""
+        whose().open.push(t)
+    """),
+        ("stash(c: &Cn, t: &Tx) = kt = Some(t)\n", raw"""
+        stash(c, t)
+    """),
+        ("reach(o: &Cc, t: &Tx) = o.c.open.push(t)\n", raw"""
+        val o: &Cc = Cc(c)
+
+        reach(o, t)
+        kc = Some(c)
+    """),
+        ("", raw"""
+        val w: &Wk = Wk(t)
+
+        kt = w.w.get()
+    """)
+    ])
+
+@test("a callee that looks inside the object may copy the address out of it")
+puh_looked_inside()
+    puh_refused([
+        ("again(t: &Tx) -> &Tx = Tx(t.p)\n", raw"""
+        val u = again(t)
+
+        kt = Some(u)
+    """),
+        ("turn(t: &Tx) -> &Tq = Tq(&zero, t.p)\nturned(t: &Tx) -> &Tq = turn(t)\n", raw"""
+        val u = turned(t)
+
+        kp = u.q
+    """),
+        ("both(c: &Cp, t: &Tx)\n    c.open.push(t)\n    c.ptrs.push(t.p)\nend both\n", raw"""
+        val d: &Cp = Cp(buf(), buf())
+
+        both(d, t)
+        kp = d.ptrs[0]
+    """),
+        ("both(c: &Cp, t: &Tx)\n    c.open.push(t)\n    c.ptrs.push(t.p)\nend both\n", raw"""
+        val d: &Cp = Cp(buf(), buf())
+
+        both(d, t)
+
+        val u = d.open.pop()
+
+        kcp = Some(d)
+    """),
+        ("copied(a: &Tq, b: &Tx) = a.q = b.p\n", raw"""
+        val v: &Tq = Tq(&zero, &zero)
+
+        copied(v, t)
+        kp = v.q
+    """)
+    ])
+
+@test("on each way there")
+puh_ways()
+    if xvr_no_library() then return
+
+    for body in [raw"""
+        if b then c.open.push(t)
+        kc = Some(c)
+    """, raw"""
+        c.open.push(t)
+
+        if b
+            val u = c.open.pop()
+
+        kc = Some(c)
+    """, raw"""
+        c.open.push(t)
+        kc = Some(c)
+
+        if b then return
+
+        val u = c.open.pop()
+    """, raw"""
+        kc = Some(c)
+
+        loop
+            c.open.push(t)
+
+            if b then break
+
+            val u = c.open.pop()
+        end loop
+    """, raw"""
+        val h: &Hd = Hd(if b then t else Tx(&zero))
+
+        kh = Some(h)
+    """]
+        puh_refuses(raw"""
+    run(b: bool)
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        t.p = &n
+    """ + body + raw"""
+
+    run(true)
+    """, body)
+end puh_ways
+
+// -- what is taken out ------------------------------------------------------------------------------------
+
+@test("what a pattern takes out of a container holds the object, though the container is empty")
+puh_named_by_a_pattern()
+    puh_refused([
+        ("", raw"""
+        c.open.push(t)
+
+        if c.open.pop() is Some(u) then kt = Some(u)
+    """),
+        ("", raw"""
+        c.open.push(t)
+
+        c.open.pop() match
+            Some(u) -> kt = Some(u)
+            None -> ()
+    """),
+        ("", raw"""
+        c.open.push(t)
+
+        while c.open.pop() is Some(u)
+            kt = Some(u)
+    """),
+        ("", raw"""
+        val d: &Cn = Cn(buf())
+
+        c.open.push(t)
+
+        if c.open.pop() is Some(u) then d.open.push(u)
+
+        kc = Some(d)
+    """)
+    ])
+
+@test("and so does what a body answers of it")
+puh_answered()
+    if xvr_no_library() then return
+
+    for cell in [("Option[&Tx]", raw"""
+        c.open.pop()
+    """), ("Option[&Tx]", raw"""
+        if look(c) == 1 then return c.open.pop()
+
+        None
+    """), ("&Tx", raw"""
+        c.open.pop() match
+            Some(u) -> u
+            None -> Tx(&zero)
+    """), ("&Cn", raw"""
+        c
+    """), ("*int", raw"""
+        c.open[0].p
+    """), ("*int", raw"""
+        t.p
+    """), ("Result[int, &Tx]", raw"""
+        val k = failing(t)?
+
+        Ok(k)
+    """)]
+        puh_refuses("\nfailing(t: &Tx) -> Result[int, &Tx] = Err(t)\n\nrun() -> " + cell.0 + raw"""
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        t.p = &n
+        c.open.push(t)
+    """ + cell.1 + raw"""
+
+    val got = run()
+    """, cell.0 + cell.1)
+end puh_answered
+
+// -- read through whatever leads to the object --------------------------------------------------------------
+
+@test("an address is read out of an object by any name or place that leads to it")
+puh_read_through()
+    puh_refused_after([
+        ("c.open.push(t)", "kp = c.open[0].p"),
+        ("c.open.push(t)", "if c.open.pop() is Some(u) then kp = u.p"),
+        ("c.open.push(t)", "kp = c.open.pop().unwrap().p"),
+        ("c.open.push(t)", "for x in c.open do kp = x.p"),
+        ("c.open.push(t)", "if c.open.pop() is Some(u) then kv = Some(*u)"),
+        ("val u = t", "kp = u.p"),
+        ("val u = same(t)", "kp = u.p"),
+        ("val h = around(t)", "kp = h.t.p"),
+        ("val o: Option[&Tx] = Some(t)", "if o is Some(u) then kp = u.p"),
+        ("val w: &Wk = Wk(t)", "if w.w.get() is Some(u) then kp = u.p"),
+        ("val a: [2]&Tx = [t, t]", "kp = a[1].p"),
+        ("val h: &Hd = Hd(t)", "h.t.p = t.p\n    kh = Some(h)")
+    ])
+
+@test("and by a callee handed it")
+puh_read_by_callee()
+    puh_refused_after([
+        ("val u = same(t)", "grab(u)"),
+        ("val u = same(t)", "kp = at(u)"),
+        ("c.open.push(t)", "grab(c.open[0])"),
+        ("c.open.push(t)", "if c.open.pop() is Some(u) then grab(u)"),
+        ("val o: Option[&Tx] = Some(t)", "grab_in(o)")
+    ])
+
+@test("what is read there and stays in the frame is fine")
+puh_read_here()
+    puh_prints(raw"""
+    run()
+        var n = 5
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        c.open.push(t)
+        t.p = &n
+
+        val q = c.open[0].p
+
+        println(*q)
+        t.p = &zero
+        kp = c.open[0].p
+    end run
+
+    run()
+    println(*kp)
+    """, "5\n0\n")

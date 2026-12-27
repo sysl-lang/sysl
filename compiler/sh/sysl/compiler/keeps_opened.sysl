@@ -1,5 +1,6 @@
 module sh.sysl.compiler
 
+import sh.sysl.parsing.Span
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 
@@ -103,11 +104,31 @@ answered_events(m: &HeldMoves, answers: Buf[usize], e: TExpr, evs: &EvBuf)
     if !holds_node(answers, node_id(e)) then return
 
     for p in m.now
-        val known = if is_box_mark(p) then keeps_strongly(m.org, p, texpr_type(e)) else address_box(m, p) != ""
+        val known = if is_box_mark(p) then keeps_strongly(m.org, p, texpr_type(e)) else p.loc.starts_with("l:")
 
         if known && carried(m, e, p, 0) then evs.items.push(moved_ev(p, AnsweredLoc))
     end for
 end answered_events
+
+// The same for what a `?` in the piece `walk` walks hands back of its operand where that failed, which the way on past
+// the piece has not answered.
+failed_events(m: &HeldMoves, walk: &Fn(&TWalk) -> unit, at: Span, evs: &EvBuf)
+    val before = evs.items.len()
+
+    walk(expr_walk(false, e -> *e.kind match
+        TTry(operand, _, fail, _, _, _, _) -> if !fail.fields.is_empty() then failed_with(m, operand, fail.fields[0].1, evs)
+        _ -> ()))
+
+    if evs.items.len() != before then evs.items.push(cleared_ev(AnsweredLoc, at))
+end failed_events
+
+private failed_with(m: &HeldMoves, operand: TExpr, error: Type, evs: &EvBuf)
+    for p in m.now
+        val known = if is_box_mark(p) then keeps_strongly(m.org, p, error) else p.loc.starts_with("l:") && is_or_holds_address(error)
+
+        if known && carried(m, operand, p, 0) then evs.items.push(moved_ev(p, AnsweredLoc))
+    end for
+end failed_with
 
 private holds_node(xs: Buf[usize], n: usize) -> bool
     for x in xs

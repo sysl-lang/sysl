@@ -930,19 +930,26 @@ run()
 ```
 
 Writing something that lasts over the address first (`t.p = &zero`) makes it fine, whichever name of the object
-it is written through. So does writing another object into the field that held this one (`h.t = other`), where the
-address is stored after the object was put there. What only one branch puts in the table and only another stores
-the address in is fine too.
+it is written through. So does writing another object into the field that held this one (`h.t = other`), whether the
+address was stored before the object was put there or after. What only one branch puts in the table and only another
+stores the address in is fine too.
+
+An object that already holds the address may be put in another one the function made, or in a buffer, as long as
+nothing that outlives the function still holds it at a way out. That goes for a put the function does itself and for
+one a function it calls does, where that only passes the object on (`push`, a map's `put`). A function that looks
+**inside** the object may copy the address out of it, so what it answers or stores counts as holding the address
+itself. And the address is read out of the object by whatever leads there: `c.open[0].p` is `t.p` while `t` is in `c`,
+and may not be kept or answered either.
 
 **An object taken out of a buffer is in it no longer**, where that leaves nothing in the buffer: a body that makes a
 buffer, puts one object in it and takes it out again (`pop`, `remove`, `swap_remove`, `clear`, `Option`'s `take`, or a
-function of the program's own that does one of these) may store an address in the object and keep the buffer. What is
-counted is how many are in there, up to two, and not which one came out, so where two were pushed and one was popped,
+function of the program's own that does one of these) may store an address in the object, before it is put there or
+after, and keep the buffer. What is counted is how many are in there, up to two, and not which one came out, so where two were pushed and one was popped,
 either counts as still there. So does one that may not have been taken out on some way there, one taken from a buffer
 that is one of several in an array or another buffer, and any object in a buffer that has a second name, that was
 handed to something the check does not read, or that was not empty where the body declared it. Nothing is seen to leave
-a map. And an address stored in an object **before** the object is pushed is refused at the push, whatever is popped
-later: store it after the pop.
+a map. An object **built** around the address (`Entry(&n)`) is not followed so: handing it to anything that keeps it is
+refused there, so build it with something that lasts and store the address after.
 
 An object a `weak T` refers to is not kept by it, so what holds only the `weak T` may be kept; the object read back
 out of it (`w.get()`) is held where that is put.
