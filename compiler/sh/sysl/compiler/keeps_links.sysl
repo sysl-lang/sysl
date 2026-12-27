@@ -72,69 +72,114 @@ end link_depth
 // this alone, so for it every address moves so, its parameters' storage and its locals' among them. Says
 // whether anything is new.
 link_call(ft: &FrameTrack, c: TExpr, handed: Buf[TExpr]) -> bool
+    val known = call_links(ft, c, handed.len())
     var changed = false
 
-    for name in call_bodies(ft, c)
-        val known = linked(ft.cx, name)
+    if !known.moved.is_empty() || holds_true(known.params)
+        // What each argument leads to, worked out once however many others it moves into.
+        var led: Buf[Buf[(string, string)]] = buf()
+
+        for arg in handed
+            led.push(led_to(ft, arg, 0))
 
         for i in 0..<handed.len()
-            if i >= known.params.len() then break
-
             var vals: Buf[(string, string)] = buf()
 
             if known.params[i] then push_point(&vals, ("?", ""))
 
             for m in known.moved
-                if m.0 == i && m.1 < handed.len() then push_led(ft, handed[m.1], &vals, 0)
+                if m.0 == i then push_led(ft, led[m.1], &vals)
 
             if vals.is_empty() then continue
 
-            for t in led_to(ft, handed[i], 0)
+            for t in led[i]
                 if t.0 == "?" || flat_local(ft, t.0) then continue
 
                 for v in vals
                     if add_point(ft, t.0, v) then changed = true
             end for
         end for
-    end for
+    end if
 
     changed
 end link_call
 
-// The same for what a call answers, of type `ty`. One with no body here may answer anything.
+// The same for what a call answers, of type `ty`, for a body read for what it links itself.
 link_answer(ft: &FrameTrack, c: TExpr, handed: Buf[TExpr], ty: Type, out: *Buf[(string, string)], depth: int)
     if !leads_on(ft.cx, ty) then return
 
+    val known = call_links(ft, c, handed.len())
+
+    if known.answers then push_point(out, ("?", ""))
+
+    for i in 0..<handed.len()
+        if known.answered[i] then push_led(ft, led_to(ft, handed[i], depth), out)
+end link_answer
+
+// **What a call links, whichever of the bodies it may land in it lands in**, for each of its `n` arguments.
+// One with no body here may answer anything. The bodies are joined before any argument is followed: an
+// argument may be a call itself, and followed once for each body, a chain of calls would be followed as many
+// times over as the bodies of all its links multiply to.
+call_links(ft: &FrameTrack, c: TExpr, n: usize) -> &Linked
+    val out: &Linked = Linked(buf(), buf(), buf(), false)
     val bodies = call_bodies(ft, c)
 
-    if bodies.is_empty() then push_point(out, ("?", ""))
+    for i in 0..<n
+        out.params.push(false)
+        out.answered.push(false)
+
+    if bodies.is_empty() then out.answers = true
 
     for name in bodies
         val known = linked(ft.cx, name)
 
-        if known.answers || ft.cx.find(name).is_none() then push_point(out, ("?", ""))
+        if known.answers || ft.cx.find(name).is_none() then out.answers = true
 
-        for i in 0..<handed.len()
-            if i < known.answered.len() && known.answered[i] then push_led(ft, handed[i], out, depth)
+        for i in 0..<n
+            if i >= known.params.len() then break
+            if known.params[i] then out.params[i] = true
+            if known.answered[i] then out.answered[i] = true
+        end for
+
+        for m in known.moved
+            if m.0 < n && m.1 < n && !has_moved(out, m.0, m.1) then out.moved.push(m)
     end for
-end link_answer
+
+    out
+end call_links
+
+private holds_true(xs: Buf[bool]) -> bool
+    for x in xs
+        if x then return true
+
+    false
+end holds_true
 
 // What an argument leads to: what it points at, and everything reached from there.
 private led_to(ft: &FrameTrack, arg: TExpr, depth: int) -> Buf[(string, string)]
     var out: Buf[(string, string)] = buf()
 
     addrs(ft, arg, &out, depth + 1)
+    all_led(ft, out)
+end led_to
 
-    for p in reach(ft, out)
+// The same from the storage an argument points at.
+all_led(ft: &FrameTrack, level: Buf[(string, string)]) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    for p in level
+        push_point(&out, p)
+
+    for p in reach(ft, level)
         push_point(&out, p)
 
     out
-end led_to
+end all_led
 
-// The same as values that move: for a frame, whose own addresses are followed as its calls move them
-// (`call_points`), only those from elsewhere.
-private push_led(ft: &FrameTrack, arg: TExpr, out: *Buf[(string, string)], depth: int)
-    for p in led_to(ft, arg, depth)
+// What an argument leads to, as values that move: for a frame, whose own addresses are followed as its calls
+// move them (`call_points`), only those from elsewhere.
+push_led(ft: &FrameTrack, led: Buf[(string, string)], out: *Buf[(string, string)])
+    for p in led
         if ft.lent || !own_point(p.0) then push_point(out, p)
 
 // Every body a call may land in.

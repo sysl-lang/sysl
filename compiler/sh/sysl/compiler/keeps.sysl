@@ -10622,8 +10622,8 @@ addrs(ft: &FrameTrack, e: TExpr, out: *Buf[(string, string)], depth: int)
                 addrs(ft, right, out, depth + 1)
             end if
         TCall(name, args, ty, _) ->
-            if ft.linked then link_answer(ft, e, args, ty, out, depth)
-            if !ft.lent && may_hold_pointer(ft.cx, ty) then answer_points(ft, name, args, ty, out, depth)
+            if ft.lent then link_answer(ft, e, args, ty, out, depth)
+            else if may_hold_pointer(ft.cx, ty) then answer_points(ft, e, name, args, ty, out, depth)
         TVCall(recv, _, args, ty, _) ->
             if ft.lent then link_answer(ft, e, with_receiver(recv, args), ty, out, depth)
             else if may_hold_pointer(ft.cx, ty) then any_points(ft, with_receiver(recv, args), out, depth)
@@ -10715,13 +10715,20 @@ end store_targets
 // through an argument, where the callee answers with what it reads that far in (`read_answers_of`).
 // A callee with no body here answers only what it is said to; an object's or a function pointer's
 // answers anything it was handed (`any_points`).
-private answer_points(ft: &FrameTrack, name: string, args: Buf[TExpr], ty: Type, out: *Buf[(string, string)],
+private answer_points(ft: &FrameTrack, e: TExpr, name: string, args: Buf[TExpr], ty: Type, out: *Buf[(string, string)],
                       depth: int)
+    // What it answers from elsewhere, once that is asked (`link_points`).
+    val links = if ft.linked && leads_on(ft.cx, ty) then Some(call_links(ft, e, args.len())) else None
+
+    if links is Some(known) && known.answers then push_point(out, ("?", ""))
+
     for i in 0..<args.len()
         val arg = args[i]
         var level: Buf[(string, string)] = buf()
 
         addrs(ft, arg, &level, depth + 1)
+
+        if links is Some(known) && known.answered[i] then push_led(ft, all_led(ft, level), out)
 
         if answers_arg(ft.cx, name, args, i, ty, false)
             for p in level
