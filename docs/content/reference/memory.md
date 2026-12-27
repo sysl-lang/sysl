@@ -858,7 +858,9 @@ run()
   one is kept (`c.open.push(t)`, then `t.p = &n`, then `held = c`), and so what objects reaching each other
   in a cycle hold;
 - what is read further in than one pointer through a struct built inside another struct's literal around a
-  pointer parameter (`Outer(Inner(c))`, then `t.inner.c.d.p` in a callee handed `&t`).
+  pointer parameter (`Outer(Inner(c))`, then `t.inner.c.d.p` in a callee handed `&t`);
+- a parameter put in a view that a struct's field holds, where the struct is handed over as a trait's object
+  and a method reads it back out.
 
 #### Taken back before it returns
 

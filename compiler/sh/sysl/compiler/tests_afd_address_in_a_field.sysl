@@ -292,6 +292,89 @@ afd_beside_the_view()
     println(seen.v)
     """, "9\n9\n9\n")
 
+private const afd_objects: string = raw"""
+    struct Hold
+        p: *int
+
+    trait Get
+        held(*self) -> *Hold
+
+    struct One
+        h: *Hold
+
+    impl Get for One
+        held(*self) -> *Hold = self.h
+
+    struct Over
+        inner: *Get
+
+    impl Get for Over
+        held(*self) -> *Hold = self.inner.held()
+
+    struct Slots
+        hs: []*Hold
+
+    impl Get for Slots
+        held(*self) -> *Hold = self.hs[0]
+
+    leak(s: *Get) = out = s.held().p
+
+    run()
+        var o = Hold(&zero)
+
+        hold(&o)
+
+    """
+
+@test("a struct holding an object, or handed over as one, keeps no more of what it leads to than is let out")
+afd_objects_accepted()
+    for body in [raw"""
+    hold(h: *Hold)
+        var t = One(h)
+        var o = Over(&t)
+
+        leak(&o)
+    """, raw"""
+    hold(h: *Hold)
+        var t = One(h)
+        var o = Over(&t)
+
+        direct(&o)
+
+    direct(s: *Over) = out = s.inner.held().p
+    """, raw"""
+    direct(s: *Over) = out = s.inner.held().p
+
+    hold(h: *Hold)
+        var t = One(h)
+        var o = Over(&t)
+        var w = Over(&o)
+
+        direct(&w)
+    """, raw"""
+    hold(h: *Hold)
+        var t = Slots([h])
+
+        leak(&t)
+    """]
+        afd_prints(afd_objects + body + "\nrun()\nprintln(*out)\n", "0\n")
+end afd_objects_accepted
+
+// TODO: un-ignore when a frame's own check tells how far in the bodies of a wrapped object read.
+@test("and so does one wrapped twice and handed over as an object", ignore: "refused: '&w' is taken to lead to 'o' where 'leak' reads what 'h' holds")
+afd_object_wrapped_twice()
+    afd_prints(afd_objects + raw"""
+    hold(h: *Hold)
+        var t = One(h)
+        var o = Over(&t)
+        var w = Over(&o)
+
+        leak(&w)
+
+    run()
+    println(*out)
+    """, "0\n")
+
 // -- the address of a part of what a place held -------------------------------------------------------
 
 @test("the address of a part of what a place holds is let out though the place is written over")

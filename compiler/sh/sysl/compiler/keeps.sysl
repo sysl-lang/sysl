@@ -4510,10 +4510,33 @@ private value_reads(t: &Track, arg: TExpr) -> Buf[int]
     if is_closure_literal(env_type(texpr_type(arg))) then return out
 
     for s in ptr_steps(t, arg)
-        if s < 0 then push_step(&out, -s)
+        if s < 0 && !object_over_field(t, arg, s) then push_step(&out, -s)
 
     out
 end value_reads
+
+// Whether `arg` is an object made of a local that leads to what is tracked, at step `s`, only through an
+// address one of its fields holds (`Track.addressed`): the callee reads it through whichever body the object
+// has, so how far in it reads is not known (`addresses_in`).
+private object_over_field(t: &Track, arg: TExpr, s: int) -> bool
+    if erased_trait(texpr_type(arg)).is_none() then return false
+
+    *made_from(t.org, arg).kind match
+        TAddrOf(place, _) -> local_root(t.refs, place) match
+            Some(n) ->
+                var field = false
+
+                for item in t.addressed
+                    if item.0 != n || item.2 != s + 1 then continue
+                    if item.1 == "" then return false
+
+                    field = true
+                end for
+
+                field
+            None -> false
+        _ -> false
+end object_over_field
 
 // **The same, with the field of the storage `arg` points at that holds the value** -- `&h`, where `h` is
 // `Has(p, spare)`, reaches `p` along `.p` alone (`read_path_of`) -- and the type of the object `arg` is.
@@ -4913,11 +4936,15 @@ end steps_afresh
 // walk of the value itself: `S([p, p], 1)` holds a view of storage holding `p`, so a view cut from its
 // `.e`, or an element read out of it, is what the walk follows. A part that is the value itself is not an
 // address of it, and adds no step.
+//
+// **A part that is an object adds none either**: `Over(&t)`, whose field is a `*Get`, is read through whichever
+// body the object has, and bodies reading different distances in would have a step short of the value taken for
+// the value -- so a caller whose pointer is only read would be refused.
 private addresses_in(t: &Track, parts: Buf[TExpr], out: *Buf[int], depth: int)
     if !value_walk(t) then return
 
     for v in parts
-        if !may_hold_pointer(t.cx, texpr_type(v)) then continue
+        if !may_hold_pointer(t.cx, texpr_type(v)) || erased_trait(texpr_type(v)).is_some() then continue
 
         var inner: Buf[int] = buf()
 
@@ -4973,6 +5000,8 @@ private address_fields(t: &Track, value: TExpr, depth: int) -> Buf[(string, int)
             TStructNew(_, args) ->
                 if depth < 8
                     for i in 0..<args.len()
+                        if erased_trait(texpr_type(args[i])).is_some() then continue
+
                         for item in address_fields(t, args[i], depth + 1)
                             if item.1 == s then out.push((field_join(field_step("", texpr_type(value), int(i)), item.0), s))
             TLoad(n, _) ->
