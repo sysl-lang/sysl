@@ -380,14 +380,23 @@ end fpa_write_call
 
 private note_fpa_callee(c: &FCallees, e: TExpr)
     *e.kind match
-        TCall(name, _, _, _) -> c.fx.index.get(name) match
-            Some(i) ->
-                if !c.seen.has(i)
-                    c.seen.put(i, true)
-                    c.out.push(i)
-            None -> ()
+        TCall(name, _, _, _) -> note_fpa_named(c, name)
+
+        // A closure's body is read where the closure is written (`closure_lets_out`).
+        TStructNew(st, _) -> if is_closure_literal(Struct(st)) then note_fpa_named(c, closure_body_name(st.base))
         _ -> ()
 end note_fpa_callee
+
+private note_fpa_named(c: &FCallees, name: string)
+    c.fx.index.get(name) match
+        Some(i) ->
+            if !c.seen.has(i)
+                c.seen.put(i, true)
+                c.out.push(i)
+        None -> ()
+end note_fpa_named
+
+private closure_body_name(base: string) -> string = s"$base.call"
 
 // **The functions that call each other in a circle, a component at a time, each component after every
 // component it calls** (Tarjan's strongly connected components, depth first on a stack of its own).
@@ -2138,12 +2147,13 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
     TBufFill(value, count, _) ->
         eval(fb, count)
         fresh_of(fb, e, eval(fb, value))
-    TStructNew(_, args) ->
+    TStructNew(st, args) ->
         var out: Buf[FAtom] = buf()
 
         for k in 0..<args.len()
             join_into(&out, placed_step(fb, eval(fb, args[k]), s".$k", texpr_type(args[k])))
 
+        closure_lets_out(fb, e, st, args, out)
         made(fb, e, out)
     TEnumNew(_, variant, args) ->
         var out: Buf[FAtom] = buf()
@@ -2434,6 +2444,67 @@ private read_through(fb: &FBody, v: Buf[FAtom], t: Type, levels: int) -> Buf[FAt
         Some(inner) -> read_through(fb, project(fb, v, deref_step(fb, t)), inner, levels - 1)
         None -> v
 end read_through
+
+// **A closure is judged where it is written**: what its body lets out of what it captured is let out
+// by the body that captured it, however the closure is run -- here, by a callee behind a `&Fn`, whose
+// call names no body, or by one that promised to finish with it (`@bounded`, `@scoped`), whose promise
+// is about the closure and says nothing of what the closure does.
+//
+// What the body stores through another capture goes where that one points, and into a captured variable
+// it may hold by reference, where the variable is. What it stores through something it is handed when
+// it is called goes to storage of whoever calls it, which is not in sight here, so it is kept.
+private closure_lets_out(fb: &FBody, e: TExpr, st: &StructType, args: Buf[TExpr], held: Buf[FAtom])
+    if held.is_empty() || !is_closure_literal(Struct(st)) then return
+
+    val found = fb.fx().index.get(closure_body_name(st.base))
+
+    if found.is_none() then return
+
+    val sum = fb.fx().sums[found.unwrap()]
+
+    if sum.kept.is_empty() then return
+
+    // The environment the body reads its captures out of, which is what its `*self` points at.
+    val name = heap_site(e)
+
+    add_to(fb, name, held)
+
+    val env = single(atom(fb, buf(), name, buf()))
+    var memo: Map[u32, Buf[FAtom]] = map()
+
+    for p in sum.kept[0]
+        keep(fb, summary_along(fb, env, p, &memo))
+
+    for p in sum.lent[0]
+        lend(fb, summary_along(fb, env, p, &memo))
+
+    val refs = fb.fx().an().closure_refs.get(st.base).unwrap_or(buf())
+
+    for w in sum.writes
+        if w.1 != 0 then continue
+
+        // A store may add to the environment, so each path is followed afresh.
+        var from: Map[u32, Buf[FAtom]] = map()
+        val got = anywhere_in(fb, summary_along(fb, env, w.2, &from))
+
+        if w.0 != 0
+            keep(fb, got)
+            continue
+        end if
+
+        var into: Map[u32, Buf[FAtom]] = map()
+
+        store_at(fb, written_at(fb, env, w.3, &into), got)
+
+        val slot = if w.3.is_empty() then None else fpa_path_field(tail(w.3), args.len())
+
+        if slot.is_some()
+            val k = slot.unwrap()
+
+            if k < refs.len() && refs[k] then store_at(fb, addr(fb, args[k]), got)
+        end if
+    end for
+end closure_lets_out
 
 // The value `v` of the node `e`, once what the node hands it to has run.
 private checked(fb: &FBody, e: TExpr, v: Buf[FAtom]) -> Buf[FAtom]
@@ -3211,6 +3282,43 @@ fpa_lets_out_whole(fx: &Fpa, name: string, i: usize) -> bool
 
     false
 end fpa_lets_out_whole
+
+// **Whether a closure's body lets out the view it holds as capture `k`**, or a view inside a struct held
+// there in place: kept, stored through anything the body reaches, handed where no body answers for it,
+// or part of what the body answers. An element read through the view is no part of it.
+fpa_capture_let_out(fx: &Fpa, base: string, k: usize) -> bool
+    val fi = fx.index.get(closure_body_name(base))
+
+    if fi.is_none() then return true
+
+    val sum = fx.sums[fi.unwrap()]
+
+    if sum.kept.is_empty() then return false
+
+    for p in sum.kept[0]
+        if names_capture(p, k) then return true
+
+    for p in sum.lent[0]
+        if names_capture(p, k) then return true
+
+    for w in sum.writes
+        if w.1 == 0 && names_capture(w.2, k) then return true
+
+    for item in sum.answers[0]
+        if names_capture(item.0, k) then return true
+
+    false
+end fpa_capture_let_out
+
+// Whether a path from a closure's `*self` names capture `k` where the closure holds it: through the
+// environment to the field, and through no pointer, view or box after it. One that stops at the
+// environment names every capture.
+private names_capture(p: Buf[FStep], k: usize) -> bool
+    if p.is_empty() || p[0].s != "*" then return true
+    if p.len() == 1 || p[1].id == TILDE then return true
+
+    p[1].s == s".$k" && !has_deref(tail(p))
+end names_capture
 
 // **Which paths of parameter `i` those are**: every one `fpa_lets_out_whole` counts, so the list is
 // empty exactly where that answers no. It is what lets the escape analysis follow an argument built in

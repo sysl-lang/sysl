@@ -2310,7 +2310,7 @@ bounded_param_key(p: Param) -> string = s"${p.span.start}:${p.span.end}:${p.name
 // reading's answer lent the second's closure a view with no count, which the kept closure read after
 // the buffer had gone.
 note_scoped_args(cx: &Analyzer, marks: FuncMarks, params: Buf[Param], slots: Buf[Option[Expr]])
-    if marks.scoped.is_empty() && marks.bounded.is_empty() && cx.an.scoped_args.is_empty() then return
+    if marks.scoped.is_empty() && marks.bounded.is_empty() && cx.an.crossing_args.is_empty() then return
 
     for i in 0..<params.len()
         if i >= slots.len() || slots[i].is_none() then continue
@@ -2318,20 +2318,14 @@ note_scoped_args(cx: &Analyzer, marks: FuncMarks, params: Buf[Param], slots: Buf
         val key = scoped_arg_key(cx, slots[i].unwrap().span)
         val name = params[i].name
 
-        // A `@bounded` parameter lends the same way: what runs there finishes before the call returns.
-        if holds_string(marks.scoped, name) || holds_string(marks.bounded, name)
-            cx.an.scoped_args.add(key)
-
-            // A closure there is lent only where it may run in another domain: at a `@scoped` parameter,
-            // which implies `@crossing`, and at a `@bounded` one that is `&sync`, however it is spelled.
-            // Any other `@bounded` parameter runs where the call runs.
-            if holds_string(marks.scoped, name) || sync_ref_param(cx, params[i])
-                cx.an.crossing_args.add(key)
-            else cx.an.crossing_args.remove(key)
-        else
-            cx.an.scoped_args.remove(key)
-            cx.an.crossing_args.remove(key)
-        end if
+        // A closure there borrows and is lent only where it may run in another domain: at a `@scoped`
+        // parameter, which implies `@crossing`, and at a `@bounded` one that is `&sync`, however it is
+        // spelled. Any other `@bounded` parameter runs where the call runs, so nothing races the counts
+        // of what a closure there captured.
+        if holds_string(marks.scoped, name) ||
+                holds_string(marks.bounded, name) && sync_ref_param(cx, params[i])
+            cx.an.crossing_args.add(key)
+        else cx.an.crossing_args.remove(key)
     end for
 end note_scoped_args
 

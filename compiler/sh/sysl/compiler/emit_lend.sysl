@@ -22,6 +22,11 @@ import sysl.math.bigint.{from_int, to_string}
 // - **when the closure's box is let go of**, which is after the scope has joined every thread that
 //   ran it, the record's marks come off (`close_lend_record`).
 //
+// **A closure that borrows its views and lets one out is lent the storage behind them the same way**
+// (`type_queries.sysl`'s `counts_its_views`): it holds a share of each, and the storage is marked for as
+// long as the closure's box lives. Every view's count already changes through the pair that asks about a
+// mark, so such a program links the library's precompiled half and has no lent closure of types.
+//
 // An object an outer lend marked, or one `share.copy` marked for ever, is not recorded, so a lend
 // unmarks only what it marked itself: a nested or reentrant lend leaves its outer lend's marks alone.
 //
@@ -48,7 +53,7 @@ note_lends(e: *Emit, p: TProgram)
             Struct(d) ->
                 if is_lent_closure(d)
                     for item in d.fields
-                        if item.0 != lend_record_field() then roots.push(item.1)
+                        if !is_record_field(item.0) then roots.push(item.1)
             _ -> ()
 
     if roots.is_empty() then return
@@ -129,7 +134,7 @@ lend_box_payload(e: *Emit, payload: Type, slot: Val)
     for i in 0..<st.fields.len()
         val fty = st.fields[i].1
 
-        if st.fields[i].0 == lend_record_field() || !contains_counted(fty) then continue
+        if is_record_field(st.fields[i].0) || !contains_counted(fty) then continue
 
         lend_walk_at(e, fty, field_at(e, st, slot, i), record)
 
@@ -160,7 +165,7 @@ close_lend_record(e: *Emit, payload: Type, p: Val)
 end close_lend_record
 
 private lent_closure_of(t: Type) -> Option[&StructType] = t match
-    Struct(d) -> if is_lent_closure(d) then Some(d) else None
+    Struct(d) -> if marks_its_captures(d) then Some(d) else None
     _ -> None
 
 // The address of field `i` of the struct at `base`.

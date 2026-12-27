@@ -637,6 +637,74 @@ holds_by_reference(a: &Analysis, base: string, i: usize) -> bool
         None -> false
 end holds_by_reference
 
+// -- a scoped child that lets a view out ------------------------------------------------------------
+
+// **A scoped child borrows the views it captures with no count, unless its body lets one out**: into
+// what it answers, or through a pointer or a buffer it reaches. What is let out outlives the call the
+// view was borrowed for, so it has to be a counted view like any other, and a borrowed one has no owner
+// left to count. Such a closure holds the owner and a share instead, with the storage marked while the
+// closure lives so the shares other threads take are atomic (`emit_lend.sysl`): it gains the field the
+// record of that is kept in, null where the closure is built.
+//
+// Asked of the settled summaries (`fpa_capture_let_out`), once every check has read the closure as the
+// one that borrows. Changed in place, as the by-reference form is.
+count_let_out_views(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal])
+    val fx = if a.field_paths.is_some() then a.field_paths.unwrap() else return
+    var counting: Set[string] = set()
+    var seen: Set[usize] = set()
+
+    for i in 0..<a.tables.struct_insts.len()
+        a.tables.struct_insts.at(i) match
+            Struct(st) -> if is_lending_closure(st) && lets_a_view_out(fx, st) then counting.add(st.base)
+            _ -> ()
+
+    if counting.is_empty() then return
+
+    val turn: &Fn(&StructType) -> unit = st -> if counting.has(st.base) then hold_view_shares(st)
+
+    turn_records(a, seen, funcs, turn)
+
+    for f in funcs
+        note_view_record(counting, walk_body_of(f))
+
+    for v in vals
+        if v.init.is_some() then note_view_record(counting, v.init.unwrap())
+end count_let_out_views
+
+private lets_a_view_out(fx: &Fpa, st: &StructType) -> bool
+    for k in 0..<st.fields.len()
+        if lent_capture(st, st.fields[k].1) && fpa_capture_let_out(fx, st.base, k) then return true
+
+    false
+end lets_a_view_out
+
+// The closure's last field becomes the record of its lend: the one a lent closure has already, under the
+// name that says its views are counted too, or one of its own.
+private hold_view_shares(st: &StructType)
+    if counts_its_views(st) then return
+
+    val record = (view_record_field(), Ptr(byte_type(), false, false))
+
+    if is_lent_closure(st)
+        st.fields[st.fields.len() - 1] = record
+    else
+        st.fields.push(record)
+end hold_view_shares
+
+// Every construction of such a closure starts its record null.
+private note_view_record(counting: Set[string], e: TExpr)
+    walk_texpr(e, expr_walk(true, x -> *x.kind match
+        TStructNew(st, args) ->
+            if counting.has(st.base)
+                hold_view_shares(st)
+
+                // A construction met twice is given one, and a lent closure's has one already.
+                if args.len() < st.fields.len()
+                    args.push(TExpr(x.span, TNullLit(Ptr(byte_type(), false, false))))
+            end if
+        _ -> ()))
+end note_view_record
+
 // -- the by-reference form --------------------------------------------------------------------------
 
 // What one closure held by reference had before it was turned: each capture it holds by reference,
@@ -670,20 +738,7 @@ apply_closure_modes(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal])
             _ -> ()
     end for
 
-    for i in 0..<a.tables.struct_insts.len()
-        turn_stale(a, seen, a.tables.struct_insts.at(i))
-
-    for i in 0..<a.tables.enum_insts.len()
-        turn_stale(a, seen, a.tables.enum_insts.at(i))
-
-    // A generic body instantiated at a closure's type by a trial (`pass[F](f: F) -> F` handed a
-    // literal) holds the trial's record in its signature, which the ownership helpers are built from.
-    for f in funcs
-        for item in f.params
-            turn_stale(a, seen, item.1)
-
-        turn_stale(a, seen, f.ret_ty)
-    end for
+    turn_records(a, seen, funcs, st -> if a.by_ref_closures.has(st.base) then turn_fields(a, st))
 
     for f in funcs
         turn_body(a, turned, f)
@@ -720,8 +775,25 @@ end record_address
 // reading kept: the trial is thrown away, but an instantiation it made around the closure's type --
 // `Option[$closure0]` for `Some(() -> …)` handed to a call -- outlives it and still holds that record,
 // which a layout measures. Every such record reached from an instantiation is turned too, so the
-// payload holds the addresses the struct now does.
-private turn_stale(a: &Analysis, seen: Set[usize], t: Type)
+// payload holds what the struct now does. `turn` changes one record, and `seen` holds those done.
+private turn_records(a: &Analysis, seen: Set[usize], funcs: Buf[TFunc], turn: &Fn(&StructType) -> unit)
+    for i in 0..<a.tables.struct_insts.len()
+        turn_stale(seen, a.tables.struct_insts.at(i), turn)
+
+    for i in 0..<a.tables.enum_insts.len()
+        turn_stale(seen, a.tables.enum_insts.at(i), turn)
+
+    // A generic body instantiated at a closure's type by a trial (`pass[F](f: F) -> F` handed a
+    // literal) holds the trial's record in its signature, which the ownership helpers are built from.
+    for f in funcs
+        for item in f.params
+            turn_stale(seen, item.1, turn)
+
+        turn_stale(seen, f.ret_ty, turn)
+    end for
+end turn_records
+
+private turn_stale(seen: Set[usize], t: Type, turn: &Fn(&StructType) -> unit)
     t match
         Struct(st) ->
             val at = record_address(st)
@@ -730,11 +802,11 @@ private turn_stale(a: &Analysis, seen: Set[usize], t: Type)
 
             seen.add(at)
 
-            if a.by_ref_closures.has(st.base) then turn_fields(a, st)
+            turn(st)
 
             for item in st.fields
-                turn_stale(a, seen, item.1)
-        Results(st) -> turn_stale(a, seen, Struct(st))
+                turn_stale(seen, item.1, turn)
+        Results(st) -> turn_stale(seen, Struct(st), turn)
         Enum(e) ->
             val p: *EnumType = &*e
             val at = usize(p)
@@ -745,9 +817,9 @@ private turn_stale(a: &Analysis, seen: Set[usize], t: Type)
 
             for v in e.variants
                 for item in v.fields
-                    turn_stale(a, seen, item.1)
-        Array(_, elem, _) -> turn_stale(a, seen, *elem)
-        Vector(_, elem, _) -> turn_stale(a, seen, *elem)
+                    turn_stale(seen, item.1, turn)
+        Array(_, elem, _) -> turn_stale(seen, *elem, turn)
+        Vector(_, elem, _) -> turn_stale(seen, *elem, turn)
         _ -> ()
 end turn_stale
 

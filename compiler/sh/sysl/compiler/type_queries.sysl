@@ -411,8 +411,20 @@ borrowing_closure_suffix() -> string = "borrows"
 // call until the child has finished; so the field is not counted -- no share is taken when the
 // closure is built or copied and none is given back when it is let go -- and it is not shared with the
 // child either (`sharing.sysl`).
-borrowed_capture(d: &StructType, fty: Type) -> bool =
-    is_lending_closure(d) && holds_lent_view(fty)
+//
+// **Not one whose body lets a view out** (`counts_its_views`): what was let out is counted as any view
+// is, so the closure holds the owner and a share of it.
+borrowed_capture(d: &StructType, fty: Type) -> bool = lent_capture(d, fty) && !counts_its_views(d)
+
+// Whether a field of `d` is a view lent to a scoped child, or holds one, however the child holds it.
+lent_capture(d: &StructType, fty: Type) -> bool = is_lending_closure(d) && holds_lent_view(fty)
+
+// **Whether `d` is a scoped child's closure that holds a share of each view it captured**, because its
+// body lets one out: into its answer, or through a pointer (`closure_mode.sysl`'s `count_let_out_views`).
+// The storage behind each is marked for the length of the lend, as what a lent closure's captures reach
+// is, so the shares the child takes are taken atomically.
+counts_its_views(d: &StructType) -> bool =
+    !d.fields.is_empty() && d.fields[d.fields.len() - 1].0 == view_record_field()
 
 // What ends the name of a scoped child's closure that is LENT a counted reference -- a `&T`, a `Buf`,
 // a `Map`, a struct of them -- beside any view it borrows (`closure.sysl`'s `lent_closure_base`).
@@ -433,6 +445,15 @@ is_lent_closure(d: &StructType) -> bool =
 // The field a lent closure carries after its captures: the record of the objects its lend marked,
 // which its box's hook unmarks (`emit_lend.sysl`). A `$` name, so no capture can be called it.
 lend_record_field() -> string = "$lend"
+
+// What that field is called in a closure that also holds a share of its views (`counts_its_views`).
+view_record_field() -> string = "$views"
+
+is_record_field(name: string) -> bool = name == lend_record_field() || name == view_record_field()
+
+// Whether `d` is a closure whose captures are marked while its box lives: one lent a reference, or one
+// that holds a share of its views.
+marks_its_captures(d: &StructType) -> bool = is_lent_closure(d) || is_lending_closure(d) && counts_its_views(d)
 
 // Whether a captured value of this type holds a view **in its own storage**: the view itself, or a
 // field of a struct or tuple, at any depth, that is one. Those are the views a borrowing capture nulls

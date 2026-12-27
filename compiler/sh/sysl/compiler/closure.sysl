@@ -57,7 +57,7 @@ private lends_its_references(cx: &Analyzer, span: Span, fields: Buf[(string, Typ
     formed_unshareable(Struct(probe)).is_some()
 end lends_its_references
 
-// Where an argument was written, as `Analysis.scoped_args` holds it: the file and the two ends.
+// Where an argument was written, as `Analysis.crossing_args` holds it: the file and the two ends.
 scoped_arg_key(cx: &Analyzer, span: Span) -> string = s"${cx.scope.src.name}:${span.start}:${span.end}"
 
 // Whether the closure written at `span` with these captures is a scoped child that borrows a view.
@@ -841,6 +841,10 @@ private held_by_address(t: Type) -> bool = underlying(t) match
 // opened the scope, blocked in that call -- never one of the body's own locals, and never a `var`,
 // which the body or a sibling could write under it. Four children over one array hold four
 // addresses rather than four copies; a snapshot of a `var` is a `val` bound from it first.
+//
+// **Nothing that holds a count is shared so**: a child reading a view, a string or a reference through
+// the frame's own variable would change a count no lend marked, while a sibling changes it too. Held by
+// value, a view is borrowed and a reference is marked (`emit_lend.sysl`).
 private scoped_val_refs(cx: &Analyzer, captured: Buf[string]) -> Option[Buf[bool]]
     var out: Buf[bool] = buf()
     var any = false
@@ -853,7 +857,8 @@ private scoped_val_refs(cx: &Analyzer, captured: Buf[string]) -> Option[Buf[bool
             if c.0 == local.unique then outside = true
 
         val shared = outside && local.read_only && held_by_address(local.ty) && local.stands_for.is_none() &&
-            !reads_by_name(cx, item) && !holds_waker(cx, item) && !zero_sized(local.ty)
+            !reads_by_name(cx, item) && !holds_waker(cx, item) && !zero_sized(local.ty) &&
+            !contains_counted(local.ty)
 
         if shared then any = true
 

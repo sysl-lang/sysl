@@ -1,0 +1,649 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{cstring, Search}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+private extern "setenv" bvc_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" bvc_c_unsetenv(name: *u8) -> int
+
+// **A view a closure captures and lets out is counted, whoever runs the closure.** A closure written at a
+// `@bounded` or `@scoped` parameter may borrow the views it captures, since the frame they come from is
+// blocked in the call; but one its body stores, pushes or answers outlives that call, so it has to have a
+// share and storage off the frame:
+//
+// - at a `@bounded` parameter that is a bare arrow or a plain `&Fn` the closure runs where the call runs,
+//   so it holds its captures as any closure does (`member_call.sysl`'s `note_scoped_args`);
+// - where another domain may run it, it borrows its views uncounted unless its body lets one out, and
+//   then holds a share, with the storage marked while the closure lives (`closure_mode.sysl`'s
+//   `count_let_out_views`);
+// - and a body handed a view keeps it where a closure it writes does (`fpa.sysl`'s `closure_lets_out`).
+//
+// The axes: a `&Fn`, an arrow and a `&sync Fn`; `@bounded`, `@scoped`, neither, one `@bounded` callee
+// inside another; the view the frame's own or a parameter, whole, cut again, in a struct, over a `Buf`;
+// stored in a static, a local around, a buffer, through a pointer captured or handed in, or answered; an
+// element with a destructor; -O0 and the default level; the counted heap and AddressSanitizer.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private struct BvcRun
+    ok: bool
+    out: string
+    err: string
+    hooks: usize
+
+private bvc_run(text: string, level: string, asan: bool) -> BvcRun
+    val root = make_temp_dir("sysl-bvc").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    if asan then bvc_c_setenv(name.ptr, flags.ptr, 1) else force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    if asan then bvc_c_unsetenv(name.ptr) else force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return BvcRun(false, failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> BvcRun(false, "could not be started", "", 0)
+        Ok(o) -> BvcRun(o.status.ok(), o.text, o.err.unwrap_or(""), hooks)
+end bvc_run
+
+// Printed exactly `want` at both ends of the optimizer giving back all it allocated, and again under
+// AddressSanitizer with the instrumentation in the binary.
+private bvc_sound(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization]
+        val counted = bvc_run(bvc_prelude() + text, level, false)
+
+        assert(counted.ok, s"-O$level: ${counted.out}${counted.err}")
+        assert_eq(counted.out, want, s"-O$level")
+        assert_eq(alloc_count_reported(counted.err), 0, s"-O$level: ${counted.err}")
+
+        val watched = bvc_run(bvc_prelude() + text, level, true)
+
+        assert(watched.ok, s"-O$level under ASan: ${watched.out}${watched.err}")
+        assert_eq(watched.out, want, s"-O$level under ASan")
+        assert(watched.hooks > 1, s"-O$level: ${watched.hooks} ASan report hooks, so it is not instrumented")
+    end for
+end bvc_sound
+
+// What every program here starts with: the callees, the places a view is let out to, and `churn`, which
+// uses the frame and the heap again before anything kept is read.
+private bvc_prelude() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.threads.scope
+
+    struct Holds
+        v: []int
+        n: int
+
+    struct Node
+        name: string
+
+    impl Drop for Node
+        drop(*self) = println(s"drop ${self.name}")
+
+    static var kept: []int = []
+    static var held: Holds = Holds([], 0)
+    static var all: Buf[[]int] = buf()
+
+    plain(f: &Fn() -> unit) = f()
+
+    @bounded(f)
+    each(f: &Fn() -> unit) = f()
+
+    @bounded(f)
+    arrow(f: () -> unit) = f()
+
+    @bounded(f)
+    twice(f: &Fn() -> unit) = each(f)
+
+    @bounded(f)
+    ask(f: &Fn() -> []int) -> []int = f()
+
+    @bounded(f)
+    ask_arrow(f: () -> []int) -> []int = f()
+
+    @bounded(f)
+    sync_ask(f: &sync Fn() -> []int) -> []int = f()
+
+    @bounded(f)
+    sync_run(f: &sync Fn() -> unit) = f()
+
+    churn()
+        var b: Buf[int] = buf()
+
+        for i in 0..<64 do b.push(999)
+
+        var c: [3]int = [7, 7, 7]
+        val w = c[..]
+
+        if w.len > 5 then println(b.len())
+
+    shown(what: string, v: []const int)
+        churn()
+        println(s"$what ${v.len} ${v[0]}")
+
+    """
+
+// -- run where the call runs ------------------------------------------------------------------------
+
+@test("a view captured at a '@bounded' '&Fn' or arrow and stored, pushed, cut or handed on is kept alive")
+bvc_same_domain_stores()
+    bvc_sound(raw"""
+        store()
+            var a = [1, 2, 3]
+            val v = a[..]
+            each(() -> kept = v)
+
+        store_arrow()
+            var a = [2, 2, 3]
+            val v = a[..]
+            arrow(() -> kept = v)
+
+        cut()
+            var a = [1, 3, 3]
+            val v = a[..]
+            each(() -> kept = v[1..])
+
+        handed_on()
+            var a = [4, 2, 3]
+            val v = a[..]
+            twice(() -> kept = v)
+
+        nested()
+            var a = [5, 2, 3]
+            val v = a[..]
+            each(() -> each(() -> kept = v))
+
+        struct_whole()
+            var a = [6, 2, 3]
+            val h = Holds(a[..], 4)
+            each(() -> held = h)
+
+        struct_field()
+            var a = [7, 2, 3]
+            val h = Holds(a[..], 4)
+            each(() -> kept = h.v)
+
+        pushed()
+            var a = [8, 2, 3]
+            val v = a[..]
+            each(() -> all.push(v))
+
+        buffer()
+            var b: Buf[int] = buf()
+            b.push(9)
+            val v = b.view_mut()
+            each(() -> kept = v)
+
+        store()
+        shown("store", kept)
+        store_arrow()
+        shown("arrow", kept)
+        cut()
+        shown("cut", kept)
+        handed_on()
+        shown("on", kept)
+        nested()
+        shown("nested", kept)
+        struct_whole()
+        shown("struct", held.v)
+        struct_field()
+        shown("field", kept)
+        pushed()
+        shown("pushed", all[0])
+        buffer()
+        shown("buffer", kept)
+        kept = []
+        held = Holds([], 0)
+        all = buf()
+        """, "store 3 1\narrow 3 2\ncut 2 3\non 3 4\nnested 3 5\nstruct 3 6\nfield 3 7\npushed 3 8\nbuffer 1 9\n")
+
+@test("a closure at a '@bounded' '&Fn' may write a variable of its frame, and answer the view it captured")
+bvc_same_domain_answers()
+    bvc_sound(raw"""
+        around() -> []int
+            var a = [1, 2, 3]
+            val v = a[..]
+            var out: []int = []
+            each(() -> out = v)
+            out
+
+        by_reference() -> []int
+            var a = [2, 5, 3]
+            var v = a[..]
+
+            each(() ->
+                kept = v
+                v = v[1..])
+            v
+
+        answered() -> []int
+            var a = [3, 2, 3]
+            val v = a[..]
+            ask(() -> v)
+
+        answered_arrow() -> []int
+            var a = [4, 2, 3]
+            val v = a[..]
+            ask_arrow(() -> v)
+
+        run()
+            shown("around", around())
+            val r = by_reference()
+            shown("moved", r)
+            shown("before", kept)
+            shown("answered", answered())
+            shown("arrow", answered_arrow())
+
+        run()
+        kept = []
+        """, "around 3 1\nmoved 2 5\nbefore 3 2\nanswered 3 3\narrow 3 4\n")
+
+// -- a view the function was handed -----------------------------------------------------------------
+
+@test("a function whose closure keeps the view it was handed keeps it, '@bounded' or not")
+bvc_parameter_kept()
+    bvc_sound(raw"""
+        keep(v: []int) = kept = v
+
+        by_plain(v: []int) = plain(() -> kept = v)
+        by_bounded(v: []int) = each(() -> kept = v)
+        by_arrow(v: []int) = arrow(() -> kept = v)
+        by_name(v: []int) = each(() -> keep(v))
+        by_push(v: []int) = each(() -> all.push(v))
+
+        by_let(v: []int)
+            val f: &Fn() -> unit = () -> kept = v
+            each(f)
+
+        by_nested(v: []int) = plain(() -> plain(() -> kept = v))
+
+        by_pointer(p: *Holds, v: []int) = each(() -> p.v = v)
+
+        by_local(v: []int)
+            var out: []int = []
+            each(() -> out = v)
+            kept = out
+
+        one(n: int, by: int)
+            var a = [n, 2, 3]
+            val v = a[..]
+
+            by match
+                0 -> by_plain(v)
+                1 -> by_bounded(v)
+                2 -> by_arrow(v)
+                3 -> by_name(v)
+                4 -> by_let(v)
+                5 -> by_nested(v)
+                _ -> by_local(v)
+
+        plainly()
+            var a = [20, 2, 3]
+            by_plain(a[..])
+
+        bounded()
+            var a = [21, 2, 3]
+            by_bounded(a[..])
+
+        arrowed()
+            var a = [22, 2, 3]
+            by_arrow(a[..])
+
+        named()
+            var a = [23, 2, 3]
+            by_name(a[..])
+
+        let_first()
+            var a = [24, 2, 3]
+            by_let(a[..])
+
+        deep()
+            var a = [25, 2, 3]
+            by_nested(a[..])
+
+        local()
+            var a = [26, 2, 3]
+            by_local(a[..])
+
+        pushed()
+            var a = [27, 2, 3]
+            by_push(a[..])
+
+        pointed(p: *Holds)
+            var a = [28, 2, 3]
+            by_pointer(p, a[..])
+
+        for by in 0..<7
+            one(10 + by, by)
+            shown("one", kept)
+
+        plainly()
+        shown("plain", kept)
+        bounded()
+        shown("bounded", kept)
+        arrowed()
+        shown("arrow", kept)
+        named()
+        shown("named", kept)
+        let_first()
+        shown("let", kept)
+        deep()
+        shown("nested", kept)
+        local()
+        shown("local", kept)
+        pushed()
+        shown("pushed", all[0])
+
+        through()
+            var h = Holds([], 0)
+            pointed(&h)
+            shown("pointer", h.v)
+
+        through()
+        kept = []
+        all = buf()
+        """, "one 3 10\none 3 11\none 3 12\none 3 13\none 3 14\none 3 15\none 3 16\n" +
+             "plain 3 20\nbounded 3 21\narrow 3 22\nnamed 3 23\nlet 3 24\nnested 3 25\nlocal 3 26\n" +
+             "pushed 3 27\npointer 3 28\n")
+
+// -- run where another domain may run it -------------------------------------------------------------
+
+@test("a view a '@bounded' '&sync Fn' answers or stores through a pointer is kept alive")
+bvc_sync_bounded()
+    bvc_sound(raw"""
+        @bounded(f)
+        perhaps(f: &sync Fn() -> Option[[]int]) -> Option[[]int] = f()
+
+        @bounded(f)
+        whole(f: &sync Fn() -> Holds) -> Holds = f()
+
+        @bounded(f)
+        given(p: *Holds, f: &sync Fn(*Holds) -> unit) = f(p)
+
+        @bounded(f)
+        given_buf(p: Buf[[]int], f: &sync Fn(Buf[[]int]) -> unit) = f(p)
+
+        @bounded(job)
+        par(job: &sync Fn(int) -> []int) -> []int = scope((s) -> s.spawn(() -> job(1)).join())
+
+        answered() -> []int
+            var a = [1, 2, 3]
+            val v = a[..]
+            sync_ask(() -> v)
+
+        cut() -> []int
+            var a = [1, 2, 3]
+            val v = a[..]
+            sync_ask(() -> v[1..])
+
+        of_parameter(v: []int) -> []int = sync_ask(() -> v)
+
+        parameter() -> []int
+            var a = [3, 2, 3]
+            of_parameter(a[..])
+
+        buffer() -> []int
+            var b: Buf[int] = buf()
+            b.push(4)
+            val v = b.view_mut()
+            sync_ask(() -> v)
+
+        option() -> Option[[]int]
+            var a = [5, 2, 3]
+            val v = a[..]
+            perhaps(() -> Some(v))
+
+        in_struct() -> Holds
+            var a = [6, 2, 3]
+            val h = Holds(a[..], 4)
+            whole(() -> h)
+
+        spawned() -> []int
+            var a = [6, 7, 3]
+            val v = a[..]
+            par((i) -> v[usize(i)..])
+
+        captured(p: *Holds)
+            var a = [8, 2, 3]
+            val v = a[..]
+            sync_run(() -> p.v = v)
+
+        handed(p: *Holds)
+            var a = [9, 2, 3]
+            val v = a[..]
+            given(p, (q) -> q.v = v)
+
+        into(p: Buf[[]int])
+            var a = [10, 2, 3]
+            val v = a[..]
+            given_buf(p, (q) -> q.push(v))
+
+        run()
+            shown("answered", answered())
+            shown("cut", cut())
+            shown("parameter", parameter())
+            shown("buffer", buffer())
+            shown("option", option().unwrap())
+            shown("struct", in_struct().v)
+            shown("spawned", spawned())
+
+            var h = Holds([], 0)
+
+            captured(&h)
+            shown("captured", h.v)
+            handed(&h)
+            shown("handed", h.v)
+
+            val b: Buf[[]int] = buf()
+
+            into(b)
+            shown("into", b[0])
+
+        run()
+        """, "answered 3 1\ncut 2 2\nparameter 3 3\nbuffer 1 4\noption 3 5\nstruct 3 6\nspawned 2 7\n" +
+             "captured 3 8\nhanded 3 9\ninto 3 10\n")
+
+@test("a view a scoped thread answers or stores through a pointer is kept alive, beside a lent reference too")
+bvc_scoped()
+    bvc_sound(raw"""
+        answered() -> []int
+            var a = [1, 2, 3]
+            val v = a[..]
+            scope((s) -> s.spawn(() -> v).join())
+
+        body_local(v: []int) -> []int
+            scope((s) ->
+                val t = v[1..]
+                s.spawn(() -> t).join())
+
+        parameter() -> []int
+            var a = [1, 2, 3]
+            body_local(a[..])
+
+        moved() -> []int
+            var a = [1, 5, 3]
+            var v = a[..]
+            v = v[1..]
+            scope((s) -> s.spawn(() -> v).join())
+
+        pointer(p: *Holds)
+            var a = [4, 2, 3]
+            val v = a[..]
+            scope((s) -> s.spawn(() -> p.v = v).join())
+
+        beside() -> []int
+            val names: Buf[&Node] = buf()
+            names.push(Node("n"))
+            var a = [6, 2, 3]
+            val v = a[..]
+
+            scope((s) -> s.spawn(() ->
+                println(names[0].name)
+                v).join())
+
+        run()
+            shown("answered", answered())
+            shown("body", parameter())
+            shown("moved", moved())
+
+            var h = Holds([], 0)
+
+            pointer(&h)
+            shown("pointer", h.v)
+
+            val r = beside()
+
+            shown("beside", r)
+
+        run()
+        """, "answered 3 1\nbody 2 2\nmoved 2 5\npointer 3 4\nn\ndrop n\nbeside 3 6\n")
+
+@test("scoped threads that all keep one view and one reference leave its count right")
+bvc_threads_count()
+    bvc_sound(raw"""
+        round(b: Buf[int], node: &Node) -> int
+            val v = b.view_mut()
+
+            scope((s) ->
+                val work = () -> 0
+                val one = s.spawn(() -> many(v))
+                val two = s.spawn(() -> many(v))
+                val three = s.spawn(() -> same(node))
+                val four = s.spawn(() -> same(node))
+                work() + int(one.join().len) + int(two.join().len) + int(three.join().name.len()) +
+                    int(four.join().name.len()))
+
+        many(v: []int) -> []int
+            val all: Buf[[]int] = buf()
+
+            for i in 0..<200 do all.push(v)
+            all[199]
+
+        same(n: &Node) -> &Node
+            val all: Buf[&Node] = buf()
+
+            for i in 0..<200 do all.push(n)
+            all[199]
+
+        run()
+            val node: &Node = Node("one")
+            var total = 0
+
+            for i in 0..<50
+                var b: Buf[int] = buf()
+
+                b.push(i)
+                b.push(i)
+                total += round(b, node)
+
+            println(total)
+
+        run()
+        println("done")
+        """, "500\ndrop one\ndone\n")
+
+// -- when what a view reaches dies ------------------------------------------------------------------
+
+@test("the elements of a view let out by a '@bounded' closure die with the last share, not with the frame")
+bvc_drop_order()
+    bvc_sound(raw"""
+        static var nodes: []&Node = []
+
+        by_static()
+            var a: [2]&Node = [Node("a"), Node("b")]
+            val v = a[..]
+            each(() -> nodes = v)
+            println("static leaves")
+
+        by_answer() -> []&Node
+            var a: [1]&Node = [Node("c")]
+            val v = a[..]
+            var out: []&Node = []
+            arrow(() -> out = v)
+            println("answer leaves")
+            out
+
+        not_kept()
+            var a: [1]&Node = [Node("d")]
+            val v = a[..]
+            each(() -> println(v[0].name))
+            println("lent leaves")
+
+        run()
+            by_static()
+            println(nodes[1].name)
+            nodes = []
+            println("let go")
+            val r = by_answer()
+            println(r[0].name)
+            not_kept()
+
+        run()
+        """, "static leaves\nb\ndrop a\ndrop b\nlet go\nanswer leaves\nc\nd\nlent leaves\ndrop d\ndrop c\n")
+
+// -- what stays borrowed ------------------------------------------------------------------------------
+
+@test("a scoped child that only reads or writes through its view still borrows it, with nothing marked")
+bvc_still_borrowed()
+    if xvr_no_library() then return
+
+    val ir = xvr_ir([("main.sysl", bvc_prelude() + raw"""
+        sum(v: []const int) -> int
+            var t = 0
+            for x in v do t += x
+            t
+
+        run() -> int
+            var a = [1, 2, 3]
+            val v = a[..]
+            sync_run(() ->
+                val w = v[1..]
+                v[0] = sum(w))
+            a[0]
+
+        println(run())
+        """)])
+
+    assert(ir.contains("%struct.$closure0borrows = type { { ptr, ptr, i64 } }"), ir)
+    assert(!ir.contains("arc.lend.open"), ir)
+end bvc_still_borrowed
+
+@test("a scoped child that answers its view holds the owner and the record of its lend")
+bvc_counted()
+    if xvr_no_library() then return
+
+    val ir = xvr_ir([("main.sysl", bvc_prelude() + raw"""
+        run() -> []int
+            var a = [1, 2, 3]
+            val v = a[..]
+            sync_ask(() -> v)
+
+        println(run()[0])
+        """)])
+
+    assert(ir.contains("%struct.$closure0borrows = type { { ptr, ptr, i64 }, ptr }"), ir)
+    assert(ir.contains("call ptr @arc.lend.open()"), ir)
+end bvc_counted
