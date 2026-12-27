@@ -86,6 +86,9 @@ struct FlowEv
 
     // The keep it moved here, where it is a box moved out of whatever held it (`keeps_boxes.sysl`).
     source: Option[KeptAt] = None
+
+    // What a container of the frame's holds from here on (`keeps_taken.sysl`).
+    taken: Option[Occupied] = None
 end FlowEv
 
 // A store of what is tracked at `loc`, by the expression `by`.
@@ -116,6 +119,9 @@ struct PathState
     // Each place a box is held at with each address in the box while it is held there (`keeps_boxes.sysl`): what
     // one way does with the box and another with the address is never met by either. Written anew, never in place.
     together: Buf[(KeptAt, KeptAt)] = buf()
+
+    // What each container that is followed is known to hold (`keeps_taken.sysl`). Written anew, never in place.
+    occupied: Buf[Occupied] = buf()
 end PathState
 
 // The states a loop's body leaves by, gathered while it is walked: by a `break`, and back to its head.
@@ -217,7 +223,8 @@ private dead_state() -> &PathState = PathState(buf(), buf(), true)
 
 private copy_state(s: &PathState) -> &PathState
     s.shared = true
-    PathState(s.pending, s.cleared, s.dead, true, s.held_stamp, s.cleared_stamp, s.together)
+    PathState(s.pending, s.cleared, s.dead, true, s.held_stamp, s.cleared_stamp, s.together,
+              s.occupied)
 end copy_state
 
 private assign_state(into: &PathState, from: &PathState)
@@ -228,6 +235,7 @@ private assign_state(into: &PathState, from: &PathState)
     into.held_stamp = from.held_stamp
     into.cleared_stamp = from.cleared_stamp
     into.together = from.together
+    into.occupied = from.occupied
 end assign_state
 
 // The last stamp given to a list a state holds. An empty list no state has written is 0.
@@ -296,6 +304,7 @@ private join_states(a: &PathState, b: &PathState) -> &PathState
     if a.cleared_stamp != b.cleared_stamp then clear_only(out, intersect_cleared(a.cleared, b.cleared))
 
     out.together = either_together(a.together, b.together)
+    out.occupied = either_occupied(a.occupied, b.occupied)
 
     // What `intersect_cleared` answers may be one of the two lists itself.
     out.shared = true
@@ -307,7 +316,7 @@ private same_state(a: &PathState, b: &PathState) -> bool
         return false
     end if
 
-    if !same_together(a.together, b.together) then return false
+    if !same_together(a.together, b.together) || !same_occupied(a.occupied, b.occupied) then return false
 
     if a.held_stamp != b.held_stamp
         var from: usize = 0
@@ -426,6 +435,25 @@ private apply_event(w: &FlowWalk, st: &PathState, ev: FlowEv)
 
     if ev.clear && ev.loc.starts_with(">")
         moved_pointer(st, ev.loc[1..<ev.loc.bytes.len])
+        return
+    end if
+
+    // What a container holds now: where that is nothing, nothing is held in it (`keeps_taken.sysl`).
+    if ev.taken is Some(one)
+        st.occupied = now_occupied(st.occupied, one)
+
+        if one.within.n == 0 && !one.within.lost
+            var kept: Buf[KeptAt] = buf()
+
+            for p in st.pending
+                if !taken_out(p, one.name) then kept.push(p)
+
+            if kept.len() != st.pending.len()
+                hold_only(st, kept)
+                st.together = apart_from(st.together, one.name)
+            end if
+        end if
+
         return
     end if
 

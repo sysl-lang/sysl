@@ -1,0 +1,687 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.math.bigint.{cmp, from_int}
+import sh.sysl.parsing.Span
+
+// **What a container of the frame's holds, counted, so that a box taken out of it is known to be out**
+// (`reference/memory.md § A borrowed pointer cannot escape`): after `c.open.push(t)` and `c.open.pop()` nothing is
+// in `c`, so a mark saying `t` is somewhere in `c` is one no longer (`keeps_boxes.sysl`).
+//
+// A container is followed from a declaration that makes it empty, for as long as everything done with it is
+// understood: how many things were put in it, up to two, which stands for any number, and at which place they are.
+// What a callee does is read off its body, never off its name. Three things there take one out or empty it: the slot
+// forms (`slots.sysl`), whose contract says that a slot taken from is live, and a whole place overwritten with
+// something that holds nothing. **Whatever is not understood, a view or a second name of the container among it,
+// gives the container up**: it is never known to be empty again, and what was put in it counts as there.
+//
+// Taking one out empties a container only where there was one. Which of two came out is not asked.
+
+// What is known to be in a container: at most `n` things, each at the place `at` in it (`?` where they are at
+// several). `dead` says that the way here cannot be taken, and `lost` that the container was given up.
+struct Within
+    n: int
+    at: string
+    dead: bool = false
+    lost: bool = false
+end Within
+
+// The same for the container the local `name` holds.
+struct Occupied
+    name: string
+    within: Within
+end Occupied
+
+private val nothing_in: Within = Within(0, "")
+private val out_of_sight: Within = Within(0, "", false, true)
+private val not_reached: Within = Within(0, "", true)
+
+private either_within(a: Within, b: Within) -> Within
+    if a.dead then return b
+    if b.dead then return a
+    if a.lost || b.lost then return out_of_sight
+    if a.n == 0 then return b
+    if b.n == 0 then return a
+    if a.at != b.at then return Within(2, "?")
+
+    if a.n > b.n then a else b
+end either_within
+
+private same_within(a: Within, b: Within) -> bool =
+    a.n == b.n && a.at == b.at && a.dead == b.dead && a.lost == b.lost
+
+// What two ways that meet both know.
+either_occupied(a: Buf[Occupied], b: Buf[Occupied]) -> Buf[Occupied]
+    if a.is_empty() then return a
+    if same_occupied(a, b) then return a
+
+    var out: Buf[Occupied] = buf()
+
+    for x in a
+        for y in b
+            if x.name == y.name
+                val both = either_within(x.within, y.within)
+
+                if !both.lost then out.push(Occupied(x.name, both))
+            end if
+    end for
+
+    out
+end either_occupied
+
+same_occupied(a: Buf[Occupied], b: Buf[Occupied]) -> bool
+    if a.len() != b.len() then return false
+
+    for i in 0..<a.len()
+        if a[i].name != b[i].name || !same_within(a[i].within, b[i].within) then return false
+
+    true
+end same_occupied
+
+// What is known once the container `one.name` holds what `one` says; one given up is no longer in the list.
+now_occupied(all: Buf[Occupied], one: Occupied) -> Buf[Occupied]
+    var out: Buf[Occupied] = buf()
+
+    for x in all
+        if x.name != one.name then out.push(x)
+
+    if !one.within.lost then out.push(one)
+
+    out
+end now_occupied
+
+// What the event saying what a container holds opens with, before the name of the local.
+val TakenMark = "\u{1}taken "
+
+// One reading of a body, or of a piece of one, for what it does with the container `name`.
+struct TakeWalk
+    cx: &KeepsCx
+    name: string
+
+    // The parameters known to be zero, and each local given an integer the container holds, with its place.
+    zeros: Buf[string]
+    counts: Buf[(string, string)]
+
+    // Each storage with the place its live slots are counted at (`counted_at`), and the locals that hold its new
+    // storage while it grows, each with the storage it was filled from (`grown_storage`).
+    lives: Buf[(string, string)]
+    grown: Buf[(string, string)]
+
+    // What is held at each way out, and at each jump out of or back to the head of a loop.
+    outs: Within
+    jumps: Within
+end TakeWalk
+
+// Adds to `evs` what a piece leaves in each container that is followed.
+taken_events(m: &HeldMoves, s: Option[TStmt], e: Option[TExpr], at: Span, evs: &EvBuf)
+    if m.waits is None then m.waits = Some(waiting_names(m.body))
+
+    for one in m.occupied
+        val t = take_walk(m.cx, one.name, buf())
+        val named = if s is Some(x) then stmt_names(t, x) else names(t, e.unwrap())
+
+        if !named then continue
+
+        val after = if s is Some(x) then take_stmt(t, x, one.within) else take_expr(t, e.unwrap(), one.within)
+        val whole = either_within(either_within(after, t.outs), t.jumps)
+
+        // Nothing is taken out of an empty container.
+        evs.items.push(within_ev(one.name, if whole.dead then nothing_in else whole, at))
+    end for
+
+    // One declared here begins empty.
+    if s is Some(TVarDecl(n, _, init, _))
+        if m.org.binders.get(n).unwrap_or(0) == 1 && !holds_string(m.waits.unwrap(), n) && holds_nothing(m.cx, init, 0)
+            evs.items.push(within_ev(n, nothing_in, at))
+        end if
+    end if
+end taken_events
+
+private within_ev(name: string, w: Within, at: Span) -> FlowEv =
+    cleared_ev(TakenMark + name, at) with { taken = Some(Occupied(name, w)) }
+
+// Whether a container found empty no longer holds what is held at `p`: anything in the object the local names, and
+// nothing said of the local's own box.
+taken_out(p: KeptAt, name: string) -> bool = in_box(p, name)
+
+// Every name a statement held back until the frame leaves says: what it does is done at no place the walk is at.
+private waiting_names(body: TBlock) -> Buf[string]
+    val out: Buf[string] = buf()
+
+    walk_block_stmts(body, stmt_walk(false, s -> s match
+        TDefer(stmts, _) -> walk_stmts(stmts, expr_walk(false, e -> *e.kind match
+            TLoad(n, _) -> out.push(n)
+            _ -> ()))
+        _ -> ()))
+    out
+end waiting_names
+
+private take_walk(cx: &KeepsCx, name: string, zeros: Buf[string]) -> &TakeWalk =
+    TakeWalk(cx, name, zeros, buf(), buf(), buf(), not_reached, not_reached)
+
+// Whether a value holds no object at all: `buf()`, `None`, `Cn(buf())`, a number.
+private holds_nothing(cx: &KeepsCx, e: TExpr, depth: int) -> bool
+    if depth > 8 then return false
+    if !may_hold_pointer(cx, texpr_type(e)) then return true
+
+    *e.kind match
+        TBox(v, _) -> holds_nothing(cx, v, depth + 1)
+        TCast(v, _) -> holds_nothing(cx, v, depth + 1)
+        TZero(_) -> true
+        TStructNew(_, args) -> all_hold_nothing(cx, args, depth)
+        TEnumNew(_, _, args) -> all_hold_nothing(cx, args, depth)
+        TArrayLit(elems, _) -> all_hold_nothing(cx, elems, depth)
+        TSlice(base, _, _, _, _) -> holds_nothing(cx, base, depth + 1)
+        TCall(name, args, _, _) ->
+            if !all_hold_nothing(cx, args, depth) then return false
+
+            cx.find(name) match
+                Some(f) -> makes_nothing(cx, f, depth + 1)
+                None -> false
+        _ -> false
+end holds_nothing
+
+private all_hold_nothing(cx: &KeepsCx, es: Buf[TExpr], depth: int) -> bool
+    for e in es
+        if !holds_nothing(cx, e, depth + 1) then return false
+
+    true
+end all_hold_nothing
+
+// Whether a body does nothing but make an empty value and answer it (`buf`, `map`).
+private makes_nothing(cx: &KeepsCx, f: TFunc, depth: int) -> bool
+    if f.body.result.is_none() then return false
+
+    var made: Buf[string] = buf()
+
+    for s in f.body.stmts
+        s match
+            TVarDecl(n, _, init, _) ->
+                if !holds_nothing(cx, init, depth) then return false
+
+                made.push(n)
+            _ -> return false
+    end for
+
+    makes_of(cx, f.body.result.unwrap(), made, depth)
+end makes_nothing
+
+private makes_of(cx: &KeepsCx, e: TExpr, made: Buf[string], depth: int) -> bool = *e.kind match
+    TLoad(n, _) -> holds_string(made, n) || !may_hold_pointer(cx, texpr_type(e))
+    TStructNew(_, args) ->
+        for a in args
+            if !makes_of(cx, a, made, depth) then return false
+
+        true
+    _ -> holds_nothing(cx, e, depth)
+end makes_of
+
+// The place in the container that `e` is or leads to, said by the steps from it; every slot is alike.
+private step_of(t: &TakeWalk, e: TExpr) -> Option[string] = *e.kind match
+    TLoad(n, _) -> if n == t.name then Some("") else None
+    TField(r, i, _) -> step_of(t, r).map(at -> s"$at.$i")
+    TIndex(r, _, _) -> step_of(t, r).map(at -> s"$at[]")
+    TDeref(x, _) -> step_of(t, x)
+    TAddrOf(x, _) -> step_of(t, x)
+    TConstView(x, _) -> step_of(t, x)
+    _ -> None
+end step_of
+
+private names(t: &TakeWalk, e: TExpr) -> bool
+    val found: Buf[bool] = buf()
+
+    walk_texpr(e, expr_walk(true, x -> if is_name(t, x) then found.push(true)))
+    !found.is_empty()
+end names
+
+private stmt_names(t: &TakeWalk, s: TStmt) -> bool
+    val found: Buf[bool] = buf()
+
+    walk_stmt(s, expr_walk(true, x -> if is_name(t, x) then found.push(true)))
+    !found.is_empty()
+end stmt_names
+
+private is_name(t: &TakeWalk, e: TExpr) -> bool = *e.kind match
+    TLoad(n, _) -> n == t.name
+    _ -> false
+
+// What an expression leaves in the container, which held `h` before it.
+private take_expr(t: &TakeWalk, e: TExpr, h: Within) -> Within
+    if h.dead || h.lost || !names(t, e) then return h
+
+    if step_of(t, e) is Some(at)
+        if !may_hold_pointer(t.cx, texpr_type(e)) then return take_index(t, e, h)
+
+        // A copy of an element is no second name of what holds it.
+        val element = if h.n == 0 then at.ends_with("[]") else at.starts_with(h.at)
+
+        return if element && !is_address(e) then take_index(t, e, h) else out_of_sight
+    end if
+
+    *e.kind match
+        TLen(r, _) -> if step_of(t, r).is_some() then take_index(t, r, h) else take_expr(t, r, h)
+        TBinary(_, l, r, _) -> take_expr(t, r, take_expr(t, l, h))
+        TLogical(_, l, r) ->
+            val left = take_expr(t, l, h)
+
+            either_within(left, take_expr(t, r, left))
+        TUnary(_, x, _) -> take_expr(t, x, h)
+        TCast(x, _) -> take_expr(t, x, h)
+        TBox(x, _) -> take_expr(t, x, h)
+        TDeref(x, _) -> take_expr(t, x, h)
+        TField(x, _, _) -> take_expr(t, x, h)
+        TCompare(xs, _) -> take_all(t, xs, h)
+        TSeq(xs) -> take_all(t, xs, h)
+        TStructNew(_, xs) -> take_all(t, xs, h)
+        TEnumNew(_, _, xs) -> take_all(t, xs, h)
+        TBlockExpr(b) -> take_block(t, b, h)
+        TIf(cond, then_block, else_block, _) ->
+            val after = take_cond(t, cond, h)
+            val taken = take_block(t, then_block, if says_empty(t, cond, true) then emptied(t, cond, after) else after)
+            val other = if says_empty(t, cond, false) then emptied(t, cond, after) else after
+
+            either_within(taken, if else_block is Some(b) then take_block(t, b, other) else other)
+        TMatch(x, arms, _) ->
+            val after = take_expr(t, x, h)
+            var out = not_reached
+
+            for arm in arms
+                val met = if arm.guard is Some(g) then either_within(after, take_expr(t, g, after)) else after
+
+                out = either_within(out, take_block(t, arm.body, met))
+            end for
+
+            out
+        TWhile(cond, body, None, _) -> take_loop(t, cond, body, h)
+        TLoop(body, _) -> take_loop(t, buf(), body, h)
+        TFor(_, _, lo, hi, _, body, None, _) -> take_loop(t, buf(), body, take_expr(t, hi, take_expr(t, lo, h)))
+        TStore(place, v, _, _) -> take_store(t, place, v, h)
+        TSlots(op, args, _, _) -> take_slots(t, op, args, h)
+        TCall(name, args, _, _) -> take_call(t, name, args, h)
+        _ -> out_of_sight
+end take_expr
+
+private is_address(e: TExpr) -> bool = *e.kind match
+    TAddrOf(_, _) -> true
+    _ -> false
+
+private take_all(t: &TakeWalk, es: Buf[TExpr], h: Within) -> Within
+    var out = h
+
+    for e in es
+        out = take_expr(t, e, out)
+
+    out
+end take_all
+
+// What the subscripts on the way to a place do.
+private take_index(t: &TakeWalk, e: TExpr, h: Within) -> Within = *e.kind match
+    TField(r, _, _) -> take_index(t, r, h)
+    TIndex(r, i, _) -> take_expr(t, i, take_index(t, r, h))
+    TDeref(x, _) -> take_index(t, x, h)
+    TAddrOf(x, _) -> take_index(t, x, h)
+    TConstView(x, _) -> take_index(t, x, h)
+    _ -> h
+end take_index
+
+private take_block(t: &TakeWalk, b: TBlock, h: Within) -> Within
+    val out = take_stmts(t, b.stmts, h)
+
+    if b.result is Some(e) then take_expr(t, e, out) else out
+end take_block
+
+private take_stmts(t: &TakeWalk, stmts: Buf[TStmt], h: Within) -> Within
+    var out = h
+
+    for s in stmts
+        out = take_stmt(t, s, out)
+
+    out
+end take_stmts
+
+private take_cond(t: &TakeWalk, cond: Buf[TCondTerm], h: Within) -> Within
+    var out = h
+
+    for term in cond
+        val next = term match
+            TCondTest(e) -> take_expr(t, e, out)
+            TCondIs(e, _, _) -> take_expr(t, e, out)
+
+        // A term is reached only where those before it held.
+        out = either_within(out, next)
+    end for
+
+    if cond.len() != 1 then return out
+
+    cond[0] match
+        TCondTest(e) -> take_expr(t, e, h)
+        TCondIs(e, _, _) -> take_expr(t, e, h)
+end take_cond
+
+// A loop's body run any number of times. Four rounds settle a count of three values at one place.
+private take_loop(t: &TakeWalk, cond: Buf[TCondTerm], body: Buf[TStmt], h: Within) -> Within
+    var head = h
+
+    for i in 0..<4
+        val round = take_stmts(t, body, take_cond(t, cond, head))
+        val next = either_within(head, either_within(round, t.jumps))
+
+        if same_within(next, head) then return take_cond(t, cond, head)
+
+        head = next
+    end for
+
+    out_of_sight
+end take_loop
+
+private take_stmt(t: &TakeWalk, s: TStmt, h: Within) -> Within
+    if h.dead || h.lost then return h
+
+    s match
+        TVarDecl(n, _, init, _) ->
+            if step_of(t, init) is Some(at)
+                if !may_hold_pointer(t.cx, texpr_type(init)) then t.counts.push((n, at))
+
+            take_expr(t, init, h)
+        TExprStmt(e) -> take_expr(t, e, h)
+        TWriteStmt(w) ->
+            if w.dispatch.is_some() && stmt_names(t, s) then return out_of_sight
+
+            if w.op == "" || w.op == "=" then take_store(t, w.place, w.value, h)
+            else if may_hold_pointer(t.cx, texpr_type(w.place)) && stmt_names(t, s) then out_of_sight
+            else take_expr(t, w.value, take_expr(t, w.place, h))
+        TReturn(v) ->
+            val out = if v is Some(e) then take_expr(t, e, h) else h
+
+            t.outs = either_within(t.outs, out)
+            not_reached
+        TBreak(v, _) ->
+            val out = if v is Some(e) then take_expr(t, e, h) else h
+
+            t.jumps = either_within(t.jumps, out)
+            not_reached
+        TContinue(_) ->
+            t.jumps = either_within(t.jumps, h)
+            not_reached
+        TInvariant(e, _) -> take_expr(t, e, h)
+        TVariantCheck(_, _, e) -> take_expr(t, e, h)
+        _ -> if stmt_names(t, s) then out_of_sight else h
+end take_stmt
+
+// Something put at the place `at`.
+private put_at(h: Within, at: string) -> Within =
+    if h.n == 0 then Within(1, at)
+    else if h.at == at then Within(2, at)
+    else Within(2, "?")
+
+private take_store(t: &TakeWalk, place: TExpr, v: TExpr, h: Within) -> Within
+    val at = step_of(t, place)
+
+    // A growing buffer's new storage, holding what the old one did.
+    if at is Some(to)
+        if *v.kind is TLoad(n, _)
+            for item in t.grown
+                if item.0 == n && item.1 == to then return h
+    end if
+
+    val after = take_expr(t, v, h)
+
+    if after.dead || after.lost then return after
+    if at.is_none() then return take_expr(t, place, after)
+
+    val to = at.unwrap()
+
+    if !may_hold_pointer(t.cx, texpr_type(place)) then return take_index(t, place, after)
+
+    // One of several slots is written over, or a place that is the only one of its name.
+    val held = take_index(t, place, after)
+    val whole = to.index_of("[]").is_none() && (held.at == to || held.at.starts_with(to + ".") || held.at.starts_with(to + "["))
+
+    if holds_nothing(t.cx, v, 0) then return if whole then nothing_in else held
+    if whole then return Within(1, to)
+
+    put_at(held, to)
+end take_store
+
+// What a slot form does (`slots.sysl`).
+private take_slots(t: &TakeWalk, op: string, args: Buf[TExpr], h: Within) -> Within
+    if op == "slot_spent" then return h
+    if args.is_empty() then return h
+
+    val storage = step_of(t, args[0])
+
+    if op == "slot_take" || op == "slot_pop"
+        if storage.is_none() then return out_of_sight
+
+        val at = if op == "slot_pop" then storage.unwrap() + "[]" else storage.unwrap()
+        val held = if op == "slot_pop" then take_all(t, rest_of(args), take_index(t, args[0], h)) else take_index(t, args[0], h)
+
+        if held.dead || held.lost then return held
+
+        // The form's caller answers for the slot being live.
+        if held.n == 0 then return not_reached
+        if held.n == 1 && held.at == at then return nothing_in
+
+        return held
+    end if
+
+    if op == "slot_vacate" && storage is Some(from)
+        return if h.at == from + "[]" && is_nought(t, args[1]) then nothing_in else take_all(t, rest_of(args), h)
+    end if
+
+    // The copy a growth makes of the old storage's live slots.
+    if op == "slot_place_run" && storage.is_none()
+        for item in t.grown
+            if *args[0].kind is TLoad(n, _)
+                if n == item.0 then return h
+    end if
+
+    if (op == "slot_place" || op == "slot_put") && storage is Some(from)
+        val held = take_all(t, rest_of(args), take_index(t, args[0], h))
+
+        if held.dead || held.lost then return held
+
+        return put_at(held, if op == "slot_place" then from + "[]" else from)
+    end if
+
+    // What a run holds is not counted.
+    if op == "slot_place_run" && storage is Some(from)
+        val held = take_all(t, rest_of(args), h)
+
+        if held.dead || held.lost then return held
+
+        return put_at(put_at(held, from + "[]"), from + "[]")
+    end if
+
+    if storage.is_some() then out_of_sight else take_all(t, args, h)
+end take_slots
+
+private rest_of(args: Buf[TExpr]) -> Buf[TExpr]
+    var out: Buf[TExpr] = buf()
+
+    for i in 1..<args.len()
+        out.push(args[i])
+
+    out
+end rest_of
+
+private is_nought(t: &TakeWalk, e: TExpr) -> bool = *e.kind match
+    TIntLit(v, _) -> cmp(v, from_int(0)) == 0
+    TLoad(n, _) -> holds_string(t.zeros, n)
+    TCast(x, _) -> is_nought(t, x)
+    _ -> false
+end is_nought
+
+// What a callee leaves in a container handed to it as one argument, read off its body.
+private take_call(t: &TakeWalk, name: string, args: Buf[TExpr], h: Within) -> Within
+    var held = h
+    var which: Option[usize] = None
+
+    for k in 0..<args.len()
+        if step_of(t, args[k]).is_some() && may_hold_pointer(t.cx, texpr_type(args[k]))
+            // An element handed over is not what holds it; the container handed twice is two names of it.
+            if which.is_some() then return out_of_sight
+
+            which = Some(k)
+            held = take_index(t, args[k], held)
+        else
+            held = take_expr(t, args[k], held)
+        end if
+    end for
+
+    if which.is_none() || held.dead || held.lost then return held
+
+    val k = which.unwrap()
+    val base = step_of(t, args[k]).unwrap()
+    val inside = held.n > 0 && held.at != "?" && held.at.starts_with(base)
+    val apart = held.n > 0 && !inside
+    var zeros = ""
+
+    for j in 0..<args.len()
+        if is_nought(t, args[j]) then zeros = zeros + s"$j,"
+
+    val there = if inside then Within(held.n, held.at[base.bytes.len..<held.at.bytes.len]) else nothing_in
+    val left = callee_leaves(t.cx, name, k, zeros, there)
+
+    if left.dead || left.lost then return left
+    if apart then return if left.n == 0 then held else Within(2, "?")
+    if left.n == 0 then return nothing_in
+
+    Within(left.n, if left.at == "?" then "?" else base + left.at)
+end take_call
+
+private callee_leaves(cx: &KeepsCx, name: string, k: usize, zeros: string, h: Within) -> Within
+    val key = s"$name|$k|$zeros|${h.n}|${h.at}"
+
+    if cx.leaves_in.get(key) is Some(known) then return known
+
+    // One that comes back to itself is not understood.
+    cx.leaves_in.put(key, out_of_sight)
+
+    val f = cx.find(name)
+
+    if f.is_none() then return out_of_sight
+
+    val body = f.unwrap()
+
+    if k >= body.params.len() then return out_of_sight
+
+    var nought: Buf[string] = buf()
+
+    for j in 0..<body.params.len()
+        if zeros.starts_with(s"$j,") || zeros.index_of(s",$j,").is_some() then nought.push(body.params[j].0)
+
+    val t = take_walk(cx, body.params[k].0, nought)
+
+    counted_at(t, body)
+    grown_storage(t, body)
+
+    val end_of = take_block(t, body.body, h)
+    val out = either_within(end_of, t.outs)
+
+    cx.leaves_in.put(key, out)
+    out
+end callee_leaves
+
+// **Where a body counts the live slots of a storage**: the field it takes the last slot at (`slot_pop(self.elems,
+// self.count)`), or the one it writes with what it vacates from (`self.count = n`, `slot_vacate(self.elems, n)`).
+// Where that is nought there is no live slot, by the forms' own contract.
+private counted_at(t: &TakeWalk, f: TFunc)
+    val cut: Buf[(string, string)] = buf()
+
+    walk_block_stmts(f.body, expr_walk(false, e -> *e.kind match
+        TSlots(op, args, _, _) ->
+            if args.len() == 2 && step_of(t, args[0]) is Some(from)
+                if op == "slot_pop" && step_of(t, args[1]) is Some(at) then t.lives.push((from + "[]", at))
+                if op == "slot_vacate" && *args[1].kind is TLoad(n, _) then cut.push((from + "[]", n))
+            end if
+        _ -> ()))
+
+    walk_block_stmts(f.body, stmt_walk(false, s -> s match
+        TWriteStmt(w) ->
+            if step_of(t, w.place) is Some(at) && *w.value.kind is TLoad(n, _)
+                for item in cut
+                    if item.1 == n && (w.op == "" || w.op == "=") then t.lives.push((item.0, at))
+            end if
+        _ -> ()))
+end counted_at
+
+// The one test that says a storage has no live slot where it holds (`self.count == 0`), or where it does not
+// (`0 < self.count`).
+private says_empty(t: &TakeWalk, cond: Buf[TCondTerm], holds: bool) -> bool = emptied_storage(t, cond, holds) != ""
+
+private emptied_storage(t: &TakeWalk, cond: Buf[TCondTerm], holds: bool) -> string
+    if cond.len() != 1 then return ""
+
+    cond[0] match
+        TCondTest(e) -> *e.kind match
+            TBinary(op, l, r, _) ->
+                if op == "==" && holds && is_nought(t, r) then live_at(t, l)
+                else if op == "<" && !holds && is_nought(t, l) then live_at(t, r)
+                else if op == ">" && !holds && is_nought(t, r) then live_at(t, l)
+                else ""
+            _ -> ""
+        _ -> ""
+end emptied_storage
+
+private live_at(t: &TakeWalk, count: TExpr) -> string
+    if step_of(t, count) is Some(at)
+        for item in t.lives
+            if item.1 == at then return item.0
+    end if
+
+    ""
+end live_at
+
+private emptied(t: &TakeWalk, cond: Buf[TCondTerm], h: Within) -> Within
+    val at = emptied_storage(t, cond, true)
+    val of = if at != "" then at else emptied_storage(t, cond, false)
+
+    if !h.dead && !h.lost && h.at == of then nothing_in else h
+end emptied
+
+// **New storage a body moves a storage's elements to**: a local made by `slot_storage` that is only ever filled by
+// one run copied out of the old storage, and then put in its place.
+private grown_storage(t: &TakeWalk, f: TFunc)
+    val made: Buf[string] = buf()
+
+    walk_block_stmts(f.body, stmt_walk(false, s -> s match
+        TVarDecl(n, _, init, _) -> *init.kind match
+            TSlots(op, _, _, _) -> if op == "slot_storage" then made.push(n)
+            _ -> ()
+        _ -> ()))
+
+    for n in made
+        val loads: Buf[bool] = buf()
+        val fine: Buf[bool] = buf()
+        val from: Buf[string] = buf()
+        val into: Buf[string] = buf()
+
+        walk_block_stmts(f.body, TWalk(false, e -> *e.kind match
+            TLoad(x, _) -> if x == n then loads.push(true)
+            TSlots(op, args, _, _) ->
+                if !args.is_empty() && *args[0].kind is TLoad(x, _)
+                    if x == n && op == "slot_spent" then fine.push(true)
+
+                    if x == n && op == "slot_place_run" && args.len() == 3
+                        *args[2].kind match
+                            TSlice(base, _, _, _, _) ->
+                                if step_of(t, base) is Some(at)
+                                    fine.push(true)
+                                    from.push(at)
+                                end if
+                            _ -> ()
+                    end if
+                end if
+            _ -> (), w ->
+                if *w.value.kind is TLoad(x, _) && step_of(t, w.place) is Some(at)
+                    if x == n
+                        fine.push(true)
+                        into.push(at)
+                    end if
+                end if, s -> ()))
+
+        if loads.len() == fine.len() && from.len() == 1 && into.len() == 1 && from[0] == into[0]
+            t.grown.push((n, from[0]))
+    end for
+end grown_storage

@@ -198,6 +198,9 @@ struct KeepsCx
     // assumption is not worked out again.
     done: bool = false
 
+    // What a callee leaves in a container it is handed, by callee, argument and what was in it (`keeps_taken.sysl`).
+    leaves_in: Map[string, Within] = map()
+
     find(self, name: string) -> Option[TFunc] = self.index.get(name) match
         Some(i) -> Some(self.funcs[i])
         None -> self.named.aliased.get(name) match
@@ -7697,7 +7700,7 @@ private boxes_leave(cx: &KeepsCx, f: TFunc, w: &FlowWalk, m: &HeldMoves, st: &Pa
     m.on_way(st)
 
     for item in boxes_let_out(st, k -> mark_outlasts(k) || answered && answers_held(m, answer.unwrap(), k),
-                              k -> !put_back_on_leaving(w, k.loc))
+                              k -> !put_back_on_leaving(w, k.loc) && (!is_box_mark(k) || keeps_alive(cx, m.org, k)))
         out.push(item)
 end boxes_leave
 
@@ -8183,7 +8186,12 @@ private frame_stmt_events(ft: &FrameTrack, s: TStmt) -> Buf[FlowEv]
                                                        w -> frame_stored(ft, evs, w.place, w.value), x -> ())))
 
     if ft.moves is Some(m) then moved_events(m, v -> walk_stmt(s, with_effects(ft.cx.drops, true, v)), evs)
-    if ft.boxes then mark_box(ft.org, evs, s)
+    if ft.boxes
+        mark_box(ft.org, evs, s)
+
+        // Told last: what the statement puts in a container it may take out again.
+        if ft.moves is Some(m) then taken_events(m, Some(s), None, Span(0, 0), evs)
+    end if
 
     ft.hs.at = ""
     evs.items
@@ -8198,7 +8206,11 @@ private frame_expr_events(ft: &FrameTrack, e: TExpr) -> Buf[FlowEv]
     walk_texpr(e, with_effects(ft.cx.drops, true, TWalk(false, x -> frame_event_at(ft, evs, x),
                                                         w -> frame_stored(ft, evs, w.place, w.value), s -> ())))
 
-    if ft.moves is Some(m) then moved_events(m, v -> walk_texpr(e, with_effects(ft.cx.drops, true, v)), evs)
+    if ft.moves is Some(m)
+        moved_events(m, v -> walk_texpr(e, with_effects(ft.cx.drops, true, v)), evs)
+
+        if ft.boxes then taken_events(m, None, Some(e), e.span, evs)
+    end if
 
     ft.hs.at = ""
     evs.items
