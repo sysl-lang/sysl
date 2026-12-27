@@ -17,8 +17,8 @@ different model rather than the same one spelled differently. `sysl.fs` made thi
 hides `dirent` the same way.
 
 **It requires `posix` and not `os`, and that is a correction rather than a narrowing.** On a
-hosted target the whole of the mechanism is `posix_spawn`, or `fork` and `execvp` -- `execvp`'s own
-`PATH` search is what the tests below assert -- and neither exists outside POSIX. It said `os` until
+hosted target the whole of the mechanism is `posix_spawn`, or `fork` and `execve`, and neither
+exists outside POSIX. It said `os` until
 the WASI row arrived and made the difference visible: preview1 has no way to start a program at
 all, and Windows was already the same case with nobody building for it.
 
@@ -63,7 +63,7 @@ the vector as it is given, so a path is a path whatever is in it.
 
 ## Index
 
-[`available_memory`](#available_memory) [`capture`](#capture) [`children`](#children) [`exec`](#exec) [`exit_now`](#exit_now) [`foreground_group`](#foreground_group) [`foreground_group`](#foreground_group-1) [`fork`](#fork) [`group`](#group) [`group_id`](#group_id) [`group_members`](#group_members) [`group_name`](#group_name) [`hostname`](#hostname) [`new_session`](#new_session) [`open_file_limit`](#open_file_limit) [`pid`](#pid) [`pipe`](#pipe) [`process_group`](#process_group) [`raise_open_file_limit`](#raise_open_file_limit) [`real_group`](#real_group) [`real_user`](#real_user) [`resident_bytes`](#resident_bytes) [`run`](#run) [`set_foreground_group`](#set_foreground_group) [`set_group`](#set_group) [`set_open_file_limit`](#set_open_file_limit) [`set_process_group`](#set_process_group) [`set_user`](#set_user) [`spawn`](#spawn) [`start`](#start) [`total_memory`](#total_memory) [`try_wait_change`](#try_wait_change) [`try_wait_pid`](#try_wait_pid) [`user`](#user) [`user_account`](#user_account) [`user_account`](#user_account-1) [`user_id`](#user_id) [`user_name`](#user_name) [`wait_change`](#wait_change) [`wait_pid`](#wait_pid) [`Account`](#account) [`Change`](#change) [`Child`](#child) [`Children`](#children-1) [`Forked`](#forked) [`Group`](#group-1) [`Limit`](#limit) [`OpenFileLimit`](#openfilelimit) [`Output`](#output) [`Session`](#session) [`Spawned`](#spawned) [`Status`](#status) [`Stdio`](#stdio) [`Usage`](#usage) [`Var`](#var) [Display for Change](#display-for-change) [Display for Child](#display-for-child) [Display for Limit](#display-for-limit) [Display for Spawned](#display-for-spawned) [Display for Status](#display-for-status) [Drop for Child](#drop-for-child) [Drop for Spawned](#drop-for-spawned) [Eq for Change](#eq-for-change) [Eq for Status](#eq-for-status)
+[`available_memory`](#available_memory) [`capture`](#capture) [`children`](#children) [`exec`](#exec) [`exit_now`](#exit_now) [`find_program`](#find_program) [`foreground_group`](#foreground_group) [`foreground_group`](#foreground_group-1) [`fork`](#fork) [`group`](#group) [`group_id`](#group_id) [`group_members`](#group_members) [`group_name`](#group_name) [`hostname`](#hostname) [`new_session`](#new_session) [`open_file_limit`](#open_file_limit) [`pid`](#pid) [`pipe`](#pipe) [`process_group`](#process_group) [`raise_open_file_limit`](#raise_open_file_limit) [`real_group`](#real_group) [`real_user`](#real_user) [`resident_bytes`](#resident_bytes) [`run`](#run) [`set_foreground_group`](#set_foreground_group) [`set_group`](#set_group) [`set_open_file_limit`](#set_open_file_limit) [`set_process_group`](#set_process_group) [`set_user`](#set_user) [`spawn`](#spawn) [`start`](#start) [`total_memory`](#total_memory) [`try_wait_change`](#try_wait_change) [`try_wait_pid`](#try_wait_pid) [`user`](#user) [`user_account`](#user_account) [`user_account`](#user_account-1) [`user_id`](#user_id) [`user_name`](#user_name) [`wait_change`](#wait_change) [`wait_pid`](#wait_pid) [`Account`](#account) [`Change`](#change) [`Child`](#child) [`Children`](#children-1) [`Forked`](#forked) [`Group`](#group-1) [`Limit`](#limit) [`OpenFileLimit`](#openfilelimit) [`Output`](#output) [`Session`](#session) [`Spawned`](#spawned) [`Status`](#status) [`Stdio`](#stdio) [`Usage`](#usage) [`Var`](#var) [Display for Change](#display-for-change) [Display for Child](#display-for-child) [Display for Limit](#display-for-limit) [Display for Spawned](#display-for-spawned) [Display for Status](#display-for-status) [Drop for Child](#drop-for-child) [Drop for Spawned](#drop-for-spawned) [Eq for Change](#eq-for-change) [Eq for Status](#eq-for-status)
 
 ## Functions
 
@@ -153,9 +153,9 @@ wrapper that sets something up and then becomes its target all need.
 
 `program`, `args`, `env` and `inherit_env` mean what they mean for `run`, the arguments and the
 variables each text or bytes, and one holding a zero byte refused with `Other(22)`: a name with no `/` is looked for
-on the `PATH` the new program will have, `env` is added to this program's environment, and with
-`inherit_env = false` it is the whole of it. Whatever this program has printed and not yet written
-out is written first, since the buffer holding it goes with the image.
+on the `PATH` the new program will have, as `find_program` looks for it, `env` is added to this
+program's environment, and with `inherit_env = false` it is the whole of it. Whatever this program
+has printed and not yet written out is written first, since the buffer holding it goes with the image.
 
 **The answer is an `IoError` rather than a `Result`**, there being no success to carry: `NotFound`
 for a program that is not there, `PermissionDenied` for one that may not be run, and this program
@@ -180,6 +180,47 @@ out first, so nothing a child said is lost.
 **It is how a child `fork` made ends** -- the parent's way out is the parent's, and runs only once,
 in the parent. A program that is not a child of `fork` ends with `exit`, which runs its handlers;
 this is for the one that must not.
+
+### `find_program`
+
+```sysl
+find_program[P: PathLike, D: PathLike = string, E: PathLike = string](program: P, dir: D = D.from_path_text(""), env: []const Var[E] = [], inherit_env: bool = true) -> Option[P]
+```
+
+The path of the file that starting `program` runs, or `None` where nothing would start.
+
+It is the search `spawn`, `run`, `capture`, `start` and `exec` make themselves, so its answer is the
+file they run, given the same `dir`, `env` and `inherit_env`: a shell's `command -v` for a program
+that is about to start one, or wants to say that it cannot.
+
+**A `program` holding a `/` is that path as it stands**, and is answered where it may be run. Any
+other name is looked for in the directories of the `PATH` the program would be given, in order:
+
+  - a `PATH` in `env`, the last if there are several; else this program's own, unless `inherit_env` is
+    `false`; else the system's default list, `confstr(_CS_PATH)` (see `Var`);
+  - an empty entry is the current directory;
+  - a directory, and a file this program may not run, are passed over wherever they are found, and so
+    is an entry that is not there or is no directory. **Where nothing else has the name, a start says
+    so with `PermissionDenied`** rather than `NotFound`; here both are `None`.
+
+**The path is answered as it was found.** It is relative where the entry is relative -- `./tool` for
+an empty one -- and a symbolic link is answered as itself rather than as what it points at, so a
+program that looks at the name it was started by sees the one it was asked for.
+
+`dir` is where the program would be started, as it is for `run`, and an empty one means wherever this
+program is. **A child is in its directory before it runs anything**, so a relative `program` and a
+relative entry are looked for from `dir`, and a relative answer is relative to it.
+
+    find_program("git")                                          // Some("/usr/bin/git")
+    find_program("tool", env = [Var("PATH", "/opt/tool/bin")])   // where a child given that PATH looks
+
+The name is text or bytes, and the path comes back as the same type. An entry that is not UTF-8 hides
+no other; a program found *in* one has a path no `string` holds, which is `None` for a text name, as
+it is for `sysl.env.get`, and is answered for the name's bytes: `find_program("tool".bytes)`.
+
+A text holding a zero byte is in no file's name, and is `None`. Nothing is started and nothing is
+kept: a file may come or go between this and a start, so a program that means to start one starts it
+and reads the error.
 
 ### `foreground_group`
 
@@ -494,7 +535,8 @@ taking the terminal back. Both come last so that every call written before them 
 It is `spawn` followed at once by `wait`, and is written as exactly that.
 
 The error half is for a child that could not be *started*: a program that is not there reports
-`NotFound`, one that is not executable reports `PermissionDenied`. **A program that ran and
+`NotFound`, and one that is not executable reports `PermissionDenied` -- for a name looked for on the
+`PATH`, where nothing further along it can be run either (`find_program`). **A program that ran and
 failed is `Ok`**, carrying a non-zero `Status`, because it did start and its exit status is an
 answer rather than a failure of this call. **A child that ran out of time is `Ok` too**, for the
 same reason and with `TimedOut`: this call did what it was asked, and what happened is about the
@@ -1128,13 +1170,13 @@ Neither way touches this program's own environment: the child's is built for it 
 as it starts.
 
 **`PATH` is the one whose effect starts before the child does.** A `PATH` among the variables
-decides where the program itself is looked for, as `execvp` in the child would look -- so a caller
-handing a child a `PATH` meant for *its* children should name the program by an absolute path.
-Consistent, and surprising exactly once. **A replaced environment with no `PATH` in it leaves the
-child none**, and a bare program name is then looked for on the system's default search path
-(`confstr(_CS_PATH)`: `/usr/bin:/bin:/usr/sbin:/sbin` on macOS, `/bin:/usr/bin` on glibc), which
-is where `execvp` looks in a process with no `PATH` -- never on this program's, since the child
-was asked to inherit nothing.
+decides where the program itself is looked for -- so a caller handing a child a `PATH` meant for
+*its* children should name the program by an absolute path. Consistent, and surprising exactly
+once. **A replaced environment with no `PATH` in it leaves the child none**, and a bare
+program name is then looked for on the system's default search path (`confstr(_CS_PATH)`:
+`/usr/bin:/bin:/usr/sbin:/sbin` on macOS, `/bin:/usr/bin` on glibc) -- never on this program's,
+since the child was asked to inherit nothing. A program that has no `PATH` itself looks on the same
+list. `find_program` answers which file that is, for the same variables.
 
 Both halves are text, or both are bytes: `Var("FILE".bytes, name)` hands over a value no `string`
 holds. `Var` written alone is the text one.

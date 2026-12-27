@@ -9,7 +9,7 @@ requires: "requires { libc }, requires { posix }"
 
 ## Index
 
-[`meminfo_available`](#meminfo_available) [`meminfo_field`](#meminfo_field) [`proc_available_memory`](#proc_available_memory) [`proc_exec`](#proc_exec) [`proc_exit_now`](#proc_exit_now) [`proc_fork`](#proc_fork) [`proc_get_id`](#proc_get_id) [`proc_get_open_files`](#proc_get_open_files) [`proc_getpgrp`](#proc_getpgrp) [`proc_group_id`](#proc_group_id) [`proc_group_name`](#proc_group_name) [`proc_hostname`](#proc_hostname) [`proc_kill`](#proc_kill) [`proc_list`](#proc_list) [`proc_pipe`](#proc_pipe) [`proc_poll`](#proc_poll) [`proc_poll_change`](#proc_poll_change) [`proc_poll_usage`](#proc_poll_usage) [`proc_raise_open_files`](#proc_raise_open_files) [`proc_resident`](#proc_resident) [`proc_set_id`](#proc_set_id) [`proc_set_open_files`](#proc_set_open_files) [`proc_setpgid`](#proc_setpgid) [`proc_setsid`](#proc_setsid) [`proc_spawn`](#proc_spawn) [`proc_tcgetpgrp`](#proc_tcgetpgrp) [`proc_tcgetpgrp_of`](#proc_tcgetpgrp_of) [`proc_tcsetpgrp`](#proc_tcsetpgrp) [`proc_temp_path`](#proc_temp_path) [`proc_total_memory`](#proc_total_memory) [`proc_user_account`](#proc_user_account) [`proc_user_account_named`](#proc_user_account_named) [`proc_user_id`](#proc_user_id) [`proc_user_name`](#proc_user_name) [`proc_wait`](#proc_wait) [`proc_wait_change`](#proc_wait_change) [`proc_wait_usage`](#proc_wait_usage) [`vm_available`](#vm_available)
+[`meminfo_available`](#meminfo_available) [`meminfo_field`](#meminfo_field) [`proc_available_memory`](#proc_available_memory) [`proc_exec`](#proc_exec) [`proc_exit_now`](#proc_exit_now) [`proc_find`](#proc_find) [`proc_fork`](#proc_fork) [`proc_get_id`](#proc_get_id) [`proc_get_open_files`](#proc_get_open_files) [`proc_getpgrp`](#proc_getpgrp) [`proc_group_id`](#proc_group_id) [`proc_group_name`](#proc_group_name) [`proc_hostname`](#proc_hostname) [`proc_kill`](#proc_kill) [`proc_list`](#proc_list) [`proc_pipe`](#proc_pipe) [`proc_poll`](#proc_poll) [`proc_poll_change`](#proc_poll_change) [`proc_poll_usage`](#proc_poll_usage) [`proc_raise_open_files`](#proc_raise_open_files) [`proc_resident`](#proc_resident) [`proc_set_id`](#proc_set_id) [`proc_set_open_files`](#proc_set_open_files) [`proc_setpgid`](#proc_setpgid) [`proc_setsid`](#proc_setsid) [`proc_spawn`](#proc_spawn) [`proc_tcgetpgrp`](#proc_tcgetpgrp) [`proc_tcgetpgrp_of`](#proc_tcgetpgrp_of) [`proc_tcsetpgrp`](#proc_tcsetpgrp) [`proc_temp_path`](#proc_temp_path) [`proc_total_memory`](#proc_total_memory) [`proc_user_account`](#proc_user_account) [`proc_user_account_named`](#proc_user_account_named) [`proc_user_id`](#proc_user_id) [`proc_user_name`](#proc_user_name) [`proc_wait`](#proc_wait) [`proc_wait_change`](#proc_wait_change) [`proc_wait_usage`](#proc_wait_usage) [`vm_available`](#vm_available)
 
 ## Functions
 
@@ -48,6 +48,12 @@ proc_exec(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp
 
 ```sysl
 proc_exit_now(code: int) -> never
+```
+
+### `proc_find`
+
+```sysl
+proc_find(path: *const u8, path_len: usize, envp: *const Text, envc: usize, inherit_env: int, dir: *const u8, dir_len: usize, into: *u8, room: usize) -> isize
 ```
 
 ### `proc_fork`

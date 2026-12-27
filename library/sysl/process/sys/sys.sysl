@@ -23,7 +23,7 @@ module sysl.process.sys
 //
 // **A hook answers one integer: what it did, or what went wrong** -- the contract of every `*.sys`
 // module (`sysl.fs.sys`, `sysl.io.sys`).
-// Zero or more is success: a process id for `spawn` and `setsid`, a length for `temp_path`, a user or
+// Zero or more is success: a process id for `spawn` and `setsid`, a length for `temp_path` and `find`, a user or
 // group id for `get_id`, one or zero for `poll` and `poll_usage`, a process id or zero for `fork`, zero
 // for the others -- except `exec`, whose success is never seen, the program that would have read it
 // being gone, and `exit_now`, which answers nothing at all.
@@ -67,8 +67,11 @@ const ended_timed_out: int = 2
  * `argv` is `argc` texts and is the child's whole argument vector, its own name first. `envp` is
  * `envc` texts of the form `NAME=VALUE`: with `inherit_env` 1 they are added to this program's
  * environment, a later one replacing an earlier one of the same name, and with 0 they are the child's
- * whole environment. A `path` with no `/` in it is looked for on the `PATH` the child will have.
- * `dir` is where the child starts, and an empty one is wherever this program is.
+ * whole environment. A `path` with no `/` in it is looked for on the `PATH` the child will have, as
+ * `sysl.process.find_program` describes: things that may not be run are passed over, and the start is
+ * refused with `EACCES` where nothing else has the name.
+ * `dir` is where the child starts, and an empty one is wherever this program is; a relative `path`, and
+ * a relative directory on the `PATH`, are relative to it.
  *
  * `stdin_fd`, `stdout_fd` and `stderr_fd` become the child's descriptors 0, 1 and 2, and `-1` leaves
  * the one this program has. The caller's own descriptors are not changed.
@@ -107,6 +110,21 @@ private[sysl] extern "sysl_proc_spawn" spawn(path: *const u8, path_len: usize, a
                                              dir_len: usize, stdin_fd: int, stdout_fd: int,
                                              stderr_fd: int, started: *i64, pgid: i64,
                                              foreground: int, terminal: int) -> i64
+
+/** Writes the path of the file that `spawn`, handed the same `path`, `envp`, `inherit_env` and `dir`,
+ * would run into `into`, which has `room` bytes, and answers its length, or the failure's code negated:
+ * the one `spawn` would answer, `ENOENT` where nothing has that name and `EACCES` where only things that
+ * may not be run do.
+ *
+ * The path is as the child would name it: `path` itself where it holds a `/`, and otherwise the
+ * directory it was found in, as the `PATH` spells it, and the name -- so it is relative to `dir` where
+ * that directory is relative. A symbolic link is answered as itself, not as what it points at.
+ * **`exec` runs the same file** for an empty `dir`. A target that keeps no files to run answers
+ * `UNSUPPORTED`.
+ */
+private[sysl] extern "sysl_proc_find" find(path: *const u8, path_len: usize, envp: *const Text, envc: usize,
+                                           inherit_env: int, dir: *const u8, dir_len: usize,
+                                           into: *u8, room: usize) -> isize
 
 /** What `spawn` is handed as `pgid` to leave the child in this program's process group. */
 const group_inherit: i64 = -1
