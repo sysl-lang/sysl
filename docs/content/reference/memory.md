@@ -934,13 +934,23 @@ it is written through. So does writing another object into the field that held t
 address is stored after the object was put there. What only one branch puts in the table and only another stores
 the address in is fine too.
 
-**Nothing is seen to leave a buffer or a map**: an object that was pushed and popped again counts as still in it,
-so an address stored in the object, before the push or after the pop, is refused where the buffer is kept. Make the object that takes the address one
-that was never in the buffer.
+**An object taken out of a buffer is in it no longer**, where that leaves nothing in the buffer: a body that makes a
+buffer, puts one object in it and takes it out again (`pop`, `remove`, `swap_remove`, `clear`, `Option`'s `take`, or a
+function of the program's own that does one of these) may store an address in the object and keep the buffer. What is
+counted is how many are in there, up to two, and not which one came out, so where two were pushed and one was popped,
+either counts as still there. So does one that may not have been taken out on some way there, one taken from a buffer
+that is one of several in an array or another buffer, and any object in a buffer that has a second name, that was
+handed to something the check does not read, or that was not empty where the body declared it. Nothing is seen to leave
+a map. And an address stored in an object **before** the object is pushed is refused at the push, whatever is popped
+later: store it after the pop.
+
+An object a `weak T` refers to is not kept by it, so what holds only the `weak T` may be kept; the object read back
+out of it (`w.get()`) is held where that is put.
 
 **What the check does not see yet**, and accepts although a pointer is left behind:
 
-- an object holding the address of a local that is read back through a `weak T` (`kept = w.get()`);
+- an object put in another that is reached only through a third (`h.inner.t = t`, or `c.tables[0].open.push(t)`), where
+  the one it was put in is kept by another name;
 - what is read further in than one pointer through a struct built inside another struct's literal around a
   pointer parameter (`Outer(Inner(c))`, then `t.inner.c.d.p` in a callee handed `&t`);
 - a parameter put in a view that a struct's field holds, where the struct is handed over as a trait's object

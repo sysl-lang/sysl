@@ -704,6 +704,10 @@ private flow_piece(w: &FlowWalk, evs: Buf[FlowEv], st: &PathState, jumps: &Jumps
     for ev in evs
         if !ev.clear && !ev.loc.starts_with("j:") then apply_event(w, st, ev)
 
+    // A way out from inside leaves with as many in a container as there may be at any point of the piece.
+    for ev in evs
+        if ev.taken is Some(one) then st.occupied = now_occupied(st.occupied, one)
+
     if jumps.exits then flow_exit(w, st)
     if jumps.loops then flow_jump_any(w, st)
 
@@ -740,12 +744,67 @@ private flow_block(w: &FlowWalk, b: TBlock, st: &PathState)
 
     if b.result.is_some() && !st.dead then flow_expr(w, b.result.unwrap(), st)
 
-private flow_terms(w: &FlowWalk, cond: Buf[TCondTerm], st: &PathState)
-    for term in cond
-        term match
-            TCondTest(c) -> flow_piece(w, expr_events_at(w, c, st), st, expr_jumps(c))
-            TCondIs(subject, _, _) -> flow_piece(w, expr_events_at(w, subject, st), st, expr_jumps(subject))
+// What is held once every term of a condition has held, left in `st`, and what is held where one has not, answered
+// where that is another: a term is reached only where those before it held, so what it overwrites or takes out is still
+// there where one of them failed. A term that only stores leaves no less than there was before it.
+private flow_terms(w: &FlowWalk, cond: Buf[TCondTerm], st: &PathState) -> Option[&PathState]
+    var failed: Option[&PathState] = None
+
+    for i in 0..<cond.len()
+        val e = term_expr(cond[i])
+        val evs = expr_events_at(w, e, st)
+
+        if i > 0 && takes_back(evs) then failed = Some(met_with(failed, st))
+
+        flow_piece(w, evs, st, expr_jumps(e))
+    end for
+
+    failed.map(f -> join_states(f, st))
 end flow_terms
+
+private term_expr(term: TCondTerm) -> TExpr = term match
+    TCondTest(c) -> c
+    TCondIs(subject, _, _) -> subject
+
+private takes_back(evs: Buf[FlowEv]) -> bool
+    for ev in evs
+        if ev.clear then return true
+
+    false
+end takes_back
+
+private met_with(before: Option[&PathState], st: &PathState) -> &PathState =
+    if before is Some(b) then join_states(b, st) else copy_state(st)
+
+// What the containers that are followed hold once a loop's condition is asked again, on a way back to its head
+// (`keeps_taken.sysl`). What else the condition does is in the head already.
+private asked_again(w: &FlowWalk, cond: Buf[TCondTerm], st: &PathState)
+    if st.dead || st.occupied.is_empty() then return
+
+    var failed: Option[&PathState] = None
+
+    for i in 0..<cond.len()
+        val evs = expr_events_at(w, term_expr(cond[i]), st)
+
+        if i > 0 && takes_back(evs) then failed = Some(met_with(failed, st))
+
+        for ev in evs
+            if ev.taken is Some(_) then apply_event(w, st, ev)
+    end for
+
+    if failed is Some(f) then assign_state(st, join_states(f, st))
+end asked_again
+
+// A piece run at another time than the one it is walked at: a `do` loop's condition, walked before the body, and
+// what a loop that is no `while` asks on its way back. The containers it says are given up.
+private flow_untimely(w: &FlowWalk, e: TExpr, st: &PathState)
+    var evs: Buf[FlowEv] = buf()
+
+    for ev in expr_events_at(w, e, st)
+        evs.push(unsure_of(ev))
+
+    flow_piece(w, evs, st, expr_jumps(e))
+end flow_untimely
 
 private flow_flat(w: &FlowWalk, e: TExpr, st: &PathState) =
     flow_piece(w, expr_events_at(w, e, st), st, expr_jumps(e))
@@ -755,10 +814,9 @@ private flow_expr(w: &FlowWalk, e: TExpr, st: &PathState)
 
     *e.kind match
         TIf(cond, then_block, else_block, _) ->
-            flow_terms(w, cond, st)
-
+            val failed = flow_terms(w, cond, st)
             val a = copy_state(st)
-            val b = copy_state(st)
+            val b = copy_state(failed.unwrap_or(st))
 
             flow_if_arms(w, cond, a, b)
             flow_block(w, then_block, a)
@@ -776,7 +834,15 @@ private flow_expr(w: &FlowWalk, e: TExpr, st: &PathState)
                 val a = copy_state(st)
 
                 if arm.guard.is_none() then flow_arm(w, scrutinee, arm.patterns, true, a)
-                if arm.guard.is_some() then flow_flat(w, arm.guard.unwrap(), a)
+                if arm.guard is Some(g)
+                    val evs = expr_events_at(w, g, a)
+
+                    flow_piece(w, evs, a, expr_jumps(g))
+
+                    // A guard that fails has run all the same, and the next arm is what is reached.
+                    for ev in evs
+                        if ev.taken is Some(_) then apply_event(w, st, unsure_of(ev))
+                end if
 
                 flow_block(w, arm.body, a)
                 joined = join_states(joined, a)
@@ -790,10 +856,11 @@ private flow_expr(w: &FlowWalk, e: TExpr, st: &PathState)
                 flow_expr(w, x, st)
         TCheckedLoop(_, _, loop_expr) -> flow_expr(w, loop_expr, st)
         TWhile(cond, body, else_block, _) ->
-            flow_terms(w, cond, st)
-            flow_loop(w, st, body, buf(), else_block, true)
+            if flow_terms(w, cond, st) is Some(failed) then assign_state(st, failed)
+
+            flow_loop(w, st, body, buf(), else_block, true, cond)
         TDoWhile(body, cond, else_block, _) ->
-            flow_flat(w, cond, st)
+            flow_untimely(w, cond, st)
             flow_loop(w, st, body, buf(), else_block, true)
         TLoop(body, _) -> flow_loop(w, st, body, buf(), None, false)
         TFor(_, _, lo, hi, _, body, else_block, _) ->
@@ -805,12 +872,12 @@ private flow_expr(w: &FlowWalk, e: TExpr, st: &PathState)
             flow_loop(w, st, body, buf(), else_block, true)
         TIterate(_, _, init, next, _, body, else_block, _) ->
             flow_flat(w, init, st)
-            flow_flat(w, next, st)
+            flow_untimely(w, next, st)
             flow_loop(w, st, body, buf(), else_block, true)
         TCFor(init, cond, step, body, else_block, _) ->
             flow_stmts(w, init, st, false)
 
-            if cond.is_some() then flow_flat(w, cond.unwrap(), st)
+            if cond.is_some() then flow_untimely(w, cond.unwrap(), st)
 
             flow_loop(w, st, body, step, else_block, true)
         _ -> flow_flat(w, e, st)
@@ -886,7 +953,7 @@ private constant_of(e: TExpr) -> Option[BigInt] = *e.kind match
 // to the head joined in. It ends where its condition fails -- at the head, unless it is a `loop`,
 // which only a `break` leaves -- and at every `break`.
 private flow_loop(w: &FlowWalk, st: &PathState, body: Buf[TStmt], step: Buf[TStmt],
-                  else_block: Option[TBlock], may_end: bool)
+                  else_block: Option[TBlock], may_end: bool, cond: Buf[TCondTerm] = buf())
     var head = copy_state(st)
     val edges: &LoopEdges = LoopEdges(buf(), buf())
     var rounds = 0
@@ -907,10 +974,14 @@ private flow_loop(w: &FlowWalk, st: &PathState, body: Buf[TStmt], step: Buf[TStm
 
         var next = copy_state(head)
 
+        asked_again(w, cond, b)
+
         if !b.dead then next = join_states(next, b)
 
         for x in edges.backs
+            asked_again(w, cond, x)
             next = join_states(next, x)
+        end for
 
         rounds += 1
         walked_rounds += 1
