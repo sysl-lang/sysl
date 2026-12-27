@@ -1,0 +1,670 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **An object put in another that is reached only through a third is kept by the other's other names**
+// (`keeps_third.sysl`): `val u = h.h`, `h.h.t = t`, then `t.p = &n`, and `held = u` keeps the frame's `n`.
+// `reference/memory.md § A borrowed pointer cannot escape` is the specification.
+//
+// The axes: **what names the object in the middle** (a local, two, a `var`, a pattern's name, a loop's, a closure's
+// capture, another object, a buffer, nothing but the place, a parameter, a module variable) x **when** (before the put,
+// after it, with the object replaced since) x **who puts** (the body, a callee handed the middle, a callee handed the
+// outer one, a method) x **how it is reached** (a field, an element, an `Option`, a callee's answer, two objects down)
+// x **who keeps it** (a module variable, the caller by the answer, by a field, by a buffer).
+//
+// Every program refused here leaves a pointer into a frame that has gone, and ASan says so with the check off.
+
+private val tho_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+
+    static var zero = 0
+
+    struct Tx
+        p: *int
+
+    struct Cn
+        open: Buf[&Tx]
+
+    struct Cs
+        b: Buf[&Cn]
+
+    struct Hd
+        t: &Tx
+
+    struct Hh
+        h: &Hd
+
+    struct Top
+        m: &Hh
+
+    struct Two
+        a: &Hd
+        b: &Hd
+
+    struct Ho
+        o: Option[&Hd]
+
+    struct Hds
+        b: Buf[&Hd]
+
+    struct Hm
+        h: &Hd
+
+        set_in(*self, t: &Tx) = self.h.t = t
+
+    struct Nd
+        kids: Buf[&Nd]
+        p: *int
+
+    static var kt: Option[&Tx] = None
+    static var kc: Option[&Cn] = None
+    static var kh: Option[&Hd] = None
+    static var khh: Option[&Hh] = None
+    static var kn: Option[&Nd] = None
+    static var kp: *int = &zero
+    static var kf: Option[&Fn() -> int] = None
+
+    fill(h: &Hd, t: &Tx) = h.t = t
+    into(h: &Hh, t: &Tx) = h.h.t = t
+    push_in(c: &Cs, t: &Tx) = c.b[0].open.push(t)
+    inner(h: &Hh) -> &Hd = h.h
+    share(g: &Hh, h: &Hh) = g.h = h.h
+    fresh(t: &Tx) -> &Hd = Hd(t)
+    add(r: &Nd, k: &Nd) = r.kids.push(k)
+    under(r: &Nd, k: &Nd) = add(r.kids[0], k)
+
+    last(r: &Nd, k: &Nd)
+        val at = r.kids[0]
+
+        at.kids.push(k)
+    end last
+
+    """
+
+private tho_outcome(text: string, run: bool) -> (string, int)
+    val root = make_temp_dir("sysl-tho").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", tho_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = if run then capture(exe, [], "", [], true) else capture("true", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end tho_outcome
+
+// A body with a local `n`, an object `t` it made, an object `h` that holds another nothing names, and one `c` that
+// holds such another in a buffer.
+private tho_body(head: string, body: string) -> string = raw"""
+    """ + head + raw"""
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val h: &Hh = Hh(Hd(Tx(&zero)))
+        val c: &Cs = Cs(buf())
+
+        c.b.push(Cn(buf()))
+    """ + body + "\n"
+
+private tho_refused(cells: [](string, string, string), name: string = "t.p")
+    if xvr_no_library() then return
+
+    val said = s"'&n' is the address of a local of 'run', and 'run' lets it out of '$name'"
+
+    for cell in cells
+        val out = tho_outcome(tho_body(cell.0, cell.1) + cell.2, false)
+
+        assert_eq(out.1, -1, cell.1)
+        assert(out.0.index_of(said).is_some(), cell.1 + out.0)
+    end for
+end tho_refused
+
+private tho_accepted(cells: [](string, string, string), want: string = "")
+    if xvr_no_library() then return
+
+    for cell in cells
+        val out = tho_outcome(tho_body(cell.0, cell.1) + cell.2, true)
+
+        assert_eq(out.0, want, cell.1)
+        assert_eq(out.1, 0, cell.1)
+    end for
+end tho_accepted
+
+private val tho_run = raw"""
+    run()
+    """
+
+// -- refused --------------------------------------------------------------------------------------------
+
+@test("an object put in another through a field is kept by a local naming the other")
+tho_field()
+    tho_refused([
+        ("run()", raw"""
+        val u = h.h
+
+        h.h.t = t
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+
+        t.p = &n
+        h.h.t = t
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+
+        h.h.t = t
+        h.h = Hd(Tx(&zero))
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        h.h.t = t
+
+        val u = h.h
+
+        h.h = Hd(Tx(&zero))
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+        val v = h.h
+
+        u.t = t
+        t.p = &n
+        kh = Some(v)
+    """, tho_run),
+        ("run()", raw"""
+        var u: &Hd = Hd(Tx(&zero))
+
+        u = h.h
+        h.h.t = t
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+
+        if c.b.len() > 0 then h.h.t = t
+        t.p = &n
+        kh = Some(u)
+    """, tho_run)
+    ])
+end tho_field
+
+@test("an object put in another through its place is kept by whatever reads that place")
+tho_place()
+    tho_refused([
+        ("run()", raw"""
+        h.h.t = t
+        t.p = &n
+        kh = Some(h.h)
+    """, tho_run),
+        ("run()", raw"""
+        h.h.t = t
+        t.p = &n
+        println(c.b.len())
+        kh = Some(h.h)
+    """, tho_run),
+        ("run()", raw"""
+        kh = Some(h.h)
+        h.h.t = t
+        t.p = &n
+    """, tho_run)
+    ])
+end tho_place
+
+@test("an object pushed through an element of a buffer is kept by every name of the element")
+tho_element()
+    tho_refused([
+        ("run()", raw"""
+        val u = c.b[0]
+
+        c.b[0].open.push(t)
+        t.p = &n
+        kc = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val u = c.b[0]
+
+        c.b[0].open.push(t)
+        c.b.pop()
+        t.p = &n
+        kc = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val d: &Cn = Cn(buf())
+
+        c.b.pop()
+        c.b.push(d)
+        c.b[0].open.push(t)
+        c.b.pop()
+        t.p = &n
+        kc = Some(d)
+    """, tho_run),
+        ("run()", raw"""
+        val u = c.b[0]
+
+        for i in 0..<c.b.len()
+            c.b[i].open.push(t)
+
+        t.p = &n
+        kc = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val u = c.b[0]
+
+        for x in c.b
+            x.open.push(t)
+
+        t.p = &n
+        kc = Some(u)
+    """, tho_run)
+    ])
+end tho_element
+
+@test("a callee that puts an object through a third, or answers the other, is followed")
+tho_callee()
+    tho_refused([
+        ("run()", raw"""
+        val u = h.h
+
+        fill(h.h, t)
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+
+        into(h, t)
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val u = c.b[0]
+
+        push_in(c, t)
+        t.p = &n
+        kc = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val u = inner(h)
+
+        h.h.t = t
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+
+        inner(h).t = t
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val m: &Hm = Hm(Hd(Tx(&zero)))
+        val u = m.h
+
+        m.set_in(t)
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val g: &Hh = Hh(Hd(Tx(&zero)))
+
+        share(g, h)
+        h.h.t = t
+        t.p = &n
+        khh = Some(g)
+    """, tho_run)
+    ])
+end tho_callee
+
+@test("another object, a buffer, an Option, a pattern or a closure that holds the other keeps what is put in it")
+tho_other_holders()
+    tho_refused([
+        ("run()", raw"""
+        val g: &Hh = Hh(h.h)
+
+        h.h.t = t
+        t.p = &n
+        khh = Some(g)
+    """, tho_run),
+        ("run()", raw"""
+        val all: &Hds = Hds(buf())
+
+        all.b.push(h.h)
+        h.h.t = t
+        t.p = &n
+        kh = Some(all.b[0])
+    """, tho_run),
+        ("run()", raw"""
+        val all: Buf[&Hd] = buf()
+
+        all.push(h.h)
+        h.h.t = t
+        t.p = &n
+        kh = Some(all[0])
+    """, tho_run),
+        ("run()", raw"""
+        val d: &Hd = Hd(Tx(&zero))
+        val g: &Hh = Hh(d)
+
+        g.h.t = t
+        t.p = &n
+        kh = Some(d)
+    """, tho_run),
+        ("run()", raw"""
+        val o: &Ho = Ho(Some(Hd(Tx(&zero))))
+        val w = o.o
+
+        o.o.unwrap().t = t
+        o.o = None
+        t.p = &n
+        kh = w
+    """, tho_run),
+        ("run()", raw"""
+        val o: &Ho = Ho(Some(Hd(Tx(&zero))))
+        val u = o.o.unwrap()
+
+        if o.o is Some(x) then x.t = t
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val o: &Ho = Ho(Some(Hd(Tx(&zero))))
+
+        if o.o is Some(x)
+            o.o.unwrap().t = t
+            t.p = &n
+            kh = Some(x)
+        end if
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+
+        h.h.t = t
+        t.p = &n
+        kf = Some(() -> *u.t.p)
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+
+        h.h.t = t
+        t.p = &n
+        kp = u.t.p
+    """, tho_run)
+    ])
+end tho_other_holders
+
+@test("the other is kept by an answer, by a field or a buffer of the caller's, and where it came from outside")
+tho_outside()
+    tho_refused([
+        ("run() -> &Hd", raw"""
+        val u = h.h
+
+        h.h.t = t
+        t.p = &n
+        u
+    """, raw"""
+    kh = Some(run())
+    """),
+        ("run(k: &Hh)", raw"""
+        val u = h.h
+
+        h.h.t = t
+        t.p = &n
+        k.h = u
+    """, raw"""
+    run(Hh(Hd(Tx(&zero))))
+    """),
+        ("run(k: *Buf[&Hd])", raw"""
+        val u = h.h
+
+        h.h.t = t
+        t.p = &n
+        k.push(u)
+    """, raw"""
+    var all: Buf[&Hd] = buf()
+
+    run(&all)
+    """),
+        ("run(d: &Hd)", raw"""
+        val g: &Hh = Hh(d)
+
+        g.h.t = t
+        t.p = &n
+    """, raw"""
+    run(Hd(Tx(&zero)))
+    """),
+        ("run(d: &Hh)", raw"""
+        val g: &Hh = Hh(d.h)
+
+        g.h.t = t
+        t.p = &n
+    """, raw"""
+    run(Hh(Hd(Tx(&zero))))
+    """),
+        ("run()", raw"""
+        val g: &Hh = Hh(kh.unwrap())
+
+        g.h.t = t
+        t.p = &n
+    """, raw"""
+    kh = Some(Hd(Tx(&zero)))
+    run()
+    """)
+    ])
+end tho_outside
+
+@test("an object two objects down is kept by a name of either on the way")
+tho_deeper()
+    tho_refused([
+        ("run()", raw"""
+        val a: &Top = Top(Hh(Hd(Tx(&zero))))
+        val u = a.m
+
+        a.m.h.t = t
+        t.p = &n
+        kh = Some(u.h)
+    """, tho_run),
+        ("run()", raw"""
+        val a: &Top = Top(Hh(Hd(Tx(&zero))))
+        val u = a.m
+
+        a.m.h.t = t
+        t.p = &n
+        khh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val a: &Top = Top(Hh(Hd(Tx(&zero))))
+        val u = a.m.h
+
+        a.m.h.t = t
+        t.p = &n
+        kh = Some(u)
+    """, tho_run)
+    ])
+end tho_deeper
+
+@test("a node put under a child of a tree is kept by a name of the child, whoever goes down to it")
+tho_tree()
+    val head = raw"""
+        val root: &Nd = Nd(buf(), &zero)
+        val b: &Nd = Nd(buf(), &zero)
+
+        add(root, Nd(buf(), &zero))
+
+        val a = root.kids[0]
+
+    """
+    val tail = raw"""
+        b.p = &n
+        kn = Some(a)
+    """
+
+    tho_refused([
+        ("run()", head + "        root.kids[0].kids.push(b)\n" + tail, tho_run),
+        ("run()", head + "        under(root, b)\n" + tail, tho_run),
+        ("run()", head + "        last(root, b)\n" + tail, tho_run)
+    ], "b.p")
+    tho_accepted([
+        ("run()", head + "        root.kids.push(b)\n" + tail, tho_run),
+        ("run()", head + "        add(root, b)\n" + tail, tho_run)
+    ])
+end tho_tree
+
+// -- accepted -------------------------------------------------------------------------------------------
+
+@test("a name of the other that stays in the frame, or has no address of the frame's to lead to, keeps nothing")
+tho_stays()
+    tho_accepted([
+        ("run()", raw"""
+        val u = h.h
+
+        h.h.t = t
+        t.p = &n
+        println(*u.t.p)
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+
+        h.h.t = t
+        t.p = &n
+        println(*u.t.p)
+        kh = Some(Hd(Tx(&zero)))
+    """, tho_run),
+        ("run()", raw"""
+        var u = h.h
+
+        h.h.t = t
+        t.p = &n
+        println(*u.t.p)
+        u = Hd(Tx(&zero))
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+
+        h.h.t = t
+        t.p = &n
+        println(*t.p)
+        t.p = &zero
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+
+        kh = Some(u)
+        h.h.t = t
+        t.p = &n
+        println(*u.t.p)
+        kh = None
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+
+        u.t = t
+        u.t = Tx(&zero)
+        t.p = &n
+        println(*t.p)
+        kh = Some(h.h)
+    """, tho_run),
+        ("run()", raw"""
+        val u = h.h
+        val old = u.t
+
+        h.h.t = t
+        t.p = &n
+        println(*u.t.p)
+        kt = Some(old)
+    """, tho_run)
+    ], "1\n")
+end tho_stays
+
+@test("a name of another object than the one put in keeps nothing of it")
+tho_another()
+    tho_accepted([
+        ("run()", raw"""
+        val u = h.h
+
+        h.h = Hd(Tx(&zero))
+        h.h.t = t
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val g: &Hh = Hh(Hd(Tx(&zero)))
+        val u = g.h
+
+        h.h.t = t
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val g: &Hh = Hh(Hd(Tx(&zero)))
+        val u = g.h
+
+        fill(h.h, t)
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val g: &Two = Two(Hd(Tx(&zero)), Hd(Tx(&zero)))
+        val u = g.a
+
+        g.b.t = t
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        kh = Some(h.h)
+        h.h = Hd(Tx(&zero))
+        h.h.t = t
+        t.p = &n
+    """, tho_run),
+        ("run()", raw"""
+        val u = c.b.pop().unwrap()
+
+        c.b.push(Cn(buf()))
+        c.b[0].open.push(t)
+        t.p = &n
+        kc = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val s: &Tx = Tx(&zero)
+        val g: &Hh = Hh(fresh(s))
+        val u = fresh(s)
+
+        g.h.t = t
+        t.p = &n
+        kh = Some(u)
+    """, tho_run),
+        ("run()", raw"""
+        val g: &Hh = Hh(kh.unwrap())
+
+        kh = None
+        g.h.t = t
+        t.p = &n
+    """, raw"""
+    kh = Some(Hd(Tx(&zero)))
+    run()
+    """)
+    ])
+end tho_another

@@ -947,10 +947,15 @@ later: store it after the pop.
 An object a `weak T` refers to is not kept by it, so what holds only the `weak T` may be kept; the object read back
 out of it (`w.get()`) is held where that is put.
 
+**An object put in another is held by every name of the other**, where it was put there through a third object too:
+after `val u = h.inner`, `h.inner.t = t` puts `t` in what `u` names, so `held = u` lets out an address in `t`. The
+other names may be locals, fields and elements of other objects, what a callee copied, or a parameter or a module
+variable `h.inner` was made from; one that names a different object (`h.inner` was written over first, or `h` has
+another field) holds nothing of it. The elements of a buffer are not told apart, nor are two buffers of one object:
+what is put through one element may be in any that was read out before.
+
 **What the check does not see yet**, and accepts although a pointer is left behind:
 
-- an object put in another that is reached only through a third (`h.inner.t = t`, or `c.tables[0].open.push(t)`), where
-  the one it was put in is kept by another name;
 - what is read further in than one pointer through a struct built inside another struct's literal around a
   pointer parameter (`Outer(Inner(c))`, then `t.inner.c.d.p` in a callee handed `&t`);
 - a parameter put in a view that a struct's field holds, where the struct is handed over as a trait's object
