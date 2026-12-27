@@ -499,7 +499,14 @@ index_expr(cx: &Analyzer, span: Span, receiver: Expr, index: Expr,
     // own -- an array, or a container indexed through a trait -- is indexed as that thing, so `p[i]`
     // means what `p.at(i)` and `(*p)[i]` mean rather than the `i`th container along.
     val tr = repr(texpr_type(raw)) match
-        Ptr(inner, _, _) -> if pointee_indexes(cx, *inner) then auto_deref(cx, raw) else raw
+        Ptr(inner, _, _) ->
+            // A container finds its own elements; an array and a bare element are stepped over here.
+            val through = pointee_indexes(cx, *inner)
+            val stepped = !through || element(repr(*inner)).is_some()
+
+            if stepped && !stride_known(cx, span, "p[i]", *inner) then return bad_expr(span)
+
+            if through then auto_deref(cx, raw) else raw
         _ -> auto_deref(cx, raw)
 
     repr(texpr_type(tr)) match
@@ -1157,7 +1164,7 @@ private slice_elem(cx: &Analyzer, span: Span, rt: Type, hi: Option[Expr]) -> Opt
         // `T = [4]int` views `[4]int`s rather than the first one's `int`s.
         Ptr(inner, _, _) ->
             pointee_array(cx, *inner) match
-                Some(e) -> return Some(e)
+                Some(e) -> return if stride_known(cx, span, "p[a..<b]", e) then Some(e) else None
                 None ->
                     if hi.is_none() then
                         cx.fault(span, s"a ${type_show(rt)} carries no length, so a view of one " +
@@ -1165,6 +1172,8 @@ private slice_elem(cx: &Analyzer, span: Span, rt: Type, hi: Option[Expr]) -> Opt
                                  "that are really there")
 
                         return None
+
+                    if !stride_known(cx, span, "p[a..<b]", *inner) then return None
 
                     return Some(*inner)
         _ -> ()
@@ -1292,6 +1301,9 @@ end diverging_part_types
 // a mistake rather than a silent narrowing.
 layout_of(cx: &Analyzer, span: Span, op: string, t: TypeRef, expected: Option[Type]) -> TExpr
     val ty = resolve_type(cx.an, cx.scope, t, cx.subst)
+
+    if !measurable(cx, span, ty) then return bad_expr(span)
+
     val v = layout_bytes(cx, op, ty)
 
     if v.is_none()
@@ -1311,6 +1323,9 @@ end layout_of
 // `offsetof(T, field)` folds for the same reason and under the same deferral.
 offset_of(cx: &Analyzer, span: Span, t: TypeRef, field: string, expected: Option[Type]) -> TExpr
     val ty = resolve_type(cx.an, cx.scope, t, cx.subst)
+
+    if !measurable(cx, span, ty) then return bad_expr(span)
+
     val refusals = cx.an.const_refusals
     val v = offset_bytes(cx, span, ty, field)
 

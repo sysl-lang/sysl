@@ -4189,8 +4189,9 @@ println(c_closedir(d))
 0
 ```
 
-Nothing in sysl lays a `Dir` out; the storage is libc's. An *ordinary* struct with no body stays an
-error, and says which word to add.
+Nothing in sysl lays a `Dir` out; the storage is libc's. So the module
+declaring it cannot build, dereference or measure one either. An *ordinary* struct with no body stays
+an error, and says which word to add.
 
 **A C caller is outside every module, so a generated header keeps the same promise.** An `@export`ed
 opaque struct is declared there as a tag with no body — `typedef struct mylib_handle mylib_handle;` —
@@ -4202,6 +4203,22 @@ element, an array, a slice, a `&`, a type argument, a by-value parameter or resu
 reading or writing a field, a pattern naming the fields, a dereference, `sizeof`, `alignof`,
 `offsetof`, and a by-value `self` method. Every one of them needs a size or an offset, which is the
 single fact being withheld, so they are one diagnostic rather than fifteen.
+
+**Pointer arithmetic needs the size too**, so `p - q`, `p[i]` (`p[0]` and `&p[i]` with it) and
+`p[a..<b]` are refused wherever the pointee's layout is withheld, as C refuses them on a pointer to an
+incomplete type. A generic that steps a `*T` is refused at a `T` with no fields, naming the instance.
+Comparing two pointers, `usize(p)` and stepping a `**Name` need no size and stay; a distance or an
+offset in bytes goes through the `*u8` that `ptr_cast` makes.
+
+```sysl
+opaque struct Dir
+
+gap(p: *Dir, q: *Dir) -> isize = p - q
+```
+
+```error
+'p - q' over a '*Dir' needs the size of 'Dir', which is not known here
+```
 
 **The by-value `self` method is the case worth stating outright**, because it looks like a call and
 is not. The *function* was compiled by the library; what crosses the boundary is the **caller's

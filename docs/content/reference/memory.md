@@ -734,6 +734,11 @@ leak(out: **int)
 '&n' is the address of a local of 'leak', and it is stored in '*out', which outlives 'leak' — store the value itself, or storage that lasts
 ```
 
+**What is read through a pointer into the frame's own storage is what that storage holds**: with
+`val p = &c`, where `c` is a local and `c.other` was given `&n`, `p.other` is `&n`, and may leave the
+function no more than `&n` may. It is judged by the field that is read, so another field of `c`, holding
+an address that outlives the function, may leave.
+
 **Storage the frame cannot show is its own is foreign.** A place reached through what a call answered
 — `current().p`, a chain of calls, a trait object's answer, a local bound to any of them, an element of
 a `Buf` — may be held by someone else long after the frame is gone. A call that answers its argument is
@@ -4706,7 +4711,9 @@ stays `&p[n]`**: `p + n` is not spelled, and `p + q` names no address. Two point
 the ordinary matching-types rule, and **a `&T` has no arithmetic of its own**: an operator reads it
 through to its referent ([generics](/reference/generics/#operators-see-through-a-reference)), so two
 `&Point`s subtract only where `Point` does, and the refusal names `Point`. Whether two pointers into
-unrelated objects may be subtracted is the programmer's business.
+unrelated objects may be subtracted is the programmer's business. A pointer to an `opaque` struct
+whose size is not known where the arithmetic is written has none
+([foreign interface](/reference/ffi/#opaque--withholding-a-layout)).
 
 ```sysl
 var buf: [8]int = [10, 20, 30, 40, 50, 60, 70, 80]
@@ -5632,8 +5639,9 @@ f[T](v: []volatile T) = ()
 ## Recursive types
 
 A type may reach itself **through an indirection**, and only through one. The rule is **per cycle**: a
-cycle is legal as soon as one edge on it is a `*T`, a `&T` or a `[]T` (a view points at its elements;
-a fixed `[4]T` holds them). Mutually recursive types work, in either declaration order.
+cycle is legal as soon as one edge on it is a `*T`, a `&T`, a `[]T` (a view points at its elements;
+a fixed `[4]T` holds them) or the signature of a function pointer. Mutually recursive types work, in
+either declaration order.
 
 ```sysl
 struct Node
@@ -5651,6 +5659,46 @@ type 'Node' contains itself, so it has no finite size
 `Buf[T]` reaches its elements through a `[]T`, so `enum Json` with `Arr(items: Buf[Json])` is finite,
 and so is a cycle `Json` → `Buf[Member]` → `Member` → `Json`. A generic holding its parameter **by
 value** (`struct Wrap[T]` with a field `x: T`) closes the cycle, and the refusal names the field.
+
+**A function pointer holds nothing its signature names.** It is one address, so a struct may carry a
+[`*extern`](/reference/ffi/#a-functions-address--externa-b---r) that takes or answers that very
+struct by value, itself or inside another type, as C's may; a closure's type, `&Fn(Step) -> Step`, is
+an indirection for the same reason.
+
+```sysl
+struct Step
+    count: int
+    next: *extern(Step) -> Step
+
+@export
+advance(s: Step) -> Step = Step(s.count + 1, s.next)
+
+val s = Step(0, &advance)
+
+println(s.next(s.next(s)).count, sizeof(Step) == 2 * sizeof(*u8))
+```
+
+```output
+2 true
+```
+
+**A generic that reaches itself at a bigger type is refused**, whatever stands between: its instances
+would never end, so an indirection does not help.
+
+```sysl
+struct Nested[T]
+    value: T
+    next: *Nested[Option[T]]
+
+println(1)
+```
+
+```error
+the type here asks for 'Nested' at a new type at every level
+```
+
+[Monomorphization](/reference/generics/#monomorphization) gives the rule and its limit, which is the
+one a function that calls itself at a bigger type is held to.
 
 ## What a count costs
 
