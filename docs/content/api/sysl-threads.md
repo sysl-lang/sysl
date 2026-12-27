@@ -79,7 +79,10 @@ A function rather than an associated `new`, because the element type is inferred
 
 **The slice is read here and not kept**: what is stored is its address and its length, so that the
 channel may cross a domain. The storage has to outlive every thread that holds the channel, which is
-the same contract `spawn(&body, &state)` already has with whatever `state` points at.
+the same contract `spawn(&body, &state)` already has with whatever `state` points at: a module-level
+`static var slots`, or a local array of the scope the threads are joined in. A slice of a local array, or
+an array literal, that the channel would outlive is refused where the channel leaves; storage reached
+through a `Buf` or a `[]T` parameter is the caller's to keep.
 
 ### `current`
 
