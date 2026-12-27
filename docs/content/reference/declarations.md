@@ -1224,11 +1224,40 @@ println(note(Log(buf(), 0)))
 ```
 
 ```error
-this call to 'add' changes 'log', a copy of what the caller passed, and storage the copy shares with the caller's value, so the caller's value is left half changed: what it writes to 'count' is lost — take 'log: *Log' to change the caller's value, or return the changed value
+this call to 'add' changes 'log', a copy of what the caller passed, and storage the copy shares with the caller's value, so the caller's value is left half changed: what it writes to 'count' is lost — take 'log: *Log' to change the caller's value, or copy 'log' into a 'var' first if a separate value is wanted
 ```
 
-`note(log: *Log)`, called as `note(&log)`, changes the caller's value whole. A body that hands the
-changed copy back, whole or in part, is accepted:
+There are two ways out. `note(log: *Log)`, called as `note(&log)`, changes the caller's value whole.
+**A copy named with `var` says that a separate value is wanted**, and any call on it is accepted. It is
+the right form where the caller hands over a value it has no more use for, as here. The copy is still
+one level deep, so what its `Buf` refers to is still the caller's too:
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+struct Log
+    lines: Buf[string]
+    count: int
+
+    add(*self, line: string) -> int
+        self.lines.push(line)
+        self.count += 1
+        self.count
+
+note(log: Log) -> int
+    var mine = log
+
+    mine.add("started")
+    mine.add("stopped")
+
+println(note(Log(buf(), 0)))
+```
+
+```output
+2
+```
+
+A body that hands the changed parameter back, whole or in part, is accepted as well:
 
 ```sysl
 import sysl.buf.{Buf, buf}
@@ -1258,12 +1287,34 @@ println(log.count, log.lines.len())
 What the method does is read from its body and the bodies it calls, a trait's method reached through a
 bound included; a call through a trait object counts as writing where every implementation in the
 program writes. **Both halves have to change**: a method that moves only the copy, or changes only what
-is shared (a `push` into a `Buf` field), leaves the caller's value whole and is accepted. A copy made in
-the body of a field, an element or a parameter (`var c = self.log`) is held to the same rule, unless it
-is stored back or handed on. **An iterator taken by value is the rest of its sequence, handed over**, so
-`next()` on an `Iterate` is always accepted, whatever else it moves. Accepted too is a method that puts
-storage of its own in the field before writing it, and a call made after the body has done so
-(`log.lines = log.lines.copy()`). An atomic write does not count, since what it writes is made to be
+is shared (a `push` into a `Buf` field), leaves the caller's value whole and is accepted. A by-value
+`self` is a parameter like any other, and so is a field of one (`self.log.add("x")`). **An iterator
+taken by value is the rest of its sequence, handed over**, so `next()` on an `Iterate` is always
+accepted, whatever else it moves.
+
+**A method that writes only storage of its own is accepted**: one that puts a new `Buf` in the field
+before writing it, or that copies what a reference refers to unless
+[`is_unique()`](/reference/memory/#asking-whether-a-reference-is-the-only-one) says nobody else holds it. So a
+persistent vector taken by value may be changed in place, and the caller's keeps what it had:
+
+```sysl
+import sysl.container.{PVec, pvec_of}
+
+longer(v: PVec[int]) -> usize
+    v.push_mut(4)
+    v.len()
+
+val v: PVec[int] = pvec_of([1, 2, 3])
+
+println(longer(v), v.len())
+```
+
+```output
+4 3
+```
+
+A call made after the body has given the parameter storage of its own (`log.lines = log.lines.copy()`)
+is accepted for the same reason. An atomic write does not count, since what it writes is made to be
 shared, and neither does what a C function or a closure may write, which the compiler does not see. As
 above, a parameter that may be reached under another name is not followed.
 
