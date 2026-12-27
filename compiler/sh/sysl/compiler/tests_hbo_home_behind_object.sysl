@@ -412,7 +412,9 @@ private hbo_cores(begin: string, after: string = "") -> string =
         "trait Bus\n    at(*self, k: int) -> *Core\n\n" +
         "impl Bus for M\n    at(*self, k: int) -> *Core = &self.cores[k]\n\n" +
         "struct Wire\n    bus: *Bus\n\n" +
-        "static var zero = 0\nstatic var out: *int = &zero\nstatic var last: *Core = null\n\n" +
+        "static var zero = 0\nstatic var out: *int = &zero\nstatic var last: *Core = null\n" +
+        "static var spare: Core = Core(9, false, null, &zero, &zero, null, null, Two(null, null))\n\n" +
+        "link(c: *Core) = c.peer = &spare\n\n" +
         "plain(c: *Core) -> *int = if c.live then c.mem.tables[0] else &c.mem.table\n\n" +
         s"begin(c: *Core, w: *Wire)\n    $begin\n\n" +
         "step(c: *Core, w: *Wire)\n    begin(c, w)\n    begin(c.peer, w)\n\n" +
@@ -424,19 +426,21 @@ private hbo_cores(begin: string, after: string = "") -> string =
         "    one.cores[0].mem = &one.mem\n    one.cores[1].mem = &one.mem\n    batch(&one)\n" +
         "    println(*one.cores[1].pages)\nend s\n\ns()\n"
 
-// Two cores that hold each other, each keeping in itself what it read out of itself.
-// TODO: un-ignore when a place a callee reaches through `c.peer` is said to be one its parameter reaches: it has no
-// name today (`translate_loc`), so a frame that owns everything there (`frame_closed`) is told it is anywhere at
-// all. A frame has to see a callee point its storage at module storage first (`afd_callee_links_outside`).
-@test(ignore: "refused: what a callee stores through 'c.peer' is not known to stay in what the frame owns")
+@test("two cores that hold each other, each keeping in itself what it read out of itself")
 hbo_cores_in_place()
     hbo_prints(hbo_cores("c.held = c.pages\n    c.pages = c.held"), "7\n")
     hbo_prints(hbo_cores("val seen = c.pages\n\n    c.pages = c.other\n    c.pages = seen"), "7\n")
-    hbo_prints(hbo_cores("if c.peer != null then c.peer.held = c.peer.pages"), "7\n")
 end hbo_cores_in_place
 
-// TODO: un-ignore with `hbo_cores_in_place`, for the same reason: the same where what a core keeps is one value or another, by a branch, a local and a callee's answer.
-@test(ignore: "refused: what a callee stores through 'c.peer' is not known to stay in what the frame owns")
+// TODO: un-ignore when a frame that links the two cores itself and then lends them is told that what a callee read
+// out of `c.peer.peer` and put back there never left it: the same callee is accepted where the cores are locals
+// linked by the frame that lends them (`hbo_ring_kept`), and where it is only ever handed `c`, not `c.peer`.
+@test("the same where a core keeps in its peer what it read out of its peer",
+      ignore: "refused: 'batch' is said to let out what it stored in 'm.cores[…].peer'")
+hbo_cores_in_the_peer() =
+    hbo_prints(hbo_cores("if c.peer != null then c.peer.held = c.peer.pages"), "7\n")
+
+@test("the same where what a core keeps is one value or another, by a branch, a local and a callee's answer")
 hbo_cores_by_branch()
     hbo_prints(hbo_cores("c.pages = if c.live then c.other else &c.mem.table\n    c.held = c.pages"), "7\n")
     hbo_prints(hbo_cores("val t = if c.live then c.other else &c.mem.table\n\n    c.pages = t\n    c.held = c.pages"), "7\n")
@@ -454,6 +458,44 @@ hbo_cores_let_out()
     hbo_refused(hbo_cores("c.held = c.pages\n    out = c.peer.held"), held)
     hbo_refused(hbo_cores("c.pages = plain(c)", "\n    out = m.cores[1].pages"), held)
 end hbo_cores_let_out
+
+@test("two cores that hold each other, where one is pointed at module storage before what it read is put there")
+hbo_cores_linked_outside()
+    val held = "'batch' "
+
+    hbo_refused(hbo_cores("c.peer = &spare\n    c.peer.held = c.pages"), held)
+    hbo_refused(hbo_cores("if c.live then c.peer = &spare\n\n    c.peer.held = c.pages"), held)
+    hbo_refused(hbo_cores("link(c)\n    c.peer.held = c.pages"), held)
+end hbo_cores_linked_outside
+
+// Two locals that hold each other, lent to a callee that hands one on to another by the pointer it read.
+private hbo_ring(decls: string, after: string) -> string =
+    "struct Core\n    pages: *int\n    held: *int\n    peer: *Core\n\nstatic var zero = 0\nstatic var out: *int = &zero\n" +
+        "static var glob: Core = Core(&zero, &zero, null)\n\n" + decls +
+        "\n\ns()\n    var x = 7\n    var b = Core(&x, &x, null)\n    var a = Core(&x, &x, null)\n\n" +
+        s"    a.peer = &b\n    b.peer = &a\n    step(&a)\n    $after\nend s\n\ns()\n"
+
+private const hbo_put: string = "put(c: *Core) = c.held = c.pages\n"
+private const hbo_give: string = "give(c: *Core, to: *Core) = to.held = c.pages\n"
+
+@test("what a callee puts through a pointer it was handed out of a ring of locals stays in the ring")
+hbo_ring_kept()
+    hbo_prints(hbo_ring(hbo_put + "step(c: *Core) = put(c.peer)", "println(*b.held)"), "7\n")
+    hbo_prints(hbo_ring("own(c: *Core) = c.peer.held = c.peer.pages\nstep(c: *Core) = own(c.peer)", "println(*a.held)"), "7\n")
+    hbo_prints(hbo_ring(hbo_put + "next(c: *Core) = put(c.peer)\nstep(c: *Core) = next(c.peer)", "println(*a.held)"), "7\n")
+end hbo_ring_kept
+
+@test("and is let out where it is read back out of the ring, or the ring was opened")
+hbo_ring_let_out()
+    hbo_refused(hbo_ring(hbo_put + "step(c: *Core) = put(c.peer)", "out = b.held"), "'b.held'")
+    hbo_refused(hbo_ring(hbo_put + "look(c: *Core) = out = c.held\nstep(c: *Core) = put(c.peer)", "look(&b)"), "outlive the call")
+    hbo_refused(hbo_ring("own(c: *Core) = c.peer.held = c.peer.pages\nstep(c: *Core)\n    own(c.peer)\n    out = c.held\n",
+                         "println(x)"), "'step' ")
+    hbo_refused(hbo_ring(hbo_give + "step(c: *Core)\n    c.peer = &glob\n    give(c, c.peer)\n", "println(x)"), "'step' ")
+    hbo_refused(hbo_ring(hbo_give + "step(c: *Core)\n    c.peer.peer = &glob\n    give(c, c.peer.peer)\n", "println(x)"),
+                "'step' ")
+    hbo_refused(hbo_ring("put(c: *Core) = glob.held = c.pages\nstep(c: *Core) = put(c.peer)", "println(x)"), "'step' ")
+end hbo_ring_let_out
 
 @test("held as part of a struct, which is read a part at a time, and then let out")
 hbo_cores_let_out_of_a_part()
