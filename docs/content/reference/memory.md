@@ -734,6 +734,11 @@ leak(out: **int)
 '&n' is the address of a local of 'leak', and it is stored in '*out', which outlives 'leak' — store the value itself, or storage that lasts
 ```
 
+**What is read through a pointer into the frame's own storage is what that storage holds**: with
+`val p = &c`, where `c` is a local and `c.other` was given `&n`, `p.other` is `&n`, and may leave the
+function no more than `&n` may. It is judged by the field that is read, so another field of `c`, holding
+an address that outlives the function, may leave.
+
 **Storage the frame cannot show is its own is foreign.** A place reached through what a call answered
 — `current().p`, a chain of calls, a trait object's answer, a local bound to any of them, an element of
 a `Buf` — may be held by someone else long after the frame is gone. A call that answers its argument is
@@ -4722,6 +4727,9 @@ which asks for no such thing.
 **Elements that occupy no bytes are no distance apart**: `p - q` of two `*unit`s is `0`, whatever the
 two addresses are, since `&p[n]` is `p` for every `n`.
 
+A pointer to an `opaque` struct whose size is not known where the arithmetic is written has none
+([foreign interface](/reference/ffi/#opaque--withholding-a-layout)).
+
 ```sysl
 var buf: [8]int = [10, 20, 30, 40, 50, 60, 70, 80]
 var base = &buf[0]
@@ -5703,6 +5711,24 @@ println(s.next(s.next(s)).count, sizeof(Step) == 2 * sizeof(*u8))
 ```output
 2 true
 ```
+
+**A generic that reaches itself at a bigger type is refused**, whatever stands between: its instances
+would never end, so an indirection does not help.
+
+```sysl
+struct Nested[T]
+    value: T
+    next: *Nested[Option[T]]
+
+println(1)
+```
+
+```error
+the type here asks for 'Nested' at a new type at every level
+```
+
+[Monomorphization](/reference/generics/#monomorphization) gives the rule and its limit, which is the
+one a function that calls itself at a bigger type is held to.
 
 ## What a count costs
 

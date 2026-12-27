@@ -667,48 +667,74 @@ private drain_pending(a: &Analysis, funcs: *Buf[TFunc])
 
         a.tables.members.pending = buf()
 
-        for job in work
-            if !within_instantiation_limit(a, job) then continue
-
-            // A generic nested function's instantiation is read in the frame its group was written in.
-            val nested = a.tables.nested_generics.get(job.name)
-
-            if nested.is_some()
-                val said = a.complaints()
-                val refused = said > 0 && !instance_bounds_met(a, job)
-
-                funcs.push(nested_instance_body(a, nested.unwrap(), job.name, job.subst))
-
-                if refused then a.restore_complaints(said)
-
-                // Its instance names are the refused base with the type arguments mangled on.
-                for base in a.tables.members.bad_generics
-                    if job.name.starts_with(base + ".") then a.restore_complaints(said)
-
-                continue
-
-            val cx = analyzer_for(a, job.scope)
-
-            cx.subst = job.subst
-
-            // An instantiation of a generic refused at its definition adds nothing to what was said
-            // there (`bad_generics`): a member is filed by its own key, a free function by its
-            // module's.
-            val mark = a.complaints()
-            val refused = mark > 0 && !instance_bounds_met(a, job)
-
-            funcs.push(analyze_instance_in(a, cx, job.name, job.decl))
-
-            val bad = a.tables.members.bad_generics
-
-            if refused || holds_string(bad, job.decl.name) ||
-                    holds_string(bad, module_qualify(job.scope.module_name, job.decl.name)) then
-                a.restore_complaints(mark)
+        for job in work do drain_one(a, job, funcs)
 
         // Typing a body may have made a type real whose destructor is generic.
         queue_generic_drops(a)
         guard += 1
 end drain_pending
+
+// One instantiation's body typed, or refused where it is one more of a chain that never ends.
+//
+// **Where it is already some levels down such a chain, what its body asked for is typed next**, before
+// anything else that waits: see `InstantiationChaseFrom`.
+private drain_one(a: &Analysis, job: PendingInst, funcs: *Buf[TFunc])
+    val levels = instantiation_levels(a, job)
+
+    if levels == 0 then return
+
+    val before = a.tables.members.pending.len()
+
+    type_instance(a, job, funcs)
+
+    if levels < InstantiationChaseFrom then return
+
+    var asked: Buf[PendingInst] = buf()
+
+    for i in before..<a.tables.members.pending.len()
+        asked.push(a.tables.members.pending[i])
+
+    a.tables.members.pending.truncate(before)
+
+    for next in asked do drain_one(a, next, funcs)
+end drain_one
+
+private type_instance(a: &Analysis, job: PendingInst, funcs: *Buf[TFunc])
+    // A generic nested function's instantiation is read in the frame its group was written in.
+    val nested = a.tables.nested_generics.get(job.name)
+
+    if nested.is_some()
+        val said = a.complaints()
+        val refused = said > 0 && !instance_bounds_met(a, job)
+
+        funcs.push(nested_instance_body(a, nested.unwrap(), job.name, job.subst))
+
+        if refused then a.restore_complaints(said)
+
+        // Its instance names are the refused base with the type arguments mangled on.
+        for base in a.tables.members.bad_generics
+            if job.name.starts_with(base + ".") then a.restore_complaints(said)
+
+        return
+    end if
+
+    val cx = analyzer_for(a, job.scope)
+
+    cx.subst = job.subst
+
+    // An instantiation of a generic refused at its definition adds nothing to what was said there
+    // (`bad_generics`): a member is filed by its own key, a free function by its module's.
+    val mark = a.complaints()
+    val refused = mark > 0 && !instance_bounds_met(a, job)
+
+    funcs.push(analyze_instance_in(a, cx, job.name, job.decl))
+
+    val bad = a.tables.members.bad_generics
+
+    if refused || holds_string(bad, job.decl.name) ||
+            holds_string(bad, module_qualify(job.scope.module_name, job.decl.name)) then
+        a.restore_complaints(mark)
+end type_instance
 
 // Whether an instantiation's arguments meet what its declaration asked of them -- the type's own
 // bounds, a member's, and those of the `impl` naming no trait that brought it -- asked quietly.
