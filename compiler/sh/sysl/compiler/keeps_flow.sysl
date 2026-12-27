@@ -164,6 +164,10 @@ struct FlowWalk
     // Told the state of a way out, with what it answers where it answers something, before anything held there
     // is added to `out_pending` (`keeps_boxes.sysl`). Set only for a body whose boxes are followed.
     leaves: Option[&Fn(&PathState, Option[TExpr]) -> unit] = None
+
+    // The statements such a body holds back until it leaves, which are asked again with what is held then: a box put
+    // in a container since is what `defer held = c` keeps.
+    late: Buf[TStmt] = buf()
 end FlowWalk
 
 flow_walk(org: &Origins, stmt_events: &Fn(TStmt) -> Buf[FlowEv], expr_events: &Fn(TExpr) -> Buf[FlowEv],
@@ -590,10 +594,12 @@ end moves
 private flow_exit(w: &FlowWalk, st: &PathState, answer: Option[TExpr] = None)
     if st.dead then return
 
-    if w.leaves is Some(leaves) then leaves(st, answer)
+    val last = if w.late.is_empty() then st else with_late(w, st)
+
+    if w.leaves is Some(leaves) then leaves(last, answer)
 
     // What a local of the body's own holds ends with it (`keeps_moved.sysl`).
-    for p in st.pending
+    for p in last.pending
         if p.loc.starts_with("l:") then continue
         if covered_by(w.deferred_clears, p.loc) then note_taken_back(w, p) else add_kept(&w.out_pending, p)
     end for
@@ -614,6 +620,17 @@ private flow_exit(w: &FlowWalk, st: &PathState, answer: Option[TExpr] = None)
 
     w.exited = true
 end flow_exit
+
+// What is held once every statement held back has stored what it stores; what they overwrite is `deferred_clears`.
+private with_late(w: &FlowWalk, st: &PathState) -> &PathState
+    val last = copy_state(st)
+
+    for s in w.late
+        for ev in stmt_events_at(w, s, last)
+            if !ev.clear && !ev.loc.starts_with(CopyMark) then apply_event(w, last, ev)
+
+    last
+end with_late
 
 // A `break` or `continue` that names the loop `depth` levels out from the innermost.
 private flow_jump(w: &FlowWalk, st: &PathState, depth: int, out: bool)
@@ -671,6 +688,8 @@ private flow_stmt(w: &FlowWalk, s: TStmt, st: &PathState, top: bool)
                 _ -> false
 
             for inner in stmts
+                if w.leaves.is_some() then w.late.push(inner)
+
                 // **A `defer` runs at a way out, not where it is written**, so it is asked with no
                 // copy known to be overwritten, and what it overwrites of one is not followed.
                 for ev in stmt_events_at(w, inner, fresh_state())

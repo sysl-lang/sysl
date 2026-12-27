@@ -7492,8 +7492,9 @@ struct FrameTrack
     asking: Buf[string]
 
     // Whether the body stores an address of its own in a box it made, so that its boxes are followed besides
-    // (`keeps_boxes.sysl`).
+    // (`keeps_boxes.sysl`); and the nodes whose value such a body answers (`answered_events`).
     boxes: bool = false
+    answers: Buf[usize] = buf()
 
     // What a local holds. **A probe joins everything it was bound to**, since each closure a local
     // may hold is decided on its own; the rule's own walk names the first thing, as its refusal does.
@@ -7661,6 +7662,9 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
     if !probe && fills_own_box(ft)
         ft.boxes = true
         moves.boxes = true
+
+        if may_hold_pointer(cx, f.ret_ty) then ft.answers = answered_nodes(f)
+
         w.leaves = Some((st, answer) -> boxes_leave(cx, f, w, moves, st, answer, let_out))
     end if
 
@@ -8224,7 +8228,11 @@ private frame_expr_events(ft: &FrameTrack, e: TExpr) -> Buf[FlowEv]
     if ft.moves is Some(m)
         moved_events(m, v -> walk_texpr(e, with_effects(ft.cx.drops, true, v)), evs)
 
-        if ft.boxes then taken_events(m, None, Some(e), e.span, evs)
+        if ft.boxes
+            bound_events(m, e, evs)
+            answered_events(m, ft.answers, e, evs)
+            taken_events(m, None, Some(e), e.span, evs)
+        end if
     end if
 
     ft.hs.at = ""

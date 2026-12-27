@@ -1,0 +1,252 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **A box that already holds an address when it is put somewhere** (`reference/memory.md § A borrowed pointer cannot
+// escape`): `t.p = &n`, then `c.open.push(t)`. The address is in the box and stays there: what is put in `c` is the
+// box, which its mark follows (`keeps_boxes.sysl`), as it does where the address is stored after the put. So the
+// address is let out only where something outside the frame holds the box at a way out, and not at the put.
+//
+// **That holds only where nobody looks inside the box on the way.** A callee that reads an object of the box's type
+// may copy the address out of it into some other object, or some other field, which no mark says; so what such a
+// callee is handed is taken to hold the address itself (`HeldMoves.closed`). So is any value of a type that cannot
+// lead to the box, for a mark is never carried by one.
+//
+// The other half is that an address in a box is read by whatever leads to the box, whichever name says it:
+// `c.open[0].p` is `t.p` while `c` holds `t`, and so is `u.p` after `val u = t` (`reads_boxed`).
+
+// The local naming the box an address is held in, where its box is followed; `""` for anything else.
+address_box(m: &HeldMoves, p: KeptAt) -> string
+    if !m.boxes || is_box_mark(p) || !p.loc.starts_with("l:") then return ""
+
+    val n = local_of(p.loc)
+
+    if box_named(m.org, n) == n then n else ""
+end address_box
+
+// Whether a value of `t` may lead to the box the local `home` names, or be it.
+leads_to_box(o: &Origins, home: string, t: Type) -> bool = boxed_type(o, home) match
+    Some(inner) ->
+        var seen: Buf[string] = buf()
+
+        holds_box(t, inner, &seen, 0)
+    None -> true
+
+private boxed_type(o: &Origins, home: string) -> Option[Type]
+    if o.inits.get(home) is Some(init)
+        if texpr_type(init) is Ref(inner, _, _) then return Some(*inner)
+    end if
+
+    None
+end boxed_type
+
+// Whether the value of `e` is, or holds, the box `home` names, while the address `p` is in it.
+carries_box(m: &HeldMoves, e: TExpr, home: string, p: KeptAt, depth: int) -> bool
+    val on_way = holds_keep(m.now, p)
+
+    for k in m.now
+        if !is_box_mark(k) || marked_box(k) != home || on_way && !met(m.together, k, p) then continue
+        if carried(m, e, k, depth + 1) then return true
+    end for
+
+    false
+end carries_box
+
+// Whether `e` reads, in the box `home` names, the place the address `p` is held at, through whatever leads to that
+// box. `rest` is what is read further on from `e`, as a location says it.
+reads_boxed(m: &HeldMoves, e: TExpr, home: string, p: KeptAt, depth: int, rest: string = "") -> bool = *e.kind match
+    TDeref(x, _) -> reads_in(m, x, home, p, depth, rest) || reads_boxed(m, x, home, p, depth, ">{}" + rest)
+    TField(r, i, _) -> reads_boxed(m, r, home, p, depth, field_step("", underlying(texpr_type(r)), i) + rest)
+    TIndex(r, _, _) -> reads_boxed(m, r, home, p, depth, (if is_array_type(texpr_type(r)) then "[]" else ">{}[]") + rest)
+    _ -> false
+
+// The same for a read through the pointer `x`.
+private reads_in(m: &HeldMoves, x: TExpr, home: string, p: KeptAt, depth: int, rest: string) -> bool
+    if !points_to_box(m.org, home, texpr_type(x)) then return false
+
+    // What is read out of a union is any of its fields.
+    val read = rest.index_of("#").is_some() || p.loc.index_of("#").is_some() || (apart(s"l:$home$rest", p.loc) match
+        Some(d) -> d.0 == 0 && (d.1 == 0 || m.any_depth || holds_step(m.deeper(p), d.1))
+        None -> false)
+
+    read && carries_box(m, x, home, p, depth)
+end reads_in
+
+private points_to_box(o: &Origins, home: string, t: Type) -> bool = boxed_type(o, home) match
+    Some(inner) -> points_to(t, inner)
+    None -> true
+
+private points_to(t: Type, inner: Type) -> bool = underlying(t) match
+    Ref(at, _, _) -> type_eq(underlying(*at), underlying(inner))
+    Ptr(at, _, _) -> type_eq(underlying(*at), underlying(inner))
+    _ -> false
+
+// **A name a pattern or a loop takes out of `e` holds the box `e` does**, and still does once the container it came
+// out of holds nothing (`if c.open.pop() is Some(u)`).
+bound_events(m: &HeldMoves, e: TExpr, evs: &EvBuf)
+    for g in givers(m)
+        if !g.2 || node_id(g.1) != node_id(e) then continue
+
+        for k in m.now
+            if is_box_mark(k) && carried(m, e, k, 0) then evs.items.push(moved_ev(k, s"l:${g.0}"))
+        end for
+    end for
+end bound_events
+
+private moved_ev(p: KeptAt, loc: string) -> FlowEv =
+    FlowEv(false, loc, p.how, p.at, p.site, 0, "", 0, false, moved_from(p))
+
+// **What a body answers is let out as it is worked out**: `c.open.pop()` answered leaves nothing in `c` by the way
+// out, and `c.open[0].p` is an address read out of the box.
+answered_events(m: &HeldMoves, answers: Buf[usize], e: TExpr, evs: &EvBuf)
+    if !holds_node(answers, node_id(e)) then return
+
+    for p in m.now
+        val known = if is_box_mark(p) then keeps_strongly(m.org, p, texpr_type(e)) else address_box(m, p) != ""
+
+        if known && carried(m, e, p, 0) then evs.items.push(moved_ev(p, AnsweredLoc))
+    end for
+end answered_events
+
+private holds_node(xs: Buf[usize], n: usize) -> bool
+    for x in xs
+        if x == n then return true
+
+    false
+end holds_node
+
+// Every node whose value a body answers, a branch and the values it chooses between alike.
+answered_nodes(f: TFunc) -> Buf[usize]
+    var out: Buf[usize] = buf()
+
+    for way in ways_answered(f)
+        if way.failure is Some(_) then continue
+
+        out.push(node_id(way.value))
+
+        for x in leaves_of(way.value)
+            out.push(node_id(x))
+    end for
+
+    out
+end answered_nodes
+
+// Whether a value of `t` keeps the box a mark says alive (`keeps_alive`).
+private keeps_strongly(o: &Origins, k: KeptAt, t: Type) -> bool = boxed_type(o, marked_box(k)) match
+    Some(inner) ->
+        var seen: Buf[string] = buf()
+
+        holds_box(t, inner, &seen, 0, false)
+    None -> true
+
+// **Whether a put may leave the box in an object a third one leads to**: `put_in(o, t)` doing `o.c.open.push(t)`
+// puts `t` in the `c` that `o` was made around, where the mark says no more than `o`. `puts` is where the mark goes.
+puts_past(m: &HeldMoves, home: string, puts: Buf[Put]) -> bool
+    for put in puts
+        if !put.loc.starts_with("d:@") then continue
+
+        val n = local_of(put.loc[1..<put.loc.bytes.len])
+
+        // A place in the object is that object's own.
+        if put.loc != s"d:@$n" then continue
+
+        for k in m.now
+            if !is_box_mark(k) || !in_box(k, n) || marked_box(k) == home then continue
+
+            // An object that cannot lead to the box has it put in none of its places.
+            if boxed_type(m.org, marked_box(k)) is Some(at)
+                if !leads_to_box(m.org, home, at) then continue
+            end if
+
+            return true
+        end for
+    end for
+
+    false
+end puts_past
+
+// Whether a call may land in a body that looks inside an object of the type of the box `home` names. One the program
+// does not see may do anything.
+call_opens(m: &HeldMoves, e: TExpr, home: string) -> bool = *e.kind match
+    TCall(name, _, _, _) -> opens_box(m, name, home)
+    TVCall(recv, slot, _, _, _) -> any_opens(m, landing(m.cx, recv, slot), home)
+    TCallPtr(callee, _, _, _) -> any_opens(m, called_through(m.cx, m.org, callee, 0), home)
+    _ -> false
+
+private any_opens(m: &HeldMoves, names: Buf[string], home: string) -> bool
+    for n in names
+        if opens_box(m, n, home) then return true
+
+    names.is_empty()
+end any_opens
+
+// Whether the body `name`, or one it hands such an object on to, looks inside an object of the box's type.
+private opens_box(m: &HeldMoves, name: string, home: string) -> bool
+    val at = boxed_type(m.org, home)
+
+    if at.is_none() then return true
+
+    val inner = at.unwrap()
+    val key = name + "|" + type_show(inner)
+
+    if m.opened.get(key) is Some(known) then return known
+
+    val seen: &OpenWalk = OpenWalk(m, inner, buf(), false)
+
+    seen.todo.push(name)
+
+    var i: usize = 0
+
+    while i < seen.todo.len() && !seen.opens
+        m.cx.find(seen.todo[i]) match
+            Some(f) -> walk_block_stmts(f.body, expr_walk(false, e -> note_opening(seen, e)))
+            None -> seen.opens = true
+
+        i += 1
+    end while
+
+    m.opened.put(key, seen.opens)
+    seen.opens
+end opens_box
+
+private struct OpenWalk
+    m: &HeldMoves
+    inner: Type
+
+    // The bodies such an object may be handed to, each once.
+    todo: Buf[string]
+    opens: bool
+end OpenWalk
+
+private note_opening(w: &OpenWalk, e: TExpr)
+    if w.opens then return
+
+    *e.kind match
+        TDeref(x, _) -> if points_to(texpr_type(x), w.inner) then w.opens = true
+        TField(r, _, _) -> if points_to(texpr_type(r), w.inner) then w.opens = true
+        TCall(name, args, _, _) -> if any_leads(w, args) then follow(w, name)
+        TVCall(recv, slot, args, _, _) ->
+            if any_leads(w, with_receiver(recv, args)) then follow_all(w, landing(w.m.cx, recv, slot))
+        TCallPtr(_, args, _, _) -> if any_leads(w, args) then w.opens = true
+        _ -> ()
+end note_opening
+
+private any_leads(w: &OpenWalk, args: Buf[TExpr]) -> bool
+    for a in args
+        var seen: Buf[string] = buf()
+
+        if holds_box(texpr_type(a), w.inner, &seen, 0) then return true
+    end for
+
+    false
+end any_leads
+
+private follow_all(w: &OpenWalk, names: Buf[string])
+    if names.is_empty() then w.opens = true
+
+    for n in names
+        follow(w, n)
+end follow_all
+
+private follow(w: &OpenWalk, name: string) = if !holds_string(w.todo, name) then w.todo.push(name)
