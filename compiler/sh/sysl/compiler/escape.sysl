@@ -416,6 +416,7 @@ check_escapes(a: &Analysis, p: TProgram) -> Promotions
     refuse_aims(p, keeps, &mw, buf(), None)
     report_body(a, p, entry, None, false, mw)
     refuse_module_sync_roots(a, p)
+    refuse_module_aims(a, p, keeps)
     note_promotions(&out.notes, entry, mw)
 
     out.temporaries_main = temp_spans(mw)
@@ -447,6 +448,25 @@ private refuse_module_sync_roots(a: &Analysis, p: TProgram)
                     None -> ()
             None -> ()
 end refuse_module_sync_roots
+
+// **What a module `val` or `var` starts as lives for the program**, so an address in it is held to that:
+// one in an array literal a call was handed is let go of with the initializer. Storage laid down as an
+// image runs nothing, and its literals are data of the program.
+private refuse_module_aims(a: &Analysis, p: TProgram, keeps: &KeptParams)
+    for v in p.vals
+        if !v.computed then continue
+
+        v.init match
+            Some(init) ->
+                var w: EscapeWalk = *fresh_walk(with_result(buf(), Some(init)))
+
+                refuse_aims(p, keeps, &w, buf(), Some(init), "is what module storage starts as", "the initializer")
+
+                w.refusal match
+                    Some(r) -> a.fault(val_home(a, v.symbol), r.0, r.1)
+                    None -> ()
+            None -> ()
+end refuse_module_aims
 
 // One line per array a body moved, at the view that moved it. A temporary is not named here: what
 // the report answers is which *declaration* allocates, and a temporary has none to point at.
@@ -518,6 +538,7 @@ struct KeptParams
     // What each callee asked about does with a view it is handed (`view_aims.sysl`), by its name and the
     // parameter's position.
     fates: Map[string, ViewFate]
+    asking: &FateRound
 end KeptParams
 
 private kept_params(a: &Analysis, p: TProgram) -> &KeptParams
@@ -528,7 +549,7 @@ private kept_params(a: &Analysis, p: TProgram) -> &KeptParams
 
         if !index.has(name) then index.put(name, i)
 
-    KeptParams(index, field_paths_of(a, p), a, map())
+    KeptParams(index, field_paths_of(a, p), a, map(), FateRound(map(), map(), false, false))
 end kept_params
 
 // The field-path analysis the checks ran, where it summarized every body of this program; otherwise
@@ -996,26 +1017,30 @@ end sync_anchor
 // that declared the array encloses the one that declared the holder. A name the body did not declare
 // -- a parameter -- is the body's for the whole call.
 outlives(w: &EscapeWalk, array: string, holder: string) -> bool
-    val a = scope_of(w, array)
-    val h = scope_of(w, holder)
-
-    a match
-        None -> true
-        Some(outer) -> h match
-            None -> false
-            Some(inner) -> outer.start <= inner.start && inner.end <= outer.end
+    encloses(scope_of(w, array), scope_of(w, holder))
 end outlives
 
+// Whether the block `outer` is `inner` or one around it, where nothing stands for the body itself.
+encloses(outer: Option[Span], inner: Option[Span]) -> bool = outer match
+    None -> true
+    Some(o) -> inner match
+        None -> false
+        Some(i) -> o.start <= i.start && i.end <= o.end
+
 // The innermost block-holding form around a local's declaration, or nothing for the body itself.
-private scope_of(w: &EscapeWalk, name: string) -> Option[Span]
+scope_of(w: &EscapeWalk, name: string) -> Option[Span]
     var at: Option[Span] = None
 
     for item in w.decl_at
         if item.0 == name then at = Some(item.1)
 
-    if at.is_none() then return None
+    at match
+        Some(d) -> scope_at(w, d)
+        None -> None
+end scope_of
 
-    val d = at.unwrap()
+// The innermost block-holding form around what is written at `d`, or nothing for the body itself.
+scope_at(w: &EscapeWalk, d: Span) -> Option[Span]
     var best: Option[Span] = None
 
     for b in w.blocks
@@ -1025,7 +1050,7 @@ private scope_of(w: &EscapeWalk, name: string) -> Option[Span]
                 None -> Some(b)
 
     best
-end scope_of
+end scope_at
 
 // Where each local of a body is declared, by its initializer's span, and the span of every form that
 // opens a block of its own -- which is what `scope_of` reads a local's scope out of.
@@ -1474,7 +1499,7 @@ private note_init(found: &InitList, name: string, s: TStmt) = s match
     TRefDecl(n, _, _) -> if n == name then found.items.push(None)
     _ -> ()
 
-private holds_temp_span(temps: Buf[(Span, string)], at: Span) -> bool
+holds_temp_span(temps: Buf[(Span, string)], at: Span) -> bool
     for temp in temps
         if temp.0 == at then return true
 
@@ -1594,7 +1619,7 @@ private frame_literal(w: &EscapeWalk, arg: TExpr, kept: bool, how: string)
 end frame_literal
 
 // An async function's call makes a task that holds its arguments until it runs, so it keeps them all.
-private async_callee(p: TProgram, keeps: &KeptParams, name: string) -> bool =
+async_callee(p: TProgram, keeps: &KeptParams, name: string) -> bool =
     keeps.index.get(name) match
         Some(id) -> p.funcs[id].marks.is_async()
         None -> false
@@ -1634,7 +1659,7 @@ end framed_bytes
 
 private holds_span(xs: Buf[Span], at: Span) -> bool = count_span(xs, at) > 0
 
-private count_span(xs: Buf[Span], at: Span) -> usize
+count_span(xs: Buf[Span], at: Span) -> usize
     var n: usize = 0
 
     for item in xs

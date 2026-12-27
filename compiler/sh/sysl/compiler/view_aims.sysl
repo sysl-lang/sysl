@@ -2,6 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.Span
 import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
 
 // **`&s[0]` is an address of the storage `s` is a view of**, and it is held to that storage as `&a[0]`
 // is held to `a` (`reference/memory.md § A borrowed pointer cannot escape`). The keeps analysis
@@ -29,6 +30,10 @@ struct Aim
 
     // Whether the value holds an address in the storage, rather than a view of it.
     raw: bool
+
+    // Whether what the storage holds is let go of with the statement that wrote it, as a string or a
+    // reference in an array literal is.
+    counted: bool
 end Aim
 
 // A raw pointer that outlives what it points into: the value holding it, what it points into, how it got
@@ -57,16 +62,26 @@ end AimWalk
 // What a callee does with a view it is handed: whether it keeps an address in its elements, and whether it
 // answers one. The summaries of `fpa.sysl` say that a parameter is kept or answered; a view and an
 // address in it are one path there, so which of the two it was is asked here, once for a parameter.
-struct ViewFate
+struct ViewFate derives Eq
     keeps: bool
     answers: bool
 end ViewFate
 
+// The questions met since the outermost one was asked: what each was last answered, whether it is still
+// being answered, whether one of those was read, and whether an answer came out as more than it was taken for.
+struct FateRound
+    taken: Map[string, ViewFate]
+    open: Map[string, bool]
+    reread: bool
+    grew: bool
+end FateRound
+
 private aims_of(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, params: Buf[string]) -> &AimWalk =
     AimWalk(p, keeps, w, params, buf(), false, buf(), buf())
 
-// Follows one body to a fixpoint and notes every pointer that gets out of it.
-private follow_aims(k: &AimWalk, result: Option[TExpr])
+// Follows one body to a fixpoint and notes every pointer that gets out of it. `leaves` is what becomes of
+// the body's value, and `past` what it then outlives.
+private follow_aims(k: &AimWalk, result: Option[TExpr], leaves: string = "is returned", past: string = "the frame")
     val walk = k
 
     loop
@@ -83,24 +98,25 @@ private follow_aims(k: &AimWalk, result: Option[TExpr])
         _ -> ()))
 
     result match
-        Some(r) -> aim_gone(k, r, aims(k, r), "is returned", "the frame")
+        Some(r) -> aim_gone(k, r, aims(k, r), leaves, past)
         None -> ()
 end follow_aims
 
 // The refusal of the first pointer that dangles, where a body has one.
-refuse_aims(p: TProgram, keeps: &KeptParams, w: *EscapeWalk, params: Buf[string], result: Option[TExpr])
+refuse_aims(p: TProgram, keeps: &KeptParams, w: *EscapeWalk, params: Buf[string], result: Option[TExpr],
+            leaves: string = "is returned", past: string = "the frame")
     if w.refusal.is_some() || !takes_address(w.body) then return
 
     val walked: &EscapeWalk = *w
     val k = aims_of(p, keeps, walked, params)
 
-    follow_aims(k, result)
+    follow_aims(k, result, leaves, past)
 
     for o in k.out
         if o.aim.name == "" && holds_span(k.lent, o.aim.at) then continue
 
         val into = if o.aim.name != "" then s"'${shown_block_local(o.aim.name)}', an array of this frame,"
-        else s"${o.aim.what} of this frame"
+        else o.aim.what
 
         w.refusal = Some((view_anchor(o.value),
             s"${aim_subject(keeps.an, o.value)} a raw pointer into $into and ${o.how}, so it would outlive ${o.outlives} — a " +
@@ -146,10 +162,53 @@ end param_names
 private view_fate(k: &AimWalk, name: string, i: usize) -> ViewFate
     val key = s"$name|$i"
 
+    val round = k.keeps.asking
+
     k.keeps.fates.get(key) match
         Some(f) -> return f
         None -> ()
 
+    round.open.get(key) match
+        Some(still) ->
+            if still then round.reread = true
+
+            return round.taken.get(key).unwrap_or(ViewFate(false, false))
+        None -> ()
+
+    val outermost = round.open.is_empty()
+
+    loop
+        round.open.put(key, true)
+
+        val f = ask_fate(k, name, i)
+        val had = round.taken.get(key).unwrap_or(ViewFate(false, false))
+
+        if f != had then round.grew = true
+
+        round.taken.put(key, f)
+        round.open.put(key, false)
+
+        if !outermost then return f
+
+        // Bodies that call one another are asked again while an answer read before it was finished may have
+        // been read as too little: each is taken for nothing at first, and only ever grows.
+        val again = round.reread && round.grew
+
+        round.open = map()
+        round.reread = false
+        round.grew = false
+
+        if again then continue
+
+        for (name_of, fate) in round.taken
+            k.keeps.fates.put(name_of, fate)
+
+        round.taken = map()
+        return f
+    end loop
+end view_fate
+
+private ask_fate(k: &AimWalk, name: string, i: usize) -> ViewFate
     val nothing = ViewFate(false, false)
 
     k.keeps.index.get(name) match
@@ -159,13 +218,10 @@ private view_fate(k: &AimWalk, name: string, i: usize) -> ViewFate
 
             if i >= f.params.len() then return nothing
 
-            // A body that comes back to itself is asked with what is known so far: nothing.
-            k.keeps.fates.put(key, nothing)
-
             val c = aims_of(k.p, k.keeps, fresh_walk(with_result(f.body.stmts, f.body.result)), param_names(f))
             var seed: Buf[Aim] = buf()
 
-            seed.push(Aim("", Span(0, 0), "", int(i), false))
+            seed.push(Aim("", Span(0, 0), "", int(i), false, false))
             c.held.push((f.params[i].0, seed))
             follow_aims(c, f.body.result)
 
@@ -176,11 +232,8 @@ private view_fate(k: &AimWalk, name: string, i: usize) -> ViewFate
                 if o.aim.param < 0 then continue
                 if o.how == "is returned" then answered = true else kept = true
 
-            val out = ViewFate(kept, answered)
-
-            k.keeps.fates.put(key, out)
-            out
-end view_fate
+            ViewFate(kept, answered)
+end ask_fate
 
 // -- what a value points into --
 
@@ -204,17 +257,19 @@ private aims(k: &AimWalk, e: TExpr) -> Buf[Aim]
             if !is_array(texpr_type(base)) then join_aims(&out, aims(k, base))
             else if is_place(base)
                 frame_root_of(k.w.ref_of, base) match
-                    Some(root) -> push_aim(&out, Aim(root.0, base.span, "", -1, false))
+                    Some(root) -> push_aim(&out, Aim(root.0, base.span, "", -1, false, false))
                     None -> join_aims(&out, storage_aims(k, base))
-            else push_aim(&out, Aim("", e.span, describe_temp(base), -1, false))
+            else push_aim(&out, Aim("", e.span, describe_temp(base), -1, false, holds_counted(t)))
 
-        // A literal written where a `[]T` is wanted is storage of its own, in the frame or on the heap.
+        // A literal written where a `[]T` is wanted is storage of its own, in the frame or on the heap; a
+        // constant one read through a `[]const T` is data of the program, which nothing outlives.
         TBufLit(elems, _) ->
-            if !elems.is_empty() then push_aim(&out, Aim("", e.span, "an array literal", -1, false))
+            if !elems.is_empty() && !read_only_literal(elems, t)
+                push_aim(&out, unnamed_aim(e.span, t))
 
             all_aims(k, &out, elems)
         TBufFill(v, _, _) ->
-            push_aim(&out, Aim("", e.span, "an array literal", -1, false))
+            push_aim(&out, unnamed_aim(e.span, t))
             join_aims(&out, aims(k, v))
 
         // A part of a struct built in sight is what that field was given; of any other, whatever of the
@@ -243,7 +298,12 @@ private aims(k: &AimWalk, e: TExpr) -> Buf[Aim]
                 join_aims(&out, aims(k, r))
             end if
         TBytes(r) -> join_aims(&out, aims(k, r))
-        TCall(name, args, ty, _) -> answered_aims(k, &out, name, args, ty)
+        TCall(name, args, ty, _) -> if async_callee(k.p, k.keeps, name) then all_aims(k, &out, args)
+            else answered_aims(k, &out, name, args, ty)
+
+        // A task holds what its call was handed until it has run; what it answers is its body's to say.
+        TAwait(task, _) -> awaited_aims(k, &out, task, t)
+        TBlockOn(task, _) -> awaited_aims(k, &out, task, t)
         TVCall(_, _, args, ty, _) -> unseen_aims(k, &out, args, ty)
         TCallPtr(_, args, _, ty) -> unseen_aims(k, &out, args, ty)
         _ -> all_aims(k, &out, value_parts(e))
@@ -251,7 +311,15 @@ private aims(k: &AimWalk, e: TExpr) -> Buf[Aim]
     out
 end aims
 
-private all_aims(k: &AimWalk, out: *Buf[Aim], es: Buf[TExpr])
+private unnamed_aim(at: Span, view: Type) -> Aim =
+    Aim("", at, "an array literal", -1, false, holds_counted(view))
+
+// Whether the elements a view of this type is of are counted, or hold something that is.
+private holds_counted(view: Type) -> bool = element(view) match
+    Some(t) -> contains_counted(t)
+    None -> false
+
+private all_aims(k:&AimWalk, out: *Buf[Aim], es: Buf[TExpr])
     for item in es
         join_aims(out, aims(k, item))
 
@@ -265,6 +333,10 @@ private storage_aims(k: &AimWalk, place: TExpr) -> Buf[Aim] = *place.kind match
     TIndex(r, _, _) -> if is_array(texpr_type(r)) then storage_aims(k, r) else aims(k, r)
     TDeref(x, _) -> if is_raw_pointer(texpr_type(x)) then aims(k, x) else buf()
     _ -> buf()
+
+private awaited_aims(k: &AimWalk, out: *Buf[Aim], task: TExpr, t: Type) = *task.kind match
+    TCall(name, args, _, _) -> answered_aims(k, out, name, args, t)
+    _ -> join_aims(out, held_as(aims(k, task), t))
 
 // What a call answers with, by its callee's summary.
 private answered_aims(k: &AimWalk, out: *Buf[Aim], name: string, args: Buf[TExpr], ty: Type)
@@ -514,10 +586,23 @@ private aim_kept(k: &AimWalk, name: string, at: TExpr, v: Buf[Aim])
         if a.name != ""
             if !outlives(k.w, a.name, name) then k.out.push(AimOut(at, a, how, "the block that declares the array"))
         else if !viewed_for(k, a, name)
-            k.out.push(AimOut(at, a, how, "the statement that made the array"))
+            if !framed_here(k, a) then k.out.push(AimOut(at, a, how, "the statement that made the array"))
+            else if !encloses(scope_at(k.w, a.at), scope_of(k.w, name))
+                k.out.push(AimOut(at, a, how, "the block that made the array"))
         end if
     end for
 end aim_kept
+
+// Whether storage nobody named is a slot of the frame, which is written once each time its block is
+// entered and lives as long as the block does: a literal handed to a call that keeps nothing of it, or
+// an array a call answered with that no view carried out. Any other literal is a buffer, freed with the
+// statement, and so is what the elements of either hold.
+private framed_here(k: &AimWalk, a: Aim) -> bool
+    if a.counted || holds_temp_span(k.w.temps, a.at) then return false
+    if !holds_span(k.w.lits, a.at) then return !k.w.fills_at(a.at)
+
+    count_span(k.w.framed, a.at) == count_span(k.w.lits, a.at)
+end framed_here
 
 private viewed_for(k: &AimWalk, a: Aim, name: string) -> bool
     for item in k.held
@@ -617,7 +702,7 @@ private raw_aims(v: Buf[Aim]) -> Buf[Aim]
     var out: Buf[Aim] = buf()
 
     for a in v
-        push_aim(&out, Aim(a.name, a.at, a.what, a.param, true))
+        push_aim(&out, Aim(a.name, a.at, a.what, a.param, true, a.counted))
 
     out
 end raw_aims

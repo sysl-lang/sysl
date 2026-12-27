@@ -721,6 +721,44 @@ struct Ev
 the address of 'self' is returned, but '(self)' is a copy of the receiver in this frame, and its storage ends when the function returns — return the value itself, or take '*self', so the address is of the caller's value
 ```
 
+**An address read through a view is an address of the storage the view is of**, so `&s[0]` of a slice
+of a local array may go where `&a[0]` may and nowhere else, whether it is read here, by a callee that is
+handed the slice, or by one that builds it into a struct. Unlike a view that leaves, a pointer cannot
+move the array to the heap: it counts nothing, so nothing would hold the array there.
+
+```sysl
+first(s: []int) -> *int = &s[0]
+
+start() -> *int
+    var slots = [1, 2, 3]
+    first(slots[..])
+```
+
+```error
+what 'first' answers holds a raw pointer into 'slots', an array of this frame, and is returned, so it would outlive the frame — a pointer takes no count of the storage it points into
+```
+
+The array may be one nobody named. A literal handed straight to a call that keeps no view of it is a slot
+of the frame and lives as long as the block it is written in, so `var r = ring([0, 0, 0])` is a ring for
+that block. A filled literal, `[0; n]`, is a buffer, and is freed when its statement ends; so is what any
+literal of strings or references holds; and a module initializer's literal goes with the initializer. A
+pointer into one of those is good within the statement, unless a view of the same literal is kept beside
+it, which holds the storage. A literal of constants read through a `[]const T` is data of the program, and
+an address in it may go anywhere.
+
+```sysl
+import sysl.container.ring.{Ring, ring}
+
+static var recent = ring([0; 8])
+```
+
+```error
+what 'ring' answers holds a raw pointer into an array literal and is what module storage starts as, so it would outlive the initializer — a pointer takes no count of the storage it points into. Give the array a name that lives as long as the pointer is used
+```
+
+A pointer into a `Buf`'s elements, or into a `[]T` the function was handed, stays the programmer's to keep
+good, as every `*T` is.
+
 **Storing through an out-parameter is the caller's to judge**, but the address of a function's own
 local written through any out-parameter — or through a pointer read out of one — outlives it:
 
