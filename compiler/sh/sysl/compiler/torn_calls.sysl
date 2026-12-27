@@ -1,0 +1,1221 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map, Set, set}
+import sysl.text.{Search, join}
+
+// A `*self` call on a by-value parameter that leaves the caller's value torn: an error, at the call
+// (`reference/declarations.md § A call that changes half of the caller's value`).
+//
+// **A struct copied by value is copied one level deep**: the fields it stores in place are the copy's
+// own, and what its handles refer to -- a `Buf`'s elements, a `&T`'s object -- is shared with the value
+// it was copied from. A method that changes both, called on the copy, leaves the original with the
+// new shared half beside its old own half: a length that no longer counts its elements. The value of
+// neither half says so, and that the call answers something does not help, since the answer is not
+// the half that was lost. `lost_writes.sysl` counts such a call as a read of the copy, so it is told
+// here, once every body is typed and what a method does can be followed through what it calls.
+//
+// **Both halves have to change.** A cursor's `next()` moves only the copy, and a `push` into a `Buf`
+// the copy holds moves only what is shared; each leaves the original whole, and neither is refused.
+//
+// **Only the parameter itself is held to it**, a by-value `self` included. `var x = s` is how a body
+// says it wants a value of its own, so a call on a named copy is accepted, whatever it was copied from.
+//
+// **An iterator taken by value is the rest of its sequence, handed over.** A cursor over a file moves
+// the file with it, but whoever hands it over means it to be drained, so its `next()` and
+// `next_back()` are never refused.
+//
+// **What a function does with what it is handed** is read off its body, on demand and only along the
+// arguments that can reach something: for each parameter, whether it writes the storage the parameter
+// points at (`wrote.at`), whether it writes storage reached through a handle held there
+// (`wrote.past`), and whether its answer leads to either. A call through a trait object does what
+// every implementation of the method does, so one implementation's side effect is not taken for the
+// trait's. **Where the walk cannot follow, it says nothing was written**: a C function, a closure, an
+// address kept in another object. So a refusal rests on writes the program is seen to make.
+//
+// Three writes are not counted. An atomic one, or a lock taken and let go, is made to be shared. One
+// into a fresh box is the box's own. And one through a field the method OWNS by then is not of anything
+// the original still holds: the field was given new storage (`self.items = buf()`), or the reference in
+// it was asked `is_unique()` and was the only one. Which fields are owned is followed along the paths
+// of a body and out of the methods it calls, so a persistent vector's `push_mut`, which copies its tail
+// first where another version holds it, changes nothing the caller sees.
+//
+// **The body may hand the changed copy back**, and then nothing is torn: a copy, or a part of it, that
+// reaches the answer or a store is not refused, nor one whose handles the body replaced before the
+// call, nor one another name may reach (`lost_writes.sysl`'s `shared_params`).
+
+// Which parameters a value leads to, as one bit each: `at`, the storage the parameter itself points
+// at; `past`, storage reached through a handle that is held there.
+private struct TornOf
+    at: u64
+    past: u64
+
+    none(self) -> bool = self.at == 0 && self.past == 0
+
+    with(self, o: TornOf) -> TornOf = TornOf(self.at | o.at, self.past | o.past)
+
+    // What is read out of the storage this leads to.
+    beyond(self) -> TornOf = TornOf(0, self.at | self.past)
+
+    // Where a callee's `s` lands, for an argument leading here.
+    through(self, s: TornOf, bit: u64) -> TornOf
+        var out = torn_none()
+
+        if (s.at & bit) != 0 then out = out.with(self)
+        if (s.past & bit) != 0 then out = out.with(self.beyond())
+
+        out
+    end through
+end TornOf
+
+private torn_none() -> TornOf = TornOf(0, 0)
+
+// One function's answer. `own` names the fields of the first parameter's pointee it writes in place,
+// and `made` numbers those whose storage is nobody else's however it comes back (`walked` once known).
+private struct TornSum
+    wrote: TornOf
+    ret: TornOf
+    own: Buf[string]
+    made: Buf[int]
+    walked: bool
+    done: bool
+end TornSum
+
+private struct TornCx
+    a: &Analysis
+    funcs: Buf[TFunc]
+    index: Map[string, usize]
+    tables: TraitTables
+    sums: Map[string, &TornSum]
+
+    // The functions whose answer is not settled, and whether one of them was read while it was not.
+    open: Buf[string]
+    cyclic: bool
+    changed: bool
+end TornCx
+
+private struct TornBody
+    cx: &TornCx
+    sum: &TornSum
+    env: Map[string, TornOf]
+    grew: bool
+
+    // The first parameter, and the path the walk is on.
+    first: string
+    flow: TornFlow
+
+    // The fields owned at every exit so far.
+    exits: Option[Buf[int]]
+
+    // The names a pattern bound to the one handle a field holds, and what the locals that asked of a
+    // handle's count said.
+    bound: Buf[(string, int)]
+    asked: Map[string, TornAsked]
+end TornBody
+
+// One path: the fields of what the first parameter points at whose storage nobody else holds, and
+// whether the path has left the function.
+private struct TornFlow
+    owned: Buf[int]
+    gone: bool
+
+    copy(self) -> TornFlow = TornFlow(self.owned.copy(), self.gone)
+
+    // Where two paths meet.
+    joined(self, o: TornFlow) -> TornFlow =
+        if self.gone then o else if o.gone then self else TornFlow(ints_in_both(self.owned, o.owned), false)
+end TornFlow
+
+// The fields a test shows to be owned, by how it came out; `None` where it never comes out so.
+private struct TornAsked
+    yes: Option[Buf[int]]
+    no: Option[Buf[int]]
+end TornAsked
+
+// A place: storage of the body's own holding what leads to `of`, or storage `of` leads to.
+private struct TornPlace
+    through: bool
+    of: TornOf
+end TornPlace
+
+// A `*self` call on part of a by-value name.
+private struct TornSite
+    root: string
+    receiver: Type
+    callee: string
+    span: Span
+end TornSite
+
+// Every call of a program that leaves a value torn, told once however many instantiations hold it.
+check_torn_calls(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable])
+    val cx: &TornCx = TornCx(a, funcs, map(), tables_by_trait(vtables), map(), buf(), false, false)
+    var told: Set[string] = set()
+
+    for i in 0..<funcs.len()
+        cx.index.put(funcs[i].name, i)
+
+    for f in funcs
+        val sites = torn_sites(a, f)
+
+        if sites.is_empty() then continue
+
+        val names = torn_params(f)
+        var followed: Option[Buf[string]] = None
+
+        for site in sites
+            if !holds_string(names, site.root) then continue
+
+            val sum = torn_settled(cx, site.callee)
+
+            if (sum.wrote.at & 1) == 0 || (sum.wrote.past & 1) == 0 then continue
+
+            if followed.is_none() then followed = Some(torn_followed(a, f, names))
+            if !holds_string(followed.unwrap(), site.root) then continue
+            if torn_drains(a, site) || torn_replaced(f, site) || torn_handed_back(a, f, site.root) then continue
+
+            val at = if f.src.is_some() then f.src.unwrap().name else f.name
+
+            if !told.add(s"$at:${site.span.start}") || torn_told_lost(a, site) then continue
+
+            torn_refuse(a, f, site, sum)
+        end for
+    end for
+end check_torn_calls
+
+// Whether the call moves an iterator on: `next()` of a type that is an `Iterate`, or `next_back()`.
+private torn_drains(a: &Analysis, site: TornSite) -> bool
+    val word = member_word(a, site.callee)
+    val key = if word.starts_with("next_back") then catalog_key(a, "Back")
+              else if word.starts_with("next") then catalog_key(a, "Iterate")
+              else None
+
+    key.is_some() && conforms(a, plain_bound(key.unwrap(), buf()), site.receiver)
+end torn_drains
+
+// Whether `lost_writes.sysl` refused the same call already: one answering nothing, on a copy nothing
+// reads afterwards.
+private torn_told_lost(a: &Analysis, site: TornSite) -> bool
+    for item in errors_of(a.diagnostics())
+        if item.diag.span.start == site.span.start && item.diag.span.end == site.span.end &&
+                item.diag.message.contains("so the change is lost") then return true
+
+    false
+end torn_told_lost
+
+private torn_refuse(a: &Analysis, f: TFunc, site: TornSite, sum: &TornSum)
+    var ty = site.receiver
+
+    for p in f.params
+        if p.0 == site.root then ty = p.1
+
+    val word = member_word(a, site.callee)
+    var fields: Buf[string] = buf()
+
+    for name in sum.own
+        fields.push(s"'$name'")
+
+    val lost = if fields.is_empty() then "what it writes in the copy itself"
+               else s"what it writes to ${join(fields.view(), ", ")}"
+    val take = if site.root == "self" then "'*self'" else s"'${site.root}: *${type_show(ty)}'"
+
+    a.fault(func_home(a, f.name), site.span,
+            s"this call to '$word' changes '${site.root}', a copy of what the caller passed, and storage " +
+                "the copy shares with the caller's value, so the caller's value is left half changed: " +
+                s"$lost is lost — take $take to change the caller's value, or copy '${site.root}' into a " +
+                "'var' first if a separate value is wanted")
+end torn_refuse
+
+// -- the calls asked about -------------------------------------------------------------------------
+
+// Whether a name of this type is a copy that can hold fields of its own beside a handle.
+private torn_copied(t: Type) -> bool = t match
+    Struct(_) -> torn_reaches(t, 0)
+    Array(_, elem, _) -> torn_copied(*elem)
+    _ -> false
+
+// The parameters of one function that are such copies.
+private torn_params(f: TFunc) -> Buf[string]
+    val names = buf[string]()
+
+    for p in f.params
+        if torn_copied(p.1) then names.push(p.0)
+
+    names
+end torn_params
+
+// The `*self` calls of one body on storage a name of its own holds in place.
+private torn_sites(a: &Analysis, f: TFunc) -> Buf[TornSite]
+    var out: Buf[TornSite] = buf()
+    val found = &out
+
+    walk_block_stmts(f.body, expr_walk(false, e -> note_torn_site(a, found, e)))
+
+    out
+end torn_sites
+
+private note_torn_site(a: &Analysis, found: *Buf[TornSite], e: TExpr)
+    val place = self_receiver(a, e)
+
+    if place.is_none() then return
+
+    val root = torn_local(place.unwrap())
+
+    if root.is_none() || callable_of(a, texpr_type(place.unwrap())).is_some() then return
+
+    *e.kind match
+        TCall(name, _, _, _) -> found.push(TornSite(root.unwrap(), texpr_type(place.unwrap()), name, e.span))
+        _ -> ()
+end note_torn_site
+
+// The names no other name reaches.
+private torn_followed(a: &Analysis, f: TFunc, names: Buf[string]) -> Buf[string]
+    val shared = shared_params(a, names, f.body, f.ensures)
+    var out: Buf[string] = buf()
+
+    for n in names
+        if !holds_string(shared, n) then out.push(n)
+
+    out
+end torn_followed
+
+// Whether the body stores into the copy a value that may be a handle, ahead of the call: what the copy
+// then refers to may be its own.
+private torn_replaced(f: TFunc, site: TornSite) -> bool
+    var found = false
+    val hit = &found
+    val names = buf[string]()
+
+    names.push(site.root)
+    walk_block_stmts(f.body, TWalk(false, e -> note_replaced_expr(hit, names, site.span, e),
+                                   wr -> note_replaced(hit, names, site.span, wr.place), s -> ()))
+
+    found
+end torn_replaced
+
+private note_replaced_expr(hit: *bool, names: Buf[string], call: Span, e: TExpr) = *e.kind match
+    TStore(place, _, _, _) -> note_replaced(hit, names, call, place)
+    _ -> ()
+
+private note_replaced(hit: *bool, names: Buf[string], call: Span, place: TExpr)
+    if place.span.start < call.start && torn_reaches(texpr_type(place), 0) && root_in(names, place).is_some() then
+        *hit = true
+end note_replaced
+
+// Whether the copy, or a value read out of it, reaches the body's answer or a store.
+private torn_handed_back(a: &Analysis, f: TFunc, root: string) -> bool
+    val carried = buf[string]()
+
+    carried.push(root)
+
+    var out = false
+    val hit = &out
+    var known: usize = 0
+
+    while known != carried.len()
+        known = carried.len()
+
+        walk_block_stmts(f.body, TWalk(false, e -> note_handed_expr(a, carried, hit, e),
+                                       wr -> torn_store_hands(a, carried, hit, wr.place, wr.value),
+                                       s -> note_handed_stmt(a, carried, hit, s)))
+    end while
+
+    if f.body.result.is_some() && torn_gives(a, carried, f.body.result.unwrap()) then out = true
+
+    out
+end torn_handed_back
+
+private note_handed_expr(a: &Analysis, carried: Buf[string], hit: *bool, e: TExpr) = *e.kind match
+    TStore(place, value, _, _) -> torn_store_hands(a, carried, hit, place, value)
+    _ -> ()
+
+private note_handed_stmt(a: &Analysis, carried: Buf[string], hit: *bool, s: TStmt) = s match
+    TVarDecl(name, _, init, _) ->
+        if torn_gives(a, carried, init) && !holds_string(carried, name) then carried.push(name)
+    TReturn(Some(value)) -> if torn_gives(a, carried, value) then *hit = true
+    TBecome(call) -> if torn_gives(a, carried, call) then *hit = true
+    _ -> ()
+
+// A store of what the copy held: into a local, which then carries it, or out of the body.
+private torn_store_hands(a: &Analysis, carried: Buf[string], hit: *bool, place: TExpr, value: TExpr)
+    if root_in(carried, place).is_some() || !torn_gives(a, carried, value) then return
+
+    val local = torn_local(place)
+
+    if local.is_some() then carried.push(local.unwrap())
+    else *hit = true
+end torn_store_hands
+
+private torn_local(place: TExpr) -> Option[string] = *place.kind match
+    TLoad(name, _) -> Some(name)
+    TField(recv, _, _) -> if torn_in_place(texpr_type(recv)) then torn_local(recv) else None
+    TIndex(recv, _, _) -> if run_in_place(recv) then torn_local(recv) else None
+    _ -> None
+
+// Whether a value is, or is made out of, one of these names or a part of it read by value. What a
+// `*self` call on one answers is not: that is the call's own answer. Nor is a test of one (`s.n == 1`),
+// which says something of the copy without handing any of it over, nor what answers nothing.
+private torn_gives(a: &Analysis, names: Buf[string], e: TExpr) -> bool
+    if root_in(names, e).is_some() then return torn_gives_part(texpr_type(e))
+
+    texpr_type(e) match
+        Unit -> return false
+        Never -> return false
+        _ -> ()
+
+    *e.kind match
+        TCompare(_, _) -> return false
+        TLogical(_, _, _) -> return false
+        TRecheck(after, _, _, _) -> return torn_gives(a, names, after)
+        TIf(_, then_block, else_block, _) ->
+            return torn_block_gives(a, names, then_block) ||
+                else_block.is_some() && torn_block_gives(a, names, else_block.unwrap())
+        TMatch(scrutinee, arms, _) ->
+            if torn_gives(a, names, scrutinee) then return true
+
+            for arm in arms
+                if torn_block_gives(a, names, arm.body) then return true
+
+            return false
+        TBlockExpr(block) -> return torn_block_gives(a, names, block)
+        _ -> ()
+
+    val skip = self_receiver(a, e).is_some()
+    val under = texpr_children(e)
+
+    for i in 0..<under.len()
+        if i == 0 && skip then continue
+        if torn_gives(a, names, under[i]) then return true
+
+    false
+end torn_gives
+
+private torn_block_gives(a: &Analysis, names: Buf[string], b: TBlock) -> bool =
+    b.result.is_some() && torn_gives(a, names, b.result.unwrap())
+
+// A handle read out of the copy is the shared half alone, which hands back nothing the copy holds.
+private torn_gives_part(t: Type) -> bool = t match
+    Ref(_, _, _) -> false
+    Ptr(_, _, _) -> false
+    Slice(_, _) -> false
+    _ -> true
+
+// -- what a type can reach -------------------------------------------------------------------------
+
+private torn_in_place(t: Type) -> bool = t match
+    Struct(_) -> true
+    Array(_, _, _) -> true
+    Vector(_, _, _) -> true
+    _ -> false
+
+// Whether anything can be written through a value of this type.
+private torn_reaches(t: Type, depth: int) -> bool
+    if depth > 6 then return true
+
+    t match
+        Integer(_, _, _, _) -> false
+        Floating(_, _, _) -> false
+        Fixed(_, _, _) -> false
+        Char -> false
+        Bool -> false
+        Unit -> false
+        Never -> false
+        Str -> false
+        CFn(_, _, _) -> false
+        Vector(_, _, _) -> false
+        Constrained(_) -> false
+        Ptr(inner, read_only, _) -> !read_only || torn_reaches(*inner, depth + 1)
+        Slice(elem, read_only) -> !read_only || torn_reaches(*elem, depth + 1)
+        Array(_, elem, _) -> torn_reaches(*elem, depth + 1)
+        Struct(st) -> torn_any_reaches(st.stored(), depth + 1)
+        Enum(en) ->
+            for v in en.variants
+                if torn_any_reaches(v.fields, depth + 1) then return true
+
+            false
+        _ -> true
+end torn_reaches
+
+private torn_any_reaches(fields: Buf[(string, Type)], depth: int) -> bool
+    for f in fields
+        if torn_reaches(f.1, depth) then return true
+
+    false
+end torn_any_reaches
+
+// -- one function's answer -------------------------------------------------------------------------
+
+// The answer of a function, with every function it turns on settled: those that call each other are
+// walked until none of their answers grows.
+private torn_settled(cx: &TornCx, name: string) -> &TornSum
+    val sum = torn_sum(cx, name)
+
+    while cx.cyclic
+        cx.cyclic = false
+        cx.changed = false
+
+        val held = cx.open.copy()
+
+        for n in held
+            torn_walk(cx, cx.funcs[cx.index.get(n).unwrap()], cx.sums.get(n).unwrap())
+
+        if !cx.changed then cx.cyclic = false
+    end while
+
+    for n in cx.open
+        cx.sums.get(n).unwrap().done = true
+
+    cx.open.clear()
+
+    sum
+end torn_settled
+
+private torn_sum(cx: &TornCx, name: string) -> &TornSum
+    val had = cx.sums.get(name)
+
+    if had.is_some()
+        if !had.unwrap().done then cx.cyclic = true
+
+        return had.unwrap()
+    end if
+
+    val sum: &TornSum = TornSum(torn_none(), torn_none(), buf(), buf(), false, false)
+    val at = cx.index.get(name)
+
+    cx.sums.put(name, sum)
+
+    if at.is_none()
+        sum.done = true
+        return sum
+    end if
+
+    torn_walk(cx, cx.funcs[at.unwrap()], sum)
+    cx.open.push(name)
+    cx.changed = true
+
+    sum
+end torn_sum
+
+private torn_walk(cx: &TornCx, f: TFunc, sum: &TornSum)
+    val first = if f.params.is_empty() then "" else f.params[0].0
+    val b: &TornBody = TornBody(cx, sum, map(), false, first, TornFlow(buf(), false), None, buf(), map())
+
+    for i in 0..<f.params.len()
+        if i < 64 && torn_reaches(f.params[i].1, 0) then b.env.put(f.params[i].0, TornOf(u64(1) << i, 0))
+
+    if b.env.is_empty() then return
+
+    var turns = 0
+
+    loop
+        b.grew = false
+        b.flow = TornFlow(buf(), false)
+        b.exits = None
+        b.bound = buf()
+        b.asked = map()
+
+        val got = torn_seq(b, f.body.stmts, f.body.result)
+
+        torn_answers(b, got)
+        torn_exit(b)
+        turns += 1
+
+        if !b.grew || turns > 16 then break
+    end loop
+
+    // A by-value first parameter is this function's own, so nothing it puts there is the caller's.
+    if torn_in_place(f.params[0].1) then return
+
+    val made = b.exits.unwrap_or(buf())
+
+    // What a later walk finds can only take a field away, so functions that call each other settle.
+    val now = if sum.walked then ints_in_both(sum.made, made) else made
+
+    if !sum.walked || now.len() != sum.made.len() then cx.changed = true
+
+    sum.made = now
+    sum.walked = true
+end torn_walk
+
+private torn_answers(b: &TornBody, o: TornOf)
+    val now = b.sum.ret.with(o)
+
+    if now.at == b.sum.ret.at && now.past == b.sum.ret.past then return
+
+    b.sum.ret = now
+    b.cx.changed = true
+end torn_answers
+
+// A write of storage `o` leads to.
+private torn_wrote(b: &TornBody, o: TornOf)
+    val now = b.sum.wrote.with(o)
+
+    if now.at == b.sum.wrote.at && now.past == b.sum.wrote.past then return
+
+    b.sum.wrote = now
+    b.cx.changed = true
+end torn_wrote
+
+private torn_owns(b: &TornBody, name: string)
+    if holds_string(b.sum.own, name) then return
+
+    b.sum.own.push(name)
+    b.cx.changed = true
+end torn_owns
+
+private torn_bind(b: &TornBody, name: string, o: TornOf)
+    if o.none() then return
+
+    val had = b.env.get(name).unwrap_or(torn_none())
+    val now = had.with(o)
+
+    if now.at == had.at && now.past == had.past then return
+
+    b.env.put(name, now)
+    b.grew = true
+end torn_bind
+
+// -- the fields a path owns ------------------------------------------------------------------------
+
+private ints_in_both(xs: Buf[int], ys: Buf[int]) -> Buf[int]
+    var out: Buf[int] = buf()
+
+    for x in xs
+        if holds_int(ys, x) then out.push(x)
+
+    out
+end ints_in_both
+
+// The function is left here, with what the path owns.
+private torn_exit(b: &TornBody)
+    if b.flow.gone then return
+
+    b.exits = Some(if b.exits.is_some() then ints_in_both(b.exits.unwrap(), b.flow.owned) else b.flow.owned.copy())
+end torn_exit
+
+private torn_own(b: &TornBody, fields: Option[Buf[int]])
+    if fields.is_none() then return
+
+    for i in fields.unwrap()
+        if !holds_int(b.flow.owned, i) then b.flow.owned.push(i)
+end torn_own
+
+// Field `i` is given another value: what was asked of the old one, and the names bound to it, say
+// nothing of the new.
+private torn_renew(b: &TornBody, i: int, owned: bool)
+    var held: Buf[int] = buf()
+    var bound: Buf[(string, int)] = buf()
+
+    for x in b.flow.owned
+        if x != i then held.push(x)
+
+    for x in b.bound
+        if x.1 != i then bound.push(x)
+
+    if owned then held.push(i)
+
+    b.flow.owned = held
+    b.bound = bound
+    b.asked = map()
+end torn_renew
+
+// The field a place is the whole of, or that a pattern bound this name to the handle of.
+private torn_handle_field(b: &TornBody, e: TExpr) -> Option[int] = *e.kind match
+    TLoad(name, _) ->
+        for x in b.bound
+            if x.0 == name then return Some(x.1)
+
+        None
+    TField(recv, i, _) -> if torn_is_first(b, recv) then Some(i) else None
+    _ -> None
+
+private torn_one_field(i: Option[int]) -> Buf[int]
+    var out: Buf[int] = buf()
+
+    if i.is_some() then out.push(i.unwrap())
+
+    out
+end torn_one_field
+
+// Both hold.
+private torn_both(x: Option[Buf[int]], y: Option[Buf[int]]) -> Option[Buf[int]]
+    if x.is_none() || y.is_none() then return None
+
+    val out = x.unwrap().copy()
+
+    for i in y.unwrap()
+        if !holds_int(out, i) then out.push(i)
+
+    Some(out)
+end torn_both
+
+// One of the two holds.
+private torn_either(x: Option[Buf[int]], y: Option[Buf[int]]) -> Option[Buf[int]] =
+    if x.is_none() then y else if y.is_none() then x else Some(ints_in_both(x.unwrap(), y.unwrap()))
+
+// The fields owned where a test comes out as `truth`: one whose reference `is_unique()`, or one that
+// holds no handle at all there. `None` where it never comes out so.
+private torn_facts(b: &TornBody, e: TExpr, truth: bool) -> Option[Buf[int]] = *e.kind match
+    TBoolLit(value) -> if value == truth then Some(buf()) else None
+    TIsUnique(place) -> Some(if truth then torn_one_field(torn_handle_field(b, place)) else buf())
+    TUnary(op, operand, _) -> if op == "!" then torn_facts(b, operand, !truth) else Some(buf())
+    TLogical(op, left, right) ->
+        val l = torn_facts(b, left, truth)
+        val r = torn_facts(b, right, truth)
+
+        if (op == "&&") == truth then torn_both(l, r) else torn_either(l, r)
+    TLoad(name, _) ->
+        val said = b.asked.get(name)
+
+        if said.is_none() then Some(buf()) else if truth then said.unwrap().yes else said.unwrap().no
+    TBlockExpr(block) -> torn_block_facts(b, block, truth)
+    TIf(cond, then_block, else_block, _) ->
+        if else_block.is_none() then return Some(buf())
+
+        torn_either(torn_both(torn_cond_facts(b, cond, true), torn_block_facts(b, then_block, truth)),
+                    torn_both(torn_cond_facts(b, cond, false), torn_block_facts(b, else_block.unwrap(), truth)))
+    TMatch(scrutinee, arms, _) ->
+        var out: Option[Buf[int]] = None
+
+        for arm in arms
+            out = torn_either(out, torn_both(Some(torn_matched(b, scrutinee, arm.patterns, true)),
+                                             torn_block_facts(b, arm.body, truth)))
+
+        out
+    _ -> Some(buf())
+
+private torn_block_facts(b: &TornBody, block: TBlock, truth: bool) -> Option[Buf[int]] =
+    if block.result.is_some() then torn_facts(b, block.result.unwrap(), truth) else None
+
+private torn_cond_facts(b: &TornBody, terms: Buf[TCondTerm], truth: bool) -> Option[Buf[int]]
+    var out: Option[Buf[int]] = if truth then Some(buf()) else None
+
+    for t in terms
+        val said = t match
+            TCondTest(cond) -> torn_facts(b, cond, truth)
+            TCondIs(subject, patterns, _) -> Some(torn_matched(b, subject, patterns, truth))
+
+        out = if truth then torn_both(out, said) else torn_either(out, said)
+    end for
+
+    out
+end torn_cond_facts
+
+// The field a subject is, where matching one of these patterns, or none of them, leaves it holding no
+// handle: `None` of an optional reference.
+private torn_matched(b: &TornBody, subject: TExpr, patterns: Buf[TPattern], matched: bool) -> Buf[int]
+    val field = torn_handle_field(b, subject)
+
+    if field.is_none() then return buf()
+
+    texpr_type(subject) match
+        Enum(en) ->
+            for v in en.variants
+                if torn_any_reaches(v.fields, 1) && torn_may_be(patterns, v.name, matched) then return buf()
+
+            torn_one_field(field)
+        _ -> buf()
+end torn_matched
+
+// Whether a value of this variant may match one of the patterns, or match none.
+private torn_may_be(patterns: Buf[TPattern], variant: string, matched: bool) -> bool
+    for p in patterns
+        p match
+            TVariantPattern(_, v, args) ->
+                if v.name == variant && (matched || torn_takes_all(args)) then return matched
+            _ -> return true
+
+    !matched
+end torn_may_be
+
+private torn_takes_all(args: Buf[TPattern]) -> bool
+    for x in args
+        x match
+            TWildPattern(_) -> ()
+            TBindPattern(_, _) -> ()
+            _ -> return false
+
+    true
+end torn_takes_all
+
+// Notes the name a pattern gives the one handle a whole field holds: `Some(t)` of an optional reference.
+private torn_name_handle(b: &TornBody, subject: TExpr, p: TPattern)
+    val field = torn_handle_field(b, subject)
+
+    if field.is_none() then return
+
+    p match
+        TVariantPattern(_, v, args) ->
+            if args.len() == 1 && v.fields.len() == 1
+                args[0] match
+                    TBindPattern(name, _) -> b.bound.push((name, field.unwrap()))
+                    _ -> ()
+        _ -> ()
+end torn_name_handle
+
+// Whether a place is held in a field this path owns, or is the name a pattern gave its handle.
+private torn_owned(b: &TornBody, e: TExpr) -> bool
+    val field = torn_first_field(b, e)
+    val i = if field.is_some() then Some(field.unwrap().0) else torn_handle_field(b, e)
+
+    i.is_some() && holds_int(b.flow.owned, i.unwrap())
+end torn_owned
+
+// -- places ----------------------------------------------------------------------------------------
+
+private torn_place(b: &TornBody, e: TExpr) -> TornPlace = *e.kind match
+    TLoad(name, _) -> TornPlace(false, b.env.get(name).unwrap_or(torn_none()))
+    TField(recv, _, _) ->
+        if torn_in_place(texpr_type(recv)) then torn_place(b, recv) else TornPlace(true, torn_val(b, recv))
+    TIndex(recv, index, _) ->
+        torn_val(b, index)
+
+        if run_in_place(recv) then torn_place(b, recv) else TornPlace(true, torn_val(b, recv))
+    TDeref(operand, _) -> TornPlace(true, torn_val(b, operand))
+    TGlobal(_, _, _) -> TornPlace(false, torn_none())
+    _ -> TornPlace(false, torn_val(b, e))
+
+// What a place holds.
+private torn_read(b: &TornBody, e: TExpr) -> TornOf
+    val p = torn_place(b, e)
+
+    if torn_owned(b, e) then return torn_none()
+
+    if p.through then p.of.beyond() else p.of
+end torn_read
+
+private holds_int(xs: Buf[int], i: int) -> bool
+    for x in xs
+        if x == i then return true
+
+    false
+end holds_int
+
+// The field of what the first parameter points at -- or of the parameter, where it is a value -- that
+// a place is, or is held in.
+private torn_first_field(b: &TornBody, e: TExpr) -> Option[(int, string)] = *e.kind match
+    TField(recv, i, _) ->
+        if torn_is_first(b, recv) then Some((i, torn_field_name(texpr_type(recv), i)))
+        else if torn_in_place(texpr_type(recv)) then torn_first_field(b, recv)
+        else None
+    TIndex(recv, _, _) -> if run_in_place(recv) then torn_first_field(b, recv) else None
+    _ -> None
+
+private torn_is_first(b: &TornBody, e: TExpr) -> bool = *e.kind match
+    TLoad(name, _) -> name == b.first
+    TDeref(operand, _) -> *operand.kind match
+        TLoad(name, _) -> name == b.first
+        _ -> false
+    _ -> false
+
+private torn_field_name(t: Type, i: int) -> string = t match
+    Struct(st) ->
+        val fields = st.stored()
+
+        if i >= 0 && usize(i) < fields.len() then fields[usize(i)].0 else ""
+    Ptr(inner, _, _) -> torn_field_name(*inner, i)
+    _ -> ""
+
+private torn_store(b: &TornBody, place: TExpr, value: TornOf)
+    val p = torn_place(b, place)
+    val field = torn_first_field(b, place)
+
+    if p.through
+        torn_wrote(b, p.of)
+
+        if field.is_some() && (p.of.at & 1) != 0 then torn_owns(b, field.unwrap().1)
+    else
+        val local = torn_local(place)
+
+        if local.is_some() then torn_bind(b, local.unwrap(), value)
+    end if
+
+    val whole = torn_handle_field(b, place)
+
+    // A handle replaced leads, from here on, to storage the original never held.
+    if field.is_some() && whole.is_some() && torn_reaches(texpr_type(place), 0) then
+        torn_renew(b, whole.unwrap(), value.none())
+
+    val name = torn_local(place)
+
+    if name.is_some() then b.asked.remove(name.unwrap())
+end torn_store
+
+// -- statements ------------------------------------------------------------------------------------
+
+private torn_seq(b: &TornBody, stmts: Buf[TStmt], result: Option[TExpr]) -> TornOf
+    for s in stmts
+        torn_stmt(b, s)
+
+    if result.is_some() then torn_val(b, result.unwrap()) else torn_none()
+end torn_seq
+
+// A block the body may not run, or may run more than once.
+private torn_branch(b: &TornBody, stmts: Buf[TStmt], result: Option[TExpr]) -> TornOf
+    val before = b.flow.copy()
+    val out = torn_seq(b, stmts, result)
+
+    b.flow = before.joined(b.flow)
+    out
+end torn_branch
+
+private torn_opt_branch(b: &TornBody, block: Option[TBlock]) -> TornOf =
+    if block.is_some() then torn_branch(b, block.unwrap().stmts, block.unwrap().result) else torn_none()
+
+private torn_stmt(b: &TornBody, s: TStmt) = s match
+    TVarDecl(name, ty, init, _) ->
+        torn_bind(b, name, torn_val(b, init))
+
+        if ty == Bool then b.asked.put(name, TornAsked(torn_facts(b, init, true), torn_facts(b, init, false)))
+    TExprStmt(e) -> torn_val(b, e)
+    TInvariant(cond, _) -> torn_val(b, cond)
+    TVariantCheck(_, _, e) -> torn_val(b, e)
+    TRefDecl(name, _, place) ->
+        val p = torn_place(b, place)
+
+        torn_bind(b, name, if p.through then p.of else torn_none())
+    TWriteStmt(w) -> torn_store(b, w.place, torn_val(b, w.value))
+    TMultiAssign(writes) ->
+        for w in writes
+            torn_store(b, w.place, torn_val(b, w.value))
+    TReturn(value) ->
+        if value.is_some() then torn_answers(b, torn_val(b, value.unwrap()))
+
+        torn_exit(b)
+        b.flow.gone = true
+    TBecome(call) ->
+        torn_answers(b, torn_val(b, call))
+        torn_exit(b)
+        b.flow.gone = true
+    TBreak(value, _) -> if value.is_some() then torn_val(b, value.unwrap())
+    TDefer(stmts, _) -> torn_branch(b, stmts, None)
+    _ -> ()
+
+// -- values ----------------------------------------------------------------------------------------
+
+// What a value leads to, with every write its evaluation makes noted on the way.
+private torn_val(b: &TornBody, e: TExpr) -> TornOf
+    val got = torn_value(b, e)
+
+    if texpr_type(e) == Never then b.flow.gone = true
+
+    if got.none() || !torn_reaches(texpr_type(e), 0) then torn_none() else got
+end torn_val
+
+private torn_value(b: &TornBody, e: TExpr) -> TornOf = *e.kind match
+    TLoad(_, _) -> torn_read(b, e)
+    TField(_, _, _) -> torn_read(b, e)
+    TIndex(_, _, _) -> torn_read(b, e)
+    TDeref(_, _) -> torn_read(b, e)
+    TAddrOf(place, _) -> torn_address(b, place)
+    TSlice(base, lo, hi, _, _) ->
+        if lo.is_some() then torn_val(b, lo.unwrap())
+        if hi.is_some() then torn_val(b, hi.unwrap())
+
+        if torn_in_place(texpr_type(base)) then torn_address(b, base) else torn_val(b, base)
+    TStore(place, value, _, _) ->
+        val v = torn_val(b, value)
+
+        torn_store(b, place, v)
+        v
+    TUpdate(place, _, value, _, _, _, _) ->
+        torn_store(b, place, torn_val(b, value))
+        torn_none()
+    TIncDec(place, _, _, _, _) ->
+        torn_store(b, place, torn_none())
+        torn_none()
+    TVecStore(recv, index, value) ->
+        torn_val(b, index)
+        torn_val(b, value)
+
+        val p = if run_in_place(recv) then torn_place(b, recv) else TornPlace(true, torn_val(b, recv))
+
+        if p.through then torn_wrote(b, p.of)
+        torn_none()
+    TSlots(op, args, _, _) ->
+        val held = torn_all(b, args)
+
+        if torn_slot_writes(op) && !args.is_empty() then torn_wrote(b, torn_val(b, args[0]))
+        held
+    TCall(name, args, _, _) -> torn_call(b, name, args)
+    TVCall(recv, slot, args, _, _) -> torn_table_call(b, recv, slot, args)
+    TCallPtr(_, _, _, _) ->
+        torn_all(b, texpr_children(e))
+        torn_none()
+
+    // What is built in a fresh box, or a fresh run, is written there and nowhere the original sees.
+    TBox(value, _) ->
+        torn_val(b, value)
+        torn_none()
+    TBufLit(elems, _) ->
+        torn_all(b, elems)
+        torn_none()
+    TBufFill(_, _, _) ->
+        torn_all(b, texpr_children(e))
+        torn_none()
+    TIf(cond, then_block, else_block, _) ->
+        torn_terms(b, cond)
+
+        val before = b.flow.copy()
+
+        // Asked before the block is walked, which may replace the field the test was of.
+        val refused = torn_cond_facts(b, cond, false)
+
+        torn_own(b, torn_cond_facts(b, cond, true))
+
+        val chosen = torn_seq(b, then_block.stmts, then_block.result)
+        val after = b.flow
+
+        b.flow = before
+        torn_own(b, refused)
+
+        val other = if else_block.is_some() then torn_seq(b, else_block.unwrap().stmts, else_block.unwrap().result)
+                    else torn_none()
+
+        b.flow = after.joined(b.flow)
+        chosen.with(other)
+    TMatch(scrutinee, arms, _) ->
+        val subject = torn_val(b, scrutinee)
+        val before = b.flow.copy()
+        var after = TornFlow(buf(), true)
+        var out = torn_none()
+
+        for arm in arms
+            b.flow = before.copy()
+            torn_own(b, Some(torn_matched(b, scrutinee, arm.patterns, true)))
+
+            for p in arm.patterns
+                torn_name_handle(b, scrutinee, p)
+                torn_pattern(b, p, subject)
+
+            if arm.guard.is_some()
+                torn_val(b, arm.guard.unwrap())
+                torn_own(b, torn_facts(b, arm.guard.unwrap(), true))
+
+            out = out.with(torn_seq(b, arm.body.stmts, arm.body.result))
+            after = after.joined(b.flow)
+        end for
+
+        b.flow = after
+        out
+    TBlockExpr(block) -> torn_seq(b, block.stmts, block.result)
+    TWhile(cond, body, else_block, _) ->
+        torn_terms(b, cond)
+
+        val before = b.flow.copy()
+
+        torn_own(b, torn_cond_facts(b, cond, true))
+        torn_seq(b, body, None)
+        b.flow = before.joined(b.flow)
+        torn_opt_branch(b, else_block)
+    TDoWhile(body, cond, else_block, _) ->
+        torn_branch(b, body, Some(cond))
+        torn_opt_branch(b, else_block)
+    TLoop(body, _) -> torn_branch(b, body, None)
+    TFor(_, _, lo, hi, _, body, else_block, _) ->
+        torn_val(b, lo)
+        torn_val(b, hi)
+        torn_branch(b, body, None)
+        torn_opt_branch(b, else_block)
+    TCFor(init, cond, step, body, else_block, _) ->
+        torn_seq(b, init, None)
+        torn_branch(b, body, cond)
+        torn_branch(b, step, None)
+        torn_opt_branch(b, else_block)
+    TForEach(name, _, seq, body, else_block, _) ->
+        torn_bind(b, name, torn_val(b, seq).beyond())
+        torn_branch(b, body, None)
+        torn_opt_branch(b, else_block)
+    TIterate(cursor, _, init, next, bind, body, else_block, _) ->
+        torn_bind(b, cursor, torn_val(b, init))
+        torn_pattern(b, bind, torn_val(b, next))
+        torn_branch(b, body, None)
+        torn_opt_branch(b, else_block)
+    TCheckedLoop(_, _, loop_expr) -> torn_val(b, loop_expr)
+    TLogical(op, left, right) ->
+        torn_val(b, left)
+
+        val before = b.flow.copy()
+
+        torn_own(b, torn_facts(b, left, op == "&&"))
+        torn_val(b, right)
+        b.flow = before.joined(b.flow)
+        torn_none()
+
+    // A failure leaves the function here.
+    TTry(operand, _, _, _, _, _, _) ->
+        val v = torn_val(b, operand)
+
+        torn_exit(b)
+        v
+
+    // The receiver is read again only to check the invariant the call left.
+    TRecheck(after, _, _, _) -> torn_val(b, after)
+    TQuantifier(_, _, _, _, _, _, _) -> torn_none()
+    _ -> torn_all(b, texpr_children(e))
+
+private torn_slot_writes(op: string) -> bool =
+    op.contains("place") || op.contains("put") || op.contains("pop") || op.contains("take") || op.contains("vacate")
+
+private torn_address(b: &TornBody, place: TExpr) -> TornOf
+    val p = torn_place(b, place)
+
+    if p.through then p.of else torn_none()
+end torn_address
+
+private torn_all(b: &TornBody, es: Buf[TExpr]) -> TornOf
+    var out = torn_none()
+
+    for e in es
+        out = out.with(torn_val(b, e))
+
+    out
+end torn_all
+
+private torn_terms(b: &TornBody, terms: Buf[TCondTerm])
+    for t in terms
+        t match
+            TCondTest(cond) -> torn_val(b, cond)
+            TCondIs(subject, patterns, _) ->
+                val v = torn_val(b, subject)
+
+                for p in patterns
+                    torn_name_handle(b, subject, p)
+                    torn_pattern(b, p, v)
+end torn_terms
+
+private torn_pattern(b: &TornBody, p: TPattern, v: TornOf)
+    if v.none() then return
+
+    p match
+        TBindPattern(name, ty) -> if torn_reaches(ty, 0) then torn_bind(b, name, v)
+        TAtPattern(name, inner) ->
+            torn_bind(b, name, v)
+            torn_pattern(b, *inner, v)
+        TVariantPattern(_, _, args) ->
+            for x in args
+                torn_pattern(b, x, v)
+        TStructPattern(_, args) ->
+            for x in args
+                torn_pattern(b, x, v)
+        TDerefPattern(_, inner) -> torn_pattern(b, *inner, v.beyond())
+        _ -> ()
+end torn_pattern
+
+// -- calls -----------------------------------------------------------------------------------------
+
+// What one argument leads to: `at`, where a callee's write of the storage it is handed lands, and
+// `past`, where one through a handle held there does.
+private struct TornArg
+    at: TornOf
+    past: TornOf
+    field: Option[string]
+    whole: bool
+end TornArg
+
+private torn_arg(b: &TornBody, e: TExpr) -> TornArg = *e.kind match
+    TAddrOf(place, _) ->
+        val p = torn_place(b, place)
+        val field = torn_first_field(b, place)
+        val owned = torn_owned(b, place)
+
+        // The address of a local: writing it writes the local, and writing past it, what that holds.
+        if !p.through then TornArg(torn_none(), if owned then torn_none() else p.of, None, false)
+        else TornArg(p.of, if owned then torn_none() else p.of.beyond(),
+                     if field.is_some() then Some(field.unwrap().1) else None, torn_is_first(b, place))
+    _ ->
+        val v = torn_val(b, e)
+
+        TornArg(v, v.beyond(), None, torn_is_first(b, e))
+
+private torn_args(b: &TornBody, args: Buf[TExpr]) -> Buf[TornArg]
+    var out: Buf[TornArg] = buf()
+
+    for x in args
+        out.push(torn_arg(b, x))
+
+    out
+end torn_args
+
+private torn_leads(args: Buf[TornArg]) -> bool
+    for x in args
+        if !x.at.none() || !x.past.none() then return true
+
+    false
+end torn_leads
+
+private torn_call(b: &TornBody, name: string, args: Buf[TExpr]) -> TornOf
+    val held = torn_args(b, args)
+
+    // A call handed nothing that leads anywhere is not looked into at all.
+    if !torn_leads(held) then return torn_none()
+
+    val sum = torn_sum(b.cx, name)
+
+    torn_wrote(b, torn_landed(held, sum.wrote))
+
+    // The fields the callee writes in place, where it is handed one of them or the whole.
+    if (sum.wrote.at & 1) != 0 && (held[0].at.at & 1) != 0
+        if held[0].field.is_some() then torn_owns(b, held[0].field.unwrap())
+        else if held[0].whole
+            for n in sum.own.copy()
+                torn_owns(b, n)
+    end if
+
+    val out = torn_landed(held, sum.ret)
+
+    if !held.is_empty() && held[0].whole
+        for i in sum.made.copy()
+            torn_renew(b, i, true)
+
+    out
+end torn_call
+
+private torn_landed(args: Buf[TornArg], s: TornOf) -> TornOf
+    var out = torn_none()
+
+    for i in 0..<args.len()
+        if i >= 64 then break
+
+        val bit = u64(1) << i
+
+        if (s.at & bit) != 0 then out = out.with(args[i].at)
+        if (s.past & bit) != 0 then out = out.with(args[i].past)
+    end for
+
+    out
+end torn_landed
+
+// A call through a trait object does what every implementation of the method does.
+private torn_table_call(b: &TornBody, recv: TExpr, slot: int, args: Buf[TExpr]) -> TornOf
+    var held: Buf[TornArg] = buf()
+
+    held.push(torn_arg(b, recv))
+
+    for x in args
+        held.push(torn_arg(b, x))
+
+    val tr = erased_trait(underlying(texpr_type(recv)))
+
+    if !torn_leads(held) || tr.is_none() || slot < 0 then return torn_none()
+
+    val every = ~u64(0)
+    var wrote = TornOf(every, every)
+    var ret = TornOf(every, every)
+    var any = false
+
+    for vt in trait_tables(b.cx.tables, tr.unwrap())
+        if usize(slot) >= vt.slots.len() then continue
+
+        val sum = torn_sum(b.cx, vt.slots[usize(slot)].target)
+
+        wrote = TornOf(wrote.at & sum.wrote.at, wrote.past & sum.wrote.past)
+        ret = TornOf(ret.at & sum.ret.at, ret.past & sum.ret.past)
+        any = true
+    end for
+
+    if !any then return torn_none()
+
+    torn_wrote(b, torn_landed(held, wrote))
+    torn_landed(held, ret)
+end torn_table_call
