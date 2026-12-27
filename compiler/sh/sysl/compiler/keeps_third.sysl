@@ -9,11 +9,11 @@ import sysl.container.{Map, map}
 // from `held`. The box in the middle was made where no local names it, so nothing says that `u` and `h.inner` are
 // one.
 //
-// So each place a body reads such a box out of gives it a name of its own, `~k`, which is a mark like any other
-// (`keeps_boxes.sysl`): where a call or a store puts the box somewhere besides (`val u = h.inner`, a pattern's name,
-// a callee that copies it), the mark is held both where the box was and where it is put, and goes on from either as
-// marks do. What is put in a box through any place holding a mark is put in the box the mark says, and so is held by
-// whatever holds the mark at the way out.
+// So such a box is given a name where the body reads it out of its place, which is a mark like any other
+// (`keeps_boxes.sysl`): the local declared as it (`val u = h.inner`), or one of its own, `~k`. It is held where the
+// box was and where it is put, and goes on from either as marks do. What is put in a box through any place holding a
+// mark is put in the box the mark says, and so is held by whatever holds the mark at the way out. A put through a
+// place names the box there too, for what reads the place later.
 //
 // Only a box that may hold one the body made and names is followed, and only by a body that follows boxes at all.
 
@@ -25,12 +25,15 @@ struct ThirdRead
     read: TExpr
 
 // What a body says of the boxes it reads. `locals` is the type of each local it loads, and `inner` whether a callee
-// puts something in such a box that it reads itself, by name and type.
+// puts something in such a box that it reads itself, by name and type. `put` is the name each read's box goes by
+// where a call or a store puts something in it, and `fresh` those the piece under way gave.
 struct Thirds
     reads: Buf[ThirdRead]
     locals: Map[string, Type]
     inner: Map[string, bool]
     named: usize
+    put: Map[string, string] = map()
+    fresh: Buf[(string, ThirdRead, TExpr)] = buf()
 end Thirds
 
 // One box a call or a store puts somewhere besides where it was: the mark's name, and both places.
@@ -185,7 +188,27 @@ third_events(m: &HeldMoves, walk: &Fn(&TWalk) -> unit, ops: Buf[MoveOp], evs: &E
 
     for op in taken
         move_thirds(m, all, op, evs)
+        name_known(m, all, op, evs)
+    end for
 end third_events
+
+// A name a pattern binds to a box a mark already says holds the mark too.
+private name_known(m: &HeldMoves, all: &Thirds, op: MoveOp, evs: &EvBuf)
+    val ty = all.locals.get(op.name)
+
+    if ty.is_none() || !is_ref(ty.unwrap()) then return
+
+    for p in m.now
+        if !is_box_mark(p) || p.loc == "" then continue
+
+        val at = box_type(m.org, p)
+
+        if at.is_none() || !type_eq(underlying(at.unwrap()), pointed(ty.unwrap())) then continue
+        if moved_afresh(m, op, p).is_empty() then continue
+
+        evs.items.push(FlowEv(false, s"l:${op.name}", p.how, p.at, p.site, 0, "", 0, false, moved_from(p)))
+    end for
+end name_known
 
 private name_ops(m: &HeldMoves, e: TExpr, out: Buf[MoveOp])
     for g in givers(m)
@@ -198,17 +221,65 @@ private move_thirds(m: &HeldMoves, all: &Thirds, op: MoveOp, evs: &EvBuf)
     if known.thirds.is_none() then known.thirds = Some(thirds_moved(m, all, op))
 
     for t in known.thirds.unwrap()
-        val at = if op.call is Some(e) then e else op.value.unwrap()
-        val how = BoxMark + t.name
+        val at = node_of(op)
 
         // Read as it is written over, it is there no longer.
-        if t.from.outside then evs.items.push(kept_ev("", how, at))
-        else if !cleared_by(evs, t.from.loc) then evs.items.push(kept_ev(t.from.loc, how, at))
+        if t.from.outside then evs.items.push(kept_ev("", BoxMark + t.name, at))
+        else if !cleared_by(evs, t.from.loc) then held_at(m, t.name, t.from, at, evs)
 
         for loc in t.to
-            evs.items.push(kept_ev(loc, how, at))
+            evs.items.push(kept_ev(loc, BoxMark + t.name, at))
     end for
 end move_thirds
+
+private node_of(op: MoveOp) -> TExpr = if op.call is Some(e) then e else op.value.unwrap()
+
+// Adds the mark of each box the piece put something in, where the box is.
+name_thirds(m: &HeldMoves, evs: &EvBuf)
+    val all = thirds_of(m)
+
+    for item in all.fresh
+        if !cleared_by(evs, item.1.loc) then held_at(m, item.0, item.1, item.2, evs)
+
+    all.fresh.clear()
+end name_thirds
+
+// Adds the mark `name` at the place `r` reads its box out of, said by every name of that place.
+private held_at(m: &HeldMoves, name: string, r: ThirdRead, at: TExpr, evs: &EvBuf)
+    var out: Buf[Put] = buf()
+
+    for k in m.now
+        if !is_box_mark(k) || is_own_mark(k) || marked_box(k) == name then continue
+
+        if box_type(m.org, k) is Some(ty)
+            if rest_through(r.loc, box_loc(m.org, k.loc)) is Some(rest) then put_in_marked(m, k, ty, rest, &out)
+        end if
+    end for
+
+    evs.items.push(kept_ev(r.loc, BoxMark + name, at))
+
+    for put in out
+        evs.items.push(kept_ev(put.loc, BoxMark + name, at))
+end held_at
+
+// Where in the box held at `held` the place `loc` is, where the way there goes through that box.
+private rest_through(loc: string, held: string) -> Option[string]
+    if !loc.starts_with(held + ">") then return None
+
+    val rest = loc[held.bytes.len + 1..<loc.bytes.len]
+
+    rest.index_of("}") match
+        Some(end_at) -> Some(rest[end_at + 1..<rest.bytes.len])
+        None -> None
+end rest_through
+
+// The local a declaration names the box it reads by, where it is one the rest of the body never writes.
+private declared_as(m: &HeldMoves, op: MoveOp, r: ThirdRead) -> bool
+    if op.name == "" || op.place.is_some() || op.value.is_none() then return false
+    if stable_name(m.org, op.name) == "" || !m.org.inits.has(op.name) then return false
+
+    type_eq(texpr_type(op.value.unwrap()), texpr_type(r.read))
+end declared_as
 
 private cleared_by(evs: &EvBuf, loc: string) -> bool
     for ev in evs.items
@@ -219,7 +290,7 @@ end cleared_by
 
 private thirds_moved(m: &HeldMoves, all: &Thirds, op: MoveOp) -> Buf[ThirdMove]
     var out: Buf[ThirdMove] = buf()
-    val at = if op.call is Some(e) then e else op.value.unwrap()
+    val at = node_of(op)
 
     for i in 0..<all.reads.len()
         val r = all.reads[i]
@@ -229,6 +300,12 @@ private thirds_moved(m: &HeldMoves, all: &Thirds, op: MoveOp) -> Buf[ThirdMove]
             if put.loc != r.loc then add_name(&to, put.loc)
 
         if to.is_empty() then continue
+
+        // The local holds its own mark already.
+        if declared_as(m, op, r)
+            out.push(ThirdMove(op.name, r, buf()))
+            continue
+        end if
 
         val name = s"~${i}_${all.named}"
 
@@ -245,7 +322,9 @@ end thirds_moved
 third_puts(m: &HeldMoves, op: MoveOp, p: KeptAt, puts: Buf[Put]) -> Buf[Put]
     var out: Buf[Put] = buf()
 
-    if thirds_of(m).reads.is_empty() then return out
+    val all = thirds_of(m)
+
+    if all.reads.is_empty() then return out
 
     for put in puts
         if !put.loc.starts_with("d:@") && !put.loc.starts_with("l:") then continue
@@ -261,22 +340,44 @@ third_puts(m: &HeldMoves, op: MoveOp, p: KeptAt, puts: Buf[Put]) -> Buf[Put]
 
             val held = box_loc(m.org, k.loc)
 
-            if loc.starts_with(held + ">")
-                val rest = loc[held.bytes.len + 1..<loc.bytes.len]
-
-                if rest.index_of("}") is Some(end_at)
-                    put_in_marked(m, k, at.unwrap(), rest[end_at + 1..<rest.bytes.len], &out)
-                end if
+            if rest_through(loc, held) is Some(rest) then put_in_marked(m, k, at.unwrap(), rest, &out)
             else if named_by(m, loc, held, at.unwrap())
                 put_in_marked(m, k, at.unwrap(), loc[held.bytes.len + 1..<loc.bytes.len], &out)
             else if (is_loose(loc) || is_loose(held)) && same_root(loc, held) && put_through(m, op, p, k, at.unwrap())
                 put_in_marked(m, k, at.unwrap(), "", &out)
             end if
         end for
+
+        for i in 0..<all.reads.len()
+            val r = all.reads[i]
+
+            if r.outside || !may_hold_box(m.org, p, texpr_type(r.read)) then continue
+
+            if rest_through(loc, r.loc) is Some(rest) then add_put(&out, "d:@" + put_name(m, all, op, i) + rest)
+        end for
     end for
 
     out
 end third_puts
+
+// The name of the box the read at `i` is of, where `op` puts something in it.
+private put_name(m: &HeldMoves, all: &Thirds, op: MoveOp, i: usize) -> string
+    val at = node_of(op)
+    val key = s"$i|${node_id(at)}"
+    val name = all.put.get(key).unwrap_or(s"~${i}_${all.named}")
+
+    if !all.put.has(key)
+        all.named += 1
+        all.put.put(key, name)
+        m.org.inits.put(name, all.reads[i].read)
+    end if
+
+    for item in all.fresh
+        if item.0 == name then return name
+
+    all.fresh.push((name, all.reads[i], at))
+    name
+end put_name
 
 // Puts at `rest` in the box `k` says, and in the box each local it is held at names, by which it may be read.
 private put_in_marked(m: &HeldMoves, k: KeptAt, at: Type, rest: string, out: *Buf[Put])
@@ -348,10 +449,10 @@ private put_through(m: &HeldMoves, op: MoveOp, p: KeptAt, k: KeptAt, at: Type) -
     if op.call.is_none() then return false
 
     *op.call.unwrap().kind match
-        TCall(name, _, _, _) -> puts_inside(m, name, at, 0)
+        TCall(name, _, _, _) -> puts_inside(m, name, at)
         TVCall(recv, slot, _, _, _) ->
             for name in landing(m.cx, recv, slot)
-                if puts_inside(m, name, at, 0) then return true
+                if puts_inside(m, name, at) then return true
 
             false
         _ -> true
@@ -362,21 +463,72 @@ private reads_one(e: TExpr, at: Type, out: Buf[TExpr])
 
     *e.kind match
         TBox(_, _) -> ()
+
+        // What a local names is told by its name (`named_by`).
+        TLoad(_, _) -> ()
         _ -> out.push(e)
 end reads_one
 
-// Whether a body, or one it calls, goes through a box of the type `at` that it read itself: dereferences one that is
-// no parameter's, or hands one on. A box only moved from one slot to another is not gone through.
-private puts_inside(m: &HeldMoves, name: string, at: Type, depth: int) -> bool
-    if depth > 6 then return true
-
+// Whether a body, or one it hands such a box on to in turn, goes through a box of the type `at` that it read itself.
+private puts_inside(m: &HeldMoves, name: string, at: Type) -> bool
     val key = s"$name|${type_show(at)}"
     val all = thirds_of(m)
 
     if all.inner.get(key) is Some(known) then return known
 
-    // A body that comes back to itself adds nothing.
-    all.inner.put(key, false)
+    val asked: Buf[string] = buf()
+    var found = false
+
+    asked.push(name)
+
+    var i: usize = 0
+
+    while i < asked.len() && !found
+        found = goes_through(m, asked[i], at, asked)
+        i += 1
+    end while
+
+    all.inner.put(key, found)
+    found
+end puts_inside
+
+// The same of one body by itself: it dereferences one that is no parameter's, or hands one to a body that does so with
+// its parameter. A box only moved from one slot to another is not gone through. Adds to `asked` each body it calls
+// with something that may lead to such a box.
+private goes_through(m: &HeldMoves, name: string, at: Type, asked: Buf[string]) -> bool
+    val f = m.cx.find(name)
+
+    if f.is_none() then return false
+
+    val found: Buf[bool] = buf()
+    val org = origins_of(m.cx, f.unwrap())
+    val look: &Fn(TExpr) -> unit = e -> *e.kind match
+        TDeref(x, _) -> if is_read_box(org, x, at) then found.push(true)
+        TCall(callee, args, _, _) ->
+            for a in args
+                if is_read_box(org, a, at) && enters_parameter(m, callee, at, 0) then found.push(true)
+
+                if !holds_string(asked, callee) && may_lead_to(texpr_type(a), at) then asked.push(callee)
+            end for
+        TVCall(_, _, args, _, _) ->
+            for a in args
+                if is_read_box(org, a, at) then found.push(true)
+        _ -> ()
+
+    walk_block_stmts(f.unwrap().body, TWalk(false, look, w -> walk_texpr(whole_write(w).place, expr_walk(false, look)),
+                                            s -> ()))
+    !found.is_empty()
+end goes_through
+
+private may_lead_to(t: Type, at: Type) -> bool
+    var seen: Buf[string] = buf()
+
+    holds_box(t, at, &seen, 0)
+end may_lead_to
+
+// Whether a body dereferences a parameter that is a box of the type `at`, or hands it to one that does.
+private enters_parameter(m: &HeldMoves, name: string, at: Type, depth: int) -> bool
+    if depth > 4 then return true
 
     val f = m.cx.find(name)
 
@@ -384,25 +536,23 @@ private puts_inside(m: &HeldMoves, name: string, at: Type, depth: int) -> bool
 
     val found: Buf[bool] = buf()
     val org = origins_of(m.cx, f.unwrap())
-    val gone_through: &Fn(TExpr) -> unit = x -> if is_read_box(org, x, at) then found.push(true)
-
-    walk_block_stmts(f.unwrap().body, TWalk(false, e -> *e.kind match
-        TDeref(x, _) -> gone_through(x)
+    val is_box: &Fn(TExpr) -> bool = x -> *x.kind match
+        TLoad(n, ty) -> is_a_param(org, n) && is_ref(ty) && type_eq(pointed(ty), underlying(at))
+        _ -> false
+    val look: &Fn(TExpr) -> unit = e -> *e.kind match
+        TDeref(x, _) -> if is_box(x) then found.push(true)
         TCall(callee, args, _, _) ->
             for a in args
-                gone_through(a)
+                if found.is_empty() && is_box(a) && enters_parameter(m, callee, at, depth + 1) then found.push(true)
+        TVCall(recv, _, args, _, _) ->
+            for a in with_receiver(recv, args)
+                if is_box(a) then found.push(true)
+        _ -> ()
 
-            if found.is_empty() && puts_inside(m, callee, at, depth + 1) then found.push(true)
-        TVCall(_, _, args, _, _) ->
-            for a in args
-                gone_through(a)
-        _ -> (), w -> walk_texpr(whole_write(w).place, expr_walk(false, e -> *e.kind match
-            TDeref(x, _) -> gone_through(x)
-            _ -> ())), s -> ()))
-
-    all.inner.put(key, !found.is_empty())
+    walk_block_stmts(f.unwrap().body, TWalk(false, look, w -> walk_texpr(whole_write(w).place, expr_walk(false, look)),
+                                            s -> ()))
     !found.is_empty()
-end puts_inside
+end enters_parameter
 
 private is_read_box(o: &Origins, e: TExpr, at: Type) -> bool
     if !is_ref(texpr_type(e)) || !type_eq(pointed(texpr_type(e)), underlying(at)) then return false
