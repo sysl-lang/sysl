@@ -85,7 +85,9 @@ there is no receiver for it to be read off: `ring(slots[..])` says everything, w
 `Ring[int].new(...)` would say the element type twice.
 
 **The slice is read here and not kept**, for the reason the `slots` field gives: what is stored is
-its address and its length.
+its address and its length, so the storage has to outlive the ring. A slice of a local array, or an array
+literal, that the ring would outlive is refused where the ring leaves; storage reached through a `Buf` or
+a `[]T` parameter is the caller's to keep.
 
 **Every slot is emptied here**, giving back whatever the storage was filled with, so that every push
 after it moves a value into a slot that holds nothing. Over storage of plain values that is no work

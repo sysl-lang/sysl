@@ -1,0 +1,654 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **An address read through a view is held to the storage the view is of** (`view_aims.sysl`): `&s[0]` of a
+// slice of a local array dangles where `&a[0]` would, and so does one into an array literal once the literal is
+// gone. `reference/memory.md § A borrowed pointer cannot escape` is the specification.
+//
+// The axes: **how the address is read** (an element of a named slice, of a sub-slice, through a callee, two
+// callees, a struct's field, a loop, bodies that call one another) x **what the storage is** (a named array, a
+// literal, a filled literal, the array a call answers with, constant data, a `Buf`, a view handed in, module
+// storage) x **where it goes** (the answer, module storage, an outer block, a callee that keeps it, a task, a
+// closure, a module initializer).
+//
+// Each refusal has its sound neighbour, which is built and run: the pointer used while the storage is there.
+
+private val ptv_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.ring.{Ring, ring}
+
+    static var zero = 0
+    static var out: *int = &zero
+
+    struct Two
+        p: *int
+        n: int
+
+    struct Both
+        v: []int
+        p: *int
+
+    peek(s: []int) -> *int = &s[0]
+    second(s: []int) -> *int = peek(s[1..<s.len])
+    two(s: []int) -> Two = Two(&s[0], int(s.len))
+    both(s: []int) -> Both = Both(s, &s[0])
+    look(s: []const int) -> *const int = &s[0]
+    keep(p: *int) = out = p
+    stash(s: []int) = out = &s[0]
+    stash2(s: []int) = stash(s)
+
+    static var views: []int = []
+
+    stash_both(s: []int)
+        views = s
+        out = &s[0]
+
+    three() -> [3]int = [1, 2, 3]
+
+    """
+
+private ptv_outcome(text: string, run: bool) -> (string, int)
+    val root = make_temp_dir("sysl-ptv").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", ptv_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = if run then capture(exe, [], "", [], true) else capture("true", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(done) -> (done.text + done.err.unwrap_or(""), shell_status(done.status))
+end ptv_outcome
+
+private ptv_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val got = ptv_outcome(text, true)
+
+    assert_eq(got.0, want, text)
+    assert_eq(got.1, 0, text)
+end ptv_prints
+
+private ptv_refused(cells: []string, part: string)
+    if xvr_no_library() then return
+
+    for body in cells
+        val got = ptv_outcome(body, false)
+
+        assert_eq(got.1, -1, body)
+        assert(got.0.index_of(part).is_some(), body + got.0)
+    end for
+end ptv_refused
+
+// `at`, an address in the elements of `s`, a view of the local `a`, answered.
+private ptv_answered(at: string) -> string = raw"""
+    get() -> *int
+        var a = [1, 2, 3]
+        val s = a[..]
+
+    """ + "    " + at + "\n\nprintln(*get())\n"
+
+// `at` stored where the program's storage outlives the frame.
+private ptv_stored(at: string) -> string = raw"""
+    run()
+        var a = [1, 2, 3]
+        val s = a[..]
+
+    """ + "    out = " + at + "\n\nrun()\n"
+
+// -- a named array -----------------------------------------------------------------------------------
+
+@test("an address read through a view of a local array is refused where it is answered")
+ptv_named_answered()
+    ptv_refused([ptv_answered("&s[0]"), ptv_answered("&a[..][0]"), ptv_answered("&s[1..<3][0]"),
+                 ptv_answered("peek(s)"), ptv_answered("second(s)"), ptv_answered("two(s).p"),
+                 ptv_answered("&peek(a[..])[1]")], "'a'")
+
+@test("an address read through a view of a local array is refused where it is stored for good")
+ptv_named_stored()
+    ptv_refused([ptv_stored("&s[0]"), ptv_stored("&a[..][0]"), ptv_stored("&s[1..<3][0]"), ptv_stored("peek(s)"),
+                 ptv_stored("second(s)"), ptv_stored("two(s).p")], "'a'")
+
+@test("a callee that keeps an address in the view it is handed is refused at the call, one or two calls deep")
+ptv_named_kept()
+    ptv_refused(["run()\n    var a = [1, 2, 3]\n    stash(a[..])\n\nrun()\n",
+                 "run()\n    var a = [1, 2, 3]\n    stash2(a[..])\n\nrun()\n",
+                 "run()\n    var a = [1, 2, 3]\n    val s = a[..]\n    keep(&s[1])\n\nrun()\n"], "'a'")
+
+@test("an address found in a loop over a view is refused where it is answered")
+ptv_named_loop()
+    ptv_refused([raw"""
+    get() -> *int
+        var a = [1, 2, 3]
+        val s = a[..]
+        var p = &zero
+
+        for i in 0..<s.len
+            if s[i] == 2 then p = &s[i]
+
+        p
+    end get
+
+    println(*get())
+    """], "'a'")
+
+@test("an address in an inner block's array is refused where an outer local keeps it")
+ptv_inner_block()
+    ptv_refused([raw"""
+    run(b: bool)
+        var p = &zero
+
+        if b
+            var a = [1, 2, 3]
+            val s = a[..]
+
+            p = &s[1]
+        end if
+
+        println(*p)
+    end run
+
+    run(true)
+    """], "'a'")
+
+@test("bodies that call one another are followed to the address one of them answers")
+ptv_mutual_recursion()
+    ptv_refused([raw"""
+    odd(s: []int, n: int) -> Both
+        if n == 0 then return Both([], &s[0])
+
+        even(s, n - 1)
+    end odd
+
+    even(s: []int, n: int) -> Both
+        if n == 0 then return Both([], &s[1])
+
+        odd(s, n - 1)
+    end even
+
+    get() -> *int
+        var a = [1, 2, 3]
+
+        odd(a[..], 3).p
+    end get
+
+    println(*get())
+    """], "'a'")
+
+@test("the address used while the array is there is accepted, whichever way it was read")
+ptv_named_used()
+    ptv_prints(raw"""
+    run()
+        var a = [1, 2, 3]
+        val s = a[..]
+        val p = &s[0]
+        val q = second(s)
+        val t = two(s)
+
+        *p += 10
+        *q += 20
+        println(a[0], a[1], *t.p, t.n)
+
+        for i in 0..<s.len
+            val e = &s[i]
+
+            *e += 1
+        end for
+
+        println(*peek(s), s[1], a[2])
+    end run
+
+    run()
+    """, "11 22 11 3\n12 23 4\n")
+
+@test("a last value a function answering 'unit' drops goes nowhere")
+ptv_dropped_tail()
+    ptv_prints(raw"""
+    run()
+        var a = [4, 2, 3]
+        val s = a[..]
+
+        println(*peek(s))
+        two(s)
+    end run
+
+    run()
+    """, "4\n")
+
+// -- the direct form and the view form agree---------------------------------------------------------
+
+@test("'&a[0]' and '&a[..][0]' are refused and accepted in the same places")
+ptv_forms_agree()
+    if xvr_no_library() then return
+
+    val places = [
+        ("get() -> *int\n    var a = [1, 2, 3]\n    ", "\n\nprintln(*get())\n", false),
+        ("run()\n    var a = [1, 2, 3]\n    out = ", "\n\nrun()\n", false),
+        ("run()\n    var a = [1, 2, 3]\n    keep(", ")\n\nrun()\n", false),
+        ("get() -> Two\n    var a = [1, 2, 3]\n    Two(", ", 1)\n\nprintln(get().n)\n", false),
+        ("get() -> Option[*int]\n    var a = [1, 2, 3]\n    Some(", ")\n\nprintln(get().is_some())\n", false),
+        ("run()\n    var p = &zero\n    if true\n        var a = [1, 2, 3]\n        p = ", "\n    println(*p)\n\nrun()\n", false),
+        ("run()\n    var a = [1, 2, 3]\n    val p = ", "\n    println(*p)\n\nrun()\n", true),
+        ("run()\n    var a = [1, 2, 3]\n    println(Two(", ", 1).n)\n\nrun()\n", true)]
+
+    for place in places
+        for at in ["&a[0]", "&a[..][0]"]
+            val body = place.0 + at + place.1
+            val got = ptv_outcome(body, false)
+
+            assert_eq(got.1 == 0, place.2, body + got.0)
+end ptv_forms_agree
+
+// -- storage nobody named ----------------------------------------------------------------------------
+
+@test("an address in an array literal is refused where it leaves the frame")
+ptv_literal_leaves()
+    ptv_refused(["get() -> *int = peek([1, 2, 3])\n\nprintln(*get())\n",
+                 "get() -> Ring[int] = ring([0, 0, 0])\n\nprintln(get().len())\n",
+                 "run()\n    out = peek([1, 2, 3])\n\nrun()\n",
+                 "run()\n    stash([1, 2, 3])\n\nrun()\n",
+                 "static var r = ring([0, 0, 0])\n\nrun()\n    r = ring([0, 0, 0])\n\nrun()\n",
+                 "get() -> *int = peek(three()[..])\n\nprintln(*get())\n"], "a raw pointer into")
+
+@test("a literal handed to a call lives as long as the block it is written in, so a pointer into it may too")
+ptv_literal_in_its_block()
+    ptv_prints(raw"""
+    run()
+        var r = ring([0, 0, 0])
+        val p = peek([7, 8, 9])
+        val q = peek(three()[..])
+
+        r.push_back(4)
+        r.push_back(5)
+
+        for k in 0..<2
+            val x = peek([k + 1, 2])
+            val y = peek([k + 40, 2])
+
+            println(*x, *y)
+        end for
+
+        println(r[0], r[1], *p, *q)
+    end run
+
+    run()
+    """, "1 40\n2 41\n4 5 7 1\n")
+
+@test("a pointer into an inner block's literal is refused where an outer local keeps it")
+ptv_literal_outer_local()
+    ptv_refused([raw"""
+    run()
+        var p = &zero
+
+        for k in 0..<2
+            if k == 0 then p = peek([k + 41, 2])
+
+            println(*p)
+        end for
+    end run
+
+    run()
+    """], "the block that made the array")
+
+@test("a literal that is a buffer, or that holds counted values, is gone with its statement")
+ptv_literal_buffer()
+    ptv_refused(["run()\n    var r = ring([0; 4])\n    r.push_back(1)\n\nrun()\n",
+                 "run(n: usize)\n    val p = peek([0; n])\n    println(*p)\n\nrun(4)\n",
+                 "first(s: []string) -> *string = &s[0]\n\nrun(n: int)\n    val p = first([s\"a text of $n\", \"b\"])\n" +
+                 "    println(*p)\n\nrun(4)\n"], "the statement that made the array")
+
+@test("a filled literal's address used within its statement is accepted")
+ptv_literal_statement()
+    ptv_prints("run(n: usize)\n    println(*peek([6; n]), *peek([0; 4]))\n\nrun(3)\n", "6 0\n")
+
+@test("an element read out of a literal is what the literal holds, and may be kept where its address may not")
+ptv_literal_elements()
+    ptv_prints(raw"""
+    struct Box
+        n: int
+
+    static var names: Buf[string] = buf()
+    static var boxes: Buf[&Box] = buf()
+
+    note(s: string) = names.push(s)
+    hold(b: &Box) = boxes.push(b)
+    first(s: []string) -> string = s[0]
+
+    run(n: int)
+        for (t, want) in [(s"a$n", 1), (s"b$n", 2)]
+            if want > 0 then note(t)
+
+        for t in [s"c$n", s"d$n"]
+            note(t)
+
+        val given: []&Box = [Box(n), Box(n + 1)]
+
+        for (b, want) in [(given[0], 1), (given[1], 2)]
+            if want > 1 then hold(b)
+
+        note(first([s"e$n", "f"]))
+    end run
+
+    run(7)
+    println(names[..].join(" "), boxes[0].n)
+    """, "a7 b7 c7 d7 e7 8\n")
+
+@test("a pointer read out of a view's elements is held to what the element points into")
+ptv_elements_are_pointers()
+    ptv_refused([raw"""
+    run()
+        var a = [1, 2, 3]
+        val s = a[..]
+        val ps = [&s[0], &s[1]]
+
+        for p in ps
+            keep(p)
+    end run
+
+    run()
+    """], "'a'")
+
+@test("a literal whose view leaves beside the address is held by the view")
+ptv_literal_viewed()
+    ptv_prints(raw"""
+    get(n: int) -> Both = both([n, 2, 3])
+
+    val b = get(5)
+    val c = both([8; 4])
+
+    stash_both([3, 4])
+    println(*b.p, b.v[1], *c.p, *out, views[1])
+    """, "5 2 8 3 4\n")
+
+@test("a callee that answers the address and another view is held to the literal")
+ptv_literal_other_view()
+    ptv_refused(["mixed(s: []int) -> Both = Both([], &s[0])\n\nget() -> Both = mixed([1, 2, 3])\n\nprintln(*get().p)\n"],
+                "an array literal")
+
+@test("a constant literal read through a '[]const T' is data of the program")
+ptv_literal_constant()
+    ptv_prints(raw"""
+    get() -> *const int = look([5, 6, 7])
+    static val kept = look([8, 9])
+
+    println(*get(), *kept)
+    """, "5 8\n")
+
+@test("a literal read through a '[]const T' whose elements are computed is refused where its address leaves")
+ptv_literal_computed_const()
+    ptv_refused(["get(n: int) -> *const int = look([n, 6, 7])\n\nprintln(*get(1))\n"], "an array literal")
+
+// -- module initializers -----------------------------------------------------------------------------
+
+@test("a module initializer's pointer into a literal is refused")
+ptv_module_initializer()
+    ptv_refused(["static val p = peek([7, 8, 9])\n\nprintln(*p)\n",
+                 "static var r = ring([0, 0, 0])\n\nprintln(r.len())\n",
+                 "static var t = two([1, 2])\n\nprintln(t.n)\n"], "is what module storage starts as")
+
+@test("a module initializer's pointer into module storage, or beside a view of its literal, is accepted")
+ptv_module_initializer_sound()
+    ptv_prints(raw"""
+    static var slots = [7, 8, 9]
+    static var r = ring(slots[..])
+    static val b = both([4, 5, 6])
+
+    r.push_back(3)
+    println(slots[0], *b.p)
+    """, "3 4\n")
+
+// -- tasks and closures ------------------------------------------------------------------------------
+
+private val ptv_work = "async work(p: *int) -> int\n    *p += 1\n    *p\n\n"
+
+@test("a task answered while it holds an address read through a view is refused")
+ptv_task_answered()
+    ptv_refused([ptv_work + "make() -> Task[int]\n    var a = [1, 2, 3]\n    work(peek(a[..]))\n\nprintln(block_on(make()))\n",
+                 ptv_work + "make() -> Task[int]\n    var a = [1, 2, 3]\n    val s = a[..]\n    val t = work(&s[1])\n    t\n\n" +
+                 "println(block_on(make()))\n"], "'a'")
+
+@test("a task run while the array is there is accepted")
+ptv_task_run()
+    ptv_prints(ptv_work + raw"""
+    run()
+        var a = [1, 2, 3]
+        val t = work(peek(a[..]))
+
+        println(block_on(t), block_on(work(second(a[..]))), a[0], a[1])
+    end run
+
+    run()
+    """, "2 3 2 3\n")
+
+@test("a closure answered while it holds an address read through a view is refused, and one called in place is not")
+ptv_closure()
+    ptv_refused(["make() -> &Fn() -> int\n    var a = [1, 2, 3]\n    val s = a[..]\n    val p = &s[1]\n    () -> *p\n\n" +
+                 "println(make()())\n"], "'")
+    ptv_prints("run()\n    var a = [1, 2, 3]\n    val s = a[..]\n    val p = &s[1]\n    val f = () -> *p\n    println(f())\n\nrun()\n",
+               "2\n")
+end ptv_closure
+
+// -- a closure that lets its capture out, and a scope that finishes with it -----------------------------
+//
+// The axes: **who runs the closure** (the frame, a `&Fn`, a `@bounded` callee, `scope`, `scope_in`, a scope inside
+// a scope, a helper handed the scope) x **what it captures** (the address, the view it is read from, a channel over
+// the array) x **where the array is** (outside the scope, in the scope's body, a literal) x **what becomes of the
+// capture** (read, stored in module storage, stored in another capture).
+
+private val ptv_threads = "import sysl.threads.*\n\n"
+
+private val ptv_let_out = "a raw pointer into 'a', an array of this frame, and is let out by the closure that captures it, " +
+    "so it would outlive the frame — a pointer takes no count of the storage it points into. Declare the array where " +
+    "it lives as long as the pointer is used, or take the storage from the caller"
+
+private ptv_scope_holds(member: string, what: string = "'a', an array of this frame,") -> string =
+    s"a raw pointer into $what and is passed to '$member', and the scope that lent it holds it until the 'scope' call " +
+        "returns, so it would outlive the frame — a pointer takes no count of the storage it points into. "
+
+@test("a scoped thread may use an address read through a view of an array declared outside the scope")
+ptv_scope_borrows()
+    ptv_prints(ptv_threads + raw"""
+    struct Job
+        f: &sync Fn() -> unit
+
+    each(f: int -> unit) = f(1)
+    help(s: *Scope, p: *int) = s.spawn(() -> *p += 10)
+    go(j: Job) = scope((s) -> s.spawn(j.f))
+    bump(p: *int) = *p += 1000
+
+    all(js: Buf[Job])
+        scope((s) ->
+            for j in js
+                s.spawn(j.f))
+    end all
+
+    run()
+        var a = [1, 2, 3]
+        val v = a[..]
+        val p = peek(a[..])
+        val q = &v[0]
+
+        scope((s) -> s.spawn(() -> *p += 1))
+        println(a[0], scope((s) -> s.spawn(() -> *q + 1).join()))
+        scope((s) -> scope((t) -> t.spawn(() -> *p += 1)))
+        println(a[0])
+        scope((s) -> s.spawn(() -> s.spawn(() -> *p += 1)))
+        println(a[0])
+        scope((s) -> help(s, p))
+        println(a[0])
+        scope((s) -> each((i) -> s.spawn(() -> *p += i)))
+        println(a[0])
+        go(Job(() -> *p += 100))
+
+        var js: Buf[Job] = buf()
+
+        js.push(Job(() -> *p += 100))
+        all(js)
+        println(a[0])
+
+        var slots: [2]ScopeSlot = [ScopeSlot.new(); 2]
+
+        scope_in(slots[..], (s) -> s.start(&bump, p))
+        println(a[0])
+    end run
+
+    run()
+    """, "2 3\n3\n4\n14\n15\n215\n1215\n")
+
+@test("a channel over an array declared outside the scope, or beside the send in its body, may be used there")
+ptv_scope_channel()
+    ptv_prints(ptv_threads + raw"""
+    var bytes: [3]u8 = [1, 2, 3]
+    var slots: [2][]u8 = [[]; 2]
+    val ch: &sync Channel[[]u8] = channel(slots[..])
+
+    scope((s) -> s.spawn(() -> println(ch.try_send(bytes[..]))))
+    println(ch.try_receive())
+
+    inside()
+        var room = [0, 0]
+
+        scope((s) ->
+            val c: &sync Channel[int] = channel(room[..])
+
+            s.spawn(() -> println(c.try_send(7))))
+    end inside
+
+    inside()
+    """, "true\nSome([1, 2, 3])\ntrue\n")
+
+@test("an address in an array of the scope's own body is refused where a thread of the scope uses it")
+ptv_scope_body()
+    ptv_refused([
+        ptv_threads + "run()\n    scope((s) ->\n        var a = [1, 2, 3]\n        val p = peek(a[..])\n\n" +
+            "        s.spawn(() -> println(*p)))\n\nrun()\n",
+        ptv_threads + "help(s: *Scope)\n    var a = [1, 2, 3]\n    val p = peek(a[..])\n\n    s.spawn(() -> println(*p))\n\n" +
+            "scope((s) -> help(s))\n",
+        ptv_threads + "run()\n    scope((s) ->\n        scope((t) ->\n            var a = [1, 2, 3]\n            val p = peek(a[..])\n\n" +
+            "            s.spawn(() -> println(*p))))\n\nrun()\n"
+    ], ptv_scope_holds("spawn"))
+    ptv_refused([ptv_threads + "work(p: *int) = println(*p)\n\nrun()\n    var slots: [2]ScopeSlot = [ScopeSlot.new(); 2]\n\n" +
+        "    scope_in(slots[..], (s) ->\n        var a = [1, 2, 3]\n\n        s.start(&work, peek(a[..])))\n\nrun()\n"],
+        ptv_scope_holds("start"))
+    ptv_refused([ptv_threads + "run()\n    scope((s) ->\n        val p = peek([1, 2, 3])\n\n        s.spawn(() -> println(*p)))\n\nrun()\n"],
+        ptv_scope_holds("spawn", "an array literal"))
+    ptv_refused([ptv_threads + "run()\n    scope((s) ->\n        var slots = [0, 0]\n        val c: &sync Channel[int] = channel(slots[..])\n\n" +
+        "        s.spawn(() -> println(c.try_send(1))))\n\nrun()\n"], ptv_scope_holds("spawn", "'slots', an array of this frame,"))
+end ptv_scope_body
+
+@test("an address in the scope body's array is refused through a helper, or a closure, that hands it to the scope")
+ptv_scope_helper()
+    ptv_refused([ptv_threads + "help(s: *Scope, p: *int) = s.spawn(() -> println(*p))\n\nrun()\n    scope((s) ->\n" +
+        "        var a = [1, 2, 3]\n        val p = peek(a[..])\n\n        help(s, p))\n\nrun()\n"],
+        "'p' holds a raw pointer into 'a', an array of this frame, and is passed to 'help', which holds on to it, so it " +
+        "would outlive the frame")
+    ptv_refused([ptv_threads + "each(f: int -> unit)\n    f(1)\n    f(2)\n\nrun()\n    scope((s) ->\n        var a = [1, 2, 3]\n" +
+        "        val p = peek(a[..])\n\n        each((i) -> s.spawn(() -> println(*p + i))))\n\nrun()\n"], ptv_let_out)
+end ptv_scope_helper
+
+@test("a closure that stores the address it captured in module storage is refused whoever runs it")
+ptv_closure_lets_out()
+    val head = "run()\n    var a = [1, 2, 3]\n    val s = a[..]\n    val p = peek(a[..])\n"
+
+    ptv_refused([
+        head + "    val f: &Fn() -> unit = () -> out = p\n\n    f()\n\nrun()\n",
+        head + "    val f = () -> out = &s[0]\n\n    f()\n\nrun()\n",
+        "@bounded(f)\neach(f: &Fn() -> unit) = f()\n\n" + head + "    each(() -> out = p)\n\nrun()\n",
+        ptv_threads + head + "    scope((c) -> c.spawn(() -> out = p))\n\nrun()\n"
+    ], ptv_let_out)
+end ptv_closure_lets_out
+
+@test("a callee that runs a closure on a scope and keeps it too is refused")
+ptv_scope_and_kept()
+    ptv_refused([ptv_threads + "static var fs: Option[&sync Fn() -> unit] = None\n\nboth(f: &sync Fn() -> unit)\n" +
+        "    scope((s) -> s.spawn(f))\n    fs = Some(f)\n\nrun()\n    var a = [1, 2, 3]\n    val p = peek(a[..])\n\n" +
+        "    both(() -> println(*p))\n\nrun()\n"],
+        "a raw pointer into 'a', an array of this frame, and is passed to 'both', which holds on to it")
+    ptv_refused(["static var fs: Buf[&Fn() -> unit] = buf()\n\nhold(f: &Fn() -> unit) = fs.push(f)\n\nrun()\n" +
+        "    var a = [1, 2, 3]\n    val p = peek(a[..])\n\n    hold(() -> println(*p))\n\nrun()\n"],
+        "a raw pointer into 'a', an array of this frame, and is passed to 'hold', which holds on to it")
+end ptv_scope_and_kept
+
+@test("a closure that stores the address in another capture is held to where that one is")
+ptv_closure_cursor()
+    ptv_refused(["run()\n    var z = 0\n    var cur: *int = &z\n\n    if z == 0\n        var a = [1, 2, 3]\n        val s = a[..]\n" +
+        "        val f = () -> cur = &s[0]\n\n        f()\n    end if\n\n    println(*cur)\n\nrun()\n"],
+        "a raw pointer into 'a', an array of this frame, and is kept in 'cur', so it would outlive the block that declares the array")
+    ptv_prints(raw"""
+    static var kept: []int = []
+
+    @bounded(f)
+    each(f: &Fn() -> unit)
+        f()
+        f()
+
+    outer(f: &Fn() -> unit) = each(f)
+
+    run()
+        var z = 0
+        var a = [1, 2, 3]
+        var cur: *int = &z
+        val s = a[..]
+        val p = peek(a[..])
+        var b: Buf[int] = buf()
+
+        b.push(5)
+
+        val f = () -> cur = &s[1]
+        val g = () ->
+            out = &b.view_mut()[0]
+            kept = s
+
+        f()
+        g()
+        println(*cur, *out, kept[2])
+        each(() -> *p += 1)
+        outer(() -> *p += 1)
+        println(a[0])
+    end run
+
+    run()
+    """, "2 5 3\n5\n")
+end ptv_closure_cursor
+
+// -- what is the programmer's ------------------------------------------------------------------------
+
+@test("a pointer into a 'Buf' or a view handed in is the programmer's")
+ptv_foreign_storage()
+    ptv_prints(raw"""
+    first(s: []int) -> *int
+        val part = s[1..<s.len]
+
+        &part[0]
+    end first
+
+    over(b: *Buf[int]) -> Ring[int] = ring(b.view_mut())
+    made(s: []int) -> Ring[int] = ring(s)
+
+    run()
+        var b: Buf[int] = buf()
+
+        for i in 0..<4
+            b.push(i)
+
+        var r = over(&b)
+
+        r.push_back(9)
+        println(b[0], *first(b.view_mut()), r.get(0).unwrap())
+    end run
+
+    run()
+    """, "9 1 9\n")
