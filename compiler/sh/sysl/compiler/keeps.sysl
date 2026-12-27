@@ -1983,6 +1983,10 @@ end scoped_at
 bounded_at(f: TFunc, i: usize) -> bool =
     i < f.params.len() && !f.marks.bounded.is_empty() && holds_string(f.marks.bounded, f.params[i].0)
 
+private bounded_callee(cx: &KeepsCx, name: string, i: usize) -> bool = cx.find(name) match
+    Some(f) -> bounded_at(f, i)
+    None -> false
+
 // What a call of a function lets go of by promise, whatever its body does with the argument meanwhile:
 // nothing (`Unpromised`), the argument itself by the time the call returns (`Finishes`), or the argument
 // once the scope its receiver points at has ended (`ScopeHolds`, as `scope_held` says).
@@ -2297,7 +2301,9 @@ private lend_in_call(cx: &KeepsCx, f: TFunc, decls: Buf[(string, TExpr)], src: s
             if !lends_source(f, decls, arg, src, 0) then continue
 
             val m = if kw.locs.is_empty() then -1 else param_of_loc(kw.locs[0].loc)
-            val held = if m >= 0 && usize(m) < args.len() then scope_source(f, decls, args[usize(m)], 0) else (3, 0)
+
+            // A scope the body made itself ends with the body, which answers for what it lets out of it (`lent_core`).
+            val held = if m >= 0 && usize(m) < args.len() then own_or_source(f, decls, args[usize(m)]) else (3, 0)
 
             best.note(held.0, held.1, passed_how(callee_said(cx.an, name), true, kw.how))
             continue
@@ -7544,6 +7550,10 @@ struct FrameTrack
     linked: bool = false
     lent: bool = false
 
+    // Whether a closure that borrows its views is read as holding them (`lent_core`): not where it is handed
+    // to a scope the frame does not own, which `scope_view` and `lend_of` judge.
+    lends: bool = true
+
     // What a local holds. **A probe joins everything it was bound to**, since each closure a local
     // may hold is decided on its own; the rule's own walk names the first thing, as its refusal does.
     core_of(self, name: string) -> Option[string]
@@ -8203,6 +8213,15 @@ private frame_bind_call(ft: &FrameTrack, name: string, args: Buf[TExpr])
                 if loc.starts_with("l:") then frame_hold_at(ft, loc, core.unwrap())
                 else if ft.probe then probe_hold_kept(ft, args, pair.0.loc, core.unwrap())
                 else hold_handed(ft, args, pair.0.loc, core.unwrap())
+
+            // **A `@bounded` member lets go of what it runs only once nothing runs it again**: where its body
+            // leaves the callable in an object of this frame's, whatever is read back out of the object is it.
+            if !ft.probe && bounded_callee(ft.cx, name, j)
+                for item in body_keeps_of(ft.cx, name, j).locs
+                    val loc = translate_loc(ft.org, args, item.loc)
+
+                    if loc.starts_with("l:") then frame_hold_at(ft, loc, core.unwrap())
+            end if
         end if
 
         // What the callee copies out of what it reads through the argument into a local's storage --
@@ -9097,7 +9116,12 @@ private call_at(ft: &FrameTrack, evs: &EvBuf, e: TExpr)
 
                 // A view of a local array is no address the rule follows, but a scope that outlives
                 // this frame holds it as surely (`scope_view`).
+                ft.lends = false
+
                 val found = if pointerish then frame_core(ft, arg) else None
+
+                ft.lends = true
+
                 val core = if found.is_some() || ft.probe then found else scope_view(ft, name, j, arg)
 
                 if !pointerish && core.is_none() then continue
@@ -9763,6 +9787,12 @@ private rule_core(ft: &FrameTrack, e: TExpr) -> Option[string] = *e.kind match
         val held = ft.core_of(n)
 
         if held.is_some() then held else moved_core(ft, n, "", ty)
+    TStructNew(st, args) ->
+        val lent = if ft.lends then lent_core(ft, st, args) else None
+
+        if lent.is_some() then lent
+        else if may_hold_pointer(ft.cx, texpr_type(e)) then first_core(ft, args)
+        else None
     TBox(v, _) -> frame_core(ft, v)
     TErase(v, _, _) -> frame_core(ft, v)
 
@@ -9819,6 +9849,41 @@ private rule_core(ft: &FrameTrack, e: TExpr) -> Option[string] = *e.kind match
 
     // Everything else that is made of other values holds what they do (`value_parts`).
     _ -> if may_hold_pointer(ft.cx, texpr_type(e)) then first_core(ft, value_parts(e)) else None
+
+// **The view a closure written at a `@scoped` or `@bounded` parameter borrows, as a refusal says it**: it is
+// stored with no owner (`borrowed_capture`), so nothing but what this frame holds keeps the elements there. A
+// closure read back out of the object that ran it, and held past the frame, views what the frame has let go
+// of -- its own array, a buffer's elements, or a view it was handed for the call. One of a module array lasts.
+private lent_core(ft: &FrameTrack, st: &StructType, args: Buf[TExpr]) -> Option[string]
+    for c in 0..<args.len()
+        if c >= st.fields.len() || !borrowed_capture(st, st.fields[c].1) || lasting_view(ft, args[c], 0) then continue
+
+        viewed_local(ft, args[c], 0) match
+            Some(n) -> return Some(s"a view of '$n', a local of '${ft.owner}'")
+            None -> return Some(s"'${st.fields[c].0}', a view borrowed from '${ft.owner}'")
+    end for
+
+    None
+end lent_core
+
+// Whether a view is one of an array in module storage, by itself or through the locals bound once to it.
+private lasting_view(ft: &FrameTrack, e: TExpr, depth: int) -> bool
+    if depth > 16 then return false
+
+    *e.kind match
+        TSlice(base, _, _, _, _) ->
+            if is_array_type(texpr_type(base)) then lasting_storage(place_loc(ft.org, base)) != ""
+            else lasting_view(ft, base, depth + 1)
+        TViewAs(v, _) -> lasting_view(ft, v, depth + 1)
+        TLoad(n, _) ->
+            if stable_name(ft.org, n) == "" then return false
+
+            for item in ft.decls
+                if item.0 == n then return lasting_view(ft, item.1, depth + 1)
+
+            false
+        _ -> false
+end lasting_view
 
 // The frame storage a call's answer may be made of: an argument's, where the callee answers with it,
 // or what the storage an argument points at holds, where the callee answers with what it reads

@@ -989,7 +989,11 @@ Without the call of `link` the same program is fine. A callee that stores the ad
 - what is read further in than one pointer through a struct built inside another struct's literal around a
   pointer parameter (`Outer(Inner(c))`, then `t.inner.c.d.p` in a callee handed `&t`);
 - a parameter put in a view that a struct's field holds, where the struct is handed over as a trait's object
-  and a method reads it back out.
+  and a method reads it back out;
+- a view lent to a scope's thread whose elements only a local of the scope's own body keeps, which ends before the
+  scope joins the thread, and a local holding a lent view that is written over while the scope still runs;
+- a callable a `@bounded` member leaves in an object the frame was handed: that its runs are finished is the
+  member's promise.
 
 #### Taken back before it returns
 
@@ -1239,7 +1243,11 @@ println(*cell)
 
 **A scope keeps what it was lent.** A caller is promised that what it hands to a `@scoped` parameter is
 finished with before the scope ends, so a function handed the scope that stores it in module storage —
-the scope's own method or any other — is refused where it is written.
+the scope's own method or any other — is refused where it is written. The function that owns the scope may read
+a closure back out of it and run it, and may let it out only where everything the closure borrows lasts: a view
+it captured is held by no count, so one of the function's own array, of a buffer, or of a view the function was
+handed is refused, stored or answered, and one of a module array is not. The same holds of a callable that a
+`@bounded` member leaves in an object of the function's own.
 
 **A local holding a copy of the parameter is followed along the same ways.** Written over with
 something else on every way to where it is stored, answered or its address handed over, it no longer holds the
