@@ -758,6 +758,12 @@ recent.overwrite(1)
 what 'ring' answers holds a raw pointer into an array literal and is what module storage starts as, so it would outlive the initializer — a pointer takes no count of the storage it points into. Give the array a name that lives as long as the pointer is used
 ```
 
+A closure that captures such a pointer is held to the same storage: one that stores it in module storage, or
+in a local of an outer block, is refused where it is written. A thread started on a `scope` may use the
+pointer, and so may a closure handed to a `@bounded` parameter, since both have finished before the call
+returns; but the array has to be declared before the `scope` call, and not in the body the scope is lent to,
+which ends before its threads do.
+
 A pointer into a `Buf`'s elements, or into a `[]T` the function was handed, stays the programmer's to keep
 good, as every `*T` is.
 

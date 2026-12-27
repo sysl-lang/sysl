@@ -43,7 +43,27 @@ struct AimOut
     aim: Aim
     how: string
     outlives: string
+
+    route: AimRoute
 end AimOut
+
+// Which way out of a body a pointer took (`route_of`): out of the frame whatever the body was handed
+// (`Outright`); through one of its parameters (`ByParam`), which for a closure is the call's to answer for; or
+// through a closure's capture (`ByCapture`), by its place in the environment, and whether into what a variable
+// captured by reference points at (`past`) rather than into the variable.
+enum AimRoute
+    Outright
+    ByParam
+    ByCapture(index: usize, past: bool)
+
+// The one capture a closure's body is asked about (`let_out`): the environment's name, the capture's place in it,
+// whether it is captured by reference, and what it holds.
+struct Captured
+    env: string
+    index: usize
+    by_ref: bool
+    holds: Buf[Aim]
+end Captured
 
 struct AimWalk
     p: TProgram
@@ -57,6 +77,7 @@ struct AimWalk
     // buffer that view keeps alive, so a pointer into it is not dangling for leaving too.
     out: Buf[AimOut]
     lent: Buf[Span]
+    captured: Option[Captured]
 end AimWalk
 
 // What a callee does with a view it is handed: whether it keeps an address in its elements, or the view, and
@@ -81,7 +102,7 @@ struct FateRound
 end FateRound
 
 private aims_of(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, params: Buf[string]) -> &AimWalk =
-    AimWalk(p, keeps, w, params, buf(), false, buf(), buf())
+    AimWalk(p, keeps, w, params, buf(), false, buf(), buf(), None)
 
 // Follows one body to a fixpoint and notes every pointer that gets out of it. `leaves` is what becomes of
 // the body's value, and `past` what it then outlives.
@@ -151,6 +172,11 @@ private takes_address(body: Buf[TStmt]) -> bool
         TCall(_, args, _, _) ->
             for a in args
                 if carries_slice(texpr_type(a)) then taken.n = taken.n + 1
+        TStructNew(st, args) ->
+            if is_closure_literal(Struct(st))
+                for a in args
+                    if carries_slice(texpr_type(a)) then taken.n = taken.n + 1
+            end if
         TSlice(base, _, _, _, _) -> if is_array(texpr_type(base)) then viewed.n = viewed.n + 1
         TBufLit(elems, _) -> if !elems.is_empty() then viewed.n = viewed.n + 1
         TBufFill(_, _, _) -> viewed.n = viewed.n + 1
@@ -297,6 +323,14 @@ private aims(k: &AimWalk, e: TExpr) -> Buf[Aim]
         // A part of a struct built in sight is what that field was given; of any other, whatever of the
         // struct's the part can hold.
         TField(r, index, _) ->
+            if of_env(k, r)
+                val c = k.captured.unwrap()
+
+                if !c.by_ref && usize(index) == c.index then join_aims(&out, c.holds)
+
+                return out
+            end if
+
             struct_parts(k.w, r) match
                 Some(parts) ->
                     if usize(index) < parts.len() then join_aims(&out, aims(k, parts[usize(index)]))
@@ -309,6 +343,10 @@ private aims(k: &AimWalk, e: TExpr) -> Buf[Aim]
             else join_aims(&out, only_raw(aims(k, r)))
         TDeref(x, _) -> *x.kind match
             TAddrOf(place, _) -> join_aims(&out, aims(k, place))
+            TField(r, index, _) if of_env(k, r) && k.captured.unwrap().by_ref ->
+                val c = k.captured.unwrap()
+
+                if usize(index) == c.index then join_aims(&out, c.holds)
             _ ->
                 // What a raw pointer leads to is somewhere else, except a parameter's, which stands for all it reaches.
                 for a in held_as(aims(k, x), t)
@@ -463,6 +501,7 @@ private aim_expr(k: &AimWalk, e: TExpr) = *e.kind match
         aim_bind(k, cursor, aims(k, init))
         aim_pattern(k, bind, aims(k, next))
     TCall(name, args, _, _) -> aim_call(k, e, name, args, false)
+    TStructNew(st, args) -> aim_closure(k, st, args, false)
     _ -> ()
 
 private aim_terms(k: &AimWalk, cond: Buf[TCondTerm])
@@ -491,6 +530,7 @@ private aim_pattern(k: &AimWalk, p: TPattern, v: Buf[Aim]) -> unit = p match
 private aim_sinks(k: &AimWalk, e: TExpr) = *e.kind match
     TStore(place, v, _, _) -> aim_store(k, place, v, true)
     TCall(name, args, _, _) -> aim_call(k, e, name, args, true)
+    TStructNew(st, args) -> aim_closure(k, st, args, true)
     TVCall(recv, slot, args, _, _) ->
         for i in 0..<args.len()
             if object_declares_kept(k.keeps.an, texpr_type(recv), slot, i + 1)
@@ -507,7 +547,15 @@ private aim_call(k: &AimWalk, e: TExpr, name: string, args: Buf[TExpr], settled:
             val f = k.p.funcs[id]
 
             for i in 0..<args.len()
-                if !may_aim(texpr_type(args[i])) || scoped_at(f, i) || bounded_at(f, i) then continue
+                val promise = call_promise(f, i)
+
+                if !may_aim(texpr_type(args[i])) || promise == Finishes then continue
+
+                // What a scoped member runs is held by the scope its receiver points at, until that scope ends.
+                if promise == ScopeHolds
+                    aim_into(k, args[0], args[i], pointers_of(aims(k, args[i])), s"is passed to ${callee_said(k.keeps.an, name)}, and ${SCOPE_HOW}", settled)
+                    continue
+                end if
 
                 for x in fpa_written(k.keeps.fx, name, i)
                     if x.0 >= args.len() then continue
@@ -516,11 +564,8 @@ private aim_call(k: &AimWalk, e: TExpr, name: string, args: Buf[TExpr], settled:
 
                     if v.is_empty() then continue
 
-                    val into: Option[string] = if x.2 then None else landing(k, args[x.0], true)
-
-                    into match
-                        Some(local) -> if settled then aim_kept(k, local, args[i], v) else aim_bind(k, local, v)
-                        None -> if settled then aim_gone(k, args[i], v, how, "the frame")
+                    if !x.2 then aim_into(k, args[x.0], args[i], v, how, settled)
+                    else if settled then aim_gone(k, args[i], v, how, "the frame", route_of(k, args[x.0], true))
                 end for
 
                 if !settled then continue
@@ -538,6 +583,116 @@ private aim_call(k: &AimWalk, e: TExpr, name: string, args: Buf[TExpr], settled:
                             aim_gone(k, args[i], aims(k, args[i]), how, "the frame")
                 None -> ()
 end aim_call
+
+// What is put where `at` points, or with `through` off in the place it is the address of: into the local that
+// is, or out of the frame.
+private aim_into(k: &AimWalk, at: TExpr, value: TExpr, v: Buf[Aim], how: string, settled: bool, through: bool = true)
+    if v.is_empty() then return
+
+    landing(k, at, through) match
+        Some(local) -> if settled then aim_kept(k, local, value, v) else aim_bind(k, local, v)
+        None -> if settled then aim_gone(k, value, v, how, "the frame", route_of(k, at, through))
+end aim_into
+
+// **A closure is judged where it is written**, as the keeps analysis judges one that captures an address
+// (`captures_let_out`): what its body lets out of a capture is out however the closure is reached later -- called
+// here, behind a `&Fn`, or run by a scope. What it puts through another capture goes where that one points, and
+// what it puts through something it is handed when it is called, or answers, is asked at the call.
+private aim_closure(k: &AimWalk, st: &StructType, args: Buf[TExpr], settled: bool)
+    if !is_closure_literal(Struct(st)) then return
+
+    k.keeps.index.get(s"${st.base}.call") match
+        None -> ()
+        Some(id) ->
+            for c in 0..<args.len()
+                var by_ref = false
+                val held = *args[c].kind match
+                    TAddrOf(place, _) ->
+                        by_ref = true
+                        aims(k, place)
+                    _ -> aims(k, args[c])
+
+                if held.is_empty() then continue
+
+                for o in let_out(k, k.p.funcs[id], c, by_ref, held)
+                    val of = held[usize(o.aim.param)]
+                    var v: Buf[Aim] = buf()
+
+                    v.push(Aim(of.name, of.at, of.what, of.param, of.raw || o.aim.raw, of.brief))
+
+                    val how = "is let out by the closure that captures it"
+
+                    o.route match
+                        ByCapture(d, past) -> *args[d].kind match
+                            TAddrOf(place, _) -> aim_into(k, place, args[c], v, how, settled, past)
+                            _ -> aim_into(k, args[d], args[c], v, how, settled)
+                        _ -> if settled then aim_gone(k, args[c], v, how, "the frame")
+                end for
+            end for
+end aim_closure
+
+// What a closure's body lets out of the capture at `c`, which holds `held`: each named by its place in `held`
+// (`Aim.param`), with where it went.
+private let_out(k: &AimWalk, f: TFunc, c: usize, by_ref: bool, held: Buf[Aim]) -> Buf[AimOut]
+    val body = aims_of(k.p, k.keeps, fresh_walk(with_result(f.body.stmts, f.body.result)), param_names(f))
+    var seed: Buf[Aim] = buf()
+    var out: Buf[AimOut] = buf()
+
+    for j in 0..<held.len()
+        seed.push(Aim("", Span(0, 0), "", int(j), held[j].raw, false))
+
+    body.captured = Some(Captured(f.params[0].0, c, by_ref, seed))
+    follow_aims(body, None)
+
+    for o in body.out
+        if o.aim.param < 0 || o.how == "is returned" then continue
+
+        o.route match
+            ByParam -> ()
+            ByCapture(d, _) if d == c -> ()
+            _ -> out.push(o)
+    end for
+
+    out
+end let_out
+
+// Whether an expression is the environment of the closure whose body is being asked about one capture.
+private of_env(k: &AimWalk, e: TExpr) -> bool = k.captured match
+    None -> false
+    Some(c) -> *e.kind match
+        TLoad(name, _) -> name == c.env
+        TDeref(x, _) -> of_env(k, x)
+        _ -> false
+
+// The way out a place `landing` found no local for is on, reached `through` a pointer or a view as there.
+private route_of(k: &AimWalk, place: TExpr, through: bool) -> AimRoute = *place.kind match
+    TLoad(name, _) -> ref_place(k.w, name) match
+        Some(bound) -> route_of(k, bound, through)
+        None -> if holds_string(k.params, name) then ByParam else Outright
+    TField(r, index, _) ->
+        if of_env(k, r) then ByCapture(usize(index), through)
+        else route_of(k, r, through || !is_in_place(texpr_type(r)))
+    TIndex(r, _, _) -> route_of(k, r, through || !is_in_place(texpr_type(r)))
+
+    // The one step from a capture by reference to the variable it is of is the variable, not what it points at.
+    TDeref(x, _) -> *x.kind match
+        TField(r, index, _) if of_env(k, r) -> ByCapture(usize(index), through)
+        _ -> route_of(k, x, true)
+    TAddrOf(place_of, _) -> route_of(k, place_of, false)
+    TSlice(base, _, _, _, _) -> route_of(k, base, through && !is_array(texpr_type(base)))
+    TCall(_, args, _, _) -> if args.is_empty() then Outright else route_of(k, args[0], true)
+    _ -> Outright
+
+// The addresses among what a value holds, and what stands for a parameter: a view a scoped child captures is
+// borrowed rather than counted, so it keeps no buffer alive.
+private pointers_of(v: Buf[Aim]) -> Buf[Aim]
+    var out: Buf[Aim] = buf()
+
+    for a in v
+        if a.raw || a.param >= 0 then out.push(a)
+
+    out
+end pointers_of
 
 // What a callee holds of an argument it keeps: the view, unless its body keeps an address in it, or both.
 private as_kept(k: &AimWalk, name: string, i: usize, v: Buf[Aim]) -> Buf[Aim]
@@ -566,7 +721,7 @@ private aim_store(k: &AimWalk, place: TExpr, v: TExpr, settled: bool)
 
     landing(k, place, false) match
         Some(name) -> if settled then aim_kept(k, name, v, found) else aim_bind(k, name, found)
-        None -> if settled then aim_gone(k, v, found, "is stored somewhere the frame does not own", "the frame")
+        None -> if settled then aim_gone(k, v, found, "is stored somewhere the frame does not own", "the frame", route_of(k, place, false))
 end aim_store
 
 // The local a store lands in, or nothing where it leaves the frame: through a parameter, or into module
@@ -625,11 +780,11 @@ private aim_kept(k: &AimWalk, name: string, at: TExpr, v: Buf[Aim])
         if !a.raw || a.param >= 0 then continue
 
         if a.name != ""
-            if !outlives(k.w, a.name, name) then k.out.push(AimOut(at, a, how, "the block that declares the array"))
+            if !outlives(k.w, a.name, name) then k.out.push(AimOut(at, a, how, "the block that declares the array", Outright))
         else if !viewed_for(k, a, name)
-            if !framed_here(k, a) then k.out.push(AimOut(at, a, how, "the statement that made the array"))
+            if !framed_here(k, a) then k.out.push(AimOut(at, a, how, "the statement that made the array", Outright))
             else if !encloses(scope_at(k.w, a.at), scope_of(k.w, name))
-                k.out.push(AimOut(at, a, how, "the block that made the array"))
+                k.out.push(AimOut(at, a, how, "the block that made the array", Outright))
         end if
     end for
 end aim_kept
@@ -652,9 +807,9 @@ private viewed_for(k: &AimWalk, a: Aim, name: string) -> bool
     false
 end viewed_for
 
-private aim_gone(k: &AimWalk, at: TExpr, v: Buf[Aim], how: string, past: string)
+private aim_gone(k: &AimWalk, at: TExpr, v: Buf[Aim], how: string, past: string, route: AimRoute = Outright)
     for a in v
-        if a.raw || a.param >= 0 then k.out.push(AimOut(at, a, how, past))
+        if a.raw || a.param >= 0 then k.out.push(AimOut(at, a, how, past, route))
         else if a.name == "" then k.lent.push(a.at)
 end aim_gone
 

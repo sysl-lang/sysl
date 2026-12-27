@@ -86,6 +86,10 @@ struct FpaSum
     // place where `dest`'s value along `at` points afterwards points at storage that outlives every
     // frame, as after `redirect(pp) = *pp = &slot`, or after handing `pp` to C.
     foreign: Buf[(usize, Buf[FStep])]
+
+    // What a caller is promised of each parameter (`call_promise`). The paths above say what the body
+    // does; a call is held to the promise, as every caller is by the keeps analysis (`apply_inner`).
+    promises: Buf[CallPromise]
 end FpaSum
 
 // The analysis of a whole program, with the tables that name steps, paths, roots and pairs of them by
@@ -298,7 +302,7 @@ private empty_sum(n: usize) -> &FpaSum
         answers.push(buf())
         lent.push(buf())
 
-    FpaSum(kept, answers, buf(), buf(), map(), 0, lent, buf())
+    FpaSum(kept, answers, buf(), buf(), map(), 0, lent, buf(), buf())
 end empty_sum
 
 // The functions a body calls by name, as indices, once each.
@@ -535,6 +539,9 @@ end settle
 private summarize(fb: &FBody) -> &FpaSum
     val f = fb.f
     val sum = empty_sum(f.params.len())
+
+    for i in 0..<f.params.len()
+        sum.promises.push(call_promise(f, i))
 
     for i in 0..<f.params.len()
         if is_ptr_type(f.params[i].1) && holds_string(f.marks.copies, f.params[i].0)
@@ -2896,11 +2903,13 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
         memos.push(memo)
         stamps.push(fb.rooted)
 
+        val promise = if k < sum.promises.len() then sum.promises[k] else Unpromised
+
         // What one path of the argument reaches is the same for every place it is written to.
         var reached: Map[u32, Buf[FAtom]] = map()
 
         for w in sum.writes
-            if w.1 == k && w.0 < argv.len()
+            if w.1 == k && w.0 < argv.len() && !(promise == Finishes && !has_deref(w.2))
                 val g = group_of.get((u64(w.0) << 32) | u64(path_id(fb.fx(), w.3))).unwrap()
                 val pid = path_id(fb.fx(), w.2)
                 val got = reached.get(pid) match
@@ -2923,8 +2932,20 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
                 join_new(&into, &has, held)
             end if
 
+        // **What a callee promised to let go of is not kept by the call** (`CallPromise`): a `@bounded`
+        // callable is finished with when it returns, and what a scoped member runs is held by the scope
+        // its receiver points at, so it goes where that scope is. The promise is about the argument
+        // itself; what is read through a pointer it holds is kept as the summary says.
         for p in sum.kept[k]
-            keep(fb, summary_along(fb, argv[k], p, &memo))
+            val got = summary_along(fb, argv[k], p, &memo)
+
+            if promise == Unpromised || has_deref(p) then keep(fb, got)
+            else if promise == ScopeHolds
+                var scope: Map[u32, Buf[FAtom]] = map()
+
+                store_at(fb, written_at(fb, argv[0], buf(), &scope), anywhere_in(fb, got))
+            end if
+        end for
 
         for p in sum.lent[k]
             lend(fb, summary_along(fb, argv[k], p, &memo))
