@@ -852,11 +852,49 @@ run()
 'first' keeps its parameter 'p' (it is stored in 'held'), and '&n' is the address of a local of 'run'
 ```
 
+**An address stored in an object goes wherever the object goes, before the store or after it.** An object the
+function made may hold the address of a local while the object ends with the function. It may not leave still
+holding one: not itself, not inside another object, however many deep, and not read back out of one:
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+static var zero = 0
+
+struct Entry
+    p: *int
+
+struct Table
+    open: Buf[&Entry]
+
+static var held: Option[&Table] = None
+
+run()
+    var n = 1
+    val t: &Entry = Entry(&zero)
+    val c: &Table = Table(buf())
+
+    c.open.push(t)
+    t.p = &n
+    held = Some(c)
+```
+
+```error
+'&n' is the address of a local of 'run', and 'run' lets it out of 't.p' — store the value itself, or storage that lasts
+```
+
+Writing something that lasts over the address first (`t.p = &zero`) makes it fine, whichever name of the object
+it is written through. So does writing another object into the field that held this one (`h.t = other`), where the
+address is stored after the object was put there. What only one branch puts in the table and only another stores
+the address in is fine too.
+
+**Nothing is seen to leave a buffer or a map**: an object that was pushed and popped again counts as still in it,
+so an address stored in the object, before the push or after the pop, is refused where the buffer is kept. Make the object that takes the address one
+that was never in the buffer.
+
 **What the check does not see yet**, and accepts although a pointer is left behind:
 
-- the address of a local written into an object after that object was put inside another one, where the outer
-  one is kept (`c.open.push(t)`, then `t.p = &n`, then `held = c`), and so what objects reaching each other
-  in a cycle hold;
+- an object holding the address of a local that is read back through a `weak T` (`kept = w.get()`);
 - what is read further in than one pointer through a struct built inside another struct's literal around a
   pointer parameter (`Outer(Inner(c))`, then `t.inner.c.d.p` in a callee handed `&t`);
 - a parameter put in a view that a struct's field holds, where the struct is handed over as a trait's object

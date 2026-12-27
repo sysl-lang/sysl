@@ -83,6 +83,9 @@ struct FlowEv
     slots: string = ""
     left: int = 0
     exact: bool = false
+
+    // The keep it moved here, where it is a box moved out of whatever held it (`keeps_boxes.sysl`).
+    source: Option[KeptAt] = None
 end FlowEv
 
 // A store of what is tracked at `loc`, by the expression `by`.
@@ -109,6 +112,10 @@ struct PathState
     shared: bool = false
     held_stamp: usize = 0
     cleared_stamp: usize = 0
+
+    // Each place a box is held at with each address in the box while it is held there (`keeps_boxes.sysl`): what
+    // one way does with the box and another with the address is never met by either. Written anew, never in place.
+    together: Buf[(KeptAt, KeptAt)] = buf()
 end PathState
 
 // The states a loop's body leaves by, gathered while it is walked: by a `break`, and back to its head.
@@ -147,6 +154,10 @@ struct FlowWalk
     // locals' copies every way to it has overwritten (`c:<local>` in `cleared`, `copies_gone`), so a
     // piece handing over a local whose copy is gone hands nothing over (`keeps.sysl`'s `walk_track`).
     sees: &Fn(&PathState) -> unit
+
+    // Told the state of a way out, with what it answers where it answers something, before anything held there
+    // is added to `out_pending` (`keeps_boxes.sysl`). Set only for a body whose boxes are followed.
+    leaves: Option[&Fn(&PathState, Option[TExpr]) -> unit] = None
 end FlowWalk
 
 flow_walk(org: &Origins, stmt_events: &Fn(TStmt) -> Buf[FlowEv], expr_events: &Fn(TExpr) -> Buf[FlowEv],
@@ -194,8 +205,11 @@ flow_body(w: &FlowWalk, body: TBlock, held: Option[KeptAt] = None)
 
     if body.result.is_some() && !st.dead then flow_expr(w, body.result.unwrap(), st)
 
-    flow_exit(w, st)
+    flow_exit(w, st, body.result)
 end flow_body
+
+// Whether a `defer` that runs at every way out overwrites a location.
+put_back_on_leaving(w: &FlowWalk, loc: string) -> bool = covered_by(w.deferred_clears, loc)
 
 private fresh_state() -> &PathState = PathState(buf(), buf(), false)
 
@@ -203,7 +217,7 @@ private dead_state() -> &PathState = PathState(buf(), buf(), true)
 
 private copy_state(s: &PathState) -> &PathState
     s.shared = true
-    PathState(s.pending, s.cleared, s.dead, true, s.held_stamp, s.cleared_stamp)
+    PathState(s.pending, s.cleared, s.dead, true, s.held_stamp, s.cleared_stamp, s.together)
 end copy_state
 
 private assign_state(into: &PathState, from: &PathState)
@@ -213,6 +227,7 @@ private assign_state(into: &PathState, from: &PathState)
     into.shared = from.shared
     into.held_stamp = from.held_stamp
     into.cleared_stamp = from.cleared_stamp
+    into.together = from.together
 end assign_state
 
 // The last stamp given to a list a state holds. An empty list no state has written is 0.
@@ -280,6 +295,8 @@ private join_states(a: &PathState, b: &PathState) -> &PathState
 
     if a.cleared_stamp != b.cleared_stamp then clear_only(out, intersect_cleared(a.cleared, b.cleared))
 
+    out.together = either_together(a.together, b.together)
+
     // What `intersect_cleared` answers may be one of the two lists itself.
     out.shared = true
     out
@@ -289,6 +306,8 @@ private same_state(a: &PathState, b: &PathState) -> bool
     if a.dead != b.dead || a.pending.len() != b.pending.len() || a.cleared.len() != b.cleared.len()
         return false
     end if
+
+    if !same_together(a.together, b.together) then return false
 
     if a.held_stamp != b.held_stamp
         var from: usize = 0
@@ -341,7 +360,7 @@ private place_in(xs: Buf[KeptAt], k: KeptAt, from: usize) -> usize
     n
 end place_in
 
-private same_keep(x: KeptAt, k: KeptAt) -> bool =
+same_keep(x: KeptAt, k: KeptAt) -> bool =
     same_site(x, k) && x.left == k.left && x.exact == k.exact && x.back == k.back && x.loc == k.loc && x.how == k.how
 
 // Whether two keeps were made by one node. A keep no node made -- an assumption -- is told by where it
@@ -410,6 +429,22 @@ private apply_event(w: &FlowWalk, st: &PathState, ev: FlowEv)
         return
     end if
 
+    // A local about to be made another box (`keeps_boxes.sysl`).
+    if ev.clear && ev.loc.starts_with(BoxMark)
+        val left = last_box_left(st.pending, st.together, ev.loc)
+
+        if left.0.len() != st.pending.len() || !left.1.is_empty()
+            hold_only(st, left.0)
+
+            for k in left.1
+                hold(st, k)
+
+            st.together = left.2
+        end if
+
+        return
+    end if
+
     if !ev.clear && ev.loc.starts_with(CopyMark)
         if !holds_string(st.cleared, ev.loc) then return
 
@@ -431,8 +466,13 @@ private apply_event(w: &FlowWalk, st: &PathState, ev: FlowEv)
 
     if !ev.clear
         hold(st, kept_at(ev, ev.loc))
+
+        if w.leaves.is_some() then st.together = met_with(st.pending, st.together, kept_at(ev, ev.loc), ev.source)
+
         return
     end if
+
+    if !st.together.is_empty() then st.together = apart_after(st.together, ev.loc)
 
     if clears_any(ev.loc, st.pending)
         var kept: Buf[KeptAt] = buf()
@@ -480,9 +520,16 @@ private moved_pointer(st: &PathState, what: string)
         var pending: Buf[KeptAt] = buf()
 
         for p in st.pending
-            pending.push(if moves(p.loc, what) then p with { loc = unknown_offset(p.loc) } else p)
+            pending.push(moved_keep(p, what))
 
         hold_only(st, pending)
+
+        var together: Buf[(KeptAt, KeptAt)] = buf()
+
+        for item in st.together
+            together.push((moved_keep(item.0, what), moved_keep(item.1, what)))
+
+        st.together = together
     end if
 
     if gone
@@ -494,6 +541,9 @@ private moved_pointer(st: &PathState, what: string)
         clear_only(st, cleared)
     end if
 end moved_pointer
+
+private moved_keep(k: KeptAt, what: string) -> KeptAt =
+    if moves(k.loc, what) then k with { loc = unknown_offset(k.loc) } else k
 
 private moves(loc: string, what: string) -> bool
     if !loc.starts_with("d:") then return false
@@ -509,8 +559,10 @@ private moves(loc: string, what: string) -> bool
 end moves
 
 // A way out: what is held there, less what a `defer` overwrites on the way, is held past the call.
-private flow_exit(w: &FlowWalk, st: &PathState)
+private flow_exit(w: &FlowWalk, st: &PathState, answer: Option[TExpr] = None)
     if st.dead then return
+
+    if w.leaves is Some(leaves) then leaves(st, answer)
 
     // What a local of the body's own holds ends with it (`keeps_moved.sysl`).
     for p in st.pending
@@ -571,7 +623,7 @@ private flow_stmt(w: &FlowWalk, s: TStmt, st: &PathState, top: bool)
         TReturn(v) ->
             if v.is_some() then flow_piece(w, expr_events_at(w, v.unwrap(), st), st, expr_jumps(v.unwrap()))
 
-            flow_exit(w, st)
+            flow_exit(w, st, v)
             st.dead = true
         TBecome(call) ->
             flow_piece(w, expr_events_at(w, call, st), st, expr_jumps(call))

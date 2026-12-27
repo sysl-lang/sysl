@@ -71,6 +71,22 @@ struct HeldMoves
     numbers: Map[string, usize] = map()
     piece: Buf[&OpPuts] = buf()
 
+    // Whether the walk follows the boxes the body made besides (`keeps_boxes.sysl`).
+    boxes: bool = false
+
+    // Every value the body stores in a local whole, gathered with `givers`.
+    whole: Buf[(string, TExpr)] = buf()
+
+    // Which boxes are held somewhere while an address is in them, on the way `now` is of.
+    together: Buf[(KeptAt, KeptAt)] = buf()
+
+    // The mark being asked about, where what is asked about is such a box rather than an address; the callee it is
+    // asked of, where that is known; and whether what the callee reads anywhere in what it is handed is asked too,
+    // which only a mark that names no place in its holder is (`is_loose_mark`).
+    marking: Option[KeptAt] = None
+    asked: string = ""
+    further: bool = false
+
     // Where each expression is, what each pointer points at, and each location's pieces, once worked out
     // (`place_at`, `pointed_at`, `cut`).
     spots: Map[usize, (TExpr, string)] = map()
@@ -80,6 +96,7 @@ struct HeldMoves
     // The way to the piece about to be asked.
     on_way(*self, st: &PathState)
         self.now = st.pending
+        self.together = st.together
         self.stamp = st.held_stamp
     end on_way
 end HeldMoves
@@ -136,8 +153,9 @@ moved_events(m: &HeldMoves, walk: &Fn(&TWalk) -> unit, evs: &EvBuf)
         if op.name != "" && holds_place(if m.steady then places_held(m).firsts else m.now, s"l:${op.name}")
             evs.items.push(cleared_ev(s"l:${op.name}", op.value.unwrap().span))
 
-    // First what is held on the way to the piece, in the order it is held.
-    if m.steady
+    // First what is held on the way to the piece, in the order it is held. Two addresses at one place in a box may be
+    // held together with different holders of it, so there each is asked about by itself.
+    if m.steady && !m.boxes
         move_by_place(m, ops, evs, held)
     else
         for p in m.now
@@ -256,7 +274,7 @@ private put_on(m: &HeldMoves, movers: Buf[(usize, Buf[Put])], p: KeptAt, by: int
             if holds_move(held, moved) && by != -1 then continue
             if holds_event(evs, moved) then continue
 
-            evs.items.push(FlowEv(false, loc, p.how, p.at, p.site, back, "", left, exact))
+            evs.items.push(FlowEv(false, loc, p.how, p.at, p.site, back, "", left, exact, moved_from(p)))
             held.push((moved, int(one.0)))
         end for
 end put_on
@@ -270,7 +288,24 @@ private movers_of(m: &HeldMoves, ops: Buf[MoveOp], p: KeptAt, by: int) -> Buf[(u
         // What a call stores itself, and what is stored once it has answered, it did not read.
         if by == int(k) || (by >= 0 && comes_before(ops[k], ops[usize(by)])) then continue
 
-        val puts = if m.steady then moved_to(m, ops[k], m.piece[k], p, place) else moved_afresh(m, ops[k], p)
+        var puts = if m.steady then moved_to(m, ops[k], m.piece[k], p, place) else moved_afresh(m, ops[k], p)
+
+        // An address in a box is read through whatever holds the box, too. What is known of the place is every
+        // address's there, so what this one adds is said apart.
+        if m.boxes
+            val more = addresses_through(m, p, by >= 0)
+
+            if !more.is_empty()
+                var all: Buf[Put] = buf()
+
+                all.extend(puts[..])
+
+                for through in more
+                    all.extend(moved_afresh(m, ops[k], through)[..])
+
+                puts = all
+            end if
+        end if
 
         if !puts.is_empty() then out.push((k, puts))
 
@@ -455,8 +490,36 @@ end place_number
 private moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[Put]
     var out: Buf[Put] = buf()
 
+    m.marking = if is_box_mark(p) then Some(p) else None
+    m.asked = ""
+    m.further = false
+
     if op.value.is_some()
         if !carried(m, op.value.unwrap(), p, 0) then return out
+
+        // A box is held in the very field it is stored in, which another store there takes it out of.
+        if is_box_mark(p)
+            if op.place.is_some()
+                val loc = place_loc(m.org, op.place.unwrap())
+
+                if !is_nowhere(loc)
+                    out.push(Put(loc, 0))
+                else
+                    for at in place_holders(m, op.place.unwrap(), p)
+                        out.push(Put(at, 0))
+                end if
+
+                return out
+            end if
+
+            struct_fields_of(op.value.unwrap()) match
+                Some(fields) ->
+                    for item in fields
+                        if carried(m, item.1, p, 0) then out.push(Put(s"d:@${op.name}${item.0}", 0))
+                None -> out.push(Put(s"l:${op.name}", 0))
+
+            return out
+        end if
 
         val left = left_in(m, op.value.unwrap(), p, 0)
 
@@ -766,7 +829,8 @@ private own_box(place: TExpr) -> Option[string] = *place.kind match
 // Whether a place is inside a box whose local holds what `p` holds: all the local holds, or one field of
 // the box, which only that field and the box whole are.
 private in_held_box(m: &HeldMoves, e: TExpr, p: KeptAt) -> bool
-    val at = if p.loc.starts_with("l:") then p.loc else held_in_made(m, p.loc)
+    val boxed = if is_box_mark(p) then in_own_box(p.loc) else held_in_made(m, p.loc)
+    val at = if p.loc.starts_with("l:") then p.loc else boxed
 
     if at == "" then return false
 
@@ -801,6 +865,11 @@ private held_in_made(m: &HeldMoves, loc: string) -> string =
 // Whether a place is in a box the body made and names by one local.
 made_here(o: &Origins, place: TExpr) -> bool = own_box(place) match
     Some(n) -> made_local(o, n)
+    None -> false
+
+// The same, or in one named by another name of that local.
+in_made_box(o: &Origins, place: TExpr) -> bool = own_box(place) match
+    Some(n) -> box_named(o, n) != ""
     None -> false
 
 private made_local(o: &Origins, n: string) -> bool
@@ -851,6 +920,21 @@ private moved_in_module(m: &HeldMoves, name: string, args: Buf[TExpr], p: KeptAt
 // callee's own walk says which it holds (`KeptAt.left`), whatever name it stored it under: what is further
 // from the tracked value than the place itself is a pointer on the way to the place.
 private moved_by(m: &HeldMoves, name: string, args: Buf[TExpr], first: usize, p: KeptAt, out: *Buf[Put])
+    m.asked = name
+
+    if is_loose_mark(p)
+        m.further = true
+
+        for j in first..<args.len()
+            if !carried(m, args[j], p, 0) && reaches(m, args[j], p, 0).is_empty() then continue
+
+            for item in through_of(m.cx, name, j).locs
+                put_moved(m, args, item, 0, out)
+        end for
+
+        m.further = false
+    end if
+
     for j in first..<args.len()
         if carried(m, args[j], p, 0)
             val left = left_in(m, args[j], p, 0)
@@ -1029,11 +1113,56 @@ private put_moved(m: &HeldMoves, args: Buf[TExpr], item: KeptAt, left: int, out:
     val named = translate_loc(m.org, args, item.loc)
     val loc = if named == "" || object && unnamed != "" && named.starts_with("d:@") then unnamed else named
 
-    for o in *out
-        if o.loc == loc && o.left == left && o.exact == exact && o.back == back then return
+    if m.marking is Some(p)
+        mark_moved(m, args, item, loc, p, out)
+        return
+    end if
 
-    out.push(Put(loc, left, exact, back))
+    push_put(out, Put(loc, left, exact, back))
 end put_moved
+
+private push_put(out: *Buf[Put], one: Put)
+    for o in *out
+        if o.loc == one.loc && o.left == one.left && o.exact == one.exact && o.back == one.back then return
+
+    out.push(one)
+end push_put
+
+// The same for a box a mark says (`keeps_boxes.sysl`): put where the place has a name, and otherwise in whatever the
+// argument the callee reached the place through leads to. A module variable that can hold no such box was given
+// something else the callee read there; and what is read further in than the mark says is followed only to a place
+// whose type tells the same.
+private mark_moved(m: &HeldMoves, args: Buf[TExpr], item: KeptAt, loc: string, p: KeptAt, out: *Buf[Put])
+    val ty = module_type(m.cx, loc)
+
+    if ty is Some(t)
+        // Read at the place the box is held at, it may be an address out of the box.
+        if !may_hold_box(m.org, p, t) && (m.further || is_loose_mark(p) || !may_hold_address(t)) then return
+    end if
+
+    if !is_nowhere(loc)
+        if !m.further || ty.is_some() then push_put(out, Put(loc, 0))
+        return
+    end if
+
+    for at in box_holders(m, m.asked, args, item.loc, p, x -> carried(m, x, p, 0))
+        push_put(out, Put(at, 0))
+end mark_moved
+
+private may_hold_address(t: Type) -> bool = underlying(t) match
+    Ptr(_, _, _) -> true
+    Slice(_, _) -> true
+    Enum(d) ->
+        for v in d.variants
+            for item in v.fields
+                if may_hold_address(item.1) then return true
+
+        false
+    _ -> false
+
+// Whether a location names no place a mark is held at: one nobody can name, or one in storage a local's value leads
+// to, which is the local's own as far as anyone reads it.
+private is_nowhere(loc: string) -> bool = loc == "" || loc.index_of("?").is_some() || loc.starts_with("d:l:")
 
 private calls_closure(recv: TExpr) -> bool = erased_trait(texpr_type(recv)) match
     Some(Trait(n, _, _)) -> fn_is_call(n)
@@ -1105,12 +1234,21 @@ end made_type
 private carried(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
     if depth > 24 then return true
     if is_integer_type(texpr_type(e)) || !may_hold_pointer(m.cx, texpr_type(e)) then return false
+
+    if is_box_mark(p)
+        if mark_carried(m.org, e, p) is Some(said) then return said
+    end if
+
     if in_held_box(m, e, p) then return true
 
     *e.kind match
         TLoad(n, _) -> held_in(m, place_at(m, e), p) || given(m, n, p, depth)
         TGlobal(_, _, _) -> held_in(m, place_at(m, e), p)
-        TDeref(_, _) -> held_in(m, place_at(m, e), p)
+        TDeref(x, _) ->
+            val loc = place_at(m, e)
+
+            // A box read out of a slot is one its buffer holds.
+            if loc == "" && is_box_mark(p) then carried(m, x, p, depth + 1) else held_in(m, loc, p)
         TField(r, _, _) ->
             val loc = place_at(m, e)
 
@@ -1119,7 +1257,7 @@ private carried(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
             val loc = place_at(m, e)
 
             if loc != "" then held_in(m, loc, p) || through_given(m, r, p, depth)
-            else is_array_type(texpr_type(r)) && carried(m, r, p, depth + 1)
+            else (is_array_type(texpr_type(r)) || is_box_mark(p)) && carried(m, r, p, depth + 1)
         TCast(v, _) -> carried(m, v, p, depth + 1)
         TFloorCast(v, _) -> carried(m, v, p, depth + 1)
         TStore(_, v, _, _) -> carried(m, v, p, depth + 1)
@@ -1170,6 +1308,16 @@ private answers_moved(m: &HeldMoves, name: string, args: Buf[TExpr], ty: Type, p
         if carried(m, args[j], p, depth + 1) && answers_arg(m.cx, name, args, j, ty, false) then return true
 
         val ways = reaches(m, args[j], p, depth + 1)
+
+        // A box somewhere in a local's value is read however far in it is. A callee that makes no such object itself
+        // answers one it read.
+        if is_loose_mark(p) && (!ways.is_empty() || carried(m, args[j], p, depth + 1))
+            if answers_inside(m.cx, name, j, ty) then return true
+
+            if box_type(m.org, p) is Some(at)
+                if !makes_box(m.cx, name, at) then return true
+            end if
+        end if
 
         if ways.is_empty() then continue
 
@@ -1309,7 +1457,7 @@ private through_given(m: &HeldMoves, r: TExpr, p: KeptAt, depth: int) -> bool = 
     TIndex(x, _, _) -> is_array_type(texpr_type(x)) && through_given(m, x, p, depth)
     _ -> false
 
-private givers(m: &HeldMoves) -> Buf[(string, TExpr, bool)]
+givers(m: &HeldMoves) -> Buf[(string, TExpr, bool)]
     if m.gathered then return m.givers
 
     m.gathered = true
@@ -1335,6 +1483,7 @@ end give_write
 
 private give_store(m: &HeldMoves, place: TExpr, v: TExpr)
     if local_name(place) is Some(n) then m.stores.push((n, v))
+    if is_local(place) then m.whole.push((local_name(place).unwrap(), v))
 end give_store
 
 private give_expr(m: &HeldMoves, e: TExpr)
@@ -1407,9 +1556,9 @@ end Reach
 // that far short (`KeptAt.exact`) leads to the value there and nowhere else**: what is read further on is not what
 // the walk follows, and whoever asks about that asks with a walk of its own.
 private past_place(m: &HeldMoves, p: KeptAt) -> Buf[int]
-    if !m.any_depth then return m.deeper(p)
-
     var out: Buf[int] = buf()
+
+    if !m.any_depth then return m.deeper(p)
 
     for k in p.left..(if p.exact then p.left else m.steps)
         out.push(k)

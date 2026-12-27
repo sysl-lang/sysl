@@ -26,6 +26,9 @@ struct NamedStorage
     slots: Map[string, bool] = map()
     gathered: bool = false
 
+    // The type of each module variable any function names.
+    types: Map[string, Type] = map()
+
     // The functions that name a module variable, themselves or through what they call.
     naming: Map[string, Map[string, bool]] = map()
 
@@ -82,6 +85,24 @@ names_module(cx: &KeepsCx, name: string, loc: string) -> bool
 
     false
 end names_module
+
+// Whether `name`, or anything it calls, names a module variable whose type `holds` says yes of.
+names_holder(cx: &KeepsCx, name: string, holds: &Fn(Type) -> bool) -> bool
+    gather_names(cx)
+
+    for item in cx.named.types
+        if holds(item.1) && functions_naming(cx, item.0).has(name) then return true
+
+    false
+end names_holder
+
+// The type of the module variable `loc` is, where it is one whole.
+module_type(cx: &KeepsCx, loc: string) -> Option[Type]
+    if !loc.starts_with("g:") then return None
+
+    gather_names(cx)
+    cx.named.types.get(loc[2..<loc.bytes.len])
+end module_type
 
 // **Whether `name` may move what the module variable place `loc` holds**: it comes, by whatever it calls, to a
 // body that names the variable and moves what is there by itself.
@@ -189,7 +210,10 @@ end gather_names
 
 private note_names(cx: &KeepsCx, name: string, e: TExpr)
     *e.kind match
-        TGlobal(symbol, _, _) -> file_under(&cx.named.mentions, symbol, name)
+        TGlobal(symbol, ty, _) ->
+            file_under(&cx.named.mentions, symbol, name)
+
+            if !cx.named.types.has(symbol) then cx.named.types.put(symbol, ty)
         TField(_, _, _) -> note_entry(cx, name, e)
         TDeref(_, _) -> note_entry(cx, name, e)
         TCall(callee, _, _, _) -> file_under(&cx.named.callers, callee, name)
@@ -224,7 +248,10 @@ end note_pointers
 
 private note_entry(cx: &KeepsCx, name: string, e: TExpr)
     entry_slot_of(cx.an.tables, e) match
-        Some(slot) -> file_under(&cx.named.mentions, s"~${slot.unique}", name)
+        Some(slot) ->
+            file_under(&cx.named.mentions, s"~${slot.unique}", name)
+
+            if !cx.named.types.has(s"~${slot.unique}") then cx.named.types.put(s"~${slot.unique}", texpr_type(e))
         None -> ()
 
 private file_under(into: *Map[string, Buf[string]], key: string, name: string)
