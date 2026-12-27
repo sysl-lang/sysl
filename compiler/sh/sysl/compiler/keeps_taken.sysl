@@ -171,6 +171,8 @@ private holds_nothing(cx: &KeepsCx, e: TExpr, depth: int) -> bool
         TStructNew(_, args) -> all_hold_nothing(cx, args, depth)
         TEnumNew(_, _, args) -> all_hold_nothing(cx, args, depth)
         TArrayLit(elems, _) -> all_hold_nothing(cx, elems, depth)
+        TBufLit(elems, _) -> all_hold_nothing(cx, elems, depth)
+        TStructInvCheck(v, _, _) -> holds_nothing(cx, v, depth + 1)
         TSlice(base, _, _, _, _) -> holds_nothing(cx, base, depth + 1)
         TCall(name, args, _, _) ->
             if !all_hold_nothing(cx, args, depth) then return false
@@ -270,7 +272,21 @@ private take_expr(t: &TakeWalk, e: TExpr, h: Within) -> Within
         TBox(x, _) -> take_expr(t, x, h)
         TDeref(x, _) -> take_expr(t, x, h)
         TField(x, _, _) -> take_expr(t, x, h)
-        TCompare(xs, _) -> take_all(t, xs, h)
+        TCompare(xs, cmps) ->
+            var out = h
+
+            // Two references compared are read by nobody else; what a comparison of the program's own does is its.
+            for x in xs
+                out = if step_of(t, x).is_some() && !dispatches(cmps) then take_index(t, x, out) else take_expr(t, x, out)
+
+            out
+        TUpdate(place, _, v, _, dispatch, _, _) ->
+            if dispatch.is_some() || may_hold_pointer(t.cx, texpr_type(place)) then return out_of_sight
+
+            take_expr(t, v, if step_of(t, place).is_some() then take_index(t, place, h) else take_expr(t, place, h))
+
+        // The invariant asked about again after a write only reads.
+        TRecheck(after, _, _, _) -> take_expr(t, after, h)
         TSeq(xs) -> take_all(t, xs, h)
         TStructNew(_, xs) -> take_all(t, xs, h)
         TEnumNew(_, _, xs) -> take_all(t, xs, h)
@@ -300,6 +316,13 @@ private take_expr(t: &TakeWalk, e: TExpr, h: Within) -> Within
         TCall(name, args, _, _) -> take_call(t, name, args, h)
         _ -> out_of_sight
 end take_expr
+
+private dispatches(cmps: Buf[TCmp]) -> bool
+    for c in cmps
+        if c.dispatch.is_some() then return true
+
+    false
+end dispatches
 
 private is_address(e: TExpr) -> bool = *e.kind match
     TAddrOf(_, _) -> true
@@ -615,7 +638,13 @@ private emptied_storage(t: &TakeWalk, cond: Buf[TCondTerm], holds: bool) -> stri
 
     cond[0] match
         TCondTest(e) -> *e.kind match
-            TBinary(op, l, r, _) ->
+            TCompare(xs, cmps) ->
+                if xs.len() != 2 || dispatches(cmps) then return ""
+
+                val op = cmps[0].op
+                val l = xs[0]
+                val r = xs[1]
+
                 if op == "==" && holds && is_nought(t, r) then live_at(t, l)
                 else if op == "<" && !holds && is_nought(t, l) then live_at(t, r)
                 else if op == ">" && !holds && is_nought(t, r) then live_at(t, l)
