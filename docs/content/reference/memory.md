@@ -898,7 +898,9 @@ that was never in the buffer.
 - what is read further in than one pointer through a struct built inside another struct's literal around a
   pointer parameter (`Outer(Inner(c))`, then `t.inner.c.d.p` in a callee handed `&t`);
 - a parameter put in a view that a struct's field holds, where the struct is handed over as a trait's object
-  and a method reads it back out.
+  and a method reads it back out;
+- an address stored through a pointer in a local's own storage, after a callee handed the local pointed it at
+  module storage (`c.peer = &glob`, then `c.peer.held = c.pages`, in a callee handed `&a`).
 
 #### Taken back before it returns
 

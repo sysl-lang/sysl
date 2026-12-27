@@ -375,6 +375,48 @@ afd_object_wrapped_twice()
     println(*out)
     """, "0\n")
 
+// A frame that lends `a`, whose `peer` is another of its locals, to `step`.
+private const afd_linked: string = raw"""
+    struct Core
+        pages: *int
+        held: *int
+        peer: *Core
+
+    static var glob: Core = Core(&zero, &zero, null)
+
+    link(c: *Core) = c.peer = &glob
+
+    run()
+        var x = 7
+        var b = Core(&x, &x, null)
+        var a = Core(&x, &x, null)
+
+        a.peer = &b
+        step(&a)
+
+    """
+
+// TODO: un-ignore when a frame's points (`call_points`) are told that a callee puts an address from outside its
+// arguments in what it was handed: `frame_closed` takes all that `a` reaches for the frame's own, so what is
+// stored through `c.peer` after it was pointed at `glob` is accepted.
+@test("a callee that points what it is handed at module storage, and stores an address there, lets it out",
+      ignore: "accepted: a frame does not see a callee point its storage at module storage")
+afd_callee_links_outside()
+    afd_refused([afd_linked + raw"""
+    step(c: *Core)
+        c.peer = &glob
+        c.peer.held = c.pages
+    """, afd_linked + raw"""
+    step(c: *Core)
+        link(c)
+        c.peer.held = c.pages
+    """, afd_linked + raw"""
+    step(c: *Core)
+        c.peer.peer = &glob
+        c.peer.peer.held = c.pages
+    """], "'step' lets what it reads through its parameter 'c' outlive the call")
+end afd_callee_links_outside
+
 // -- the address of a part of what a place held -------------------------------------------------------
 
 @test("the address of a part of what a place holds is let out though the place is written over")
