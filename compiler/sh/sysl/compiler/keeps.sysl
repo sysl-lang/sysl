@@ -275,12 +275,11 @@ settled_keeps(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], vals: Buf[
         walk_block_stmts(f.body, TWalk(false, e -> note_addressed(cx, e), w -> (), s -> ()))
     end for
 
-    // A module's own storage may be laid out with a function's address in it: a table of them.
+    // A module's own storage may be laid out with a function's address in it: one pointer, or a table of
+    // them. Each such function is held to the type its address is taken at, as one taken in a body is.
     for v in vals
         if v.init is Some(init)
-            walk_texpr(init, expr_walk(true, e -> *e.kind match
-                TFuncAddr(name, _, ty) -> note_taken(cx, name, ty)
-                _ -> ()))
+            walk_texpr(init, expr_walk(true, e -> note_addressed(cx, e)))
     end for
 
     // The first round asks every question, and settles every answer that leaned on no assumption.
@@ -2723,6 +2722,11 @@ struct Track
     // What the calls inside the question under way have answered (`calls_asked`), or none between questions.
     asked: Option[&CallsAsked] = None
 
+    // In a walk of the value itself, the field of each local an address of a copy of it sits in, with the step
+    // the address is at (`ptrs`): `U([p], p)` leads to `p` through `.e`, and what is read through its `.q` is
+    // what `p` points at. `""` is the local whole.
+    addressed: Buf[(string, string, int)] = buf()
+
     holds(self, name: string) -> bool = holds_string(if self.named then self.direct else self.held, name)
 
     // Whether a local holds what is tracked at the piece being asked.
@@ -4506,10 +4510,33 @@ private value_reads(t: &Track, arg: TExpr) -> Buf[int]
     if is_closure_literal(env_type(texpr_type(arg))) then return out
 
     for s in ptr_steps(t, arg)
-        if s < 0 then push_step(&out, -s)
+        if s < 0 && !object_over_field(t, arg, s) then push_step(&out, -s)
 
     out
 end value_reads
+
+// Whether `arg` is an object made of a local that leads to what is tracked, at step `s`, only through an
+// address one of its fields holds (`Track.addressed`): the callee reads it through whichever body the object
+// has, so how far in it reads is not known (`addresses_in`).
+private object_over_field(t: &Track, arg: TExpr, s: int) -> bool
+    if erased_trait(texpr_type(arg)).is_none() then return false
+
+    *made_from(t.org, arg).kind match
+        TAddrOf(place, _) -> local_root(t.refs, place) match
+            Some(n) ->
+                var field = false
+
+                for item in t.addressed
+                    if item.0 != n || item.2 != s + 1 then continue
+                    if item.1 == "" then return false
+
+                    field = true
+                end for
+
+                field
+            None -> false
+        _ -> false
+end object_over_field
 
 // **The same, with the field of the storage `arg` points at that holds the value** -- `&h`, where `h` is
 // `Has(p, spare)`, reaches `p` along `.p` alone (`read_path_of`) -- and the type of the object `arg` is.
@@ -4842,9 +4869,9 @@ private steps_afresh(t: &Track, e: TExpr, out: *Buf[int], depth: int)
 
             if carries(t, place) then push_step(out, t.steps - 1)
         TDeref(x, _) -> steps_on(t, x, out, depth)
-        TField(r, _, _) -> if path_ok(t, e) && !in_other_field(t, e) then gather_steps(t, r, out, depth + 1)
+        TField(r, _, _) -> if path_ok(t, e) && !in_other_field(t, e) then part_steps(t, e, r, out, depth)
         TIndex(r, _, _) -> texpr_type(r) match
-            Array(_, _, _) -> if path_ok(t, e) && !in_other_field(t, e) then gather_steps(t, r, out, depth + 1)
+            Array(_, _, _) -> if path_ok(t, e) && !in_other_field(t, e) then part_steps(t, e, r, out, depth)
             _ -> steps_on(t, r, out, depth)
         TCast(v, _) -> gather_steps(t, v, out, depth + 1)
         TSlice(base, _, _, _, _) -> view_steps(t, base, out, depth)
@@ -4889,9 +4916,14 @@ private steps_afresh(t: &Track, e: TExpr, out: *Buf[int], depth: int)
             if t.through && t.steps == 1 && !is_environment(texpr_type(e))
                 for v in args
                     if may_hold_pointer(t.cx, texpr_type(v)) then gather_steps(t, v, out, depth + 1)
+            else if !is_environment(texpr_type(e))
+                addresses_in(t, args, out, depth)
+
+        TEnumNew(_, _, args) -> addresses_in(t, args, out, depth)
+        TArrayLit(elems, _) -> addresses_in(t, elems, out, depth)
 
         // Any other value built around a pointer on the way is not itself one.
-        TEnumNew(_, _, _) | TArrayLit(_, _) | TArrayFill(_, _) | TBox(_, _) | TTempAddr(_, _) -> ()
+        TArrayFill(_, _) | TBox(_, _) | TTempAddr(_, _) -> ()
 
         // Anything else made of a pointer on the way -- a branch, a loop's `break`, what a `?` reads out
         // -- is that pointer.
@@ -4899,6 +4931,89 @@ private steps_afresh(t: &Track, e: TExpr, out: *Buf[int], depth: int)
             for v in value_parts(e)
                 gather_steps(t, v, out, depth + 1)
 end steps_afresh
+
+// **A value built around the address of a copy of what is tracked leads to it as that address does**, in a
+// walk of the value itself: `S([p, p], 1)` holds a view of storage holding `p`, so a view cut from its
+// `.e`, or an element read out of it, is what the walk follows. A part that is the value itself is not an
+// address of it, and adds no step.
+//
+// **A part that is an object adds none either**: `Over(&t)`, whose field is a `*Get`, is read through whichever
+// body the object has, and bodies reading different distances in would have a step short of the value taken for
+// the value -- so a caller whose pointer is only read would be refused.
+private addresses_in(t: &Track, parts: Buf[TExpr], out: *Buf[int], depth: int)
+    if !value_walk(t) then return
+
+    for v in parts
+        if !may_hold_pointer(t.cx, texpr_type(v)) || erased_trait(texpr_type(v)).is_some() then continue
+
+        var inner: Buf[int] = buf()
+
+        gather_steps(t, v, &inner, depth + 1)
+
+        for s in inner
+            if s < 0 then push_step(out, s)
+    end for
+end addresses_in
+
+// The steps `e`, a field or an element in place of `whole`, is read at: those of the whole, less an address
+// the local is known to hold in other fields alone (`Track.addressed`).
+private part_steps(t: &Track, e: TExpr, whole: TExpr, out: *Buf[int], depth: int)
+    var inner: Buf[int] = buf()
+
+    gather_steps(t, whole, &inner, depth + 1)
+
+    for s in inner
+        if s >= 0 || addressed_at(t, e, s) then push_step(out, s)
+end part_steps
+
+private addressed_at(t: &Track, e: TExpr, s: int) -> bool
+    if !value_walk(t) then return true
+
+    val root = local_root(t.refs, e)
+
+    if root.is_none() then return true
+
+    val at = local_path(t.refs, e)
+    var known = false
+
+    for item in t.addressed
+        if item.0 != root.unwrap() || item.2 != s then continue
+        if paths_overlap(item.1, at) then return true
+
+        known = true
+    end for
+
+    !known
+end addressed_at
+
+// Each address of a copy of what is tracked that a value holds, with the field it sits in: those of a struct
+// built in place, or of a local copied whole, and `""`, the value itself, for anything else.
+private address_fields(t: &Track, value: TExpr, depth: int) -> Buf[(string, int)]
+    var out: Buf[(string, int)] = buf()
+
+    for s in ptr_steps(t, value)
+        if s >= 0 then continue
+
+        val had = out.len()
+
+        *value.kind match
+            TStructNew(_, args) ->
+                if depth < 8
+                    for i in 0..<args.len()
+                        if erased_trait(texpr_type(args[i])).is_some() then continue
+
+                        for item in address_fields(t, args[i], depth + 1)
+                            if item.1 == s then out.push((field_join(field_step("", texpr_type(value), int(i)), item.0), s))
+            TLoad(n, _) ->
+                for item in t.addressed
+                    if item.0 == n && item.2 == s then out.push((item.1, s))
+            _ -> ()
+
+        if out.len() == had then out.push(("", s))
+    end for
+
+    out
+end address_fields
 
 // **A view or a pointer read out of a buffer holding what is tracked is the address of its slots**, as
 // a view of a literal is the address of its elements: `group(b.view())`, `b` holding a copy of the
@@ -5993,6 +6108,11 @@ private bind_loc(t: &Track, loc: string, direct: bool)
 
     bind_name(t, n, direct, held_field(loc))
 
+    // Placed by a callee in the slots of a view the local holds in a field, the value is one step through it,
+    // as an element of a literal the field was given is (`addresses_in`).
+    if value_walk(t) && loc.index_of(SlotsMark).is_some() && held_field(loc) != ""
+        bind_address(t, n, held_field(loc), -1)
+
     if loc.index_of(SlotsMark).is_some() && !holds_string(t.vessels, n)
         t.vessels.push(n)
         t.changed = true
@@ -6146,7 +6266,15 @@ end bind_pattern
 private bind(t: &Track, name: string, value: TExpr, field: string = "")
     if !carries(t, value) then return
 
-    bind_steps(t, name, ptr_steps(t, value))
+    if value_walk(t)
+        for item in address_fields(t, value, 0)
+            bind_address(t, name, field_join(field, item.0), item.1)
+
+        for s in ptr_steps(t, value)
+            if s >= 0 then bind_step(t, name, s)
+    else
+        bind_steps(t, name, ptr_steps(t, value))
+    end if
 
     val direct = carries_named(t, value)
 
@@ -6194,11 +6322,30 @@ private bind_steps(t: &Track, name: string, steps: Buf[int])
     end if
 
     for s in steps
-        if !has_step(t, name, s)
-            t.ptrs.push((name, s))
-            t.changed = true
-        end if
+        if s < 0 then bind_address(t, name, "", s) else bind_step(t, name, s)
 end bind_steps
+
+private bind_step(t: &Track, name: string, s: int)
+    if t.noting
+        note_bound(t, name)
+    else if !has_step(t, name, s)
+        t.ptrs.push((name, s))
+        t.changed = true
+    end if
+end bind_step
+
+// An address of a copy of what is tracked, held in one field of a local (`Track.addressed`).
+private bind_address(t: &Track, name: string, field: string, s: int)
+    bind_step(t, name, s)
+
+    if t.noting then return
+
+    for item in t.addressed
+        if item.0 == name && item.1 == field && item.2 == s then return
+
+    t.addressed.push((name, field, s))
+    t.changed = true
+end bind_address
 
 private has_step(t: &Track, name: string, s: int) -> bool
     for item in t.ptrs

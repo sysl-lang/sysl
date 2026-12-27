@@ -1,0 +1,556 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **What a function is handed may leave it inside something built around it** (`keeps.sysl`): out of a view a
+// struct's field holds (`addresses_in`), as the address of a part of what a place held (`keeps_moved.sysl`,
+// `inside_moved`), or through a function whose address a module variable starts with (`note_addressed`).
+// `reference/memory.md § Keeping is read off bodies` is the specification.
+//
+// The axes: **how the struct came to hold the view** (its literal, a nested one, an `Option`, a copy, a store
+// into the field, a slot a method fills) x **how the pointer is read out** (a view of the field, an element, a
+// loop, a callee handed the struct) x **how it leaves** (a module variable, the answer).
+//
+// Each has its sound neighbour, which is built and run: another field of the same struct, what the pointer
+// points at read through a field beside the view, the element read and not kept, and a pointer that lasts.
+
+private val afd_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+
+    static var zero = 0
+    static var out: *int = &zero
+    static var views: []*int = []
+
+    struct S
+        e: []*int
+        n: usize
+
+        put(*self, p: *int)
+            slot_place(self.e, self.n, p)
+            self.n += 1
+
+    struct W
+        s: S
+
+    struct T
+        e: []*int
+        q: *int
+
+    struct Node
+        next: *Node
+        v: int
+
+    struct U
+        e: []*Node
+        q: *Node
+
+    struct In
+        n: int
+        m: int
+        a: [2]int
+
+    struct Ctx
+        q: *In
+        r: *In
+
+    static var seen: *Node = null
+    static var place: **In = null
+    static var spare = In(3, 4, [5, 6])
+
+    borrow(p: *int) = println(*p)
+    keep(p: *int) = out = p
+    idp(p: *int) -> *int = p
+
+    """
+
+private afd_outcome(text: string, run: bool) -> (string, int)
+    val root = make_temp_dir("sysl-afd").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", afd_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = if run then capture(exe, [], "", [], true) else capture("true", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end afd_outcome
+
+private afd_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = afd_outcome(text, true)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end afd_prints
+
+private afd_refused(cells: []string, part: string)
+    if xvr_no_library() then return
+
+    for body in cells
+        val out = afd_outcome(body, false)
+
+        assert_eq(out.1, -1, body)
+        assert(out.0.index_of(part).is_some(), body + out.0)
+    end for
+end afd_refused
+
+// `hold(p)` with the address of a local handed to it.
+private afd_held(body: string) -> string = body + raw"""
+
+    run()
+        var n = 1
+
+        hold(&n)
+
+    run()
+    """
+
+// -- a view a struct's field holds --------------------------------------------------------------------
+
+@test("a pointer read out of a view that a struct's field holds is kept where it is stored")
+afd_view_in_a_field()
+    afd_refused([
+        afd_held(raw"""
+    hold(p: *int)
+        val s = S([p, p], 1)
+
+        views = s.e[0..<1]
+    """),
+        afd_held(raw"""
+    hold(p: *int)
+        val s = S([p, p], 1)
+
+        out = s.e[0]
+    """),
+        afd_held(raw"""
+    hold(p: *int)
+        val w = W(S([p, p], 1))
+
+        views = w.s.e[0..<1]
+    """),
+        afd_held(raw"""
+    hold(p: *int)
+        val s = Some(S([p, p], 1))
+
+        if s is Some(x) then out = x.e[0]
+    """),
+        afd_held(raw"""
+    hold(p: *int)
+        val s = S([p, p], 1)
+        val w = s
+
+        out = w.e[0]
+    """),
+        afd_held(raw"""
+    hold(p: *int)
+        var s = S([], 0)
+
+        s.e = [p]
+        out = s.e[0]
+    """),
+        afd_held(raw"""
+    hold(p: *int)
+        val s = S([p, p], 1)
+
+        for x in s.e
+            out = x
+    """)], "'hold' keeps its parameter 'p'")
+
+@test("and out of slots a method filled in the struct")
+afd_placed_by_a_method()
+    afd_refused([
+        afd_held(raw"""
+    hold(p: *int)
+        var s = S(slot_storage(2), 0)
+
+        s.put(p)
+        views = s.e[0..<1]
+    """),
+        afd_held(raw"""
+    hold(p: *int)
+        var s = S(slot_storage(2), 0)
+
+        s.put(p)
+        out = s.e[0]
+    """)], "'hold' keeps its parameter 'p'")
+
+@test("and by a callee handed the struct, or as what the function answers")
+afd_through_a_callee()
+    afd_refused([afd_held(raw"""
+    take(s: *S) = out = s.e[0]
+
+    hold(p: *int)
+        var s = S([p, p], 1)
+
+        take(&s)
+    """)], "which lets what it reads through it out")
+
+    afd_refused([raw"""
+    first(p: *int) -> *int
+        val s = S([p, p], 1)
+
+        s.e[0]
+
+    run()
+        var n = 1
+
+        out = first(&n)
+
+    run()
+    """], "'first(&n)' holds the address of a local of 'run'")
+
+@test("another field of the struct, and an element read and not kept, are no keep")
+afd_view_neighbours()
+    afd_prints(raw"""
+    other(p: *int)
+        val s = T([p, p], &zero)
+
+        out = s.q
+
+    peek(s: *S) -> int = *s.e[0]
+
+    static var last = 0
+
+    used(p: *int)
+        var s = S([p, p], 1)
+
+        println(*s.e[0] + int(s.n), peek(&s))
+        last = *s.e[1]
+
+    placed(p: *int)
+        var s = S(slot_storage(2), 0)
+
+        s.put(p)
+        println(*s.e[0])
+
+    lasting(p: *int)
+        var s = S(slot_storage(2), 0)
+
+        s.put(p)
+        out = s.e[0]
+
+    run()
+        var n = 41
+
+        other(&n)
+        used(&n)
+        placed(&n)
+
+    run()
+    println(*out, last)
+    lasting(&zero)
+    println(*out)
+    """, "42 41\n41\n0 41\n0\n")
+
+@test("what the pointer points at is not the pointer, though a view beside it holds that")
+afd_beside_the_view()
+    afd_prints(raw"""
+    static var end = Node(null, 9)
+
+    made(p: *Node)
+        val u = U([p], p)
+
+        seen = u.q.next
+
+    copied(p: *Node)
+        val u = U([p], p)
+        val w = u
+
+        seen = w.q.next
+
+    written(p: *Node)
+        var u = U([], null)
+
+        u.e = [p]
+        u.q = p
+        seen = u.q.next
+
+    run()
+        var n = Node(&end, 1)
+
+        made(&n)
+        println(seen.v)
+        copied(&n)
+        println(seen.v)
+        written(&n)
+
+    run()
+    println(seen.v)
+    """, "9\n9\n9\n")
+
+private const afd_objects: string = raw"""
+    struct Hold
+        p: *int
+
+    trait Get
+        held(*self) -> *Hold
+
+    struct One
+        h: *Hold
+
+    impl Get for One
+        held(*self) -> *Hold = self.h
+
+    struct Over
+        inner: *Get
+
+    impl Get for Over
+        held(*self) -> *Hold = self.inner.held()
+
+    struct Slots
+        hs: []*Hold
+
+    impl Get for Slots
+        held(*self) -> *Hold = self.hs[0]
+
+    leak(s: *Get) = out = s.held().p
+
+    run()
+        var o = Hold(&zero)
+
+        hold(&o)
+
+    """
+
+@test("a struct holding an object, or handed over as one, keeps no more of what it leads to than is let out")
+afd_objects_accepted()
+    for body in [raw"""
+    hold(h: *Hold)
+        var t = One(h)
+        var o = Over(&t)
+
+        leak(&o)
+    """, raw"""
+    hold(h: *Hold)
+        var t = One(h)
+        var o = Over(&t)
+
+        direct(&o)
+
+    direct(s: *Over) = out = s.inner.held().p
+    """, raw"""
+    direct(s: *Over) = out = s.inner.held().p
+
+    hold(h: *Hold)
+        var t = One(h)
+        var o = Over(&t)
+        var w = Over(&o)
+
+        direct(&w)
+    """, raw"""
+    hold(h: *Hold)
+        var t = Slots([h])
+
+        leak(&t)
+    """]
+        afd_prints(afd_objects + body + "\nrun()\nprintln(*out)\n", "0\n")
+end afd_objects_accepted
+
+// TODO: un-ignore when a frame's own check tells how far in the bodies of a wrapped object read.
+@test("and so does one wrapped twice and handed over as an object", ignore: "refused: '&w' is taken to lead to 'o' where 'leak' reads what 'h' holds")
+afd_object_wrapped_twice()
+    afd_prints(afd_objects + raw"""
+    hold(h: *Hold)
+        var t = One(h)
+        var o = Over(&t)
+        var w = Over(&o)
+
+        leak(&w)
+
+    run()
+    println(*out)
+    """, "0\n")
+
+// -- the address of a part of what a place held -------------------------------------------------------
+
+@test("the address of a part of what a place holds is let out though the place is written over")
+afd_inside_moved()
+    afd_refused([raw"""
+    go(c: *Ctx)
+        var h = In(1, 2, [3, 4])
+
+        c.q = &h
+        out = &c.q.m
+        c.q = null
+
+    var c = Ctx(null, null)
+
+    go(&c)
+    """, raw"""
+    go(c: *Ctx)
+        var h = In(1, 2, [3, 4])
+
+        c.q = &h
+        keep(&c.q.m)
+        c.q = null
+
+    var c = Ctx(null, null)
+
+    go(&c)
+    """, raw"""
+    go(c: *Ctx)
+        var h = In(1, 2, [3, 4])
+
+        c.q = &h
+        out = idp(&c.q.m)
+        c.q = null
+
+    var c = Ctx(null, null)
+
+    go(&c)
+    """, raw"""
+    go(c: *Ctx)
+        var h = In(1, 2, [3, 4])
+
+        c.q = &h
+
+        val m = &c.q.a[1]
+
+        out = m
+        c.q = null
+
+    var c = Ctx(null, null)
+
+    go(&c)
+    """], "'&h' is the address of a local of 'go', and it is stored in 'c.q'")
+
+@test("and is not where it is only lent, is of the place itself, or of what another field holds")
+afd_inside_neighbours()
+    afd_prints(raw"""
+    lent(c: *Ctx)
+        var h = In(1, 2, [3, 4])
+
+        c.q = &h
+        borrow(&c.q.m)
+        c.q = null
+
+    itself(c: *Ctx)
+        var h = In(1, 2, [3, 4])
+
+        c.q = &h
+        place = &c.q
+        c.q = null
+
+    beside(c: *Ctx)
+        var h = In(1, 2, [3, 4])
+
+        c.q = &h
+        out = &c.r.m
+        c.q = null
+
+    after(c: *Ctx)
+        var h = In(1, 2, [3, 4])
+
+        c.q = &h
+        c.q = &spare
+        out = &c.q.a[1]
+
+    var c = Ctx(null, &spare)
+
+    lent(&c)
+    itself(&c)
+    println(*place == null)
+    beside(&c)
+    println(*out)
+    after(&c)
+    println(*out)
+    """, "2\ntrue\n4\n6\n")
+
+// -- a loop that moves the pointer on -----------------------------------------------------------------
+
+// `v.p<k> = v.p<k - 1>` for every place but the first, which is given `first`, over and over; then every place but
+// `skipped` is written over.
+private afd_chain(places: int, first: string, skipped: int) -> string
+    var fields = ""
+    var moves = ""
+    var clears = ""
+    var spares = "&spare"
+
+    for k in 0..<places
+        fields = fields + s"    p$k: *In\n"
+
+        if k > 0 then spares = spares + ", &spare"
+        if k != skipped then clears = clears + s"    v.p$k = &spare\n"
+
+    for k in 1..<places
+        val at = places - k
+
+        moves = moves + s"        v.p$at = v.p${at - 1}\n"
+
+    s"struct V\n$fields\nfill(v: *V)\n    var h = In(1, 2, [3, 4])\n    var i = 0\n\n" +
+        s"    while i < 40\n        i += 1\n$moves        v.p0 = $first\n\n    v.p0 = &spare\n$clears\n" +
+        s"    println(h.n)\n\nvar v = V($spares)\n\nfill(&v)\nprintln(v.p$skipped.n)\n"
+end afd_chain
+
+@test("a pointer a loop moves on by one place in each turn is followed to the last of them")
+afd_moved_along()
+    afd_refused([afd_chain(4, "&h", 3), afd_chain(14, "&h", 13), afd_chain(30, "&h", 29)],
+                "'&h' is the address of a local of 'fill'")
+
+@test("and is not refused where every place is written over, or what is moved on lasts")
+afd_moved_along_neighbours()
+    afd_prints(afd_chain(14, "&spare", 13), "1\n3\n")
+    afd_prints(afd_chain(14, "&h", 0), "1\n3\n")
+
+// -- a function's address in a module variable --------------------------------------------------------
+
+@test("a function a module variable starts with is held to the variable's type")
+afd_static_pointer()
+    afd_refused([raw"""
+    static var any: *extern(*int) -> unit = &keep
+
+    run()
+        var n = 42
+
+        any(&n)
+
+    run()
+    """, raw"""
+    static var any: [2]*extern(*int) -> unit = [&borrow, &keep]
+
+    run()
+        var n = 42
+
+        any[1](&n)
+
+    run()
+    """, raw"""
+    val any: *extern(*int) -> unit = &keep
+
+    run()
+        var n = 42
+
+        any(&n)
+
+    run()
+    """], "'keep' keeps its parameter 'p' (it is stored in 'out'), and its address is taken")
+
+@test("one that borrows, or whose type says it keeps, is not refused")
+afd_static_neighbours()
+    afd_prints(raw"""
+    static var lends: *extern(*int) -> unit = &borrow
+    static var keeps: *extern(@keeps *int) -> unit = &keep
+
+    run()
+        var n = 42
+
+        lends(&n)
+
+    run()
+    keeps(&zero)
+    println(*out)
+    """, "42\n0\n")

@@ -825,6 +825,43 @@ run()
 'relay' keeps its parameter 'p' (it is passed to 'collect', which keeps it), and '&n' is the address of a local of 'run'
 ```
 
+**A parameter put in a view that a struct's field holds is kept where it is read back out and stored.** Each
+field is followed apart: with `val s = S([p], &spare)`, storing `s.items[0]` or `s.items[..]` keeps `p`, and
+storing `s.other` does not:
+
+```sysl
+struct S
+    items: []*int
+    other: *int
+
+static var spare = 0
+static var held: *int = &spare
+
+first(p: *int)
+    val s = S([p], &spare)
+
+    held = s.items[0]
+
+run()
+    var n = 1
+
+    first(&n)
+```
+
+```error
+'first' keeps its parameter 'p' (it is stored in 'held'), and '&n' is the address of a local of 'run'
+```
+
+**What the check does not see yet**, and accepts although a pointer is left behind:
+
+- the address of a local written into an object after that object was put inside another one, where the outer
+  one is kept (`c.open.push(t)`, then `t.p = &n`, then `held = c`), and so what objects reaching each other
+  in a cycle hold;
+- what is read further in than one pointer through a struct built inside another struct's literal around a
+  pointer parameter (`Outer(Inner(c))`, then `t.inner.c.d.p` in a callee handed `&t`);
+- a parameter put in a view that a struct's field holds, where the struct is handed over as a trait's object
+  and a method reads it back out.
+
 #### Taken back before it returns
 
 **A store into foreign storage that the same body overwrites on every way out is not a keep** —
@@ -915,6 +952,10 @@ run(&cell)
 ```error
 '&n' is the address of a local of 'run', and it is stored in 'c.next', which outlives 'run'
 ```
+
+The address of a part of what the place points at is moved out as the pointer is: after `c.q = &h`,
+`held = &c.q.m` holds `&h.m`, whatever is written to `c.q` next. The address of the place, `&c.q`, is not. A
+loop that moves the pointer on by one place in each turn is followed through every place it reaches.
 
 **A callee that puts what it read back in the same object has not let it out of the object**, whether it
 is called by name or through a trait's object. A board that holds its own address is held by the board,
