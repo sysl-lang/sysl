@@ -47,33 +47,180 @@ box_loc(o: &Origins, loc: string) -> string
     if made == "" || made == n then loc else s"d:@$made" + loc["d:@".bytes.len + n.bytes.len..<loc.bytes.len]
 end box_loc
 
-// The mark a declaration of a stable local that holds a reference makes: a new object, held at the local. A box
-// made again by a loop's next round is another box, so the marks of the last one go first.
+// The mark a declaration of a stable local that holds a reference makes: a new object, held at the local.
 mark_box(o: &Origins, evs: &EvBuf, s: TStmt)
     s match
         TVarDecl(n, Ref(_, _, _), init, _) ->
-            if stable_name(o, n) == "" then return
-
-            evs.items.push(cleared_ev(BoxMark + n, init.span))
-            evs.items.push(kept_ev(s"l:$n", BoxMark + n, init))
+            if stable_name(o, n) != "" then evs.items.push(kept_ev(s"l:$n", BoxMark + n, init))
         _ -> ()
 end mark_box
 
+// What the same declaration does first: a box made again by a loop's next round is another box, and the local
+// names the last one no longer (`last_box_left`).
+unmark_box(o: &Origins, evs: &EvBuf, s: TStmt)
+    s match
+        TVarDecl(n, Ref(_, _, _), init, _) ->
+            if stable_name(o, n) != "" then evs.items.push(cleared_ev(BoxMark + n, init.span))
+        _ -> ()
+end unmark_box
+
 // Whether a mark is the one its box's own local holds.
-private is_own_mark(p: KeptAt) -> bool = p.loc == "l:" + marked_box(p)
+is_own_mark(p: KeptAt) -> bool = p.loc == "l:" + marked_box(p)
+
+// Whether a mark says only which local, or which local's box, its box is somewhere inside.
+is_loose_mark(p: KeptAt) -> bool = is_box_mark(p) && !is_own_mark(p) && root_of(p.loc) == p.loc
+
+// The type of the box a mark says.
+box_type(o: &Origins, p: KeptAt) -> Option[Type]
+    if o.inits.get(marked_box(p)) is Some(init)
+        if texpr_type(init) is Ref(inner, _, _) then return Some(*inner)
+    end if
+
+    None
+end box_type
+
+// Whether a value of `t` may hold the box a mark says.
+may_hold_box(o: &Origins, p: KeptAt, t: Type) -> bool
+    var seen: Buf[string] = buf()
+
+    box_type(o, p) match
+        Some(inner) -> holds_box(t, inner, &seen, 0)
+        None -> true
+end may_hold_box
+
+// The local a location is in, or the box a local names (`d:@c` of `d:@c.open`); a location in neither is itself.
+private root_of(loc: string) -> string =
+    if loc.starts_with("l:") then "l:" + local_of(loc)
+    else if loc.starts_with("d:@") then "d:@" + local_of(loc[1..<loc.bytes.len])
+    else loc
+
+// -- what one way does with a box and with what is in it ------------------------------------------------
+//
+// **A box one way puts in another, and another way fills, is never both** (`if last then t.p = &n else
+// c.push(t)`). So beside what is held, a way says which places a box was held at while an address was in it
+// (`PathState.together`), and only those two together let the address out.
+
+// `together` with what the keep `k`, just made where `held` is held, is met with. A box moved out of what held it
+// (`from`) is met with what it was there, and no more.
+met_with(held: Buf[KeptAt], together: Buf[(KeptAt, KeptAt)], k: KeptAt,
+         from: Option[KeptAt] = None) -> Buf[(KeptAt, KeptAt)]
+    var more: Buf[(KeptAt, KeptAt)] = buf()
+
+    if from is Some(was)
+        if holds_keep(held, was)
+            for item in together
+                if same_keep(item.0, was) then more.push((k, item.1))
+
+            return either_together(together, more)
+        end if
+    end if
+
+    for p in held
+        if is_box_mark(k)
+            if !is_box_mark(p) && in_box(p, marked_box(k)) then more.push((k, p))
+        else if is_box_mark(p) && in_box(k, marked_box(p))
+            more.push((p, k))
+        end if
+    end for
+
+    if more.is_empty() then together else either_together(together, more)
+end met_with
+
+// The place a box was moved out of, for the event that moves it.
+moved_from(p: KeptAt) -> Option[KeptAt] = if is_box_mark(p) then Some(p) else None
+
+either_together(a: Buf[(KeptAt, KeptAt)], b: Buf[(KeptAt, KeptAt)]) -> Buf[(KeptAt, KeptAt)]
+    if b.is_empty() then return a
+    if a.is_empty() then return b
+
+    var out: Buf[(KeptAt, KeptAt)] = buf()
+
+    for item in a
+        out.push(item)
+
+    for item in b
+        if !met(a, item.0, item.1) then out.push(item)
+
+    out
+end either_together
+
+same_together(a: Buf[(KeptAt, KeptAt)], b: Buf[(KeptAt, KeptAt)]) -> bool
+    if a.len() != b.len() then return false
+
+    for item in a
+        if !met(b, item.0, item.1) then return false
+
+    true
+end same_together
+
+private met(together: Buf[(KeptAt, KeptAt)], mark: KeptAt, address: KeptAt) -> bool
+    for item in together
+        if same_keep(item.0, mark) && same_keep(item.1, address) then return true
+
+    false
+end met
+
+// What is left of `together` once a location is overwritten.
+apart_after(together: Buf[(KeptAt, KeptAt)], clear: string) -> Buf[(KeptAt, KeptAt)]
+    var out: Buf[(KeptAt, KeptAt)] = buf()
+
+    for item in together
+        if !clears_loc(clear, item.0.loc) && !clears_loc(clear, item.1.loc) then out.push(item)
+
+    if out.len() == together.len() then together else out
+end apart_after
+
+// **What a box no local names any more leaves behind**, its local being about to name another: an address still in
+// it is held from now on by whatever holds the box, and so is each box in it. Answered are what stays held as it
+// was, what is held besides, and what is held together then.
+last_box_left(held: Buf[KeptAt], together: Buf[(KeptAt, KeptAt)],
+              mark: string) -> (Buf[KeptAt], Buf[KeptAt], Buf[(KeptAt, KeptAt)])
+    val n = mark[BoxMark.bytes.len..<mark.bytes.len]
+    var stays: Buf[KeptAt] = buf()
+    var more: Buf[KeptAt] = buf()
+    var met_now: Buf[(KeptAt, KeptAt)] = buf()
+
+    for p in held
+        if p.how != mark then stays.push(p)
+
+    for item in together
+        if item.0.how != mark then met_now.push(item)
+
+    for holder in held
+        if holder.how != mark || is_own_mark(holder) then continue
+
+        val root = root_of(holder.loc)
+
+        if root == "d:@" + n then continue
+
+        for p in held
+            if !in_box(p, n) || p.how == mark then continue
+
+            if is_box_mark(p)
+                val left = p with { loc = root }
+
+                more.push(left)
+
+                for item in together
+                    if same_keep(item.0, p) then met_now.push((left, item.1))
+            else if met(together, holder, p)
+                more.push(p with { loc = if root.starts_with("d:@") then in_own_box(root) else root })
+            end if
+        end for
+    end for
+
+    for p in more
+        if !is_box_mark(p) then met_now = met_with(stays, met_now, p)
+
+    (stays, more, met_now)
+end last_box_left
 
 // Whether the value of `e` is, or holds, the box `p` marks, as far as its type and the local's own name say:
 // nothing where the place it is read from has to be asked (`carried`).
 mark_carried(o: &Origins, e: TExpr, p: KeptAt) -> Option[bool]
     val name = marked_box(p)
 
-    if o.inits.get(name) is Some(init)
-        if texpr_type(init) is Ref(inner, _, _)
-            var seen: Buf[string] = buf()
-
-            if !holds_box(texpr_type(e), *inner, &seen, 0) then return Some(false)
-        end if
-    end if
+    if !may_hold_box(o, p, texpr_type(e)) then return Some(false)
 
     if !is_own_mark(p) then return None
 
@@ -142,8 +289,10 @@ struct_fields_of(init: TExpr) -> Option[Buf[(string, TExpr)]] = *init.kind match
     _ -> None
 
 // **What an address in a box is held as where the box is itself in another**: `t.p` is `h.t>{&Tx}.p` while `h.t`
-// holds `t`, so what reads it through `h` is found by the place it reads.
-addresses_through(o: &Origins, now: Buf[KeptAt], p: KeptAt, depth: int = 0) -> Buf[KeptAt]
+// holds `t`, so what reads it through `h` is found by the place it reads. `here` is whether the address is put in
+// the box by the very piece asked about, before which it was in nothing's way.
+addresses_through(m: &HeldMoves, p: KeptAt, here: bool, depth: int = 0) -> Buf[KeptAt]
+    val o = m.org
     var out: Buf[KeptAt] = buf()
 
     if depth > 3 || is_box_mark(p) then return out
@@ -155,14 +304,15 @@ addresses_through(o: &Origins, now: Buf[KeptAt], p: KeptAt, depth: int = 0) -> B
     val root = if on_local then local_of(p.loc) else local_of(p.loc[1..<p.loc.bytes.len])
     val rest = p.loc[(if on_local then usize(2) else 3) + root.bytes.len..<p.loc.bytes.len]
 
-    for k in now
+    for k in m.now
         if !is_box_mark(k) || marked_box(k) != root || is_own_mark(k) || !k.loc.starts_with("d:@") then continue
+        if depth == 0 && !here && !met(m.together, k, p) then continue
 
         val through = p with { loc = s"${k.loc}>{${box_shown(o, k)}}$rest" }
 
         out.push(through)
 
-        for further in addresses_through(o, now, through, depth + 1)
+        for further in addresses_through(m, through, here, depth + 1)
             out.push(further)
     end for
 
@@ -175,28 +325,148 @@ private box_shown(o: &Origins, k: KeptAt) -> string = o.inits.get(marked_box(k))
     None -> ""
 
 // **Where a callee puts a box in storage this body has no name for** (`c.open.push(t)`, a buffer's slot): in the
-// local, or the box a local names, that the argument was reached through, which holds what is anywhere inside it.
-// Nothing, which is somebody else's storage, where the argument is reached through no local of the body's own.
-holder_loc(o: &Origins, args: Buf[TExpr], callee_loc: string) -> string
+// local, or the box a local names, that the argument was reached through, which holds what is anywhere inside it;
+// and in somebody else's storage (`""`) where the argument leads to storage the body did not make.
+//
+// A callee that puts it nowhere it can say itself (a table's slot, through a view of the table) puts it in one of
+// its other arguments, or in a module variable that it or what it calls names (`names_holder`). `carries` says
+// whether an argument holds the box itself.
+box_holders(m: &HeldMoves, name: string, args: Buf[TExpr], callee_loc: string, p: KeptAt,
+            carries: &Fn(TExpr) -> bool) -> Buf[string]
     val i = param_of_loc(callee_loc)
+    var out: Buf[string] = buf()
 
-    if i < 0 || usize(i) >= args.len() then "" else root_loc(o, args[usize(i)])
-end holder_loc
+    if i >= 0 && usize(i) < args.len()
+        if !holders(m, args[usize(i)], p, &out, 0) then out.push("")
 
-private root_loc(o: &Origins, e: TExpr) -> string = *e.kind match
-    TLoad(n, ty) ->
-        if o.inits.get(n).is_none() then return ""
+        return out
+    end if
 
-        ty match
-            Ref(_, _, _) -> s"d:@$n"
-            _ -> s"l:$n"
-    TAddrOf(place, _) -> root_loc(o, place)
-    TField(r, _, _) -> root_loc(o, r)
-    TIndex(r, _, _) -> root_loc(o, r)
-    TDeref(x, _) -> root_loc(o, x)
-    TCast(v, _) -> root_loc(o, v)
-    TErase(v, _, _) -> root_loc(o, v)
-    _ -> ""
+    var outside = name == "" || names_holder(m.cx, name, t -> may_hold_box(m.org, p, t))
+
+    for a in args
+        if may_hold_box(m.org, p, texpr_type(a)) && !carries(a) && !holders(m, a, p, &out, 0) then outside = true
+
+    if outside || out.is_empty() then out.push("")
+
+    out
+end box_holders
+
+// The same for a store at a place with no name (`c.open[0] = t`).
+place_holders(m: &HeldMoves, place: TExpr, p: KeptAt) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if !holders(m, place, p, &out, 0) || out.is_empty() then out.push("")
+
+    out
+end place_holders
+
+// Adds each local that what `e` leads to is reached through, or is false where it leads to storage the body did
+// not make: a parameter's, a module variable's, or what a call answers out of either.
+private holders(m: &HeldMoves, e: TExpr, p: KeptAt, out: *Buf[string], depth: int) -> bool
+    if depth > 16 then return false
+
+    *e.kind match
+        TLoad(n, ty) ->
+            val loc = ty match
+                Ref(_, _, _) -> s"d:@$n"
+                _ -> s"l:$n"
+
+            // Asked already: `cur = cur.next` leads where `cur` does.
+            if holds_string(*out, loc) then return true
+
+            out.push(loc)
+
+            var given: Buf[TExpr] = buf()
+
+            for g in givers(m)
+                if g.0 == n then given.push(g.1)
+
+            if given.is_empty() then return false
+
+            for s in m.whole
+                if s.0 == n then given.push(s.1)
+
+            holders_all(m, given, p, out, depth)
+        TGlobal(_, _, _) -> false
+        TAddrOf(place, _) -> holders(m, place, p, out, depth + 1)
+        TField(r, index, _) -> given_field(m, r, index) match
+            Some(v) -> holders(m, r, p, out, depth + 1) && holders(m, v, p, out, depth + 1)
+            None -> holders(m, r, p, out, depth + 1)
+        TIndex(r, _, _) -> holders(m, r, p, out, depth + 1)
+        TDeref(x, _) -> holders(m, x, p, out, depth + 1)
+        TCast(v, _) -> holders(m, v, p, out, depth + 1)
+        TConstView(v, _) -> holders(m, v, p, out, depth + 1)
+        TViewAs(v, _) -> holders(m, v, p, out, depth + 1)
+        TErase(v, _, _) -> holders(m, v, p, out, depth + 1)
+        TSlice(base, _, _, _, _) -> holders(m, base, p, out, depth + 1)
+        TIf(_, _, _, _) -> holders_all(m, leaves_of(e), p, out, depth)
+        TMatch(_, _, _) -> holders_all(m, leaves_of(e), p, out, depth)
+        TBlockExpr(_) -> holders_all(m, leaves_of(e), p, out, depth)
+        TCall(name, args, ty, _) ->
+            // An object the callee makes is nobody else's, whatever it is made around (`scope_in(outer)`).
+            if ty is Ref(at, _, _)
+                if makes_box(m.cx, name, *at) then return true
+            end if
+
+            var some = false
+
+            for k in 0..<args.len()
+                if !may_hold_box(m.org, p, texpr_type(args[k])) then continue
+                if !answers_arg(m.cx, name, args, k, ty, false) && !answers_inside(m.cx, name, k, ty) then continue
+
+                some = true
+
+                if !holders(m, args[k], p, out, depth + 1) then return false
+            end for
+
+            // One it neither made nor was handed may be a module variable's (`table()`).
+            some || !names_holder(m.cx, name, t -> may_hold_box(m.org, p, t))
+        _ -> true
+end holders
+
+// Whether a body makes an object of the type `at` itself.
+makes_box(cx: &KeepsCx, name: string, at: Type) -> bool
+    val f = cx.find(name)
+
+    if f.is_none() then return false
+
+    // A closure captures by value, so what it finds is told through a buffer.
+    val made: Buf[bool] = buf()
+
+    walk_block_stmts(f.unwrap().body, TWalk(false, e -> *e.kind match
+        TBox(v, _) -> if type_eq(underlying(texpr_type(v)), underlying(at)) then made.push(true)
+        _ -> (), w -> (), s -> ()))
+
+    !made.is_empty()
+end makes_box
+
+// Whether what a call answers may be something it read, however far in, through the argument at `k`.
+answers_inside(cx: &KeepsCx, name: string, k: usize, ty: Type) -> bool =
+    through_answers_of(cx, name, k) || k == 0 && reads_buffer_slots(cx, name, ty)
+
+private holders_all(m: &HeldMoves, es: Buf[TExpr], p: KeptAt, out: *Buf[string], depth: int) -> bool
+    for e in es
+        if may_hold_box(m.org, p, texpr_type(e)) && !holders(m, e, p, out, depth + 1) then return false
+
+    true
+end holders_all
+
+// What the field of a local's box was made with, where the local was given one box made in place.
+private given_field(m: &HeldMoves, r: TExpr, index: int) -> Option[TExpr] = *r.kind match
+    TDeref(x, _) -> given_field(m, x, index)
+    TLoad(n, _) ->
+        if stable_name(m.org, n) == "" then return None
+
+        m.org.inits.get(n) match
+            Some(init) -> made_with(init, index)
+            None -> None
+    _ -> None
+
+private made_with(init: TExpr, index: int) -> Option[TExpr] = *init.kind match
+    TBox(v, _) -> made_with(v, index)
+    TStructNew(_, args) -> if index >= 0 && usize(index) < args.len() then Some(args[usize(index)]) else None
+    _ -> None
 
 // Whether what is held at `p` is inside the box the local `n` names.
 private in_box(p: KeptAt, n: string) -> bool
@@ -207,28 +477,26 @@ end in_box
 
 // Every address still in a box that is held outside the frame at a way out. `out_there` says whether a mark is let
 // out by that way, and `lasts` whether nothing the way still runs overwrites a place.
-boxes_let_out(held: Buf[KeptAt], out_there: &Fn(KeptAt) -> bool, lasts: &Fn(KeptAt) -> bool) -> Buf[KeptAt]
+boxes_let_out(st: &PathState, out_there: &Fn(KeptAt) -> bool, lasts: &Fn(KeptAt) -> bool) -> Buf[KeptAt]
     var out: Buf[KeptAt] = buf()
-    var boxes: Buf[string] = buf()
+    var marks: Buf[KeptAt] = buf()
 
-    for p in held
-        if is_box_mark(p) && !holds_string(boxes, marked_box(p)) && lasts(p) && out_there(p)
-            boxes.push(marked_box(p))
-        end if
+    for p in st.pending
+        if is_box_mark(p) && lasts(p) && out_there(p) then marks.push(p)
 
     var at: usize = 0
 
-    while at < boxes.len()
-        val n = boxes[at]
+    while at < marks.len()
+        val mark = marks[at]
 
         at += 1
 
-        for p in held
-            if !in_box(p, n) || !lasts(p) then continue
+        for p in st.pending
+            if !in_box(p, marked_box(mark)) || !lasts(p) then continue
 
             if is_box_mark(p)
-                if !holds_string(boxes, marked_box(p)) then boxes.push(marked_box(p))
-            else if p.loc.starts_with("l:")
+                if !holds_keep(marks, p) then marks.push(p)
+            else if p.loc.starts_with("l:") && met(st.together, mark, p)
                 out.push(p)
             end if
         end for
@@ -236,6 +504,13 @@ boxes_let_out(held: Buf[KeptAt], out_there: &Fn(KeptAt) -> bool, lasts: &Fn(Kept
 
     out
 end boxes_let_out
+
+private holds_keep(marks: Buf[KeptAt], k: KeptAt) -> bool
+    for m in marks
+        if same_keep(m, k) then return true
+
+    false
+end holds_keep
 
 // Whether a mark is at a place that outlasts the frame: neither one of its locals nor a box one of them names.
 mark_outlasts(p: KeptAt) -> bool = !p.loc.starts_with("l:") && !p.loc.starts_with("d:@")

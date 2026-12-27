@@ -1,0 +1,955 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **An address a body stores in an object it made leaves with the object, whatever holds the object by then**
+// (`keeps_boxes.sysl`): `c.open.push(t)`, then `t.p = &n`, then `held = c`. `reference/memory.md § Keeping is read
+// off bodies` is the specification.
+//
+// The axes: **what holds the object** (a buffer's slot, a field, an `Option`, a struct by value, a closure, a trait
+// object, a map) x **how it was put there** (a constructor, a store, a callee) x **how deep** x **how it leaves** (a
+// module variable, the answer, a callee, read back out of its holder) x **the way there** (a branch, a loop's later
+// round, a `defer`) x **whose the holder is** (the body's, a parameter's, a module variable's).
+//
+// Every program refused here leaves a pointer into a frame that has gone; ASan says so of those it was asked about
+// with the check off. The accepted ones are one program, run.
+
+private val bib_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.{Deque, Map, deque, map}
+
+    static var zero = 0
+
+    struct Tx
+        p: *int
+
+    struct Cn
+        open: Buf[&Tx]
+
+    struct Hd
+        t: &Tx
+
+    struct Op
+        t: Option[&Tx]
+
+    struct Hh
+        h: &Hd
+
+    struct Ob
+        peer: Option[&Ob]
+        p: *int
+
+    struct Vs
+        t: &Tx
+
+    struct Two
+        t: &Tx
+        v: &Tx
+        name: string
+
+    struct Mp
+        m: Map[string, &Tx]
+
+    struct Wk
+        w: weak Tx
+
+    struct Sc
+        parent: Option[&Sc]
+        syms: Buf[&Tx]
+
+    trait Sh
+        show(self)
+
+    impl Sh for Tx
+        show(self) = println(*self.p)
+
+    static var out: *int = &zero
+    static var kt: Option[&Tx] = None
+    static var kc: Option[&Cn] = None
+    static var kh: Option[&Hd] = None
+    static var ko: Option[&Op] = None
+    static var kg: Option[&Hh] = None
+    static var kob: Option[&Ob] = None
+    static var kv: Vs = Vs(Tx(&zero))
+    static var kf: Option[&Fn() -> unit] = None
+    static var ks: Option[&Sh] = None
+    static var kb: Buf[&Tx] = buf()
+    static var khs: Buf[&Hd] = buf()
+    static var kcs: Buf[&Cn] = buf()
+    static var km: Map[string, &Tx] = map()
+    static var kw: Option[&Wk] = None
+    static var c0: &Cn = Cn(buf())
+    static var last: string = ""
+    static var num = 0
+
+    fill(t: &Tx, p: *int) = t.p = p
+    put(c: &Cn, t: &Tx) = c.open.push(t)
+    seth(h: &Hd, t: &Tx) = h.t = t
+    mk(t: &Tx) -> &Hd = Hd(t)
+    pick(c: &Cn) -> &Tx = c.open[0]
+    grab(h: &Hd) = kt = Some(h.t)
+    grab_pointer(h: &Hd) = out = h.t.p
+    grab_popped(c: &Cn) = kt = c.open.pop()
+    look(c: &Cn) -> usize = c.open.len()
+    note(w: &Two) = last = w.name
+    inner(up: &Sc) -> &Sc = Sc(Some(up), buf())
+
+    add(c: &Cn) -> &Tx
+        val x: &Tx = Tx(&zero)
+
+        c.open.push(x)
+        x
+    end add
+
+    """
+
+private bib_outcome(text: string, run: bool) -> (string, int)
+    val root = make_temp_dir("sysl-bib").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", bib_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = if run then capture(exe, [], "", [], true) else capture("true", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end bib_outcome
+
+private bib_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = bib_outcome(text, true)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end bib_prints
+
+// Each cell is the body of a function that has a local `n`, an object `t` it made and a buffer's holder `c`.
+private bib_refused(cells: []string)
+    if xvr_no_library() then return
+
+    for body in cells
+        val out = bib_outcome(raw"""
+    run(b: bool)
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+    """ + body + raw"""
+
+    run(true)
+    """, false)
+
+        assert_eq(out.1, -1, body)
+        assert(out.0.index_of("'&n' is the address of a local of 'run'").is_some(), body + out.0)
+    end for
+end bib_refused
+
+// The same of whole functions.
+private bib_refused_whole(cells: []string)
+    if xvr_no_library() then return
+
+    for body in cells
+        val out = bib_outcome(body, false)
+
+        assert_eq(out.1, -1, body)
+        assert(out.0.index_of("'&n' is the address of a local of 'run'").is_some(), body + out.0)
+    end for
+end bib_refused_whole
+
+// -- what holds the object, and how it was put there ----------------------------------------------------
+
+@test("an address stored in an object already put in another leaves with the other")
+bib_put_in_first()
+    bib_refused([
+        raw"""
+        c.open.push(t)
+        t.p = &n
+        kc = Some(c)
+    """,
+        raw"""
+        val h: &Hd = Hd(t)
+
+        t.p = &n
+        kh = Some(h)
+    """,
+        raw"""
+        val o: &Op = Op(None)
+
+        o.t = Some(t)
+        t.p = &n
+        ko = Some(o)
+    """,
+        raw"""
+        val s: Buf[&Tx] = buf()
+
+        s.push(t)
+        t.p = &n
+        kb = s
+    """,
+        raw"""
+        val s: Buf[&Tx] = buf()
+
+        s.push(Tx(&zero))
+        s[0] = t
+        t.p = &n
+        kb = s
+    """,
+        raw"""
+        val o = Some(t)
+
+        t.p = &n
+        kt = o
+    """,
+        raw"""
+        val v = Vs(t)
+
+        t.p = &n
+        kv = v
+    """,
+        raw"""
+        val f: &Fn() -> unit = () -> println(*t.p)
+
+        t.p = &n
+        kf = Some(f)
+    """,
+        raw"""
+        val s: &Sh = t
+
+        t.p = &n
+        ks = Some(s)
+    """,
+        raw"""
+        var m: Map[string, &Tx] = map()
+
+        m.put("a", t)
+        t.p = &n
+        km = m
+    """])
+
+@test("and where callees put it there, made what holds it, or stored the address")
+bib_put_in_by_a_callee()
+    bib_refused([
+        raw"""
+        put(c, t)
+        t.p = &n
+        kc = Some(c)
+    """,
+        raw"""
+        val h: &Hd = Hd(Tx(&zero))
+
+        seth(h, t)
+        t.p = &n
+        kh = Some(h)
+    """,
+        raw"""
+        val h = mk(t)
+
+        t.p = &n
+        kh = Some(h)
+    """,
+        raw"""
+        val h: &Hd = Hd(t)
+
+        fill(t, &n)
+        kh = Some(h)
+    """])
+
+@test("through any number of objects, a cycle among them, and by any name of the object")
+bib_how_deep()
+    bib_refused([
+        raw"""
+        val h: &Hd = Hd(t)
+        val g: &Hh = Hh(h)
+
+        t.p = &n
+        kg = Some(g)
+    """,
+        raw"""
+        val g: &Hh = Hh(Hd(t))
+
+        t.p = &n
+        kg = Some(g)
+    """,
+        raw"""
+        val h: &Hd = Hd(Tx(&zero))
+        val g: &Hh = Hh(h)
+
+        h.t = t
+        t.p = &n
+        kg = Some(g)
+    """,
+        raw"""
+        val a: &Ob = Ob(None, &zero)
+        val o: &Ob = Ob(Some(a), &zero)
+
+        a.peer = Some(o)
+        a.p = &n
+        kob = Some(o)
+    """,
+        raw"""
+        val h: &Hd = Hd(t)
+        val u = t
+
+        u.p = &n
+        kh = Some(h)
+    """,
+        raw"""
+        val u = t
+        val h: &Hd = Hd(u)
+
+        t.p = &n
+        kh = Some(h)
+    """,
+        raw"""
+        val h: &Hd = Hd(t)
+
+        h.t.p = &n
+        kt = Some(t)
+    """])
+
+// -- how it leaves ------------------------------------------------------------------------------------------
+
+@test("an object let out before the address is stored in it is refused, and one read back out of its holder")
+bib_how_it_leaves()
+    bib_refused([
+        raw"""
+        kt = Some(t)
+        t.p = &n
+    """,
+        raw"""
+        val h: &Hd = Hd(t)
+
+        kh = Some(h)
+        t.p = &n
+    """,
+        raw"""
+        c.open.push(t)
+        t.p = &n
+        kt = c.open.pop()
+    """,
+        raw"""
+        c.open.push(t)
+        t.p = &n
+        kt = Some(c.open[0])
+    """,
+        raw"""
+        c.open.push(t)
+
+        val u = c.open.pop().unwrap()
+
+        t.p = &n
+        kt = Some(u)
+    """,
+        raw"""
+        c.open.push(t)
+        t.p = &n
+
+        for x in c.open
+            kt = Some(x)
+    """,
+        raw"""
+        var m: Map[string, &Tx] = map()
+
+        m.put("a", t)
+        t.p = &n
+        kt = m.get("a")
+    """,
+        raw"""
+        val a: &Ob = Ob(None, &zero)
+        val o: &Ob = Ob(Some(a), &zero)
+
+        a.p = &n
+
+        if o.peer is Some(x) then kob = Some(x)
+    """,
+        raw"""
+        val h: &Hd = Hd(t)
+
+        t.p = &n
+        out = h.t.p
+    """])
+
+@test("and by what a callee does with the holder")
+bib_leaves_by_a_callee()
+    bib_refused([
+        raw"""
+        val h: &Hd = Hd(t)
+
+        t.p = &n
+        grab(h)
+    """,
+        raw"""
+        val h: &Hd = Hd(t)
+
+        t.p = &n
+        grab_pointer(h)
+    """,
+        raw"""
+        c.open.push(t)
+        t.p = &n
+        grab_popped(c)
+    """,
+        raw"""
+        c.open.push(t)
+        t.p = &n
+        kt = Some(pick(c))
+    """])
+
+@test("and as what the function answers, at any way out")
+bib_answered()
+    bib_refused_whole([
+        raw"""
+    run() -> &Tx
+        var n = 1
+        val t: &Tx = Tx(&zero)
+
+        t.p = &n
+        t
+
+    println(*run().p)
+    """,
+        raw"""
+    run() -> &Hd
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val h: &Hd = Hd(t)
+
+        t.p = &n
+        h
+
+    println(*run().t.p)
+    """,
+        raw"""
+    run(b: bool) -> &Tx
+        var n = 1
+        val t: &Tx = Tx(&zero)
+
+        t.p = &n
+
+        if b then return t
+
+        Tx(&zero)
+    end run
+
+    println(*run(true).p)
+    """])
+
+// -- the way there --------------------------------------------------------------------------------------------
+
+@test("one way that both puts the object in another and stores the address is enough")
+bib_the_way_there()
+    bib_refused([
+        raw"""
+        val h: &Hd = Hd(t)
+
+        if b then t.p = &n
+
+        kh = Some(h)
+    """,
+        raw"""
+        val h: &Hd = Hd(t)
+
+        t.p = &n
+
+        if b
+            kh = Some(h)
+            return
+
+        t.p = &zero
+    """,
+        raw"""
+        if b then t.p = &n else c.open.push(t)
+
+        c.open.push(t)
+        kc = Some(c)
+    """,
+        raw"""
+        if b then t.p = &n else c.open.push(t)
+
+        t.p = &n
+        kc = Some(c)
+    """,
+        raw"""
+        val h: &Hd = Hd(Tx(&zero))
+
+        for i in 0..<3
+            if i == 1 then h.t = t
+            if i == 2 then t.p = &n
+
+        kh = Some(h)
+    """,
+        raw"""
+        for i in 0..<3
+            val x: &Tx = Tx(&zero)
+
+            c.open.push(x)
+            x.p = &n
+
+        kc = Some(c)
+    """])
+
+// The local names another object by the time the holder leaves, so nothing of what it holds is of the last one.
+@test("what an earlier round of a loop left in the holder leaves with it")
+bib_an_earlier_round()
+    bib_refused([
+        raw"""
+        var done = false
+
+        loop
+            val x: &Tx = Tx(&zero)
+
+            if done
+                kc = Some(c)
+                return
+
+            c.open.push(x)
+            x.p = &n
+            done = true
+        end loop
+    """,
+        raw"""
+        val hs: Buf[&Hd] = buf()
+        var done = false
+
+        loop
+            val x: &Tx = Tx(&zero)
+            val h: &Hd = Hd(x)
+
+            if done
+                khs = hs
+                return
+
+            hs.push(h)
+            x.p = &n
+            done = true
+        end loop
+    """,
+        raw"""
+        val hs: Buf[&Hd] = buf()
+        val spare: &Tx = Tx(&zero)
+        var done = false
+
+        loop
+            val h: &Hd = Hd(spare)
+            val x: &Tx = Tx(&zero)
+
+            if done
+                khs = hs
+                return
+
+            h.t = x
+            hs.push(h)
+            x.p = &n
+            done = true
+        end loop
+    """,
+        raw"""
+        val cs: Buf[&Cn] = buf()
+
+        cs.push(c)
+
+        for d in cs
+            val x: &Tx = Tx(&zero)
+
+            d.open.push(x)
+            x.p = &n
+
+        kcs = cs
+    """])
+
+// -- whose the holder is -----------------------------------------------------------------------------------
+
+@test("a holder that is a parameter's or a module variable's, by any name, lets it out")
+bib_whose_holder()
+    bib_refused([
+        raw"""
+        km.put("a", t)
+        t.p = &n
+    """,
+        raw"""
+        var m = km
+
+        m.put("a", t)
+        t.p = &n
+    """,
+        raw"""
+        val d = c0
+
+        d.open.push(t)
+        t.p = &n
+    """,
+        raw"""
+        val d = kc.unwrap()
+
+        d.open.push(t)
+        t.p = &n
+    """,
+        raw"""
+        for d in kcs
+            d.open.push(t)
+            t.p = &n
+    """,
+        raw"""
+        val d: &Cn = Cn(kb)
+
+        d.open.push(t)
+        t.p = &n
+    """,
+        raw"""
+        val s = c.open
+
+        s.push(t)
+        t.p = &n
+        kc = Some(c)
+    """])
+    bib_refused_whole([
+        raw"""
+    run(c: &Cn)
+        var n = 1
+        val t: &Tx = Tx(&zero)
+
+        c.open.push(t)
+        t.p = &n
+
+    run(c0)
+    """,
+        raw"""
+    run(h: &Hd)
+        var n = 1
+        val t: &Tx = Tx(&zero)
+
+        h.t = t
+        t.p = &n
+
+    run(Hd(Tx(&zero)))
+    """])
+end bib_whose_holder
+
+// -- what is sound ---------------------------------------------------------------------------------------------
+
+@test("an object that ends with the frame may hold the address, in whatever holds the object there")
+bib_ends_here()
+    bib_prints(raw"""
+    buffer()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        c.open.push(t)
+        t.p = &n
+        println(s"buffer ${look(c)} ${*c.open[0].p}")
+
+    tables()
+        var n = 2
+        val t: &Tx = Tx(&zero)
+        var m: Map[string, &Tx] = map()
+        var q: Deque[&Tx] = deque()
+        val b: &Mp = Mp(map())
+
+        m.put("a", t)
+        q.push_back(t)
+        b.m.put("b", t)
+        t.p = &n
+        println(s"tables ${*t.p} ${m.len()} ${q.len()} ${b.m.len()}")
+
+    cycle()
+        var n = 3
+        val a: &Ob = Ob(None, &zero)
+        val b: &Ob = Ob(Some(a), &zero)
+
+        a.peer = Some(b)
+        a.p = &n
+        println(s"cycle ${*a.p}")
+        a.peer = None
+
+    nested()
+        var n = 4
+        val t: &Tx = Tx(&zero)
+        val h: &Hd = Hd(t)
+        val g: &Hh = Hh(h)
+        val f = () -> println(s"closure ${*t.p}")
+        val s: &Sh = t
+
+        t.p = &n
+        println(s"nested ${*g.h.t.p}")
+        f()
+        s.show()
+
+    element()
+        var n = 5
+        val t: &Tx = Tx(&zero)
+        val b: Buf[&Tx] = buf()
+
+        b.push(Tx(&zero))
+        b[0] = t
+        t.p = &n
+
+        val u = b.pop()
+
+        println(s"element ${b.len()} ${*u.unwrap().p}")
+
+    rounds()
+        var n = 6
+        val cs: Buf[&Cn] = buf()
+
+        cs.push(Cn(buf()))
+
+        for c in cs
+            val t: &Tx = Tx(&zero)
+
+            c.open.push(t)
+            t.p = &n
+
+        println(s"rounds ${*cs[0].open[0].p}")
+
+    scoped(up: &Sc)
+        var n = 7
+        val t: &Tx = Tx(&zero)
+        val s: &Sc = Sc(Some(up), buf())
+        val i = inner(up)
+
+        s.syms.push(t)
+        i.syms.push(t)
+        t.p = &n
+        println(s"scoped ${*s.syms[0].p} ${up.syms.len()}")
+
+    buffer()
+    tables()
+    cycle()
+    nested()
+    element()
+    rounds()
+    scoped(Sc(None, buf()))
+    """, "buffer 1 1\ntables 2 1 1 1\ncycle 3\nnested 4\nclosure 4\n4\nelement 0 5\nrounds 6\nscoped 7 0\n")
+end bib_ends_here
+
+@test("one the address is overwritten in, or taken out of its holder, may leave")
+bib_put_back()
+    bib_prints(raw"""
+    new_value()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val h: &Hd = Hd(t)
+        val u = t
+
+        t.p = &n
+        num += *h.t.p
+        u.p = &zero
+        kh = Some(h)
+
+    let_out_first()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+
+        kt = Some(t)
+        t.p = &n
+        num += *t.p
+        t.p = &zero
+
+    deferred()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+
+        defer t.p = &zero
+
+        kt = Some(t)
+        t.p = &n
+        num += *t.p
+
+    other_in_the_field()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val h: &Hd = Hd(t)
+
+        t.p = &n
+        num += *h.t.p
+        h.t = Tx(&zero)
+        kh = Some(h)
+
+    in_a_parameter(h: &Hd, c: &Cn)
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val was = h.t
+
+        h.t = t
+        c.open.push(t)
+        t.p = &n
+        num += *h.t.p
+        h.t = was
+        t.p = &zero
+
+    each_round()
+        var n = 1
+        val c: &Cn = Cn(buf())
+        var done = false
+
+        loop
+            val t: &Tx = Tx(&zero)
+
+            if done
+                kc = Some(c)
+                return
+
+            c.open.push(t)
+            t.p = &n
+            num += *t.p
+            t.p = &zero
+            done = true
+        end loop
+    end each_round
+
+    new_value()
+    let_out_first()
+    deferred()
+    other_in_the_field()
+    in_a_parameter(kh.unwrap(), c0)
+    each_round()
+    println(s"$num ${*kh.unwrap().t.p} ${*kt.unwrap().p} ${*kc.unwrap().open[0].p} ${*c0.open[0].p}")
+    """, "6 0 0 0 0\n")
+
+@test("an object one way puts in another and only another way stores the address in may leave")
+bib_either_way()
+    bib_prints(raw"""
+    branch(b: bool)
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        if b
+            t.p = &n
+            num += *t.p
+        else
+            c.open.push(t)
+
+        kc = Some(c)
+
+    field(b: bool)
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val h: &Hd = Hd(Tx(&zero))
+
+        if b
+            t.p = &n
+            num += *t.p
+        else
+            h.t = t
+
+        kh = Some(h)
+
+    rounds()
+        var n = 1
+        val c: &Cn = Cn(buf())
+
+        for i in 0..<3
+            val t: &Tx = Tx(&zero)
+
+            i match
+                0 -> c.open.push(t)
+                1 -> ()
+                _ ->
+                    t.p = &n
+                    num += *t.p
+
+        kc = Some(c)
+
+    other_each_round()
+        var n = 1
+        val c: &Cn = Cn(buf())
+
+        for i in 0..<3
+            val t: &Tx = Tx(&zero)
+            val u: &Tx = Tx(&zero)
+
+            t.p = &n
+            num += *t.p
+            c.open.push(u)
+
+        kcs.push(c)
+
+    branch(true)
+    branch(false)
+    field(true)
+    field(false)
+    rounds()
+    other_each_round()
+    println(s"$num ${kc.unwrap().open.len()} ${*kc.unwrap().open[0].p} ${*kh.unwrap().t.p} ${kcs[0].open.len()}")
+    """, "6 1 0 0 3\n")
+
+@test("what is read beside the address leaves, and an object it is not in")
+bib_beside_it()
+    bib_prints(raw"""
+    beside()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val v: &Tx = Tx(&zero)
+        val w: &Two = Two(t, v, "two")
+
+        t.p = &n
+        num = *w.t.p
+        note(w)
+        kt = Some(w.v)
+
+    other_object()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        c.open.push(t)
+        t.p = &n
+        num += *c.open[0].p
+        kt = Some(add(c))
+
+    answered() -> &Tx
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val u: &Tx = Tx(&zero)
+
+        t.p = &n
+        num += *t.p
+        u
+
+    a_number() -> int
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val h: &Hd = Hd(t)
+
+        t.p = &n
+        *h.t.p
+
+    lasting(p: *int) -> &Hd
+        val t: &Tx = Tx(&zero)
+        val h: &Hd = Hd(t)
+
+        t.p = p
+        h
+
+    weakly()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val w: &Wk = Wk(t)
+
+        t.p = &n
+        num += *t.p
+        kw = Some(w)
+
+    beside()
+    println(s"$num $last ${*kt.unwrap().p}")
+    other_object()
+    println(s"$num ${*kt.unwrap().p}")
+    println(s"${*answered().p} ${a_number()} ${*lasting(&zero).t.p}")
+    weakly()
+    println(s"$num ${kw.unwrap().w.get().is_none()}")
+    """, "1 two 0\n2 0\n0 1 0\n4 true\n")
