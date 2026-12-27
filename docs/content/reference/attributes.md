@@ -214,7 +214,9 @@ capture too — scalars, arrays, `&sync T`, raw pointers, the lent scope — and
 `[]const T`, whose elements may themselves be shared. The view is lent to the child rather than shared
 with it: it is stored with a null owner, the form a view of a frame's own array has, so neither
 building the child nor letting it go touches the count of the storage it was taken from, and the
-caller is held inside the scope call until the child is done.
+caller is held inside the scope call until the child is done. **A child that lets the view out** — into
+what it answers, or through a pointer or a buffer — holds a share of that storage instead, taken and
+given back atomically, so what it let out may be read after the scope returns.
 
 ```sysl
 import sysl.buf.{Buf, buf}
@@ -530,9 +532,33 @@ run(&sp)
 5
 ```
 
-**A closure written straight at `f` may capture views and addresses of the caller's frame**, lent to it
-exactly as a closure written at a `@scoped` parameter is lent them: its captures need only outlive the
-call. Only a closure written at the argument borrows; a closure made earlier and handed in, or a
+**A closure written straight at `f` may capture views and addresses of the caller's frame**. Where `f`
+is a `&sync` callable they are lent to it exactly as a closure written at a `@scoped` parameter is lent
+them: its captures need only outlive the call. Where `f` is a bare arrow or a plain `&Fn` it runs where
+the call runs, and holds its captures as any closure does. Either way a view the closure stores or
+answers is counted, and may be read after the call:
+
+```sysl
+@bounded(f)
+each(n: int, f: &Fn(int) -> unit) = for i in 0..<n do f(i)
+
+evens(n: int) -> []int
+    var all = [0, 2, 4, 6]
+    val v = all[..]
+    var out: []int = []
+
+    each(n, (i) -> out = v[0..<usize(i) + 1])
+    out
+
+val got = evens(3)
+println(got.len, got[2])
+```
+
+```output
+3 4
+```
+
+Only a closure written at the argument borrows; a closure made earlier and handed in, or a
 parameter that is not `@bounded`, is held to the crossing rule as it always was. A `@bounded`
 parameter may be handed on to another `@bounded` callee, spawned on a scope the body opens, or held in
 the receiver's own field for the call.

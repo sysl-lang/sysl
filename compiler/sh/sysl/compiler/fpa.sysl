@@ -3,7 +3,7 @@ module sh.sysl.compiler
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.env.get
-import sysl.text.from_utf8_unchecked
+import sysl.text.{from_utf8_unchecked, Search}
 import sysl.time.monotonic
 
 // **Where every value may point, field by field, and what each function does with what it is handed**
@@ -625,7 +625,7 @@ private written_through(fb: &FBody, sum: &FpaSum, name: string, dest: usize, at:
 
             if !deep
                 sum_write(fb.fx(), sum, dest, src, a.path, at)
-            else if src != dest
+            else if src != dest || between_captures(fb, dest, a.path, at)
                 if a.path.is_empty() && !asked && dest < fb.f.params.len()
                     reach = reach_at(fb.fx(), fb.f.params[dest].1, at)
                     asked = true
@@ -1305,7 +1305,7 @@ end cut_key
 private pointer_nominal(inner: Type) -> string
     val n = nominal(inner)
 
-    if n == "" then "^" + type_show(inner) else "^" + n
+    if n == "" then "^" + type_key(inner) else "^" + n
 end pointer_nominal
 
 // A type's name without its module: two types of one name in two modules are cut as one, which only
@@ -1343,6 +1343,16 @@ private deref_step(fb: &FBody, t: Type) -> FStep = t match
         Some(inner) -> typed_step(fb, "*", nominal(inner), inner)
         None -> step(fb, "*", "")
 
+// The text this analysis remembers its answers about a type under: the type as it is written, and for one
+// with a closure in it, which every message calls "a closure" whichever it is, the name of that one too.
+// Two closures under one text would share one answer, and a closure capturing a number would say of one
+// capturing a view that it holds nothing.
+private type_key(t: Type) -> string
+    val shown = type_show(t)
+
+    if shown.contains("a closure") then s"$shown ${mangle(t)}" else shown
+end type_key
+
 // Whether a value of this type can hold an address: what a body passes around that is followed at all.
 // **A string is followed as the view of bytes it is**: one made by `str_alias` lies over storage it
 // does not own, so where a function puts a string it was handed is where those bytes are still read.
@@ -1366,7 +1376,7 @@ private is_opaque_struct_t(t: Type) -> bool = t match
     _ -> false
 
 private aggregate_fpa_holds(fx: &Fpa, t: Type, base: string) -> bool
-    val key = type_show(t)
+    val key = type_key(t)
 
     fx.holds.get(key) match
         Some(v) -> return v
@@ -1423,7 +1433,7 @@ private answer_may_hold(fx: &Fpa, answer: Type, arg: Type) -> bool
     if !fpa_holds(fx, answer) || !fpa_holds(fx, arg) || task_result(answer).is_some() then return true
     if is_ptr_type(answer) then return true
 
-    val key = s"${type_show(answer)}|${type_show(arg)}"
+    val key = s"${type_key(answer)}|${type_key(arg)}"
 
     fx.fits.get(key) match
         Some(v) -> return v
@@ -1443,7 +1453,7 @@ private answer_may_hold(fx: &Fpa, answer: Type, arg: Type) -> bool
 end answer_may_hold
 
 private reached_from(fx: &Fpa, t: Type) -> Map[string, bool]
-    val top = type_show(t)
+    val top = type_key(t)
 
     fx.reach.get(top) match
         Some(got) -> return got
@@ -1458,7 +1468,7 @@ private reached_from(fx: &Fpa, t: Type) -> Map[string, bool]
 end reached_from
 
 private held_in_place(fx: &Fpa, t: Type) -> Buf[string]
-    val top = type_show(t)
+    val top = type_key(t)
 
     fx.lent.get(top) match
         Some(got) -> return got
@@ -1486,7 +1496,7 @@ private types_reached(t: Type, in_place: bool, seen: *Map[string, bool], names: 
         if next.is_none() then break
 
         val cur = next.unwrap()
-        val key = type_show(cur)
+        val key = type_key(cur)
 
         if seen.has(key) then continue
 
@@ -1499,15 +1509,15 @@ private types_reached(t: Type, in_place: bool, seen: *Map[string, bool], names: 
             Trait(_, _, _) -> name_type(seen, names, "?")
             Unknown -> name_type(seen, names, "?")
             Ptr(inner, _, _) ->
-                name_type(seen, names, s"addr:${type_show(*inner)}")
+                name_type(seen, names, s"addr:${type_key(*inner)}")
                 work.push(*inner)
             Slice(elem, _) ->
-                name_type(seen, names, s"addr:${type_show(*elem)}")
+                name_type(seen, names, s"addr:${type_key(*elem)}")
                 work.push(*elem)
 
             // A string is a view of bytes: `str_alias` lays one over a `[]u8` and `.bytes` reads one
             // back as a `[]const u8`, so the two hold each other's storage.
-            Str -> name_type(seen, names, s"addr:${type_show(byte_type())}")
+            Str -> name_type(seen, names, s"addr:${type_key(byte_type())}")
             Ref(inner, _, _) ->
                 if !in_place then work.push(*inner)
             Weak(inner) ->
@@ -1673,7 +1683,7 @@ end step_named
 // once `t` is entered the types of a name `t` can reach are among those listed under it, told from the
 // rest by `reached_from`. Answers `t`'s number, by which a place's answer is remembered.
 private enter_types(fx: &Fpa, t: Type) -> u32
-    val top = type_show(t)
+    val top = type_key(t)
 
     fx.type_ids.get(top) match
         Some(id) -> return id
@@ -1689,7 +1699,7 @@ private enter_types(fx: &Fpa, t: Type) -> u32
         if next.is_none() then break
 
         val cur = next.unwrap()
-        val key = type_show(cur)
+        val key = type_key(cur)
 
         if fx.type_ids.has(key) then continue
 
@@ -1794,7 +1804,7 @@ struct RecWalk
 // in exact form, so `Option[Expr]` inside `Expr` takes part in `Expr`'s recursion and `Option[Field]`
 // beside it does not.
 private rec_of(fx: &Fpa, t: Type) -> u32
-    val key = type_show(t)
+    val key = type_key(t)
 
     fx.recs.get(key) match
         Some(r) -> return r
@@ -1816,7 +1826,7 @@ private rec_visit(fx: &Fpa, w: *RecWalk, t: Type, key: string)
     w.stack.push((key, t))
 
     for s in type_succs(t)
-        val sk = type_show(s)
+        val sk = type_key(s)
 
         // A type placed in a cycle (or in none) by an earlier walk is finished.
         if fx.recs.has(sk) then continue
@@ -2742,7 +2752,7 @@ private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom])
             var out: Buf[FAtom] = buf()
 
             for b in v
-                if b.rid != a.rid
+                if b.rid != a.rid || between_captures(fb, param_of(a.root), b.path, at_path)
                     if !b.root.starts_with("p") || !covered(fb.fx(), &fb.thru, u64(pair_id(fb.fx(), pair_id(fb.fx(), a.rid, b.rid), at_id)) << 32, without_tilde(b.path))
                         out.push(moved(fb, buf(), b))
 
@@ -2757,6 +2767,16 @@ private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom])
         else
             keep(fb, v)
 end store_at
+
+// **A closure's captures are each a value of their own**, all read through its one `*self`: whether what is
+// read along `path` and stored through parameter `dest` along `at` is one capture stored where another
+// points, which lets it out as a parameter stored through another is. A capture assigned in the
+// environment itself is not, and one read along a path that stops at the environment may be any of them.
+private between_captures(fb: &FBody, dest: usize, path: Buf[FStep], at: Buf[FStep]) -> bool
+    if dest != 0 || at.len() < 2 || !is_closure_body(fb.f) || !has_deref(tail(at)) then return false
+
+    path.len() < 2 || path[1].id != at[1].id
+end between_captures
 
 // The cell of what is stored through parameter `dest` where its value along `at` points.
 private dest_cell(fb: &FBody, dest: usize, at: Buf[FStep], at_id: u32) -> string
@@ -3642,7 +3662,7 @@ private may_point_at(fx: &Fpa, t: Type, to: Type) -> bool
 
     if type_eq(inner, byte_type()) then return true
 
-    val want = type_show(inner)
+    val want = type_key(inner)
     var work: Buf[Type] = buf()
     var seen: Map[string, bool] = map()
 
@@ -3650,7 +3670,7 @@ private may_point_at(fx: &Fpa, t: Type, to: Type) -> bool
 
     while !work.is_empty()
         val at = work[work.len() - 1]
-        val key = type_show(at)
+        val key = type_key(at)
 
         work.truncate(work.len() - 1)
 
