@@ -31,9 +31,9 @@ struct Aim
     // Whether the value holds an address in the storage, rather than a view of it.
     raw: bool
 
-    // Whether what the storage holds is let go of with the statement that wrote it, as a string or a
-    // reference in an array literal is.
-    counted: bool
+    // Whether the storage is let go of with the statement that wrote it wherever the escape walk puts it,
+    // or what it holds is: a filled literal's buffer, and the strings and references in any literal.
+    brief: bool
 end Aim
 
 // A raw pointer that outlives what it points into: the value holding it, what it points into, how it got
@@ -59,13 +59,17 @@ struct AimWalk
     lent: Buf[Span]
 end AimWalk
 
-// What a callee does with a view it is handed: whether it keeps an address in its elements, and whether it
-// answers one. The summaries of `fpa.sysl` say that a parameter is kept or answered; a view and an
-// address in it are one path there, so which of the two it was is asked here, once for a parameter.
+// What a callee does with a view it is handed: whether it keeps an address in its elements, or the view, and
+// whether it answers either. The summaries of `fpa.sysl` say that a parameter is kept or answered; a view and
+// an address in it are one path there, so which of the two it was is asked here, once for a parameter.
 struct ViewFate derives Eq
     keeps: bool
+    keeps_view: bool
     answers: bool
+    answers_view: bool
 end ViewFate
+
+private no_fate() -> ViewFate = ViewFate(false, false, false, false)
 
 // The questions met since the outermost one was asked: what each was last answered, whether it is still
 // being answered, whether one of those was read, and whether an answer came out as more than it was taken for.
@@ -176,7 +180,7 @@ private view_fate(k: &AimWalk, name: string, i: usize) -> ViewFate
         Some(still) ->
             if still then round.reread = true
 
-            return round.taken.get(key).unwrap_or(ViewFate(false, false))
+            return round.taken.get(key).unwrap_or(no_fate())
         None -> ()
 
     val outermost = round.open.is_empty()
@@ -185,7 +189,7 @@ private view_fate(k: &AimWalk, name: string, i: usize) -> ViewFate
         round.open.put(key, true)
 
         val f = ask_fate(k, name, i)
-        val had = round.taken.get(key).unwrap_or(ViewFate(false, false))
+        val had = round.taken.get(key).unwrap_or(no_fate())
 
         if f != had then round.grew = true
 
@@ -213,7 +217,7 @@ private view_fate(k: &AimWalk, name: string, i: usize) -> ViewFate
 end view_fate
 
 private ask_fate(k: &AimWalk, name: string, i: usize) -> ViewFate
-    val nothing = ViewFate(false, false)
+    val nothing = no_fate()
 
     k.keeps.index.get(name) match
         None -> nothing
@@ -229,14 +233,23 @@ private ask_fate(k: &AimWalk, name: string, i: usize) -> ViewFate
             c.held.push((f.params[i].0, seed))
             follow_aims(c, body_answer(f))
 
-            var kept = false
-            var answered = false
+            var fate = no_fate()
 
             for o in c.out
                 if o.aim.param < 0 then continue
-                if o.how == "is returned" then answered = true else kept = true
 
-            ViewFate(kept, answered)
+                val answered = o.how == "is returned"
+
+                if o.aim.raw
+                    fate.answers = fate.answers || answered
+                    fate.keeps = fate.keeps || !answered
+                else
+                    fate.answers_view = fate.answers_view || answered
+                    fate.keeps_view = fate.keeps_view || !answered
+                end if
+            end for
+
+            fate
 end ask_fate
 
 // -- what a value points into --
@@ -269,11 +282,11 @@ private aims(k: &AimWalk, e: TExpr) -> Buf[Aim]
         // constant one read through a `[]const T` is data of the program, which nothing outlives.
         TBufLit(elems, _) ->
             if !elems.is_empty() && !read_only_literal(elems, t)
-                push_aim(&out, unnamed_aim(e.span, t))
+                push_aim(&out, Aim("", e.span, "an array literal", -1, false, holds_counted(t)))
 
             all_aims(k, &out, elems)
         TBufFill(v, _, _) ->
-            push_aim(&out, unnamed_aim(e.span, t))
+            push_aim(&out, Aim("", e.span, "an array literal", -1, false, true))
             join_aims(&out, aims(k, v))
 
         // A part of a struct built in sight is what that field was given; of any other, whatever of the
@@ -314,9 +327,6 @@ private aims(k: &AimWalk, e: TExpr) -> Buf[Aim]
 
     out
 end aims
-
-private unnamed_aim(at: Span, view: Type) -> Aim =
-    Aim("", at, "an array literal", -1, false, holds_counted(view))
 
 // Whether the elements a view of this type is of are counted, or hold something that is.
 private holds_counted(view: Type) -> bool = element(view) match
@@ -364,9 +374,14 @@ private answered_aims(k: &AimWalk, out: *Buf[Aim], name: string, args: Buf[TExpr
 
         // Which of the two the answer holds is settled by its type, or by the callee's body where the type
         // can hold both, or neither in place.
-        val raw = if pointer != view then pointer else view_fate(k, name, i).answers
+        if pointer != view
+            join_aims(out, if pointer then raw_aims(found) else found)
+        else
+            val fate = view_fate(k, name, i)
 
-        join_aims(out, if raw then raw_aims(found) else found)
+            if fate.answers then join_aims(out, raw_aims(found))
+            if !fate.answers || fate.answers_view then join_aims(out, found)
+        end if
     end for
 end answered_aims
 
@@ -404,14 +419,21 @@ private along_path(k: &AimWalk, arg: TExpr, path: Buf[FStep]) -> Buf[Aim]
         *arg.kind match
             TAddrOf(place, _) -> return along_path(k, place, fpa_path_rest(path))
             TTempAddr(v, _) -> return along_path(k, v, fpa_path_rest(path))
-            _ -> return only_raw(if carries_slice(texpr_type(arg)) then aims(k, arg) else buf())
+            _ -> return reached_aims(k, arg)
 
     val parts = struct_parts(k.w, arg).unwrap_or(buf())
 
     fpa_path_field(path, parts.len()) match
         Some(f) -> along_path(k, parts[f], fpa_path_rest(path))
-        None -> aims(k, arg)
+
+        // An element read through a cursor is what the elements hold, and never the address the cursor is at.
+        None -> if has_deref(path) then reached_aims(k, arg) else aims(k, arg)
 end along_path
+
+// What is read through what `arg` holds: what the elements of its view hold. What a raw pointer leads to
+// is somewhere else.
+private reached_aims(k: &AimWalk, arg: TExpr) -> Buf[Aim] =
+    only_raw(if carries_slice(texpr_type(arg)) then aims(k, arg) else buf())
 
 // -- where it goes --
 
@@ -512,14 +534,24 @@ private aim_call(k: &AimWalk, e: TExpr, name: string, args: Buf[TExpr], settled:
                 None -> ()
 end aim_call
 
-// What a callee holds of an argument it keeps: the view, unless its body keeps an address in it.
+// What a callee holds of an argument it keeps: the view, unless its body keeps an address in it, or both.
 private as_kept(k: &AimWalk, name: string, i: usize, v: Buf[Aim]) -> Buf[Aim]
     var views = false
 
     for a in v
         if !a.raw then views = true
 
-    if views && view_fate(k, name, i).keeps then raw_aims(v) else v
+    if !views then return v
+
+    val fate = view_fate(k, name, i)
+
+    if !fate.keeps then return v
+
+    var out = raw_aims(v)
+
+    if fate.keeps_view then join_aims(&out, v)
+
+    out
 end as_kept
 
 private aim_store(k: &AimWalk, place: TExpr, v: TExpr, settled: bool)
@@ -602,8 +634,7 @@ end aim_kept
 // an array a call answered with that no view carried out. Any other literal is a buffer, freed with the
 // statement, and so is what the elements of either hold.
 private framed_here(k: &AimWalk, a: Aim) -> bool
-    if a.counted || holds_temp_span(k.w.temps, a.at) then return false
-    if !holds_span(k.w.lits, a.at) then return !k.w.fills_at(a.at)
+    if a.brief || holds_temp_span(k.w.temps, a.at) then return false
 
     count_span(k.w.framed, a.at) == count_span(k.w.lits, a.at)
 end framed_here
@@ -618,7 +649,7 @@ end viewed_for
 
 private aim_gone(k: &AimWalk, at: TExpr, v: Buf[Aim], how: string, past: string)
     for a in v
-        if a.raw then k.out.push(AimOut(at, a, how, past))
+        if a.raw || a.param >= 0 then k.out.push(AimOut(at, a, how, past))
         else if a.name == "" then k.lent.push(a.at)
 end aim_gone
 
@@ -706,7 +737,7 @@ private raw_aims(v: Buf[Aim]) -> Buf[Aim]
     var out: Buf[Aim] = buf()
 
     for a in v
-        push_aim(&out, Aim(a.name, a.at, a.what, a.param, true, a.counted))
+        push_aim(&out, Aim(a.name, a.at, a.what, a.param, true, a.brief))
 
     out
 end raw_aims

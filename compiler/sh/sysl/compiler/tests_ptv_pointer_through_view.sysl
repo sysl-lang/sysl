@@ -39,6 +39,13 @@ private val ptv_prelude = raw"""
     keep(p: *int) = out = p
     stash(s: []int) = out = &s[0]
     stash2(s: []int) = stash(s)
+
+    static var views: []int = []
+
+    stash_both(s: []int)
+        views = s
+        out = &s[0]
+
     three() -> [3]int = [1, 2, 3]
 
     """
@@ -307,6 +314,53 @@ ptv_literal_buffer()
 ptv_literal_statement()
     ptv_prints("run(n: usize)\n    println(*peek([6; n]), *peek([0; 4]))\n\nrun(3)\n", "6 0\n")
 
+@test("an element read out of a literal is what the literal holds, and may be kept where its address may not")
+ptv_literal_elements()
+    ptv_prints(raw"""
+    struct Box
+        n: int
+
+    static var names: Buf[string] = buf()
+    static var boxes: Buf[&Box] = buf()
+
+    note(s: string) = names.push(s)
+    hold(b: &Box) = boxes.push(b)
+    first(s: []string) -> string = s[0]
+
+    run(n: int)
+        for (t, want) in [(s"a$n", 1), (s"b$n", 2)]
+            if want > 0 then note(t)
+
+        for t in [s"c$n", s"d$n"]
+            note(t)
+
+        val given: []&Box = [Box(n), Box(n + 1)]
+
+        for (b, want) in [(given[0], 1), (given[1], 2)]
+            if want > 1 then hold(b)
+
+        note(first([s"e$n", "f"]))
+    end run
+
+    run(7)
+    println(names[..].join(" "), boxes[0].n)
+    """, "a7 b7 c7 d7 e7 8\n")
+
+@test("a pointer read out of a view's elements is held to what the element points into")
+ptv_elements_are_pointers()
+    ptv_refused([raw"""
+    run()
+        var a = [1, 2, 3]
+        val s = a[..]
+        val ps = [&s[0], &s[1]]
+
+        for p in ps
+            keep(p)
+    end run
+
+    run()
+    """], "'a'")
+
 @test("a literal whose view leaves beside the address is held by the view")
 ptv_literal_viewed()
     ptv_prints(raw"""
@@ -315,8 +369,14 @@ ptv_literal_viewed()
     val b = get(5)
     val c = both([8; 4])
 
-    println(*b.p, b.v[1], *c.p)
-    """, "5 2 8\n")
+    stash_both([3, 4])
+    println(*b.p, b.v[1], *c.p, *out, views[1])
+    """, "5 2 8 3 4\n")
+
+@test("a callee that answers the address and another view is held to the literal")
+ptv_literal_other_view()
+    ptv_refused(["mixed(s: []int) -> Both = Both([], &s[0])\n\nget() -> Both = mixed([1, 2, 3])\n\nprintln(*get().p)\n"],
+                "an array literal")
 
 @test("a constant literal read through a '[]const T' is data of the program")
 ptv_literal_constant()
