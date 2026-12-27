@@ -33,11 +33,12 @@ true
 ```
 
 It requires `posix`. On a hosted target the whole of the mechanism is `posix_spawn`, or `fork` and
-`execvp` — the `PATH` search below is `execvp`'s own — and neither exists outside POSIX: a hosted
-target that is not POSIX has no way to start a program. WASI preview1 is the case that made that
-visible, having files and a clock and no way to spawn at all. **A target with no C library can still
-start one, if the program says how** — a kernel with its own process calls answers the module's
-hooks itself, [below](#on-a-target-with-no-c-library). The module also says
+`execve`, and neither exists outside POSIX: a hosted target that is not POSIX has no way to start a
+program. WASI preview1 is the case that made that visible, having files and a clock and no way to
+spawn at all. **A target with no C library can still start one, if the program says how** —
+a kernel with its own process calls answers the module's hooks itself,
+[below](#on-a-target-with-no-c-library). The module also says
+[which file a name means](#which-file-a-name-means) and
 [which user the program is](#who-the-program-is).
 
 ## A program that fails is not a failure
@@ -249,9 +250,71 @@ GREETING=hello
 
 A replaced environment with a `PATH` in it is searched as above. **One without a `PATH` leaves the
 child none**, and a bare program name is then looked for on the system's default search path
-(`confstr(_CS_PATH)` — `/usr/bin:/bin:/usr/sbin:/sbin` on macOS, `/bin:/usr/bin` with glibc), which
-is where `execvp` looks in a process that has no `PATH`. It is never this program's `PATH`: the child
-was asked to inherit nothing, and where its program is found is part of that.
+(`confstr(_CS_PATH)` — `/usr/bin:/bin:/usr/sbin:/sbin` on macOS, `/bin:/usr/bin` with glibc). It is
+never this program's `PATH`: the child was asked to inherit nothing, and where its program is found is
+part of that. A program that was itself started with no `PATH` looks on the same list.
+
+## Which file a name means
+
+**`find_program` answers the path of the file that starting a program runs**, or `None` where nothing
+would start. It is the search every call here makes, not a copy of it, so what it answers is what
+`run` and `exec` run:
+
+```sysl
+import sysl.process.find_program
+
+println(find_program("/bin/sh"))
+println(find_program("sysl-no-such-program"))
+```
+
+```output
+Some(/bin/sh)
+None
+```
+
+A name holding a `/` is that path as it stands. Any other is looked for in each directory of the
+`PATH`, in order, and the first file that can be run is the one:
+
+- **a directory, or a file this program may not run, is passed over**, so a directory called `tool`
+  early on the `PATH` does not hide the program `tool` after it. Where nothing else has the name, a
+  start is refused with `PermissionDenied` rather than `NotFound`, which says that something is there;
+- **an empty entry is the current directory**, and the path is then `./tool`;
+- **the path is answered as it was found**: relative where the entry is relative, and a symbolic link
+  as itself rather than as what it points at.
+
+`find_program` takes the `dir`, `env` and `inherit_env` the start will be given, and looks where that
+child's program would be looked for. **A child is in its directory before it runs anything**, so a
+relative name and a relative entry are from `dir`:
+
+```sysl
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, set_permissions, write_text}
+import sysl.process.{Var, capture, find_program}
+
+val root = make_temp_dir("find-").unwrap()
+
+make_dir_all(s"$root/early/tool").unwrap()
+make_dir_all(s"$root/late").unwrap()
+write_text(s"$root/late/tool", "#!/bin/sh\necho started as $0\n").unwrap()
+set_permissions(s"$root/late/tool", 0o755).unwrap()
+
+val env = [Var("PATH", "early:late")]
+
+println(find_program("tool", root, env))
+prints(capture("tool", dir = root, env = env).unwrap().text)
+remove_dir_all(root).unwrap()
+```
+
+```output
+Some(late/tool)
+started as late/tool
+```
+
+The name may be bytes, and the path is then bytes. An entry that is not UTF-8 hides no other; a program
+found in such a directory has a path no `string` holds, so a text name answers `None` for it and
+`find_program("tool".bytes)` answers the path.
+
+**It is for saying which program, not for checking first.** A file may come or go between the question
+and the start, so a program about to start one starts it and reads the error.
 
 ## Capture goes through a file, not a pipe
 
@@ -1383,13 +1446,13 @@ terminal's own mode, which a stopped editor leaves as it set it, is saved and pu
 ## On a target with no C library
 
 Everything the module asks of the machine goes through the hooks in `sysl.process.sys` — start a
-program, make a pipe, wait for it or ask whether it has ended (and what it cost), send it a signal, become one in place of
+program, say which file a name means, make a pipe, wait for it or ask whether it has ended (and what it cost), send it a signal, become one in place of
 this program, copy this program into a child and end one at once, name a file for a captured stream, read or change who the program is, say which process
 group it is in and which group has its terminal, and move it to a group or a session of its own. On a
 hosted POSIX target
 the library answers them; **on a target with no C library the program answers each one it reaches
 with an `@export`**, over whatever its kernel provides, and `run`, `capture`, `start`, `spawn`,
-`pipe`, `exec` and `fork` work unchanged above them:
+`pipe`, `exec`, `find_program` and `fork` work unchanged above them:
 
 | hook | what it answers |
 |---|---|
@@ -1410,6 +1473,7 @@ with an `@export`**, over whatever its kernel provides, and `run`, `capture`, `s
 | `sysl_proc_get_id(which) -> i64` | the id: `which` is `id_user` 0 or `id_group` 1 (effective), `id_real_user` 2 or `id_real_group` 3 |
 | `sysl_proc_set_id(which, id: u32) -> int` | zero, having made the program act as user or group `id` (`which` 0 or 1) |
 | `sysl_proc_exec(path, path_len, argv, argc, envp, envc, inherit_env) -> int` | only a failure: a success does not return |
+| `sysl_proc_find(path, path_len, envp, envc, inherit_env, dir, dir_len, into, room) -> isize` | the length of the path written to `into`: the file `spawn`, handed the same, would run; the failure `spawn` would answer where there is none |
 | `sysl_proc_fork() -> i64` | in this program the child's process id, in the child zero, having written out what was buffered first |
 | `sysl_proc_exit_now(code) -> never` | nothing: it writes out what was buffered and ends the program with `code`, running nothing else |
 | `sysl_proc_getpgrp() -> i64` | the program's process group |

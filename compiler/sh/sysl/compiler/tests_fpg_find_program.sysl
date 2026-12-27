@@ -1,0 +1,112 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.is_file
+import sysl.process.capture
+import sysl.text.Search
+
+// **`sysl.process.find_program` over the `sysl_proc_find` hook**: answered by the library under a `weak`
+// export on a hosted POSIX target, and by the program on a freestanding one. What it finds, and that
+// `run` and `exec` find the same, is `library/sysl/process/find_tests.sysl`'s.
+
+private val fpg_target: string = "aarch64-freestanding"
+private val fpg_nm: string = "/opt/homebrew/opt/llvm/bin/llvm-nm"
+
+// guards: the hosted find hook is a weak export a program can override
+@test("on a hosted target the library answers the find hook under a weak export")
+fpg_hosted_library_answers_weakly()
+    if !lbr_ready() then return
+
+    for target in ["x86_64-linux", "aarch64-android", "aarch64-macos"]
+        val p = lbr_program(raw"""
+            import sysl.process.find_program
+
+            println(find_program("true"))
+            """)
+        val said = lbr_cli(["sysl", "emit-llvm", "--no-std-lib", "--target", target, p])
+
+        lbr_drop([p])
+        assert(said.0 == 0, s"$target: ${said.1}")
+
+        var defined = ""
+
+        for line in lines_of(said.1)
+            if line.starts_with("define ") && line.contains(" @sysl_proc_find(") then defined = line
+
+        assert(defined.starts_with("define weak "), s"$target: $defined")
+        assert(said.1.contains("@sysl_proc_posix_runs("), s"$target: the hosted answer does not call the shim")
+    end for
+end fpg_hosted_library_answers_weakly
+
+// A shell's `command -v`, for an archive a kernel's C or assembly links.
+private val fpg_program: string = raw"""
+    import sysl.process.find_program
+    import sysl.process.sys.Text
+
+    @export("has_shell")
+    has_shell() -> int = if find_program("sh").is_some() then 1 else 0
+
+    @export("img_alloc")
+    img_alloc(n: usize, a: usize) -> *u8 = ptr_cast(usize(0x4100_0000))
+
+    @export("img_free")
+    img_free(p: *u8, n: usize, a: usize) = ()
+    """
+
+private val fpg_hook: string = raw"""
+    @export("sysl_proc_find")
+    k_find(path: *const u8, path_len: usize, envp: *const Text, envc: usize, inherit_env: int,
+           dir: *const u8, dir_len: usize, into: *u8, room: usize) -> isize = -2
+    """
+
+private val fpg_manifest: string =
+    "package { name = \"img\", version = \"0.0.1\" }\n" +
+    "allocator {\n  alloc = \"img_alloc\"\n  free  = \"img_free\"\n}\n"
+
+private fpg_tree(program: string) -> string = lbr_tree(lbr_two("main.sysl", program, "package.hocon",
+                                                                fpg_manifest))
+
+private fpg_build_c(root: string) -> (int, string) =
+    lbr_cli(["sysl", "build-c", "--target", fpg_target, "-o", s"$root/img.a", root])
+
+@test("a freestanding archive that finds a program carries its own find hook and nothing hosted")
+fpg_freestanding_answers_the_hook()
+    if !lbr_ready() then return
+
+    val root = fpg_tree(fpg_program + fpg_hook)
+    val said = fpg_build_c(root)
+
+    assert(said.0 == 0, said.1)
+
+    if !is_file(fpg_nm)
+        lbr_drop([root])
+        return
+    end if
+
+    val listed = capture(fpg_nm, [s"$root/img.a"], "", [], true).unwrap()
+
+    lbr_drop([root])
+    assert(listed.status.ok(), listed.text)
+    assert(listed.text.contains(" T sysl_proc_find"), listed.text)
+    assert(listed.text.contains(" T has_shell"), listed.text)
+
+    // Looking for a program starts none and reads no file through `sysl.fs`.
+    for name in ["sysl_proc_posix_runs", "getenv", "stat", "sysl_proc_spawn", "sysl_proc_exec",
+                 "sysl_proc_wait", "sysl_fs_access", "sysl_fs_stat"]
+        for line in lines_of(listed.text)
+            assert(!line.ends_with(s" $name"), s"'$name' is in the archive: $line")
+end fpg_freestanding_answers_the_hook
+
+@test("a freestanding program that finds a program with no find hook is refused, naming it alone")
+fpg_unanswered_hook_is_refused()
+    if !lbr_ready() then return
+
+    val root = fpg_tree(fpg_program)
+    val said = fpg_build_c(root)
+
+    lbr_drop([root])
+    assert(said.0 != 0, "built with the find hook unanswered")
+    assert(said.1.contains("define 'sysl_proc_find' with '@export', each taking what its 'extern' in " +
+        "'sysl.process.sys' declares"), said.1)
+    assert(!said.1.contains("undefined symbol"), said.1)
+end fpg_unanswered_hook_is_refused
