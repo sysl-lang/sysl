@@ -27,7 +27,7 @@ so a value made through either module is the other's.
 channel[T](slots: []T) -> Channel[T]
 ```
 
-`sysl.threads.channel`.
+`sysl.threads.channel`: the storage has to outlive every thread that holds the channel.
 
 ### `current`
 
