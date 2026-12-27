@@ -947,6 +947,41 @@ later: store it after the pop.
 An object a `weak T` refers to is not kept by it, so what holds only the `weak T` may be kept; the object read back
 out of it (`w.get()`) is held where that is put.
 
+**A callee may move an address about in the storage it is handed, as long as all of that is the caller's own.**
+Two locals that point at each other can be lent to a function that reads a pointer out of one and stores it in
+the other. Once any callee has pointed one of them at storage from elsewhere (module storage, an object it made,
+or whatever an `extern` answered), what is stored through that pointer outlives the caller, and is refused:
+
+```sysl
+static var zero = 0
+
+struct Core
+    pages: *int
+    held: *int
+    peer: *Core
+
+static var spare: Core = Core(&zero, &zero, null)
+
+link(c: *Core) = c.peer = &spare
+
+step(c: *Core) = c.peer.held = c.pages
+
+run()
+    var n = 1
+    var b = Core(&n, &n, null)
+    var a = Core(&n, &n, &b)
+
+    link(&a)
+    step(&a)
+```
+
+```error
+'step' lets what it reads through its parameter 'c' outlive the call (it is stored in 'c.peer.held'), and what is read through '&a' holds the address of a local of 'run'
+```
+
+Without the call of `link` the same program is fine. A callee that stores the address of a plain value
+(`c.held = &zero`) changes nothing, since no pointer can be stored through it.
+
 **What the check does not see yet**, and accepts although a pointer is left behind:
 
 - an object put in another that is reached only through a third (`h.inner.t = t`, or `c.tables[0].open.push(t)`), where
