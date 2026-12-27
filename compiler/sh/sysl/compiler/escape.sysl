@@ -366,9 +366,10 @@ check_escapes(a: &Analysis, p: TProgram) -> Promotions
 
     for i in 0..<p.funcs.len()
         val f = p.funcs[i]
-        val w = walk_func(p, keeps, f)
+        var w = walk_func(p, keeps, f)
         val home = func_home(a, f.name)
 
+        refuse_aims(p, keeps, &w, param_names(f), f.body.result)
         report_body(a, p, home, Some(f.name), f.marks.gives_up("alloc"), w)
         refuse_dangling(a, home, f)
         note_promotions(&out.notes, home, w)
@@ -412,6 +413,7 @@ check_escapes(a: &Analysis, p: TProgram) -> Promotions
 
     val entry = entry_home(a)
 
+    refuse_aims(p, keeps, &mw, buf(), None)
     report_body(a, p, entry, None, false, mw)
     refuse_module_sync_roots(a, p)
     note_promotions(&out.notes, entry, mw)
@@ -512,6 +514,10 @@ struct KeptParams
     // The analysis, which answers what a trait's own declaration of a method says
     // (`object_declares_kept`) and what an `extern` declares `@keeps`.
     an: &Analysis
+
+    // What each callee asked about does with a view it is handed (`view_aims.sysl`), by its name and the
+    // parameter's position.
+    fates: Map[string, ViewFate]
 end KeptParams
 
 private kept_params(a: &Analysis, p: TProgram) -> &KeptParams
@@ -522,7 +528,7 @@ private kept_params(a: &Analysis, p: TProgram) -> &KeptParams
 
         if !index.has(name) then index.put(name, i)
 
-    KeptParams(index, field_paths_of(a, p), a)
+    KeptParams(index, field_paths_of(a, p), a, map())
 end kept_params
 
 // The field-path analysis the checks ran, where it summarized every body of this program; otherwise
@@ -559,7 +565,7 @@ end kept_by
 // Propagates through the body's own locals to a fixpoint, then looks for the places a confined view
 // could get out.
 // A walk of `stmts` that has found nothing yet.
-private fresh_walk(stmts: Buf[TStmt], views: bool = false) -> &EscapeWalk
+fresh_walk(stmts: Buf[TStmt], views: bool = false) -> &EscapeWalk
     var confined: Buf[(string, EView)] = buf()
     var promoted: Buf[string] = buf()
     var temps: Buf[(Span, string)] = buf()
@@ -660,7 +666,7 @@ private walk_body(p: TProgram, keeps: &KeptParams, stmts: Buf[TStmt], result: Op
 end walk_body
 
 // The statements of a body, and its value as a statement after them where it has one.
-private with_result(stmts: Buf[TStmt], result: Option[TExpr]) -> Buf[TStmt]
+with_result(stmts: Buf[TStmt], result: Option[TExpr]) -> Buf[TStmt]
     var out: Buf[TStmt] = buf()
 
     for s in stmts
@@ -989,7 +995,7 @@ end sync_anchor
 // Whether the array `array` is in scope for as long as the local `holder` is: the innermost block
 // that declared the array encloses the one that declared the holder. A name the body did not declare
 // -- a parameter -- is the body's for the whole call.
-private outlives(w: &EscapeWalk, array: string, holder: string) -> bool
+outlives(w: &EscapeWalk, array: string, holder: string) -> bool
     val a = scope_of(w, array)
     val h = scope_of(w, holder)
 
@@ -1220,7 +1226,7 @@ private escaping_one(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) 
 // Where a view that escapes is reported: at its `[`, which is where the reference anchors an index
 // or a slice, and at the expression itself for any other form. The bracket directly follows what is
 // indexed, so it begins where the base ends.
-private view_anchor(at: TExpr) -> Span = *at.kind match
+view_anchor(at: TExpr) -> Span = *at.kind match
     TSlice(base, _, _, _, _) -> Span(base.span.end, at.span.end)
     TIndex(receiver, _, _) -> Span(receiver.span.end, at.span.end)
     _ -> at.span
@@ -1440,7 +1446,7 @@ end fields_lend_strings
 // way, so a call through an object judges `t.take(pr)` exactly as it judges `t.take(Pair(…))`. A store
 // into one of the local's fields is an escape of its own already (`escaping_one`), so what the fields
 // were built from is all the local can view.
-private struct_parts(w: &EscapeWalk, arg: TExpr) -> Option[Buf[TExpr]] = *arg.kind match
+struct_parts(w: &EscapeWalk, arg: TExpr) -> Option[Buf[TExpr]] = *arg.kind match
     TStructNew(decl, given) -> if given.len() == decl.fields.len() then Some(given) else None
     TLoad(name, _) ->
         if ref_place(w, name).is_some() || holds_string(w.rebound, name) then return None
@@ -1778,7 +1784,7 @@ end answer_views
 
 // What a value of this type may point at: the target of each raw pointer and the element of each
 // view in it, through the fields of a struct or an enum.
-private pointees(t: Type, into: *Buf[Type])
+pointees(t: Type, into: *Buf[Type])
     t match
         Ptr(inner, _, _) -> into.push(*inner)
         Slice(elem, _) -> into.push(*elem)
@@ -1800,7 +1806,7 @@ private pointees(t: Type, into: *Buf[Type])
 end pointees
 
 // Whether two lists of targets share one, a byte of either signedness being a byte.
-private shares_pointee(a: Buf[Type], b: Buf[Type]) -> bool
+shares_pointee(a: Buf[Type], b: Buf[Type]) -> bool
     for x in a
         for y in b
             if type_eq(x, y) || (is_byte(x) && is_byte(y)) then return true
@@ -2299,7 +2305,7 @@ private is_array(t: Type) -> bool = t match
 // What to call a temporary in the one sentence a reader is given about it. There is no name they
 // wrote, so the sentence has to hand back something they can find on the line: the literal they see,
 // or the call whose answer they sliced.
-private describe_temp(base: TExpr) -> string = *base.kind match
+describe_temp(base: TExpr) -> string = *base.kind match
     TArrayLit(_, _) -> "an array literal"
     TArrayFill(_, _) -> "an array literal"
     TCall(name, _, _, _) -> s"the array '$name' answered with"

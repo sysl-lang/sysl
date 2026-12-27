@@ -1,0 +1,637 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+
+// **`&s[0]` is an address of the storage `s` is a view of**, and it is held to that storage as `&a[0]`
+// is held to `a` (`reference/memory.md § A borrowed pointer cannot escape`). The keeps analysis
+// follows an address to the local it names, and a view names none, so the pointers read through one --
+// `&s[0]`, `as_ptr(s)`, a struct built around either, whatever a callee answers of them -- are followed
+// here.
+//
+// A view is counted, so one that leaves moves its array to the heap and holds it there. **A pointer
+// counts nothing**, so no move can save it: it is refused where it outlives the array as it was
+// written, whether or not a view of the same array was moved for a reason of its own.
+//
+// What is followed is storage the body wrote itself: an array it declares, an array literal, an array a
+// call answered with. A pointer into a `Buf`, or into a `[]T` the body was handed, is the programmer's,
+// as every `*T` is.
+struct Aim
+    // The local array, or the empty string for storage nobody named.
+    name: string
+
+    // Where storage nobody named is written, and what to call it.
+    at: Span
+    what: string
+
+    // The parameter this stands for while a callee is asked about (`view_fate`), or -1.
+    param: int
+
+    // Whether the value holds an address in the storage, rather than a view of it.
+    raw: bool
+end Aim
+
+// A raw pointer that outlives what it points into: the value holding it, what it points into, how it got
+// out, and what its storage would not outlive.
+struct AimOut
+    value: TExpr
+    aim: Aim
+    how: string
+    outlives: string
+end AimOut
+
+struct AimWalk
+    p: TProgram
+    keeps: &KeptParams
+    w: &EscapeWalk
+    params: Buf[string]
+    held: Buf[(string, Buf[Aim])]
+    changed: bool
+
+    // The pointers that got out, and the views that did: a literal whose view is held elsewhere is a
+    // buffer that view keeps alive, so a pointer into it is not dangling for leaving too.
+    out: Buf[AimOut]
+    lent: Buf[Span]
+end AimWalk
+
+// What a callee does with a view it is handed: whether it keeps an address in its elements, and whether it
+// answers one. The summaries of `fpa.sysl` say that a parameter is kept or answered; a view and an
+// address in it are one path there, so which of the two it was is asked here, once for a parameter.
+struct ViewFate
+    keeps: bool
+    answers: bool
+end ViewFate
+
+private aims_of(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, params: Buf[string]) -> &AimWalk =
+    AimWalk(p, keeps, w, params, buf(), false, buf(), buf())
+
+// Follows one body to a fixpoint and notes every pointer that gets out of it.
+private follow_aims(k: &AimWalk, result: Option[TExpr])
+    val walk = k
+
+    loop
+        k.changed = false
+        walk_stmts(k.w.body, TWalk(false, e -> aim_expr(walk, e), x -> aim_write(walk, x, false), s -> aim_stmt(walk, s)))
+
+        if !k.changed then break
+
+    walk_stmts(k.w.body, TWalk(false, e -> aim_sinks(walk, e), x -> aim_write(walk, x, true), s -> s match
+        TVarDecl(name, _, init, _) -> aim_kept(walk, name, init, aims(walk, init))
+        TReturn(v) -> v match
+            Some(x) -> aim_gone(walk, x, aims(walk, x), "is returned", "the frame")
+            None -> ()
+        _ -> ()))
+
+    result match
+        Some(r) -> aim_gone(k, r, aims(k, r), "is returned", "the frame")
+        None -> ()
+end follow_aims
+
+// The refusal of the first pointer that dangles, where a body has one.
+refuse_aims(p: TProgram, keeps: &KeptParams, w: *EscapeWalk, params: Buf[string], result: Option[TExpr])
+    if w.refusal.is_some() || !takes_address(w.body) then return
+
+    val walked: &EscapeWalk = *w
+    val k = aims_of(p, keeps, walked, params)
+
+    follow_aims(k, result)
+
+    for o in k.out
+        if o.aim.name == "" && holds_span(k.lent, o.aim.at) then continue
+
+        val into = if o.aim.name != "" then s"'${shown_block_local(o.aim.name)}', an array of this frame,"
+        else s"${o.aim.what} of this frame"
+
+        w.refusal = Some((view_anchor(o.value),
+            s"${aim_subject(keeps.an, o.value)} a raw pointer into $into and ${o.how}, so it would outlive ${o.outlives} — a " +
+            s"pointer takes no count of the storage it points into. ${aim_cure(o.aim)}"))
+        return
+    end for
+end refuse_aims
+
+private aim_subject(an: &Analysis, v: TExpr) -> string = *v.kind match
+    TLoad(name, _) -> s"'${shown_block_local(name)}' holds"
+    TCall(name, _, _, _) -> s"what ${callee_said(an, name)} answers holds"
+    _ -> "this value holds"
+
+private aim_cure(a: Aim) -> string =
+    if a.name != "" then "Declare the array where it lives as long as the pointer is used, or take the storage from the caller"
+    else "Give the array a name that lives as long as the pointer is used — 'var slots = [0, 0, 0]' — and hand " +
+         "over a view of it, 'slots[..]'"
+
+// Whether a body can take an address through a view at all: it writes one, or calls something that is
+// handed a view or answers a pointer. Most bodies do neither, and are not walked.
+private takes_address(body: Buf[TStmt]) -> bool
+    val found: &Counted = Counted(0)
+
+    walk_stmts(body, expr_walk(false, x -> *x.kind match
+        TAddrOf(_, _) -> found.n = found.n + 1
+        TCall(_, args, ty, _) ->
+            for a in args
+                if carries_slice(texpr_type(a)) then found.n = found.n + 1
+        _ -> ()))
+
+    found.n > 0
+end takes_address
+
+param_names(f: TFunc) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for item in f.params
+        out.push(item.0)
+
+    out
+end param_names
+
+private view_fate(k: &AimWalk, name: string, i: usize) -> ViewFate
+    val key = s"$name|$i"
+
+    k.keeps.fates.get(key) match
+        Some(f) -> return f
+        None -> ()
+
+    val nothing = ViewFate(false, false)
+
+    k.keeps.index.get(name) match
+        None -> nothing
+        Some(id) ->
+            val f = k.p.funcs[id]
+
+            if i >= f.params.len() then return nothing
+
+            // A body that comes back to itself is asked with what is known so far: nothing.
+            k.keeps.fates.put(key, nothing)
+
+            val c = aims_of(k.p, k.keeps, fresh_walk(with_result(f.body.stmts, f.body.result)), param_names(f))
+            var seed: Buf[Aim] = buf()
+
+            seed.push(Aim("", Span(0, 0), "", int(i), false))
+            c.held.push((f.params[i].0, seed))
+            follow_aims(c, f.body.result)
+
+            var kept = false
+            var answered = false
+
+            for o in c.out
+                if o.aim.param < 0 then continue
+                if o.how == "is returned" then answered = true else kept = true
+
+            val out = ViewFate(kept, answered)
+
+            k.keeps.fates.put(key, out)
+            out
+end view_fate
+
+// -- what a value points into --
+
+private aims(k: &AimWalk, e: TExpr) -> Buf[Aim]
+    var out: Buf[Aim] = buf()
+    val t = texpr_type(e)
+
+    if !may_aim(t) then return out
+
+    *e.kind match
+        TAddrOf(place, _) -> join_aims(&out, raw_aims(storage_aims(k, place)))
+        TTempAddr(_, _) -> ()
+        TLoad(name, _) -> ref_place(k.w, name) match
+            Some(place) -> join_aims(&out, aims(k, place))
+            None ->
+                for item in k.held
+                    if item.0 == name then join_aims(&out, item.1)
+
+        // A slice of an array is a view of where the array is; one of a view is of the same storage.
+        TSlice(base, _, _, _, _) ->
+            if !is_array(texpr_type(base)) then join_aims(&out, aims(k, base))
+            else if is_place(base)
+                frame_root_of(k.w.ref_of, base) match
+                    Some(root) -> push_aim(&out, Aim(root.0, base.span, "", -1, false))
+                    None -> join_aims(&out, storage_aims(k, base))
+            else push_aim(&out, Aim("", e.span, describe_temp(base), -1, false))
+
+        // A literal written where a `[]T` is wanted is storage of its own, in the frame or on the heap.
+        TBufLit(elems, _) ->
+            if !elems.is_empty() then push_aim(&out, Aim("", e.span, "an array literal", -1, false))
+
+            all_aims(k, &out, elems)
+        TBufFill(v, _, _) ->
+            push_aim(&out, Aim("", e.span, "an array literal", -1, false))
+            join_aims(&out, aims(k, v))
+
+        // A part of a struct built in sight is what that field was given; of any other, whatever of the
+        // struct's the part can hold.
+        TField(r, index, _) ->
+            struct_parts(k.w, r) match
+                Some(parts) ->
+                    if usize(index) < parts.len() then join_aims(&out, aims(k, parts[usize(index)]))
+                None -> join_aims(&out, held_as(aims(k, r), t))
+
+        // An element of an array in place is part of it; what is read out of a view is what its elements
+        // hold, and never the storage they sit in.
+        TIndex(r, _, _) ->
+            if is_array(texpr_type(r)) then join_aims(&out, held_as(aims(k, r), t))
+            else join_aims(&out, only_raw(aims(k, r)))
+        TDeref(x, _) -> *x.kind match
+            TAddrOf(place, _) -> join_aims(&out, aims(k, place))
+            _ ->
+                // What a raw pointer leads to is somewhere else, except a parameter's, which stands for all it reaches.
+                for a in held_as(aims(k, x), t)
+                    if !is_raw_pointer(texpr_type(x)) || (a.param >= 0 && !a.raw) then push_aim(&out, a)
+        TBinary(_, l, r, _) ->
+            // Two views joined are a buffer of their own.
+            if holds_raw_pointer(t)
+                join_aims(&out, aims(k, l))
+                join_aims(&out, aims(k, r))
+            end if
+        TBytes(r) -> join_aims(&out, aims(k, r))
+        TCall(name, args, ty, _) -> answered_aims(k, &out, name, args, ty)
+        TVCall(_, _, args, ty, _) -> unseen_aims(k, &out, args, ty)
+        TCallPtr(_, args, _, ty) -> unseen_aims(k, &out, args, ty)
+        _ -> all_aims(k, &out, value_parts(e))
+
+    out
+end aims
+
+private all_aims(k: &AimWalk, out: *Buf[Aim], es: Buf[TExpr])
+    for item in es
+        join_aims(out, aims(k, item))
+
+// The storage a place is in, where it is reached through a view: `&s[0]`, `&s[0].field`, `&p[2]` of a
+// pointer that was taken through one. A place in a local's own storage is the keeps analysis's.
+private storage_aims(k: &AimWalk, place: TExpr) -> Buf[Aim] = *place.kind match
+    TLoad(name, _) -> ref_place(k.w, name) match
+        Some(bound) -> storage_aims(k, bound)
+        None -> buf()
+    TField(r, _, _) -> if is_raw_pointer(texpr_type(r)) then aims(k, r) else storage_aims(k, r)
+    TIndex(r, _, _) -> if is_array(texpr_type(r)) then storage_aims(k, r) else aims(k, r)
+    TDeref(x, _) -> if is_raw_pointer(texpr_type(x)) then aims(k, x) else buf()
+    _ -> buf()
+
+// What a call answers with, by its callee's summary.
+private answered_aims(k: &AimWalk, out: *Buf[Aim], name: string, args: Buf[TExpr], ty: Type)
+    if !k.keeps.index.has(name)
+        k.keeps.an.tables.externs.get(name) match
+            Some(d) ->
+                for i in 0..<args.len()
+                    if i < d.params.len() && holds_string(d.answers, d.params[i].name)
+                        join_aims(out, raw_aims(aims(k, args[i])))
+            None -> ()
+        return
+    end if
+
+    val pointer = holds_raw_pointer(ty)
+    val view = carries_view(ty)
+
+    for i in 0..<args.len()
+        val found = along_paths(k, args[i], fpa_answer_paths(k.keeps.fx, name, i))
+
+        if found.is_empty() then continue
+
+        // Which of the two the answer holds is settled by its type, or by the callee's body where the type
+        // can hold both, or neither in place.
+        val raw = if pointer != view then pointer else view_fate(k, name, i).answers
+
+        join_aims(out, if raw then raw_aims(found) else found)
+    end for
+end answered_aims
+
+// What a call with no body in sight answers with: what it was handed that its answer could point at.
+private unseen_aims(k: &AimWalk, out: *Buf[Aim], args: Buf[TExpr], ty: Type)
+    var held: Buf[Type] = buf()
+
+    pointees(ty, &held)
+
+    for arg in args
+        var given: Buf[Type] = buf()
+
+        pointees(texpr_type(arg), &given)
+
+        if shares_pointee(held, given)
+            join_aims(out, if carries_view(ty) then aims(k, arg) else raw_aims(aims(k, arg)))
+    end for
+end unseen_aims
+
+private along_paths(k: &AimWalk, arg: TExpr, paths: Buf[Buf[FStep]]) -> Buf[Aim]
+    var out: Buf[Aim] = buf()
+
+    for path in paths
+        join_aims(&out, along_path(k, arg, path))
+
+    out
+end along_paths
+
+// What a path through an argument leads to: into the field it names of a struct in sight, through an
+// address to the place it is of, and otherwise the argument whole.
+private along_path(k: &AimWalk, arg: TExpr, path: Buf[FStep]) -> Buf[Aim]
+    if path.is_empty() then return aims(k, arg)
+
+    if fpa_path_reaches(path)
+        *arg.kind match
+            TAddrOf(place, _) -> return along_path(k, place, fpa_path_rest(path))
+            TTempAddr(v, _) -> return along_path(k, v, fpa_path_rest(path))
+            _ -> return only_raw(if carries_slice(texpr_type(arg)) then aims(k, arg) else buf())
+
+    val parts = struct_parts(k.w, arg).unwrap_or(buf())
+
+    fpa_path_field(path, parts.len()) match
+        Some(f) -> along_path(k, parts[f], fpa_path_rest(path))
+        None -> aims(k, arg)
+end along_path
+
+// -- where it goes --
+
+private aim_stmt(k: &AimWalk, s: TStmt) = s match
+    TVarDecl(name, _, init, _) -> aim_bind(k, name, aims(k, init))
+    _ -> ()
+
+private aim_write(k: &AimWalk, x: TWrite, settled: bool) =
+    if x.op == "=" || holds_raw_pointer(texpr_type(x.place)) then aim_store(k, x.place, x.value, settled)
+
+private aim_expr(k: &AimWalk, e: TExpr) = *e.kind match
+    TStore(place, v, _, _) -> aim_store(k, place, v, false)
+    TIf(cond, _, _, _) -> aim_terms(k, cond)
+    TWhile(cond, _, _, _) -> aim_terms(k, cond)
+    TMatch(subject, arms, _) ->
+        for arm in arms
+            for j in 0..<arm.patterns.len()
+                aim_pattern(k, arm.patterns[j], aims(k, subject))
+    TForEach(name, _, seq, _, _, _) ->
+        aim_bind(k, name, if is_array(texpr_type(seq)) then aims(k, seq) else only_raw(aims(k, seq)))
+    TIterate(cursor, _, init, next, bind, _, _, _) ->
+        aim_bind(k, cursor, aims(k, init))
+        aim_pattern(k, bind, aims(k, next))
+    TCall(name, args, _, _) -> aim_call(k, e, name, args, false)
+    _ -> ()
+
+private aim_terms(k: &AimWalk, cond: Buf[TCondTerm])
+    for term in cond
+        term match
+            TCondIs(subject, patterns, _) ->
+                for j in 0..<patterns.len()
+                    aim_pattern(k, patterns[j], aims(k, subject))
+            TCondTest(_) -> ()
+end aim_terms
+
+private aim_pattern(k: &AimWalk, p: TPattern, v: Buf[Aim]) -> unit = p match
+    TBindPattern(name, ty) -> aim_bind(k, name, held_as(v, ty))
+    TAtPattern(name, inner) ->
+        aim_bind(k, name, held_as(v, tpattern_type(*inner)))
+        aim_pattern(k, *inner, v)
+    TVariantPattern(_, _, args) ->
+        for item in args
+            aim_pattern(k, item, v)
+    TStructPattern(_, args) ->
+        for item in args
+            aim_pattern(k, item, v)
+    TDerefPattern(_, _) -> ()
+    TWildPattern(_) | TLitPattern(_) | TRangePattern(_, _, _) -> ()
+
+private aim_sinks(k: &AimWalk, e: TExpr) = *e.kind match
+    TStore(place, v, _, _) -> aim_store(k, place, v, true)
+    TCall(name, args, _, _) -> aim_call(k, e, name, args, true)
+    TVCall(recv, slot, args, _, _) ->
+        for i in 0..<args.len()
+            if object_declares_kept(k.keeps.an, texpr_type(recv), slot, i + 1)
+                aim_gone(k, args[i], aims(k, args[i]), "is passed through a trait object, which holds on to it", "the frame")
+    _ -> ()
+
+// A call's arguments: what the callee stores through another argument lands in what that one reaches,
+// and what it keeps is out.
+private aim_call(k: &AimWalk, e: TExpr, name: string, args: Buf[TExpr], settled: bool)
+    val how = s"is passed to ${callee_said(k.keeps.an, name)}, which holds on to it"
+
+    k.keeps.index.get(name) match
+        Some(id) ->
+            val f = k.p.funcs[id]
+
+            for i in 0..<args.len()
+                if !may_aim(texpr_type(args[i])) || scoped_at(f, i) || bounded_at(f, i) then continue
+
+                for x in fpa_written(k.keeps.fx, name, i)
+                    if x.0 >= args.len() then continue
+
+                    val v = as_kept(k, name, i, along_path(k, args[i], x.1))
+
+                    if v.is_empty() then continue
+
+                    val into: Option[string] = if x.2 then None else landing(k, args[x.0], true)
+
+                    into match
+                        Some(local) -> if settled then aim_kept(k, local, args[i], v) else aim_bind(k, local, v)
+                        None -> if settled then aim_gone(k, args[i], v, how, "the frame")
+                end for
+
+                if !settled then continue
+
+                aim_gone(k, args[i], as_kept(k, name, i, along_paths(k, args[i], fpa_kept_paths(k.keeps.fx, name, i))),
+                         how, "the frame")
+            end for
+        None ->
+            if !settled then return
+
+            k.keeps.an.tables.externs.get(name) match
+                Some(d) ->
+                    for i in 0..<args.len()
+                        if i < d.params.len() && holds_string(d.keeps, d.params[i].name)
+                            aim_gone(k, args[i], aims(k, args[i]), how, "the frame")
+                None -> ()
+end aim_call
+
+// What a callee holds of an argument it keeps: the view, unless its body keeps an address in it.
+private as_kept(k: &AimWalk, name: string, i: usize, v: Buf[Aim]) -> Buf[Aim]
+    var views = false
+
+    for a in v
+        if !a.raw then views = true
+
+    if views && view_fate(k, name, i).keeps then raw_aims(v) else v
+end as_kept
+
+private aim_store(k: &AimWalk, place: TExpr, v: TExpr, settled: bool)
+    val found = aims(k, v)
+
+    if found.is_empty() then return
+
+    landing(k, place, false) match
+        Some(name) -> if settled then aim_kept(k, name, v, found) else aim_bind(k, name, found)
+        None -> if settled then aim_gone(k, v, found, "is stored somewhere the frame does not own", "the frame")
+end aim_store
+
+// The local a store lands in, or nothing where it leaves the frame: through a parameter, or into module
+// storage. `through` is whether the place was reached by way of a pointer or a view.
+private landing(k: &AimWalk, place: TExpr, through: bool) -> Option[string] = *place.kind match
+    TLoad(name, _) -> ref_place(k.w, name) match
+        Some(bound) -> landing(k, bound, through)
+        None -> if through && holds_string(k.params, name) then None else Some(name)
+    TGlobal(_, _, _) -> None
+    TField(r, _, _) -> landing(k, r, through || !is_in_place(texpr_type(r)))
+    TIndex(r, _, _) -> landing(k, r, through || !is_in_place(texpr_type(r)))
+    TDeref(x, _) -> landing(k, x, true)
+    TAddrOf(place_of, _) -> landing(k, place_of, false)
+    TSlice(base, _, _, _, _) -> landing(k, base, through && !is_array(texpr_type(base)))
+    TCall(_, args, _, _) -> if args.is_empty() then Some("") else landing(k, args[0], true)
+    _ -> Some("")
+
+private is_in_place(t: Type) -> bool = t match
+    Ptr(_, _, _) | Ref(_, _, _) | Slice(_, _) -> false
+    _ -> true
+
+private aim_bind(k: &AimWalk, name: string, v: Buf[Aim])
+    if name == "" || v.is_empty() then return
+
+    for i in 0..<k.held.len()
+        if k.held[i].0 == name
+            var had = k.held[i].1
+            val n = had.len()
+
+            join_aims(&had, v)
+
+            if had.len() != n
+                k.held[i] = (name, had)
+                k.changed = true
+
+            return
+        end if
+    end for
+
+    var first: Buf[Aim] = buf()
+
+    join_aims(&first, v)
+    k.held.push((name, first))
+    k.changed = true
+end aim_bind
+
+// **A pointer a local keeps** must not outlive its storage there either: a named array's block, or, for
+// storage nobody named, the statement that wrote it -- unless a view of it is held in a local that
+// lives as long, which keeps the buffer.
+private aim_kept(k: &AimWalk, name: string, at: TExpr, v: Buf[Aim])
+    if name == "" then return
+
+    val how = s"is kept in '${shown_block_local(name)}'"
+
+    for a in v
+        if !a.raw || a.param >= 0 then continue
+
+        if a.name != ""
+            if !outlives(k.w, a.name, name) then k.out.push(AimOut(at, a, how, "the block that declares the array"))
+        else if !viewed_for(k, a, name)
+            k.out.push(AimOut(at, a, how, "the statement that made the array"))
+        end if
+    end for
+end aim_kept
+
+private viewed_for(k: &AimWalk, a: Aim, name: string) -> bool
+    for item in k.held
+        for b in item.1
+            if !b.raw && b.name == "" && b.at == a.at && outlives(k.w, item.0, name) then return true
+
+    false
+end viewed_for
+
+private aim_gone(k: &AimWalk, at: TExpr, v: Buf[Aim], how: string, past: string)
+    for a in v
+        if a.raw then k.out.push(AimOut(at, a, how, past))
+        else if a.name == "" then k.lent.push(a.at)
+end aim_gone
+
+// -- sets of them --
+
+// Whether a value of this type can hold an address or a view, in place or inside a reference.
+private may_aim(t: Type) -> bool = t match
+    Integer(_, _, _, _) | Floating(_, _, _) | Fixed(_, _, _) | Char | Bool | Unit | Never | CFn(_, _, _) |
+    Vector(_, _, _) -> false
+    Constrained(d) -> may_aim(d.base)
+    _ -> true
+
+// What a part of type `t` of a value can be of all the value holds.
+private held_as(v: Buf[Aim], t: Type) -> Buf[Aim]
+    if !may_aim(t) then return buf()
+
+    val pointer = holds_raw_pointer(t)
+    val view = carries_view(t)
+
+    if pointer == view then return v
+
+    var out: Buf[Aim] = buf()
+
+    for a in v
+        // A parameter stands for everything in it, so a pointer read out of one is the pointer it holds.
+        if a.raw == pointer then out.push(a)
+
+    out
+end held_as
+
+private ref_place(w: &EscapeWalk, name: string) -> Option[TExpr]
+    for item in w.ref_of
+        if item.0 == name then return Some(item.1)
+
+    None
+end ref_place
+
+private holds_span(xs: Buf[Span], at: Span) -> bool
+    for item in xs
+        if item == at then return true
+
+    false
+end holds_span
+
+private is_array(t: Type) -> bool = t match
+    Array(_, _, _) -> true
+    _ -> false
+
+private is_raw_pointer(t: Type) -> bool = t match
+    Ptr(_, _, _) -> true
+    _ -> false
+
+// Whether a value of this type holds a raw pointer in place.
+private holds_raw_pointer(t: Type) -> bool = t match
+    Ptr(_, _, _) -> true
+    Array(_, elem, _) -> holds_raw_pointer(*elem)
+    Constrained(d) -> holds_raw_pointer(d.base)
+    Volatile(inner) -> holds_raw_pointer(*inner)
+    Struct(d) -> any_pointer(d.fields)
+    Results(d) -> any_pointer(d.fields)
+    Enum(d) ->
+        for v in d.variants
+            if any_pointer(v.fields) then return true
+
+        false
+    _ -> false
+
+private any_pointer(fields: Buf[(string, Type)]) -> bool
+    for item in fields
+        if holds_raw_pointer(item.1) then return true
+
+    false
+end any_pointer
+
+private only_raw(v: Buf[Aim]) -> Buf[Aim]
+    var out: Buf[Aim] = buf()
+
+    for a in v
+        if a.raw then out.push(a)
+
+    out
+end only_raw
+
+private raw_aims(v: Buf[Aim]) -> Buf[Aim]
+    var out: Buf[Aim] = buf()
+
+    for a in v
+        push_aim(&out, Aim(a.name, a.at, a.what, a.param, true))
+
+    out
+end raw_aims
+
+private join_aims(out: *Buf[Aim], v: Buf[Aim])
+    for a in v
+        push_aim(out, a)
+
+private push_aim(out: *Buf[Aim], a: Aim)
+    for i in 0..<out.len()
+        val b = out[i]
+
+        if b.name == a.name && b.raw == a.raw && b.param == a.param && (a.name != "" || b.at == a.at) then return
+
+    out.push(a)
+end push_aim
+
