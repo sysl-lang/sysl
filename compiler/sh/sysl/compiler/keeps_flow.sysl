@@ -837,16 +837,19 @@ private flow_loop(w: &FlowWalk, st: &PathState, body: Buf[TStmt], step: Buf[TStm
 
         if same_state(next, head) then break
 
-        // **A loop given up on is walked once more with no copy held overwritten at its head**: a head
-        // that had not settled may still claim one overwritten that a later round would bring back.
-        if rounds > 8
-            given_up += 1
-
-            if forgot || copies_gone(next.cleared).is_empty() then break
-
+        // **A loop is walked until its head settles**, since each round may move what is held one place
+        // further on: `v.c = v.b`, `v.b = v.a`, `v.a = &x` holds `&x` in `.c` in its third. From the ninth no
+        // copy is held overwritten at its head, so that what is claimed there only shrinks: a head that had
+        // not settled may still claim one overwritten that a later round would bring back.
+        if rounds > 8 && !forgot
             forgot = true
             head = without_copies(next)
             continue
+        end if
+
+        if rounds > MaxRounds
+            given_up += 1
+            break
         end if
 
         head = next
@@ -862,6 +865,10 @@ private flow_loop(w: &FlowWalk, st: &PathState, body: Buf[TStmt], step: Buf[TStm
 
     assign_state(st, out)
 end flow_loop
+
+// How many rounds a loop is walked before it is given up on: far past what a body settles in, which is at most
+// one round for each place it moves something on to.
+private val MaxRounds = 256
 
 // How many times any loop's body has been walked, and how many of those left its head still changing
 // past the last round a loop is given. Read by the tests that hold the walks to a cost.
