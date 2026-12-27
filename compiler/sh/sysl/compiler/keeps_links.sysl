@@ -1,0 +1,351 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **Storage a callee links into what it was handed** (`reference/memory.md § Taken back before it
+// returns`). What a callee stores in storage reached through a parameter stays in the caller's frame only
+// where all of that storage is the frame's own, and a callee may change what that is:
+//
+// - `link(c) = c.peer = &glob`: module storage, which no argument names, is now reached through `c`, and
+//   whatever `c.peer.held = c.pages` stores next outlives the frame;
+// - `c.peer = Core()` with a counted `peer`: the same for an object the callee made, and for one an
+//   `extern` or another call answered it.
+//
+// So a body is asked, for each parameter, whether it may store in what the parameter reaches an address
+// that came from none of its parameters; and whether what it answers may be, or hold, such an address. It
+// is read as a frame is (`settle_points`), each parameter leading to storage named after it (`lent_point`)
+// and staying there however far it is followed, so an address moved by way of a local, a branch, a loop, an
+// object or a deeper callee is found where it comes to lie.
+//
+// **Only an address that leads on counts** (`leads_on`): one of storage which may itself hold a pointer.
+// Nothing can be stored through any other that outlives a frame, so `c.pages = &zero` links nothing.
+
+// What a body links.
+struct Linked
+    // By parameter: whether an address from elsewhere may be stored in what it reaches, and whether the answer
+    // may be, or lead to, what it reaches.
+    params: Buf[bool]
+    answered: Buf[bool]
+
+    // Each parameter in what which another reaches may come to lie, after the one it comes to lie in.
+    moved: Buf[(usize, usize)]
+
+    // Whether the answer may be, or lead to, an address from elsewhere.
+    answers: bool
+end Linked
+
+// What is known of every body asked about so far, and the walk that works out more of it: the bodies
+// waiting to be read, those that asked about each, and each one's own points, which only grow.
+struct Links
+    found: Map[string, &Linked] = map()
+    callers: Map[string, Buf[string]] = map()
+    tracks: Map[string, &FrameTrack] = map()
+    waiting: Buf[string] = buf()
+    reading: string = ""
+end Links
+
+// The storage a parameter leads to in the callee's own reading of itself.
+lent_point(i: usize) -> string = s"%p$i"
+
+// Whether a value of this type may hold the address of storage that holds an address.
+leads_on(cx: &KeepsCx, t: Type) -> bool
+    val d = link_depth(cx, t)
+
+    d < 0 || d > 1
+end leads_on
+
+// How many pointers deep a value of the type can hold another, or -1 where that is unbounded.
+link_depth(cx: &KeepsCx, t: Type) -> int
+    if !may_hold_pointer(cx, t) then return 0
+
+    var seen: Buf[string] = buf()
+
+    t match
+        Results(d) -> read_depth(cx, Struct(d), &seen, 0)
+        Constrained(d) -> link_depth(cx, d.base)
+        _ -> read_depth(cx, t, &seen, 0)
+end link_depth
+
+// **What a call stores from elsewhere in what it is handed** (`handed`, the receiver first): an address of
+// the callee's own finding, or one another argument leads to. A body read for what it links itself follows
+// this alone, so for it every address moves so, its parameters' storage and its locals' among them. Says
+// whether anything is new.
+link_call(ft: &FrameTrack, c: TExpr, handed: Buf[TExpr]) -> bool
+    val known = call_links(ft, c, handed.len())
+    var changed = false
+
+    if !known.moved.is_empty() || holds_true(known.params)
+        // What each argument leads to, worked out once however many others it moves into.
+        var led: Buf[Buf[(string, string)]] = buf()
+
+        for arg in handed
+            led.push(led_to(ft, arg, 0))
+
+        for i in 0..<handed.len()
+            var vals: Buf[(string, string)] = buf()
+
+            if known.params[i] then push_point(&vals, ("?", ""))
+
+            for m in known.moved
+                if m.0 == i then push_led(ft, led[m.1], &vals)
+
+            if vals.is_empty() then continue
+
+            for t in led[i]
+                if t.0 == "?" || flat_local(ft, t.0) then continue
+
+                for v in vals
+                    if add_point(ft, t.0, v) then changed = true
+            end for
+        end for
+    end if
+
+    changed
+end link_call
+
+// The same for what a call answers, of type `ty`, for a body read for what it links itself.
+link_answer(ft: &FrameTrack, c: TExpr, handed: Buf[TExpr], ty: Type, out: *Buf[(string, string)], depth: int)
+    if !leads_on(ft.cx, ty) then return
+
+    val known = call_links(ft, c, handed.len())
+
+    if known.answers then push_point(out, ("?", ""))
+
+    for i in 0..<handed.len()
+        if known.answered[i] then push_led(ft, led_to(ft, handed[i], depth), out)
+end link_answer
+
+// **What a call links, whichever of the bodies it may land in it lands in**, for each of its `n` arguments.
+// One with no body here may answer anything. The bodies are joined before any argument is followed: an
+// argument may be a call itself, and followed once for each body, a chain of calls would be followed as many
+// times over as the bodies of all its links multiply to.
+call_links(ft: &FrameTrack, c: TExpr, n: usize) -> &Linked
+    val out: &Linked = Linked(buf(), buf(), buf(), false)
+    val bodies = call_bodies(ft, c)
+
+    for i in 0..<n
+        out.params.push(false)
+        out.answered.push(false)
+
+    if bodies.is_empty() then out.answers = true
+
+    for name in bodies
+        val known = linked(ft.cx, name)
+
+        if known.answers || ft.cx.find(name).is_none() then out.answers = true
+
+        for i in 0..<n
+            if i >= known.params.len() then break
+            if known.params[i] then out.params[i] = true
+            if known.answered[i] then out.answered[i] = true
+        end for
+
+        for m in known.moved
+            if m.0 < n && m.1 < n && !has_moved(out, m.0, m.1) then out.moved.push(m)
+    end for
+
+    out
+end call_links
+
+private holds_true(xs: Buf[bool]) -> bool
+    for x in xs
+        if x then return true
+
+    false
+end holds_true
+
+// What an argument leads to: what it points at, and everything reached from there.
+private led_to(ft: &FrameTrack, arg: TExpr, depth: int) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    addrs(ft, arg, &out, depth + 1)
+    all_led(ft, out)
+end led_to
+
+// The same from the storage an argument points at.
+all_led(ft: &FrameTrack, level: Buf[(string, string)]) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    for p in level
+        push_point(&out, p)
+
+    for p in reach(ft, level)
+        push_point(&out, p)
+
+    out
+end all_led
+
+// What an argument leads to, as values that move: for a frame, whose own addresses are followed as its calls
+// move them (`call_points`), only those from elsewhere.
+push_led(ft: &FrameTrack, led: Buf[(string, string)], out: *Buf[(string, string)])
+    for p in led
+        if ft.lent || !own_point(p.0) then push_point(out, p)
+
+// Every body a call may land in.
+private call_bodies(ft: &FrameTrack, c: TExpr) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    *c.kind match
+        TCall(name, _, _, _) -> out.push(name)
+        TVCall(recv, slot, _, _, _) -> return landing_as(ft.cx, recv, slot, made_type(ft.org, recv))
+        TCallPtr(callee, _, _, _) -> return called_through(ft.cx, ft.org, callee, 0)
+        _ -> ()
+
+    out
+end call_bodies
+
+// What a body links: as far as it is known, where the walk that works it out is the one asking, which
+// reads the asker again when more is.
+private linked(cx: &KeepsCx, name: string) -> &Linked
+    val ls = cx.links
+    val asked_within = ls.reading != ""
+
+    if asked_within
+        ls.callers.get(name) match
+            Some(by) -> if !holds_string(by, ls.reading) then by.push(ls.reading)
+            None ->
+                var by: Buf[string] = buf()
+
+                by.push(ls.reading)
+                ls.callers.put(name, by)
+    end if
+
+    ls.found.get(name) match
+        Some(known) -> return known
+        None -> ()
+
+    val made: &Linked = Linked(buf(), buf(), buf(), false)
+
+    ls.found.put(name, made)
+
+    cx.find(name) match
+        Some(f) -> if may_link(cx, f, made) then ls.waiting.push(name)
+        None -> ()
+
+    if !asked_within then settle_links(cx)
+
+    made
+end linked
+
+// Whether a body can link anything, by its types: a parameter's storage has room for an address that leads
+// on only where the parameter leads a step further than that, and the answer where it leads on itself.
+private may_link(cx: &KeepsCx, f: TFunc, made: &Linked) -> bool
+    var any = leads_on(cx, f.ret_ty)
+
+    for p in f.params
+        val d = link_depth(cx, p.1)
+
+        if d < 0 || d > 2 then any = true
+
+        made.params.push(false)
+        made.answered.push(false)
+    end for
+
+    any
+end may_link
+
+// Reads each waiting body, the last asked about first, and again those that asked about one found to link
+// more. Every answer only grows, so it settles.
+private settle_links(cx: &KeepsCx)
+    val ls = cx.links
+
+    while !ls.waiting.is_empty()
+        val name = ls.waiting[ls.waiting.len() - 1]
+
+        ls.waiting.truncate(ls.waiting.len() - 1)
+        ls.reading = name
+
+        if reads_more(cx, name)
+            ls.callers.get(name) match
+                Some(by) ->
+                    for caller in by
+                        if !holds_string(ls.waiting, caller) then ls.waiting.push(caller)
+                None -> ()
+        end if
+    end while
+
+    ls.reading = ""
+    ls.tracks = map()
+    ls.callers = map()
+end settle_links
+
+// Reads one body with what is known of those it calls, and says whether it links more than it was known to.
+private reads_more(cx: &KeepsCx, name: string) -> bool
+    val f = cx.find(name).unwrap()
+    val made = cx.links.found.get(name).unwrap()
+
+    val ft = cx.links.tracks.get(name) match
+        Some(t) -> t
+        None ->
+            val t = lent_track(cx, f)
+
+            cx.links.tracks.put(name, t)
+            t
+
+    ft.pointed = false
+    settle_points(ft)
+
+    var more = false
+
+    for i in 0..<f.params.len()
+        var from: Buf[(string, string)] = buf()
+
+        from.push((lent_point(i), ""))
+
+        val led = reach(ft, from)
+
+        if !made.params[i] && any_elsewhere(led)
+            made.params[i] = true
+            more = true
+        end if
+
+        for j in 0..<f.params.len()
+            if i == j || !leads_to(led, lent_point(j)) || has_moved(made, i, j) then continue
+
+            made.moved.push((i, j))
+            more = true
+        end for
+    end for
+
+    if !leads_on(cx, f.ret_ty) then return more
+
+    for w in ways_answered(f)
+        val led = led_to(ft, w.value, 0)
+
+        if !made.answers && any_elsewhere(led)
+            made.answers = true
+            more = true
+        end if
+
+        for i in 0..<f.params.len()
+            if made.answered[i] || !leads_to(led, lent_point(i)) then continue
+
+            made.answered[i] = true
+            more = true
+        end for
+    end for
+
+    more
+end reads_more
+
+private leads_to(ps: Buf[(string, string)], name: string) -> bool
+    for p in ps
+        if p.0 == name then return true
+
+    false
+end leads_to
+
+private has_moved(made: &Linked, i: usize, j: usize) -> bool
+    for m in made.moved
+        if m.0 == i && m.1 == j then return true
+
+    false
+end has_moved
+
+private any_elsewhere(ps: Buf[(string, string)]) -> bool
+    for p in ps
+        if !own_point(p.0) then return true
+
+    false
+end any_elsewhere
