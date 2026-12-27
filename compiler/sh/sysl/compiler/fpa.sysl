@@ -2511,7 +2511,7 @@ private closure_lets_out(fb: &FBody, e: TExpr, st: &StructType, args: Buf[TExpr]
         if slot.is_some()
             val k = slot.unwrap()
 
-            if k < refs.len() && refs[k] then store_at(fb, addr(fb, args[k]), got)
+            if k < refs.len() && refs[k] then store_at(fb, stored_at(fb, args[k]), got)
         end if
     end for
 end closure_lets_out
@@ -2719,9 +2719,42 @@ private addr(fb: &FBody, place: TExpr) -> Buf[FAtom] = *place.kind match
     _ -> eval(fb, place)
 end addr
 
+// **The capture a store in a closure's body lands in, where the closure may hold it by reference**: the
+// field of the environment the place is, or is a part of. The field will hold the variable's address, so
+// what is stored there is stored in a variable of the body that wrote the closure (`closure_lets_out`).
+private captured_variable(fb: &FBody, place: TExpr) -> Option[TExpr]
+    if !is_closure_body(fb.f) then return None
+
+    *place.kind match
+        TField(recv, index, _) ->
+            if !reads_environment(recv)
+                return if pointee_of(texpr_type(recv)).is_some() then None else captured_variable(fb, recv)
+
+            val name = fb.f.name
+            val base = name[0..<name.bytes.len - ".call".bytes.len]
+            val refs = fb.fx().an().closure_refs.get(base).unwrap_or(buf())
+            val k = usize(index)
+
+            if k < refs.len() && refs[k] then Some(place) else None
+        TIndex(recv, _, _) -> if is_array_t(texpr_type(recv)) then captured_variable(fb, recv) else None
+        _ -> None
+end captured_variable
+
+// Whether a field is read out of the closure's own environment, `(*self).f`.
+private reads_environment(recv: TExpr) -> bool = *recv.kind match
+    TDeref(inner, _) -> *inner.kind match
+        TLoad(name, _) -> name == "self"
+        _ -> false
+    _ -> false
+
+// Where a store into a place lands.
+private stored_at(fb: &FBody, place: TExpr) -> Buf[FAtom] = captured_variable(fb, place) match
+    Some(field) -> eval(fb, field)
+    None -> addr(fb, place)
+
 // A value stored into a place.
 private store(fb: &FBody, place: TExpr, v: Buf[FAtom])
-    val at = addr(fb, place)
+    val at = stored_at(fb, place)
     val held = if !has_param_value(v) then v
     else held_by_place(fb, v, place_reach(fb.fx(), place, PLACE_STORE, texpr_type(place), buf()))
 
@@ -2770,10 +2803,11 @@ end store_at
 
 // **A closure's captures are each a value of their own**, all read through its one `*self`: whether what is
 // read along `path` and stored through parameter `dest` along `at` is one capture stored where another
-// points, which lets it out as a parameter stored through another is. A capture assigned in the
-// environment itself is not, and one read along a path that stops at the environment may be any of them.
+// points, or in the variable another names (`captured_variable`), which lets it out as a parameter stored
+// through another is. A copy of the closure's own assigned in its environment (`at` empty) is not, and one
+// read along a path that stops at the environment may be any of them.
 private between_captures(fb: &FBody, dest: usize, path: Buf[FStep], at: Buf[FStep]) -> bool
-    if dest != 0 || at.len() < 2 || !is_closure_body(fb.f) || !has_deref(tail(at)) then return false
+    if dest != 0 || at.len() < 2 || !is_closure_body(fb.f) then return false
 
     path.len() < 2 || path[1].id != at[1].id
 end between_captures
@@ -3307,6 +3341,16 @@ end fpa_lets_out_whole
 // there in place: kept, stored through anything the body reaches, handed where no body answers for it,
 // or part of what the body answers. An element read through the view is no part of it.
 fpa_capture_let_out(fx: &Fpa, base: string, k: usize) -> bool
+    if fpa_capture_stored(fx, base, k) then return true
+
+    for item in fx.sums[fx.index.get(closure_body_name(base)).unwrap()].answers[0]
+        if names_capture(item.0, k) then return true
+
+    false
+end fpa_capture_let_out
+
+// The same, of every way out but the answer, which goes to whoever calls the closure.
+fpa_capture_stored(fx: &Fpa, base: string, k: usize) -> bool
     val fi = fx.index.get(closure_body_name(base))
 
     if fi.is_none() then return true
@@ -3324,11 +3368,8 @@ fpa_capture_let_out(fx: &Fpa, base: string, k: usize) -> bool
     for w in sum.writes
         if w.1 == 0 && names_capture(w.2, k) then return true
 
-    for item in sum.answers[0]
-        if names_capture(item.0, k) then return true
-
     false
-end fpa_capture_let_out
+end fpa_capture_stored
 
 // Whether a path from a closure's `*self` names capture `k` where the closure holds it: through the
 // environment to the field, and through no pointer, view or box after it. One that stops at the
