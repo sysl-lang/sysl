@@ -78,7 +78,7 @@ check_lost_writes(cx: &Analyzer, params: Buf[(string, Type)], body: TBlock, ensu
 
     if followed.is_empty() then return
 
-    val shared = shared_params(cx, followed, body, ensures)
+    val shared = shared_params(cx.an, followed, body, ensures)
     var tracked: Buf[string] = buf()
 
     for p in followed
@@ -132,14 +132,15 @@ end warn_lost
 // The parameters some other name may reach, which are not followed: what a closure or a nested
 // function captures, what an address or an array view is taken of, what a `ref` stands for, what
 // inline assembly names, and what an `ensures` clause reads at the exit.
-private shared_params(cx: &Analyzer, params: Buf[string], body: TBlock, ensures: Buf[TClause]) -> Buf[string]
+private[compiler] shared_params(a: &Analysis, params: Buf[string], body: TBlock,
+                                ensures: Buf[TClause]) -> Buf[string]
     var out: Buf[string] = buf()
     val found = &out
     var receivers: Buf[Span] = buf()
     val calls = &receivers
 
     // A `*self` call's receiver is an address the call took for itself, with the call's own span.
-    walk_block_stmts(body, expr_walk(true, e -> if self_receiver(cx.an, e).is_some() then calls.push(e.span)))
+    walk_block_stmts(body, expr_walk(true, e -> if self_receiver(a, e).is_some() then calls.push(e.span)))
     walk_block_stmts(body, TWalk(true, e -> shared_by_expr(params, found, *calls, e), wr -> (),
                                  s -> shared_by_stmt(params, found, s)))
 
@@ -186,7 +187,7 @@ end note_root
 
 // The parameter a place is part of, held in place: the parameter itself, or a field or an element of
 // it reached without passing through anything that refers elsewhere.
-private root_in(params: Buf[string], place: TExpr) -> Option[string] = *place.kind match
+private[compiler] root_in(params: Buf[string], place: TExpr) -> Option[string] = *place.kind match
     TLoad(name, _) -> if holds_string(params, name) then Some(name) else None
     TField(recv, _, _) -> if in_place_type(texpr_type(recv)) then root_in(params, recv) else None
     TIndex(recv, _, _) -> if run_in_place(recv) then root_in(params, recv) else None
@@ -504,15 +505,6 @@ private fields_hold_run(fields: Buf[(string, Type)]) -> bool
         if holds_run(item.1) then return true
 
     false
-
-// The member a lowered call name was filed under, as the program wrote it.
-private member_word(a: &Analysis, name: string) -> string
-    val stem = a.tables.members.func_origin.get(name).unwrap_or(name)
-
-    stem.last_index_of(".") match
-        Some(i) -> stem[i + 1..<stem.bytes.len]
-        None -> stem
-end member_word
 
 private lost_all(w: &LostWalk, es: Buf[TExpr], f: LostFlow) -> LostFlow
     var g = f
