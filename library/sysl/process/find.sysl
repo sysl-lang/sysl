@@ -1,0 +1,59 @@
+module sysl.process
+@requires(posix)
+
+import sysl.path.{PathLike, path_copy}
+import sysl.process.sys as psys
+import sysl.slices.{as_mut_ptr, as_ptr}
+
+/** Room for a path: `PATH_MAX` on every platform this builds for, or more. */
+private const path_room: usize = 4096
+
+/** The path of the file that starting `program` runs, or `None` where nothing would start.
+ *
+ * It is the search `spawn`, `run`, `capture`, `start` and `exec` make themselves, so its answer is the
+ * file they run, given the same `dir`, `env` and `inherit_env`: a shell's `command -v` for a program
+ * that is about to start one, or wants to say that it cannot.
+ *
+ * **A `program` holding a `/` is that path as it stands**, and is answered where it may be run. Any
+ * other name is looked for in the directories of the `PATH` the program would be given, in order:
+ *
+ *   - a `PATH` in `env`, the last if there are several; else this program's own, unless `inherit_env` is
+ *     `false`; else the system's default list, `confstr(_CS_PATH)` (see `Var`);
+ *   - an empty entry is the current directory;
+ *   - a directory, and a file this program may not run, are passed over wherever they are found, and so
+ *     is an entry that is not there or is no directory. **Where nothing else has the name, a start says
+ *     so with `PermissionDenied`** rather than `NotFound`; here both are `None`.
+ *
+ * **The path is answered as it was found.** It is relative where the entry is relative -- `./tool` for
+ * an empty one -- and a symbolic link is answered as itself rather than as what it points at, so a
+ * program that looks at the name it was started by sees the one it was asked for.
+ *
+ * `dir` is where the program would be started, as it is for `run`, and an empty one means wherever this
+ * program is. **A child is in its directory before it runs anything**, so a relative `program` and a
+ * relative entry are looked for from `dir`, and a relative answer is relative to it.
+ *
+ *     find_program("git")                                          // Some("/usr/bin/git")
+ *     find_program("tool", env = [Var("PATH", "/opt/tool/bin")])   // where a child given that PATH looks
+ *
+ * The name is text or bytes, and the path comes back as the same type. An entry that is not UTF-8 hides
+ * no other; a program found *in* one has a path no `string` holds, which is `None` for a text name, as
+ * it is for `sysl.env.get`, and is answered for the name's bytes: `find_program("tool".bytes)`.
+ *
+ * A text holding a zero byte is in no file's name, and is `None`. Nothing is started and nothing is
+ * kept: a file may come or go between this and a start, so a program that means to start one starts it
+ * and reads the error.
+ */
+find_program[P: PathLike, D: PathLike = string, E: PathLike = string](program: P,
+        dir: D = D.from_path_text(""), env: []const Var[E] = [], inherit_env: bool = true) -> Option[P]
+    val none: []const string = []
+    // Held until the call is over, so no text lent below outlives what it points into.
+    val c = command(program, none, dir, env).ok()?
+    val name = c.program()
+    val envp = lent(c.envp)
+    var into: []u8 = [0; path_room]
+
+    val n = psys.find(as_ptr(name), name.len, as_ptr(envp.view()), envp.len(),
+                      if inherit_env then 1 else 0, as_ptr(c.dir), c.dir.len, as_mut_ptr(into), into.len)
+
+    if n < 0 then None else P.from_path_bytes(path_copy[[]u8](into[0..<usize(n)])).ok()
+end find_program

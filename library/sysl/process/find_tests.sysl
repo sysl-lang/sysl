@@ -1,0 +1,422 @@
+module sysl.process
+@requires(posix)
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{IoError, NotFound, PermissionDenied, executable, make_dir_all, make_temp_dir, read_text,
+                remove_dir_all, remove_file, set_current_dir, set_permissions, symlink, write_text}
+import sysl.path.{PathLike, join}
+import sysl.slices.as_ptr
+import sysl.text.split
+
+// Which file a program's name means, asked of `find_program` and of every way a program is started.
+//
+// **Each cell is one question put to all of them** (`fnd_agree`): the answer it should have, what
+// `find_program` says, and what really ran under `run`, under `run` once this program has raised its
+// limit on open files (another path through the shim, over `fork`), and under `exec`. Every program in
+// the tree is a script that writes the path it was started as, so two different files, or one file
+// under two paths, are told apart.
+//
+// The cells: the order of the entries; directories and files that may not be run, passed over and
+// alone; entries missing, relative, empty, ended by `/`, too long, or a file; names holding a `/`;
+// symbolic links; a `PATH` given beside this program's environment, in place of it, this program's own,
+// and none at all; a child's directory; bytes that are not UTF-8; names that nothing could be called.
+//
+// Skipped here: a program with a set-user-ID bit, whose effective ids the search asks about, since a
+// test cannot make itself one.
+
+private extern "setenv" fnd_setenv(name: *const u8, value: *const u8, replace: int) -> int
+private extern "unsetenv" fnd_unsetenv(name: *const u8) -> int
+
+// This program's own `PATH`, changed only in a copy `fnd_apart` made. The literal ends in a zero.
+private fnd_set_path(dirs: string)
+    val ended = dirs + "\0"
+
+    assert_eq(fnd_setenv(as_ptr("PATH\0".bytes), as_ptr(ended.bytes), 1), 0)
+
+private fnd_unset_path() = assert_eq(fnd_unsetenv(as_ptr("PATH\0".bytes)), 0)
+
+private fnd_script(file: string, mode: u32 = 0o755)
+    write_text(file, "#!/bin/sh\necho \"$0\" > \"$FND_OUT\"\n").unwrap()
+    set_permissions(file, mode).unwrap()
+
+// The directories every cell looks in, in a directory of the test's own.
+private fnd_tree() -> string
+    val root = make_temp_dir("sysl-fnd-").unwrap()
+
+    for d in ["first", "second", "plain", "links", "folder/tool", "two words", "outils été", "away/bin"]
+        make_dir_all(join(root, d)).unwrap()
+
+    for f in ["first/tool", "second/tool", "second/only", "second/日本", "two words/tool",
+              "outils été/tool", "away/bin/tool", "away/bin/far", "away/near", "here"]
+        fnd_script(join(root, f))
+
+    fnd_script(join(root, "plain/tool"), 0o644)
+    symlink("../second/tool", join(root, "links/tool")).unwrap()
+    symlink("../nowhere", join(root, "links/dangling")).unwrap()
+    symlink("../first", join(root, "links/folder")).unwrap()
+    symlink("round", join(root, "links/round")).unwrap()
+    root
+end fnd_tree
+
+// `body` in a copy of this program, which must end by itself.
+private fnd_apart(body: () -> unit)
+    fork().unwrap() match
+        InChild ->
+            body()
+            exit_now(0)
+        InParent(child) -> assert_eq(child.wait().unwrap(), Status.Exited(0))
+end fnd_apart
+
+// What a start that answered `r` ran, as the script it became wrote it.
+private fnd_ran(out: string, r: Result[Status, IoError]) -> Result[string, IoError]
+    val s = r?
+
+    assert_eq(s, Status.Exited(0))
+
+    val said = read_text(out).unwrap()
+
+    remove_file(out).unwrap()
+    Ok(said[0..<said.len - 1])
+end fnd_ran
+
+// `exec` in a copy of this program, in `dir`: how the program it became ended, or why there was none.
+private fnd_exec[E: PathLike](name: string, dir: string, env: []const Var[E], inherit: bool) -> Result[Status, IoError]
+    fork().unwrap() match
+        InChild ->
+            if dir.len > 0 then set_current_dir(dir).unwrap()
+
+            val none: []const string = []
+
+            exit_now(if exec(name, none, env, inherit) == NotFound then 102 else 113)
+        InParent(child) -> child.wait().unwrap() match
+            Exited(102) -> Err(NotFound)
+            Exited(113) -> Err(PermissionDenied)
+            s -> Ok(s)
+end fnd_exec
+
+private fnd_agree[E: PathLike = string](root: string, name: string, want: Result[string, IoError],
+        env: []const Var[E] = [], dir: string = "", inherit: bool = true)
+    val out = join(root, "ran")
+    val none: []const string = []
+    var given: Buf[Var[E]] = buf()
+
+    for v in env do given.push(v)
+
+    given.push(Var(E.from_path_text("FND_OUT"), E.from_path_text(out)))
+
+    val all = given.view()
+
+    assert_eq(find_program(name, dir, env, inherit), want.ok(), s"find_program of '$name'")
+    assert_eq(fnd_ran(out, run(name, none, dir, all, inherit_env = inherit)), want, s"run of '$name'")
+    assert_eq(fnd_ran(out, fnd_exec(name, dir, all, inherit)), want, s"exec of '$name'")
+
+    fnd_apart(() ->
+        set_open_file_limit(AtMost(100)).unwrap()
+        raise_open_file_limit(AtMost(200)).unwrap()
+        assert_eq(fnd_ran(out, run(name, none, dir, all, inherit_env = inherit)), want,
+                  s"run of '$name' after a raise"))
+end fnd_agree
+
+// A cell with a `PATH` of its own, given beside this program's environment and in place of it.
+private fnd_on(root: string, entries: string, want: Result[string, IoError], name: string = "tool",
+               dir: string = "")
+    fnd_agree(root, name, want, [Var("PATH", entries)], dir)
+    fnd_agree(root, name, want, [Var("PATH", entries)], dir, false)
+
+@test("fnd_ a directory of the program's name earlier on PATH is passed over")
+fnd_directory_passed_over()
+    val r = fnd_tree()
+
+    fnd_on(r, s"$r/folder:$r/second", Ok(s"$r/second/tool"))
+    fnd_on(r, s"$r/links:$r/first", Err(PermissionDenied), "folder")
+    remove_dir_all(r).unwrap()
+end fnd_directory_passed_over
+
+@test("fnd_ a file that may not be run is passed over, and refused where it is all there is")
+fnd_not_runnable()
+    val r = fnd_tree()
+
+    fnd_on(r, s"$r/plain:$r/second", Ok(s"$r/second/tool"))
+    fnd_on(r, s"$r/plain", Err(PermissionDenied))
+    fnd_on(r, s"$r/folder", Err(PermissionDenied))
+
+    // The one that was refused may stand anywhere among the ones that are not there.
+    fnd_on(r, s"$r/missing:$r/plain:$r/missing", Err(PermissionDenied))
+
+    if user() != 0
+        fnd_script(join(r, "folder/others"), 0o001)
+        fnd_script(join(r, "first/others"))
+        fnd_on(r, s"$r/folder:$r/first", Ok(s"$r/first/others"), "others")
+
+        // Nothing in a directory this program may not search can be run either.
+        set_permissions(join(r, "first"), 0).unwrap()
+        fnd_on(r, s"$r/first:$r/second", Ok(s"$r/second/tool"))
+        fnd_on(r, s"$r/first", Err(PermissionDenied))
+        set_permissions(join(r, "first"), 0o755).unwrap()
+    end if
+
+    remove_dir_all(r).unwrap()
+end fnd_not_runnable
+
+@test("fnd_ the first entry holding the program is the one, and the ones without it are passed over")
+fnd_order()
+    val r = fnd_tree()
+    var long = ""
+
+    for _ in 0..<500 do long = long + "0123456789"
+
+    fnd_on(r, s"$r/first:$r/second", Ok(s"$r/first/tool"))
+    fnd_on(r, s"$r/second:$r/first", Ok(s"$r/second/tool"))
+    fnd_on(r, s"$r/first:$r/second", Ok(s"$r/second/only"), "only")
+    fnd_on(r, s"$r/first:$r/second", Err(NotFound), "sysl-no-such-program")
+    fnd_on(r, s"$r/missing:$r/second", Ok(s"$r/second/tool"))
+    fnd_on(r, s"$r/here:$r/second", Ok(s"$r/second/tool"))
+    fnd_on(r, s"/$long:$r/second", Ok(s"$r/second/tool"))
+    remove_dir_all(r).unwrap()
+end fnd_order
+
+@test("fnd_ the path is the entry as it is written, a slash and the name")
+fnd_spelling()
+    val r = fnd_tree()
+
+    fnd_on(r, s"$r/second/", Ok(s"$r/second/tool"))
+    fnd_on(r, s"$r/first/../second", Ok(s"$r/first/../second/tool"))
+    fnd_on(r, s"$r/two words", Ok(s"$r/two words/tool"))
+    fnd_on(r, s"$r/outils été", Ok(s"$r/outils été/tool"))
+    fnd_on(r, s"$r/second", Ok(s"$r/second/日本"), "日本")
+    remove_dir_all(r).unwrap()
+end fnd_spelling
+
+@test("fnd_ a symbolic link is answered as itself, and one to nothing is passed over")
+fnd_links()
+    val r = fnd_tree()
+
+    fnd_on(r, s"$r/links:$r/first", Ok(s"$r/links/tool"))
+    fnd_on(r, s"$r/links", Err(NotFound), "dangling")
+    fnd_on(r, s"$r/links", Err(NotFound), "round")
+    fnd_on(r, s"$r/links/folder", Ok(s"$r/links/folder/tool"))
+    remove_dir_all(r).unwrap()
+end fnd_links
+
+@test("fnd_ an empty entry is the current directory, and a relative one is from it")
+fnd_relative_entries()
+    val r = fnd_tree()
+
+    // In a copy of this program that is really in the directory, and then in a child started there.
+    fnd_apart(() ->
+        set_current_dir(r).unwrap()
+
+        for dir in ["", r]
+            fnd_on(r, s":$r/second", Ok("./here"), "here", dir)
+            fnd_on(r, s"$r/first::$r/second", Ok("./here"), "here", dir)
+            fnd_on(r, s"$r/second:", Ok("./here"), "here", dir)
+            fnd_on(r, s"$r/first::$r/second", Ok(s"$r/first/tool"), dir = dir)
+            fnd_on(r, "", Ok("./here"), "here", dir)
+            fnd_on(r, ".", Ok("./here"), "here", dir)
+            fnd_on(r, s"$r/second", Err(NotFound), "here", dir)
+            fnd_on(r, "missing:second", Ok("second/tool"), dir = dir)
+            fnd_on(r, "missing:second/", Ok("second/tool"), dir = dir)
+        end for)
+    remove_dir_all(r).unwrap()
+end fnd_relative_entries
+
+@test("fnd_ relative entries and names are looked for from the directory a child is started in")
+fnd_child_directory()
+    val r = fnd_tree()
+    val away = join(r, "away")
+
+    // This program's own directory has a `second` and no `bin`; the child's has a `bin` and no `second`.
+    fnd_apart(() ->
+        set_current_dir(r).unwrap()
+
+        for dir in [away, "away"]
+            fnd_on(r, "bin", Ok("bin/far"), "far", dir)
+            fnd_on(r, "", Ok("./near"), "near", dir)
+            fnd_on(r, "second", Err(NotFound), dir = dir)
+            fnd_on(r, s"second:$r/first", Ok(s"$r/first/tool"), dir = dir)
+            fnd_agree(r, "bin/far", Ok("bin/far"), [Var("A", "b")], dir)
+            fnd_agree(r, "./near", Ok("./near"), [Var("A", "b")], dir)
+            fnd_agree(r, "second/tool", Err(NotFound), [Var("A", "b")], dir)
+        end for)
+    remove_dir_all(r).unwrap()
+end fnd_child_directory
+
+@test("fnd_ a name holding a slash is that path as it stands")
+fnd_paths()
+    val r = fnd_tree()
+
+    fnd_apart(() ->
+        set_current_dir(r).unwrap()
+        fnd_on(r, s"$r/first", Ok(s"$r/second/tool"), s"$r/second/tool")
+        fnd_on(r, s"$r/first", Ok("second/tool"), "second/tool")
+        fnd_on(r, s"$r/first", Ok("./here"), "./here")
+        fnd_on(r, s"$r/first", Ok("links/tool"), "links/tool")
+
+        // It is looked for nowhere else, and what is there is refused as a start refuses it.
+        fnd_on(r, s"$r/away", Err(NotFound), "bin/tool")
+        fnd_on(r, s"$r/first", Err(NotFound), "./tool")
+        fnd_on(r, s"$r/first", Err(PermissionDenied), "./folder")
+        fnd_on(r, s"$r/first", Err(PermissionDenied), "first/")
+        fnd_on(r, s"$r/first", Err(PermissionDenied), "plain/tool"))
+    remove_dir_all(r).unwrap()
+end fnd_paths
+
+@test("fnd_ names that are no program's")
+fnd_no_names()
+    val r = fnd_tree()
+
+    fnd_on(r, s"$r/first", Err(NotFound), "")
+    fnd_on(r, s"$r/first", Err(PermissionDenied), ".")
+    fnd_on(r, s"$r/first", Err(PermissionDenied), "..")
+    fnd_on(r, s"$r/first", Err(NotFound), " tool")
+
+    // A zero byte is in no name, no directory and no variable, and a start refuses each.
+    assert_eq(find_program("sh\0"), None)
+    assert_eq(find_program("/bin/sh\0x"), None)
+    assert_eq(find_program("sh", "/\0"), None)
+    assert_eq(find_program("sh", env = [Var("PATH", "/bin\0")]), None)
+    remove_dir_all(r).unwrap()
+end fnd_no_names
+
+@test("fnd_ with several PATHs the last is searched, and only a variable of exactly that name is one")
+fnd_which_path()
+    val r = fnd_tree()
+    val twice = [Var("PATH", s"$r/first"), Var("PATH", s"$r/second")]
+    val alike = [Var("PATH", s"$r/first"), Var("PATHS", s"$r/second"), Var("path", s"$r/second"),
+                 Var("XPATH", s"$r/second")]
+
+    for inherit in [true, false]
+        fnd_agree(r, "tool", Ok(s"$r/second/tool"), twice, inherit = inherit)
+        fnd_agree(r, "tool", Ok(s"$r/first/tool"), alike, inherit = inherit)
+
+    remove_dir_all(r).unwrap()
+end fnd_which_path
+
+@test("fnd_ this program's own PATH is searched where the child inherits it, and only there")
+fnd_own_path()
+    val r = fnd_tree()
+
+    fnd_apart(() ->
+        set_current_dir(r).unwrap()
+        fnd_set_path(s"$r/folder:$r/plain:$r/second")
+
+        val other = [Var("A", "b")]
+
+        fnd_agree(r, "tool", Ok(s"$r/second/tool"), other)
+        fnd_agree(r, "sysl-no-such-program", Err(NotFound), other)
+        fnd_agree(r, "tool", Err(NotFound), other, inherit = false)
+        fnd_agree(r, "tool", Ok(s"$r/first/tool"), [Var("PATH", s"$r/first")])
+
+        // With none of its own, the system's list; the current directory is not on it.
+        fnd_unset_path()
+        fnd_agree(r, "here", Err(NotFound), other)
+        fnd_agree(r, "./here", Ok("./here"), other)
+
+        // And an empty one is one empty entry, which is not the same as none.
+        fnd_set_path("")
+        fnd_agree(r, "here", Ok("./here"), other))
+    remove_dir_all(r).unwrap()
+end fnd_own_path
+
+// Whether each way of starting `name`, which may be any program at all, starts one.
+private fnd_starts(name: string, env: []const Var, inherit: bool) -> [2]bool
+    val quiet = Stdio.ToPath("/dev/null")
+    val none: []const string = []
+    val ran = run(name, none, "", env, 5000, inherit, quiet, quiet, Stdio.FromPath("/dev/null")).is_ok()
+
+    [ran, fnd_exec(s"$name", "", env, inherit).is_ok()]
+end fnd_starts
+
+@test("fnd_ with no PATH at all every way of starting a program looks on the system's one list")
+fnd_default_path()
+    val listed = capture("getconf", ["PATH"]).unwrap().text.trim()
+
+    fnd_apart(() ->
+        fnd_unset_path()
+
+        // `ls` and `env` are on every such list; `sysctl` is in a directory macOS's names and the one
+        // `posix_spawnp` falls back on there does not.
+        for name in ["ls", "env", "true", "sysctl", "sysl-no-such-program"]
+            var want: Option[string] = None
+
+            for entry in split(listed, ":")
+                if want.is_none() && executable(join(entry, name)) then want = Some(join(entry, name))
+
+            for inherit in [true, false]
+                val none: []const Var = []
+
+                assert_eq(find_program(name, env = none, inherit_env = inherit), want)
+                assert_eq(fnd_starts(name, none, inherit), [want.is_some(), want.is_some()], name)
+            end for
+        end for
+
+#if macos
+        assert_eq(find_program("sysctl"), Some("/usr/sbin/sysctl"))
+        assert(run("sysctl", ["-n", "kern.ostype"], stdout = Stdio.ToPath("/dev/null")).unwrap().ok())
+#endif
+        assert(find_program("ls").is_some()))
+end fnd_default_path
+
+private fnd_entries(dirs: []const []const u8) -> []const u8
+    var out: Buf[u8] = buf()
+
+    for i in 0..<dirs.len
+        if i > 0 then out.push(u8(':'))
+        for b in dirs[i] do out.push(b)
+
+    out.view()
+end fnd_entries
+
+@test("fnd_ an entry that is not UTF-8 hides no other, and a program in one is answered in bytes")
+fnd_bytes()
+    val r = fnd_tree()
+    val odd: []const u8 = [u8('/'), 255]
+    val path = "PATH".bytes
+    val second = s"$r/second".bytes
+    val both = fnd_entries([odd, second])
+
+    fnd_agree(r, "tool", Ok(s"$r/second/tool"), [Var(path, both)])
+    fnd_agree(r, "tool", Ok(s"$r/second/tool"), [Var(path, both)], inherit = false)
+    assert(find_program("tool".bytes, env = [Var(path, both)]).unwrap() == s"$r/second/tool".bytes)
+    assert(find_program("日本".bytes, env = [Var(path, second)]).unwrap() == s"$r/second/日本".bytes)
+    assert(find_program("near".bytes, s"$r/away".bytes, [Var("PATH", "")]).unwrap() == "./near".bytes)
+
+    // APFS refuses a name that is not UTF-8, so only here can a program be in such a directory.
+#if linux || android
+    val there = join(s"$r".bytes, [255])
+    val file = join(there, "tool".bytes)
+
+    make_dir_all(there).unwrap()
+    write_text(file, "#!/bin/sh\nexit 7\n").unwrap()
+    set_permissions(file, 0o755).unwrap()
+
+    val first = [Var(path, fnd_entries([there, second]))]
+
+    assert_eq(run("tool", env = first).unwrap(), Status.Exited(7))
+    assert(find_program("tool".bytes, env = first).unwrap() == file)
+
+    // The one that would run has no text, and the next entry's is not the one that would run.
+    assert_eq(find_program("tool", env = first), None)
+#endif
+    remove_dir_all(r).unwrap()
+end fnd_bytes
+
+@test("fnd_ a script with no #! line starts the same found on a PATH as named by its path")
+fnd_no_interpreter_line()
+    val r = fnd_tree()
+    val file = join(r, "first/bare")
+
+    write_text(file, "echo from a script\n").unwrap()
+    set_permissions(file, 0o755).unwrap()
+
+    val given = [Var("PATH", s"$r/first")]
+
+    for inherit in [true, false]
+        assert_eq(capture("bare", env = given, inherit_env = inherit).map((o) -> o.text),
+                  capture(file, env = given, inherit_env = inherit).map((o) -> o.text))
+    end for
+
+    assert_eq(find_program("bare", env = given), Some(file))
+    remove_dir_all(r).unwrap()
+end fnd_no_interpreter_line

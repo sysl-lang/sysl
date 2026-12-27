@@ -28,6 +28,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -59,6 +60,10 @@ extern int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *__re
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
+#endif
+
+#if defined(__BIONIC__)
+#include <paths.h>
 #endif
 
 /* The soft limit on open files this program had before it first raised it, and `RLIM_INFINITY` while
@@ -611,34 +616,39 @@ static char **child_environment(const char *const *names, const char *const *val
     return env;
 }
 
-/* Where `program` is found on the `PATH` the CHILD is given, written into `buf`. Answers 0, or an
- * `errno`: ENOENT where nothing on it is called that, EACCES where something is and may not be run.
- *
- * `posix_spawnp` searches the parent's `PATH`, while `execvp` after a `setenv` searched the child's,
- * so a caller setting `PATH`, or replacing the environment, is asking for this search -- and is only
- * reached then. */
-static int found_on(const char *program, const char *dirs, char *buf, size_t n) {
-    int refused = 0;
-    const char *at = dirs;
+/* Whether `file` is one a start would run: 0 for a regular file, through any symbolic links, that this
+ * program may execute, and otherwise an `errno` -- `EACCES` for a directory or a file that may not be
+ * run, as `execve` answers for one. The ids asked about are the effective ones, which are `execve`'s;
+ * Bionic's `faccessat` refuses the flag that says so, and an app there has no others. */
+int sysl_proc_posix_runs(const char *file) {
+#if defined(__BIONIC__)
+    const int effective = 0;
+#else
+    const int effective = AT_EACCESS;
+#endif
+    struct stat st;
 
-    for (;;) {
-        const char *end = strchr(at, ':');
-        size_t len = end ? (size_t) (end - at) : strlen(at);
-        int wrote = len == 0 ? snprintf(buf, n, "./%s", program)
-                             : snprintf(buf, n, "%.*s/%s", (int) len, at, program);
+    if (stat(file, &st) != 0) return errno;
+    if (!S_ISREG(st.st_mode)) return EACCES;
 
-        if (wrote > 0 && (size_t) wrote < n) {
-            if (access(buf, X_OK) == 0) return 0;
+    return faccessat(AT_FDCWD, file, X_OK, effective) == 0 ? 0 : errno;
+}
 
-            if (errno == EACCES) refused = 1;
-        }
+/* The directories a program is looked for in where there is no `PATH`, separated by colons: written
+ * into `into`, which has room for `room` bytes, ended by a zero. This is the system's own list,
+ * `confstr(_CS_PATH)`, for every start alike -- the C library's searches each fall back on a list of
+ * their own, and on macOS `posix_spawnp`'s is not this one. Bionic has no `confstr`, and names its list
+ * in a header. */
+void sysl_proc_posix_default_path(char *into, size_t room) {
+#if defined(_CS_PATH)
+    size_t need = confstr(_CS_PATH, into, room);
 
-        if (!end) break;
-
-        at = end + 1;
-    }
-
-    return refused ? EACCES : ENOENT;
+    if (need == 0 || need > room) snprintf(into, room, "%s", "/usr/bin:/bin");
+#elif defined(__BIONIC__)
+    snprintf(into, room, "%s", _PATH_DEFPATH);
+#else
+    snprintf(into, room, "%s", "/usr/bin:/bin");
+#endif
 }
 
 static void release_environment(char **env, char **made) {
@@ -648,38 +658,6 @@ static void release_environment(char **env, char **made) {
 
     free(made);
     free(env);
-}
-
-/* The directories a bare program name is looked for in when the parent's own search will not do,
- * or NULL when it will.
- *
- * A `PATH` the caller named is the child's, so it is searched -- the last one, as the last `setenv`
- * would have left it. **Replacing the environment without naming one leaves the child with no
- * `PATH` at all**, and then the program is looked for on the system's default search path,
- * `confstr(_CS_PATH)` -- where `execvp` itself looks when a process has no `PATH`, and what libuv,
- * Python's `subprocess` and Rust's `Command` all do with a replaced environment. Never the parent's
- * `PATH`: the caller asked for a child that inherits nothing, and where its program comes from is
- * part of what it inherits. */
-static const char *search_dirs(const char *const *names, const char *const *values, int inherit,
-                               char *buf, size_t n) {
-    const char *named = NULL;
-
-    for (size_t i = 0; names && values && names[i]; i++) {
-        if (strcmp(names[i], "PATH") == 0) named = values[i];
-    }
-
-    if (named || inherit) return named;
-
-#ifdef _CS_PATH
-    size_t need = confstr(_CS_PATH, buf, n);
-
-    if (need == 0 || need > n) snprintf(buf, n, "%s", "/usr/bin:/bin");
-#else
-    /* Bionic (Android) declares neither `confstr` nor `_CS_PATH`; its `execvp` falls back to this. */
-    snprintf(buf, n, "%s", "/usr/bin:/bin");
-#endif
-
-    return buf;
 }
 
 #if defined(__APPLE__) && defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
@@ -745,9 +723,11 @@ static int become_made(become *b, const int fds[3]) {
  * tool shells out.
  *
  * **A replaced environment is built here, in the parent, and handed to `execve` whole** -- the
- * child may not allocate, and `setenv` can only add. The program is looked for here too, on the
- * directories `search_dirs` names, so a program that is not there is answered before anything is
- * forked, exactly as `posix_spawn` answers it on the other path.
+ * child may not allocate, and `setenv` can only add.
+ *
+ * **`program` is a path**, the search for a bare name having been made before this is called
+ * (`sysl_proc_posix_start`), so the `execvp` below looks for nothing: it is there because it hands a
+ * script with no `#!` line to a shell.
  *
  * **A group and a terminal are set from both sides of the fork**, as a shell sets them: the child does
  * it before anything else (`child_group`), and the parent does it again the moment `fork` returns. The
@@ -772,8 +752,6 @@ static int start_forked(const char *program, char *const *argv,
                         int *pid_out, long long *started_ms, int pgid, int tty, int ctty) {
     char **env = NULL;
     char **made = NULL;
-    char where[4096];
-    const char *run = program;
 
     if (!inherit) {
         int err = 0;
@@ -781,20 +759,6 @@ static int start_forked(const char *program, char *const *argv,
         env = child_environment(env_names, env_values, 0, NULL, &made, &err);
 
         if (err != 0) return err;
-
-        char dirs[1024];
-
-        if (!strchr(program, '/')) {
-            int e = found_on(program, search_dirs(env_names, env_values, 0, dirs, sizeof dirs),
-                             where, sizeof where);
-
-            if (e != 0) {
-                release_environment(env, made);
-                return e;
-            }
-
-            run = where;
-        }
     }
 
     int report[2];
@@ -862,33 +826,21 @@ static int start_forked(const char *program, char *const *argv,
 
 #if SYSL_PROC_SETEXEC
         if (e == 0 && raised) {
-            e = inherit ? posix_spawnp(NULL, program, &how.actions, &how.attr, argv, *_NSGetEnviron())
-                        : posix_spawn(NULL, run, &how.actions, &how.attr, argv, env);
+            e = posix_spawnp(NULL, program, &how.actions, &how.attr, argv,
+                             inherit ? *_NSGetEnviron() : env);
         } else
 #elif SYSL_PROC_SPAWNS
         /* A child that is here only because the limit was raised is one `posix_spawnp` would have
-         * started, and glibc's runs what it finds or fails: it does not hand a script with no `#!`
-         * line to a shell, as `execvp` does. So the search is made here and what it finds is run. */
+         * started, and glibc's runs what it is given or fails: it does not hand a script with no `#!`
+         * line to a shell, as `execvp` does. */
         if (e == 0 && inherit && files_before != RLIM_INFINITY && tty < 0 && ctty < 0) {
-            if (!strchr(program, '/')) {
-                char dirs[1024];
-                const char *search = getenv("PATH");
-
-                if (!search) search = search_dirs(NULL, NULL, 0, dirs, sizeof dirs);
-
-                e = found_on(program, search, where, sizeof where);
-                run = where;
-            }
-
-            if (e == 0) {
-                execve(run, argv, environ);
-                e = errno;
-            }
+            execve(program, argv, environ);
+            e = errno;
         } else
 #endif
         if (e == 0) {
             if (inherit) execvp(program, argv);
-            else execve(run, argv, env);
+            else execve(program, argv, env);
 
             e = errno;
         }
@@ -1056,18 +1008,10 @@ static int start_spawned(const char *program, char *const *argv,
     }
 
     pid_t pid = 0;
-    char dirs[1024];
-    const char *child_path = search_dirs(env_names, env_values, inherit, dirs, sizeof dirs);
 
-    if (e == 0 && child_path && !strchr(program, '/')) {
-        char where[4096];
-
-        e = found_on(program, child_path, where, sizeof where);
-
-        if (e == 0) e = posix_spawn(&pid, where, &actions, attrs, argv, env);
-    } else if (e == 0) {
-        e = posix_spawnp(&pid, program, &actions, attrs, argv, env ? env : current);
-    }
+    /* `program` is a path, so this looks for nothing; on macOS it is what hands a script with no `#!`
+     * line to a shell. */
+    if (e == 0) e = posix_spawnp(&pid, program, &actions, attrs, argv, env ? env : current);
 
     long long started_at = now_ms();
 
@@ -1211,6 +1155,10 @@ static int begin(const char *program, char *const *argv,
 
 /* Start `program` with `argv` (`argc` texts, its own name first) and the `envc` `NAME=VALUE` texts
  * of `envp`, answering 0 having set `*pid_out` and `*started_ms`, or an `errno`.
+ *
+ * **`program` is a path, holding a `/`**: a bare name is looked for by the caller, in `search.sysl`,
+ * whose answer `sysl.process.find_program` gives too. Nothing the C library would look for is left to
+ * it, its searches differing from each other and from platform to platform.
  *
  * The texts are copied into C strings here, the argument vector and the two arrays `child_setup`
  * and `child_environment` walk -- one of names, one of values, split at each entry's first `=` --
@@ -1440,14 +1388,12 @@ int sysl_proc_posix_temp_path(char *buf, size_t n) {
 
 /* Replace this program with `program`, keeping the process, its id and its descriptors. Answers only
  * where that failed, with an `errno` -- and then this program is exactly as it was: the environment
- * is built beside the current one rather than into it, and the program is looked for before anything
- * is given up.
+ * is built beside the current one rather than into it, and `program` is a path, looked for before this
+ * is called.
  *
- * **The environment and the search are `start_spawned`'s**, so `exec` and `run` agree about which
- * program a name means and which variables it sees: inheriting, this program's own with each named
- * variable added or replaced; not inheriting, the named ones alone; a bare name looked for on the
- * `PATH` the new image will have -- the named one, this program's, or, where a replaced environment
- * names none, the system's default search path.
+ * **The environment is `start_spawned`'s**, so `exec` and `run` agree about which variables a program
+ * sees: inheriting, this program's own with each named variable added or replaced; not inheriting, the
+ * named ones alone.
  *
  * **Every output stream is flushed first.** A C library buffers standard output fully whenever it is
  * not a terminal, and the buffer lives in the image `execve` throws away -- so text this program
@@ -1467,49 +1413,32 @@ static int replace_image(const char *program, char *const *argv,
 
     if (err != 0) return err;
 
-    char dirs[1024];
-    const char *search = search_dirs(env_names, env_values, inherit, dirs, sizeof dirs);
+    sysl_flush_all();
 
-    if (!search) search = getenv("PATH");
+    /* The new image is another program, so a limit on open files this one raised is not handed to
+     * it -- and is put back where the image could not be run, this program going on as it was. */
+    pthread_rwlock_wrlock(&files_lock);
 
-    if (!search) search = search_dirs(NULL, NULL, 0, dirs, sizeof dirs);
+    struct rlimit had;
 
-    char where[4096];
-    const char *run = program;
-
-    if (!strchr(program, '/')) {
-        err = found_on(program, search, where, sizeof where);
-        run = where;
-    }
+    err = getrlimit(RLIMIT_NOFILE, &had) == 0 ? files_restored() : errno;
 
     if (err == 0) {
-        sysl_flush_all();
-
-        /* The new image is another program, so a limit on open files this one raised is not handed to
-         * it -- and is put back where the image could not be run, this program going on as it was. */
-        pthread_rwlock_wrlock(&files_lock);
-
-        struct rlimit had;
-
-        err = getrlimit(RLIMIT_NOFILE, &had) == 0 ? files_restored() : errno;
-
-        if (err == 0) {
-            execve(run, argv, env ? env : current);
-            err = errno;
-            (void) setrlimit(RLIMIT_NOFILE, &had);
-        }
-
-        pthread_rwlock_unlock(&files_lock);
+        execve(program, argv, env ? env : current);
+        err = errno;
+        (void) setrlimit(RLIMIT_NOFILE, &had);
     }
+
+    pthread_rwlock_unlock(&files_lock);
 
     release_environment(env, made);
     return err;
 }
 
-/* Become `program` with `argv` (`argc` texts, its own name first) and the `envc` `NAME=VALUE` texts
- * of `envp`, answering an `errno` only where that failed. The texts are copied into C strings as
- * `sysl_proc_posix_start` copies them, and freed on the way out of a failure; a success has no way
- * out, the memory going with the image. */
+/* Become `program`, a path as `sysl_proc_posix_start` takes one, with `argv` (`argc` texts, its own
+ * name first) and the `envc` `NAME=VALUE` texts of `envp`, answering an `errno` only where that
+ * failed. The texts are copied into C strings as `sysl_proc_posix_start` copies them, and freed on the
+ * way out of a failure; a success has no way out, the memory going with the image. */
 int sysl_proc_posix_exec(const char *program, size_t program_len,
                          const sysl_text *argv, size_t argc, const sysl_text *envp, size_t envc,
                          int inherit) {

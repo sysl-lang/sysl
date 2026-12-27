@@ -4,7 +4,7 @@ module sysl.process.hosted
 import sysl.process.sys.{Text, Usage, UserEntry, changed_continued, changed_stopped, ended_exited,
                          ended_signalled, ended_timed_out, id_group, id_process, id_real_group,
                          id_real_user, id_user}
-import sysl.slices.as_mut_ptr
+import sysl.slices.{as_mut_ptr, as_ptr}
 import sysl.sys.host_status
 import sysl.text.from_utf8
 
@@ -23,9 +23,10 @@ import sysl.text.from_utf8
 // and one it leaves unanswered is refused by name when it is compiled.
 //
 // **What only C can answer is answered by `spawn.c` beside this file**: decoding a wait status, the
-// window between `fork` and `exec`, `posix_spawn`'s file actions, the `PATH` search, and a pipe whose
-// ends close when a program is started (`fcntl` is variadic, and its flags are macros). Each of its
-// functions answers zero or an `errno`, and the hook here negates it.
+// window between `fork` and `exec`, `posix_spawn`'s file actions, whether a file may be run (`struct
+// stat`), and a pipe whose ends close when a program is started (`fcntl` is variadic, and its flags are
+// macros). Each of its functions answers zero or an `errno`, and the hook here negates it. The search
+// for a program named without a `/` is `search.sysl`'s.
 
 #if hosted
 // `errno` is a function on every platform this builds for, spelled per C library; see
@@ -58,12 +59,30 @@ private extern "strlen" c_strlen(s: *const u8) -> usize
 proc_spawn(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize,
            inherit_env: int, dir: *const u8, dir_len: usize, stdin_fd: int, stdout_fd: int, stderr_fd: int,
            started: *i64, pgid: i64, foreground: int, terminal: int) -> i64
+    val file = resolved(path[0..<path_len], envp, envc, inherit_env != 0, dir[0..<dir_len]) match
+        Ok(file) -> file
+        Err(code) -> return i64(code)
+
     var pid: i32 = 0
-    val e = c_start(path, path_len, argv, argc, envp, envc, inherit_env, dir, dir_len, stdin_fd,
-                    stdout_fd, stderr_fd, &pid, started, i32(pgid), foreground, terminal)
+    val e = c_start(as_ptr(file.view()), file.len(), argv, argc, envp, envc, inherit_env, dir, dir_len,
+                    stdin_fd, stdout_fd, stderr_fd, &pid, started, i32(pgid), foreground, terminal)
 
     if e != 0 then i64(host_status(int(e))) else i64(pid)
 end proc_spawn
+
+@export("sysl_proc_find")
+proc_find(path: *const u8, path_len: usize, envp: *const Text, envc: usize, inherit_env: int,
+          dir: *const u8, dir_len: usize, into: *u8, room: usize) -> isize
+    val file = found(path[0..<path_len], envp, envc, inherit_env != 0, dir[0..<dir_len]) match
+        Ok(file) -> file
+        Err(code) -> return isize(code)
+
+    if file.len() > room then return name_too_long
+
+    for i in 0..<file.len() do into[i] = file[i]
+
+    isize(file.len())
+end proc_find
 
 // `wait` and `wait_usage` are one wait: the shim reaps with `wait4` either way, and `wait` only
 // leaves the cost where nobody reads it.
@@ -228,9 +247,14 @@ private extern "sysl_proc_posix_exec" c_exec(program: *const u8, program_len: us
 @export("sysl_proc_exec")
 proc_exec(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize,
           inherit_env: int) -> int
-    val e = c_exec(path, path_len, argv, argc, envp, envc, inherit_env)
+    val file = resolved(path[0..<path_len], envp, envc, inherit_env != 0, "".bytes) match
+        Ok(file) -> file
+        Err(code) -> return code
+
+    val e = c_exec(as_ptr(file.view()), file.len(), argv, argc, envp, envc, inherit_env)
 
     if e != 0 then host_status(int(e)) else -5
+end proc_exec
 
 // This writes out every output stream, the parent's before the copy and the child's own before it ends
 // -- standard output and error being separately buffered. It is `fflush(NULL)`, waiting where standard

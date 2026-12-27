@@ -1,0 +1,140 @@
+module sysl.process.hosted
+@requires(posix, libc)
+
+import sysl.buf.{Buf, buf}
+import sysl.env.var_bytes
+import sysl.process.sys.Text
+import sysl.slices.{as_mut_ptr, as_ptr}
+import sysl.sys.host_status
+
+// Which file a program's name means: the one search `spawn`, `exec` and `find` all make, before
+// anything is forked or replaced, so that the three cannot come to disagree. The C library's own
+// searches are not used, since they differ: where there is no `PATH`, macOS's `posix_spawnp` looks in
+// other directories than `confstr(_CS_PATH)` names, and each looks on this program's `PATH` whatever
+// the child is given.
+//
+// It works on bytes, a directory on a `PATH` being bytes, so one that is not UTF-8 hides no other. A
+// failure is a hook's: the `errno`, negated.
+
+#if hosted
+private extern "sysl_proc_posix_runs" c_runs(file: *const u8) -> int
+private extern "sysl_proc_posix_default_path" c_default_path(into: *u8, room: usize) -> unit
+
+// `ENOENT` and `EACCES`, negated: the same numbers on every POSIX host.
+private const missing: int = -2
+private const refused: int = -13
+
+/** The path that starting `name` runs, or why there is none, for a child started in `dir` with the
+ * `NAME=VALUE` texts `envp` beside this program's environment or, not inheriting, in place of it.
+ *
+ * A name holding a `/` is that path as it stands, whatever is there: what is wrong with it is the
+ * start's to say. Any other is looked for in each directory of the search in turn, and only a regular
+ * file that may be run ends the search. Where there is none it is `EACCES` if something of that name
+ * was passed over, and `ENOENT` if nothing was.
+ */
+private[hosted] resolved(name: []const u8, envp: *const Text, envc: usize, inherit: bool,
+                         dir: []const u8) -> Result[Buf[u8], int]
+    if name.len == 0 then return Err(missing)
+    if is_path(name) then return Ok(bytes_of(name))
+
+    val dirs = search_path(envp, envc, inherit)
+    var why = missing
+    var from: usize = 0
+
+    for i in 0..dirs.len()
+        if i < dirs.len() && dirs[i] != u8(':') then continue
+
+        val file = under(dirs[from..<i], name)
+        val code = runs(file.view(), dir)
+
+        if code == 0 then return Ok(file)
+        if code == refused then why = refused
+
+        from = i + 1
+    end for
+
+    Err(why)
+end resolved
+
+/** `resolved`, where a name holding a `/` is also asked whether it would run. */
+private[hosted] found(name: []const u8, envp: *const Text, envc: usize, inherit: bool,
+                      dir: []const u8) -> Result[Buf[u8], int]
+    val file = resolved(name, envp, envc, inherit, dir)?
+
+    if is_path(name)
+        val code = runs(file.view(), dir)
+
+        if code != 0 then return Err(code)
+
+    Ok(file)
+end found
+
+private is_path(name: []const u8) -> bool
+    for b in name
+        if b == u8('/') then return true
+
+    false
+end is_path
+
+private bytes_of(from: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    for b in from do out.push(b)
+
+    out
+end bytes_of
+
+/** `name` in the directory `entry`, an empty one being the current directory. */
+private under(entry: []const u8, name: []const u8) -> Buf[u8]
+    var out = bytes_of(if entry.len == 0 then ".".bytes else entry)
+
+    if out[out.len() - 1] != u8('/') then out.push(u8('/'))
+
+    for b in name do out.push(b)
+
+    out
+end under
+
+/** Zero where a child started in `dir` could run `file`, and a hook's failure where not. The child is
+ * in its directory by the time it runs anything, so a relative `file` is looked at from there.
+ */
+private runs(file: []const u8, dir: []const u8) -> int
+    var at = if dir.len == 0 || file[0] == u8('/') then bytes_of(file) else under(dir, file)
+
+    at.push(0)
+
+    val code = c_runs(as_ptr(at.view()))
+
+    if code == 0 then 0 else host_status(code)
+end runs
+
+/** The directories a bare name is looked for in, separated by colons: the last `PATH` among the
+ * variables given, then this program's where the child inherits it, then the system's default list.
+ */
+private search_path(envp: *const Text, envc: usize, inherit: bool) -> Buf[u8]
+    val wanted = "PATH=".bytes
+    var i = envc
+
+    while i > 0
+        i -= 1
+
+        val text = envp[i].ptr[0..<envp[i].len]
+
+        if text.len >= wanted.len && text[0..<wanted.len] == wanted then return bytes_of(text[wanted.len..])
+    end while
+
+    if inherit
+        var_bytes("PATH") match
+            Some(dirs) -> return bytes_of(dirs)
+            None -> ()
+
+    var room: []u8 = [0; 1024]
+    var n: usize = 0
+
+    c_default_path(as_mut_ptr(room), room.len)
+
+    while room[n] != 0 do n += 1
+
+    bytes_of(room[0..<n])
+end search_path
+#endif
