@@ -749,10 +749,9 @@ an address in it may go anywhere.
 ```sysl
 import sysl.container.ring.{Ring, ring}
 
-var recent = ring([0; 8])
+static var recent = ring([0; 8])
 
-record(n: int)
-    recent.overwrite(n)
+recent.overwrite(1)
 ```
 
 ```error
