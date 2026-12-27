@@ -1663,24 +1663,261 @@ mip_scope_keeps()
         main() = println(s"${f()} $last")
         """, "6 p\n")
 
-// TODO: un-ignore when what a scope's method answers is followed as the job it was lent.
-@test(ignore: "a job a scope's method answers may be kept by the frame that owns the scope")
+// A frame that owns a scope and runs `body` around it.
+private mip_owner(body: string, before: string = "", answer: string = "int") -> string =
+    mip_pool + "\nend Pool\n" + before + s"\nf() -> $answer\n    var xs = [1, 2, 3]\n    val v = xs[..]\n" +
+        "    var pool = Pool(\"p\", None, buf())\n\n" + body + "\nend f\n"
+
+private const mip_run: string = "\nmain() = println(f())\n"
+
+private const mip_run_kept: string = "\nmain()\n    println(f())\n    if kept is Some(j) then println(j())\nend main\n"
+
+@test("a job a scope's method answers borrows its views, so the frame that owns the scope may not keep it")
 mip_scope_answers()
-    mip_outcome_refused(mip_pool + raw"""
+    val run = "    pool.run(() -> v[0])\n"
+    val held = "holds a view of 'xs', a local of 'f'"
+    val stored = s"$held, and it is stored in 'kept', which outlives 'f'"
+
+    mip_refused(mip_owner(run + "    kept = pool.take()\n    pool.finish()") + mip_run, s"'take()' $stored")
+    mip_refused(mip_owner(run + "    kept = pool.job\n    pool.finish()") + mip_run, s"'job' $stored")
+    mip_refused(mip_owner(run + "    val j = pool.take()\n    kept = j\n    pool.finish()") + mip_run, s"'j' $stored")
+    mip_refused(mip_owner(run + "    val c = pool\n    kept = c.job\n    pool.finish()") + mip_run, s"'job' $stored")
+    mip_refused(mip_owner(run + "    if pool.take() is Some(j) then kept = Some(j)\n    pool.finish()") + mip_run,
+                s"'Some(j)' $stored")
+    mip_refused(mip_owner(run + "    save(pool.take())\n    pool.finish()",
+                          "\nsave(j: Option[&sync Fn() -> int]) = kept = j\n") + mip_run,
+                s"'save' keeps its parameter 'j' (it is stored in 'kept'), and 'take()' $held")
+    mip_refused(mip_owner(run + "    pool.take()", "", "Option[&sync Fn() -> int]") + "\nmain() = println(f().is_some())\n",
+                s"'take()' is returned, but it $held, whose storage ends when 'f' returns")
+    mip_refused(mip_owner(run + "    pool", "", "Pool") + "\nmain() = println(f().name)\n",
+                s"'pool' is returned, but it $held, whose storage ends when 'f' returns")
+end mip_scope_answers
+
+@test("a job let out of a scope through a buffer, a struct or a closure is the job it was lent")
+mip_scope_answers_inside()
+    val add = "    pool.add(() -> v[0])\n"
+    val held = "holds a view of 'xs', a local of 'f'"
+    val holders = raw"""
+        struct Held
+            job: Option[&sync Fn() -> int]
+
+        var held = Held(None)
+        var jobs: Buf[&sync Fn() -> int] = buf()
+        var thunk: Option[&Fn() -> int] = None
+        """
+
+    mip_refused(mip_owner(add + "    kept = Some(pool.jobs[0])\n    pool.finish()") + mip_run,
+                s"'Some(pool.jobs[0])' $held, and it is stored in 'kept'")
+    mip_refused(mip_owner(add + "    jobs = pool.jobs\n    pool.finish()", holders) + mip_run,
+                s"'jobs' $held, and it is stored in 'jobs'")
+    mip_refused(mip_owner("    pool.run(() -> v[0])\n    held = Held(pool.take())\n    pool.finish()", holders) +
+                mip_run, s"'Held(pool.take())' $held, and it is stored in 'held'")
+    mip_refused(mip_owner(add + "    val g = pool.jobs[0]\n    thunk = Some(() -> g())\n    pool.finish()", holders) +
+                mip_run, s"'Some(() -> g())' $held, and it is stored in 'thunk'")
+end mip_scope_answers_inside
+
+@test("a view a job borrows is let go of with the frame whoever owns its elements")
+mip_scope_answers_borrowed()
+    val made = raw"""
+        made(n: int) -> []const int
+            val b: Buf[int] = buf()
+
+            b.push(n)
+            b[..]
+        end made
+
+        """
+    val keep = "    kept = pool.take()\n    pool.finish()"
+    val lent = "'take()' holds 'w', a view borrowed from 'f', and it is stored in 'kept', which outlives 'f'"
+
+    mip_refused(mip_owner("    val w = made(4)\n    pool.run(() -> w[0])\n" + keep, "\n" + made) + mip_run, lent)
+    mip_refused(mip_owner("    val b: Buf[int] = buf()\n    b.push(3)\n    val w = b[..]\n    pool.run(() -> w[0])\n" + keep) +
+                mip_run, lent)
+    mip_refused(mip_owner("    val w = v[1..<3]\n    pool.run(() -> w[0])\n" + keep) + mip_run,
+                "'take()' holds a view of 'xs', a local of 'f'")
+
+    // A view the frame was handed: the caller promised it for the call.
+    mip_refused(mip_pool + raw"""
         end Pool
 
+        g(w: []int) -> int
+            var pool = Pool("p", None, buf())
+
+            pool.run(() -> w[0])
+            kept = pool.take()
+            pool.finish()
+        end g
+
+        main()
+            var xs = [1, 2, 3]
+
+            println(g(xs[..]))
+        end main
+        """, "'take()' holds 'w', a view borrowed from 'g', and it is stored in 'kept', which outlives 'g'")
+end mip_scope_answers_borrowed
+
+@test("a job borrowing a block's array is not left in a scope that outlives the block")
+mip_scope_outlives_block()
+    mip_refused(mip_owner(raw"""
+    for i in 0..<2
+        var ys = [i, i + 1]
+        val w = ys[..]
+
+        pool.add(() -> w[0])
+    end for
+
+    pool.finish()""") + mip_run, "'() -> w[0]' holds the address of 'ys', a local of the 'for' body, and 'add' keeps it in 'pool'")
+
+    mip_prints(mip_owner(raw"""
+    for i in 0..<3
+        val w = v[i..<3]
+
+        pool.add(() -> w[0])
+    end for
+
+    pool.finish()""") + mip_run, "6\n")
+end mip_scope_outlives_block
+
+@test("a job used inside its scope, a result copied out, and a job of module storage are let through")
+mip_scope_answers_used()
+    val run = "    pool.run(() -> v[0] + v[2])\n"
+
+    mip_prints(mip_owner(run + "    if pool.take() is Some(j) then j() else 0") + mip_run, "4\n")
+    mip_prints(mip_owner(run + "    val n = pool.finish()\n    last = pool.name\n    n") + mip_run, "4\n")
+    mip_prints(mip_owner(raw"""
+    val w = glob[..]
+
+    pool.run(() -> w[1])
+    kept = pool.take()
+    pool.finish()""", "\nvar glob = [7, 8, 9]\n") + mip_run_kept, "0\n8\n")
+    mip_prints(mip_owner(raw"""
+    val n = v[1]
+
+    pool.run(() -> n)
+    kept = pool.take()
+    pool.finish()""") + mip_run_kept, "0\n2\n")
+
+    // A scope of the callee's own borrows what the callee was handed for no longer than the call.
+    mip_prints(mip_pool + raw"""
+        end Pool
+
+        g(w: []int) -> int
+            var pool = Pool("p", None, buf())
+
+            pool.run(() -> w[0] + w[1])
+            pool.finish()
+        end g
+
+        main()
+            var xs = [1, 2, 3]
+
+            println(g(xs[..]))
+        end main
+        """, "3\n")
+end mip_scope_answers_used
+
+private const mip_crew: string = raw"""
+    var kept: Option[&sync Fn() -> int] = None
+
+    struct Crew
+        job: Option[&sync Fn() -> int]
+        sum: int
+
+        @bounded(f)
+        run(*self, f: &sync Fn() -> int)
+            self.job = Some(f)
+            self.sum += f()
+        end run
+
+        @bounded(f)
+        once(*self, f: &sync Fn() -> int)
+            self.job = Some(f)
+            self.sum += f()
+            self.job = None
+        end once
+
+        take(*self) -> Option[&sync Fn() -> int] = self.job
+    end Crew
+
+    """
+
+@test("a callable a '@bounded' member leaves in the frame's own object is not kept out of it")
+mip_bounded_answers()
+    mip_refused(mip_crew + raw"""
         f() -> int
             var xs = [1, 2, 3]
             val v = xs[..]
-            var pool = Pool("p", None, buf())
+            var c = Crew(None, 0)
 
-            pool.run(() -> v[0])
-            kept = pool.take()
-            pool.finish()
+            c.run(() -> v[0])
+            kept = c.take()
+            c.sum
         end f
 
         main() = println(f())
+        """, "'take()' holds a view of 'xs', a local of 'f', and it is stored in 'kept', which outlives 'f'")
+    mip_refused(mip_crew + raw"""
+        f() -> Crew
+            var x = 1
+            val p = &x
+            var c = Crew(None, 0)
+
+            c.run(() -> *p)
+            c
+        end f
+
+        main() = println(f().sum)
+        """, "'c' is returned, but it holds the address of a local of 'f', whose storage ends when 'f' returns")
+    mip_prints(mip_crew + raw"""
+        f() -> Crew
+            var xs = [1, 2, 3]
+            val v = xs[..]
+            var c = Crew(None, 0)
+
+            c.once(() -> v[0] + v[1])
+            c
+        end f
+
+        main() = println(f().sum)
+        """, "3\n")
+end mip_bounded_answers
+
+// TODO: un-ignore when a scope's body is asked who owns the elements of a view it lends to a thread.
+@test(ignore: "a view only a scope body's own local keeps may be lent to a thread the scope joins after it")
+mip_scope_body_owns()
+    mip_outcome_refused(raw"""
+        import sysl.buf.{Buf, buf}
+        import sysl.threads.scope
+
+        made(n: int) -> []const int
+            val b: Buf[int] = buf()
+
+            b.push(n)
+            b[..]
+        end made
+
+        f() -> int = scope((s) ->
+            val w = made(4)
+
+            s.spawn(() -> w[0])).join()
+
+        main() = println(f())
         """)
+
+// TODO: un-ignore when writing over a view a scope still borrows is refused.
+@test(ignore: "a local whose view a scope's job borrows may be written over before the scope ends")
+mip_scope_view_written()
+    mip_outcome_refused(mip_owner(raw"""
+    var b: Buf[int] = buf()
+
+    b.push(3)
+
+    var w = b[..]
+
+    b = buf()
+    pool.run(() -> w[0])
+    w = v[..]
+    pool.finish()""") + mip_run)
 
 // TODO: un-ignore when an object a body answers is asked what was stored in it.
 @test(ignore: "an address stored in an object the frame made and then answers is not followed out")
