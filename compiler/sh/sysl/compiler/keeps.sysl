@@ -201,6 +201,9 @@ struct KeepsCx
     // What a callee leaves in a container it is handed, by callee, argument and what was in it (`keeps_taken.sysl`).
     leaves_in: Map[string, Within] = map()
 
+    // What each body stores, from elsewhere, in what it is handed (`keeps_links.sysl`).
+    links: &Links = Links()
+
     find(self, name: string) -> Option[TFunc] = self.index.get(name) match
         Some(i) -> Some(self.funcs[i])
         None -> self.named.aliased.get(name) match
@@ -1094,7 +1097,7 @@ private val RecursiveSteps = 8
 // reaches one on the way down (`seen`) is in a cycle with it, so it reaches itself and answers -1 from
 // anywhere. Only the cut at 32 nested steps depends on where the walk starts, and it answers -1,
 // which is the conservative answer.
-private read_depth(cx: &KeepsCx, t: Type, seen: *Buf[string], depth: int) -> int
+read_depth(cx: &KeepsCx, t: Type, seen: *Buf[string], depth: int) -> int
     if depth > 32 then return -1
 
     t match
@@ -1980,6 +1983,10 @@ end scoped_at
 bounded_at(f: TFunc, i: usize) -> bool =
     i < f.params.len() && !f.marks.bounded.is_empty() && holds_string(f.marks.bounded, f.params[i].0)
 
+private bounded_callee(cx: &KeepsCx, name: string, i: usize) -> bool = cx.find(name) match
+    Some(f) -> bounded_at(f, i)
+    None -> false
+
 // What a call of a function lets go of by promise, whatever its body does with the argument meanwhile:
 // nothing (`Unpromised`), the argument itself by the time the call returns (`Finishes`), or the argument
 // once the scope its receiver points at has ended (`ScopeHolds`, as `scope_held` says).
@@ -2294,7 +2301,9 @@ private lend_in_call(cx: &KeepsCx, f: TFunc, decls: Buf[(string, TExpr)], src: s
             if !lends_source(f, decls, arg, src, 0) then continue
 
             val m = if kw.locs.is_empty() then -1 else param_of_loc(kw.locs[0].loc)
-            val held = if m >= 0 && usize(m) < args.len() then scope_source(f, decls, args[usize(m)], 0) else (3, 0)
+
+            // A scope the body made itself ends with the body, which answers for what it lets out of it (`lent_core`).
+            val held = if m >= 0 && usize(m) < args.len() then own_or_source(f, decls, args[usize(m)]) else (3, 0)
 
             best.note(held.0, held.1, passed_how(callee_said(cx.an, name), true, kw.how))
             continue
@@ -3792,6 +3801,8 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
                     val named = if item.loc == "j" then task_loc(t.hs, true) else track_loc(t, args, item.loc)
                     val loc = if named == "" && at >= kept_n && (went_home(t, item, j) || moved_in_place(t, item.loc, j, args[j]))
                         own_pointee(t)
+                    else if named == "" && at >= kept_n && lands_on_the_way(t, item.loc, args)
+                        "d:" + own_pointee(t)
                     else
                         named
 
@@ -3849,7 +3860,9 @@ private kept_at(t: &Track, evs: &EvBuf, e: TExpr)
 
                     // A place named by a local that is an object (`val b: *Bus = m`) says nothing of whose it is.
                     val nameless = named == "" || named.starts_with("d:@") && erased_trait(texpr_type(all[k])).is_some()
-                    val loc = if nameless && at >= kept_n && went_home(t, item.1, k) then own_pointee(t) else named
+                    val loc = if nameless && at >= kept_n && went_home(t, item.1, k) then own_pointee(t)
+                    else if nameless && at >= kept_n && lands_on_the_way(t, item.1.loc, all) then "d:" + own_pointee(t)
+                    else named
 
                     if loc.starts_with("j:") && said_already(evs, loc, all[k]) then continue
 
@@ -3941,6 +3954,19 @@ private went_home(t: &Track, item: KeptAt, j: usize) -> bool
 
     item.back == 1 || in_place_of(item.loc, j) && has_pointer_param(t)
 end went_home
+
+// **Whether a callee puts what it reads in storage come to from the walk's own parameter**, through a pointer
+// read on the way that has no name of its own: `put(c.peer)`, where `put` stores through what it is handed. It
+// is then somewhere in what the parameter reaches, at a depth nobody can say, and stays in a frame that owns
+// all of that (`frame_closed`). Only the walk of what is read at any depth says so: one that counts steps would
+// not follow the value from where it came to lie. A buffer's slots may be shared with one that lasts longer.
+private lands_on_the_way(t: &Track, loc: string, args: Buf[TExpr]) -> bool
+    if !t.deep || t.steps != 0 || t.param == "" || loc.index_of(SlotsMark).is_some() then return false
+
+    val i = param_of_loc(loc)
+
+    i >= 0 && usize(i) < args.len() && is_ptr_type(texpr_type(args[usize(i)])) && on_the_way(t, args[usize(i)], 0)
+end lands_on_the_way
 
 private has_pointer_param(t: &Track) -> bool
     for p in t.func.params
@@ -5307,13 +5333,37 @@ private stored(t: &Track, evs: &EvBuf, place: TExpr, v: TExpr)
 
     // What may be at any of several distances is held at each.
     if raw_place(place) && lefts_at(t, v, 0) is Some(xs) && !xs.is_empty()
-        for left in xs do evs.items.push(kept_ev(loc, how, v, 0, "", left, true))
+        for left in xs do evs.items.push(kept_ev(loc, how, v, if left == 0 then home_of(t, place, v) else 0, "", left, true))
 
         return
     end if
 
-    evs.items.push(kept_ev(loc, how, v, 0, slots_written(t.org, place), left_of(t, v, 0)))
+    val left = left_of(t, v, 0)
+
+    evs.items.push(kept_ev(loc, how, v, if left == 0 then home_of(t, place, v) else 0, slots_written(t.org, place), left))
 end stored
+
+// **What a body puts back itself in the object it read it out of** (`KeptAt.back` is 1): `c.peer.held =
+// c.peer.pages`, as a callee doing it through the pointer handed over would be told (`goes_home`). Both sides say
+// one pointer the walk's parameter leads to, read in one statement with nothing run between, and past it only
+// fields of what it points at. A place in the parameter's own pointee needs no telling, since its name says it.
+private home_of(t: &Track, place: TExpr, v: TExpr) -> int
+    if t.steps < 1 || !on_the_way(t, v, 0) || !ptr_steps(t, v).is_empty() then return 0
+
+    val into = object_named(place_loc(t.org, place))
+
+    if into != "" && into == object_named(place_loc(t.org, v)) then 1 else 0
+end home_of
+
+// The object a location is a field of, as the pointer read on the way to it says it (`d:p0:.peer>{*Core}`), or
+// `""` where that is not known.
+private object_named(loc: string) -> string
+    if !loc.starts_with("d:p") || loc.index_of("?").is_some() || loc.index_of(SlotsMark).is_some() then return ""
+
+    loc.last_index_of("}") match
+        Some(k) -> if loc_path(loc[k + 1..<loc.bytes.len]).is_some() then loc[0..k] else ""
+        None -> ""
+end object_named
 
 // **How many steps short of what a walk of what is read follows `v` is** (`KeptAt.left`): 0 for the value
 // itself and for anything the walk cannot place. A value built of several is as short as its shortest part
@@ -7495,6 +7545,15 @@ struct FrameTrack
     // (`keeps_boxes.sysl`).
     boxes: bool = false
 
+    // Whether `points` holds what the calls link in from elsewhere besides (`keeps_links.sysl`), and whether
+    // the body is read for what it links itself, each parameter leading to storage of its own (`lent_point`).
+    linked: bool = false
+    lent: bool = false
+
+    // Whether a closure that borrows its views is read as holding them (`lent_core`): not where it is handed
+    // to a scope the frame does not own, which `scope_view` and `lend_of` judge.
+    lends: bool = true
+
     // What a local holds. **A probe joins everything it was bound to**, since each closure a local
     // may hold is decided on its own; the rule's own walk names the first thing, as its refusal does.
     core_of(self, name: string) -> Option[string]
@@ -7606,34 +7665,8 @@ end closure_markers_in
 private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> Buf[KeptAt]
     if !probe && module_bare(f.name) == "entry file" then return buf()
 
-    val org = origins_of(cx, f)
-    val written = plain_name(f.name)
-    val ft: &FrameTrack = FrameTrack(cx, faults, func_home(cx.an, written), shown_name(cx.an, written),
-                                     f.params, buf(), buf(), false, org, round_handles(cx, org, f), buf(),
-                                     buf(), buf(), buf(), buf(), buf(), false, probe, buf(), buf(), buf(), buf(),
-                                     buf(), buf(), buf(), false, None, buf(), buf(), false, buf(), buf())
-
-    walk_block_stmts(f.body, stmt_walk(false, s -> s match
-        TRefDecl(n, _, place) -> ft.refs.push((n, place))
-        TVarDecl(n, ty, init, _) ->
-            ft.local_types.push((n, type_show(ty)))
-            ft.decls.push((n, init))
-
-            if may_hold_pointer(cx, ty) && stable_name(org, n) != "" then ft.inits.push((n, init))
-        _ -> ()))
-
-    if !probe
-        val points = TWalk(false, e -> note_point_expr(ft, e), w -> note_point_store(ft, w.place, w.value), s -> s match
-            TVarDecl(n, ty, init, _) ->
-                if may_hold_pointer(cx, ty) then note_value(ft, n, "", init) else ft.flat.push(n)
-            _ -> ())
-
-        walk_block_stmts(f.body, with_effects(cx.drops, true, points))
-        walk_failure_binders(f, points.on_stmt)
-
-        for p in f.params
-            if !may_hold_pointer(cx, p.1) then ft.flat.push(p.0)
-    end if
+    val ft = frame_track(cx, faults, f, probe)
+    val org = ft.org
 
     ft.changed = true
 
@@ -7696,6 +7729,49 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
 
     w.taken_back
 end frame_walk
+
+// A body's locals as a frame's walk reads them, with every value put where `points` follows it.
+private frame_track(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> &FrameTrack
+    val org = origins_of(cx, f)
+    val written = plain_name(f.name)
+    val ft: &FrameTrack = FrameTrack(cx, faults, func_home(cx.an, written), shown_name(cx.an, written),
+                                     f.params, buf(), buf(), false, org, round_handles(cx, org, f), buf(),
+                                     buf(), buf(), buf(), buf(), buf(), false, probe, buf(), buf(), buf(), buf(),
+                                     buf(), buf(), buf(), false, None, buf(), buf(), false, buf(), buf())
+
+    walk_block_stmts(f.body, stmt_walk(false, s -> s match
+        TRefDecl(n, _, place) -> ft.refs.push((n, place))
+        TVarDecl(n, ty, init, _) ->
+            ft.local_types.push((n, type_show(ty)))
+            ft.decls.push((n, init))
+
+            if may_hold_pointer(cx, ty) && stable_name(org, n) != "" then ft.inits.push((n, init))
+        _ -> ()))
+
+    if !probe
+        val points = TWalk(false, e -> note_point_expr(ft, e), w -> note_point_store(ft, w.place, w.value), s -> s match
+            TVarDecl(n, ty, init, _) ->
+                if may_hold_pointer(cx, ty) then note_value(ft, n, "", init) else ft.flat.push(n)
+            _ -> ())
+
+        walk_block_stmts(f.body, with_effects(cx.drops, true, points))
+        walk_failure_binders(f, points.on_stmt)
+
+        for p in f.params
+            if !may_hold_pointer(cx, p.1) then ft.flat.push(p.0)
+    end if
+
+    ft
+end frame_track
+
+// A body read for what it links into what it is handed (`keeps_links.sysl`).
+lent_track(cx: &KeepsCx, f: TFunc) -> &FrameTrack
+    val ft = frame_track(cx, KeepFaults(buf()), f, false)
+
+    ft.lent = true
+    ft.linked = true
+    ft
+end lent_track
 
 // Whether a body stores an address of its own storage in a box it made, once what each local holds is settled.
 private fills_own_box(ft: &FrameTrack) -> bool
@@ -8137,6 +8213,15 @@ private frame_bind_call(ft: &FrameTrack, name: string, args: Buf[TExpr])
                 if loc.starts_with("l:") then frame_hold_at(ft, loc, core.unwrap())
                 else if ft.probe then probe_hold_kept(ft, args, pair.0.loc, core.unwrap())
                 else hold_handed(ft, args, pair.0.loc, core.unwrap())
+
+            // **A `@bounded` member lets go of what it runs only once nothing runs it again**: where its body
+            // leaves the callable in an object of this frame's, whatever is read back out of the object is it.
+            if !ft.probe && bounded_callee(ft.cx, name, j)
+                for item in body_keeps_of(ft.cx, name, j).locs
+                    val loc = translate_loc(ft.org, args, item.loc)
+
+                    if loc.starts_with("l:") then frame_hold_at(ft, loc, core.unwrap())
+            end if
         end if
 
         // What the callee copies out of what it reads through the argument into a local's storage --
@@ -8736,8 +8821,20 @@ private own_points(ft: &FrameTrack, place: TExpr) -> bool
     settle_points(ft)
     place_points(ft, place, &ps, 0)
 
-    all_own(ps)
+    all_own(ps) && (!link_points(ft) || own_points(ft, place))
 end own_points
+
+// Follows what this frame's calls link into its storage from elsewhere as well, and says whether that was
+// still to do. **It is asked only where storage looks to be the frame's own**, which is the one thing it can
+// change, and which few frames ask.
+private link_points(ft: &FrameTrack) -> bool
+    if ft.linked then return false
+
+    ft.linked = true
+    ft.pointed = false
+    settle_points(ft)
+    true
+end link_points
 
 private all_own(ps: Buf[(string, string)]) -> bool
     for p in ps
@@ -8749,7 +8846,10 @@ end all_own
 // **A value this frame read through a pointer into its own storage may be put back in it by a callee**: whether
 // all that a callee's location may be is this frame's (`own_points`, `frame_closed`), for an argument that holds
 // an address only by such a read.
-private kept_inside(ft: &FrameTrack, args: Buf[TExpr], callee_loc: string, arg: TExpr) -> bool
+private kept_inside(ft: &FrameTrack, args: Buf[TExpr], callee_loc: string, arg: TExpr) -> bool =
+    lands_inside(ft, args, callee_loc, arg) && (!link_points(ft) || lands_inside(ft, args, callee_loc, arg))
+
+private lands_inside(ft: &FrameTrack, args: Buf[TExpr], callee_loc: string, arg: TExpr) -> bool
     if ft.probe then return false
 
     val i = param_of_loc(callee_loc)
@@ -8770,7 +8870,7 @@ private kept_inside(ft: &FrameTrack, args: Buf[TExpr], callee_loc: string, arg: 
     if named.is_none() then return frame_closed(ft, args[usize(i)])
 
     all_own(level) && all_own(named.unwrap())
-end kept_inside
+end lands_inside
 
 // **The storage a callee's location through pointers read on the way names** -- `d:p0:.core>{*Core}.pages` is
 // `.pages` of what the `.core` of the argument's pointee points at -- each with the field of it, or `""` where
@@ -9016,7 +9116,12 @@ private call_at(ft: &FrameTrack, evs: &EvBuf, e: TExpr)
 
                 // A view of a local array is no address the rule follows, but a scope that outlives
                 // this frame holds it as surely (`scope_view`).
+                ft.lends = false
+
                 val found = if pointerish then frame_core(ft, arg) else None
+
+                ft.lends = true
+
                 val core = if found.is_some() || ft.probe then found else scope_view(ft, name, j, arg)
 
                 if !pointerish && core.is_none() then continue
@@ -9402,7 +9507,7 @@ private frame_read_locs(ft: &FrameTrack, name: string, j: usize, arg: TExpr) -> 
 
     for r in read_cores_along(ft, arg)
         for item in read_path_of(ft.cx, name, j, r.0, with_own(r.2, own)).locs
-            if !(closed && put_back(item.loc, j)) && !(held && moved_within(item.loc, j) && is_point(ft, r.1))
+            if !(closed && stays_reached(item, j)) && !(held && moved_within(item.loc, j) && is_point(ft, r.1))
                 out.push((name, item, r.1))
 
     out
@@ -9441,10 +9546,10 @@ private frame_vread_locs(ft: &FrameTrack, recv: TExpr, slot: int, k: usize, arg:
 
     for r in read_cores_along(ft, arg)
         for item in vcall_reads(ft.cx, recv, slot, k)
-            if !(closed && put_back(item.1.loc, k)) then out.push((item.0, item.1, r.1))
+            if !(closed && stays_reached(item.1, k)) then out.push((item.0, item.1, r.1))
 
         for item in bodies_reads(ft.cx, recv, slot, own, k, r.0, with_own(r.2, said))
-            if !(closed && put_back(item.1.loc, k)) && !(held && moved_within(item.1.loc, k) && is_point(ft, r.1))
+            if !(closed && stays_reached(item.1, k)) && !(held && moved_within(item.1.loc, k) && is_point(ft, r.1))
                 out.push((item.0, item.1, r.1))
     end for
 
@@ -9460,13 +9565,23 @@ private frame_pread_locs(ft: &FrameTrack, callee: TExpr, j: usize, arg: TExpr) -
 
     for r in read_cores_along(ft, arg)
         for item in pointer_reads(ft.cx, callee, j, r.0, r.2)
-            if !(closed && put_back(item.1.loc, j)) then out.push((item.0, item.1, r.1))
+            if !(closed && stays_reached(item.1, j)) then out.push((item.0, item.1, r.1))
 
     out
 end frame_pread_locs
 
 // Whether a callee's location is storage reached through its own parameter at `j`.
 private put_back(loc: string, j: usize) -> bool = loc.starts_with(s"p$j:") || loc.starts_with(s"d:p$j:")
+
+// Whether a callee leaves what it read through its parameter at `j` in storage reached through it: in a place
+// it names so, or in one it could not name but which is an object on the way to the value (`KeptAt.back`).
+private stays_reached(item: KeptAt, j: usize) -> bool = put_back(item.loc, j) || homeward(item)
+
+private homeward(item: KeptAt) -> bool = item.loc == "" && item.back > 0
+
+// The same location as this frame follows it (`into_handed`): one with no name of its own, on the way to the
+// value, is anywhere in what the argument reaches.
+private followed_loc(item: KeptAt, j: usize) -> string = if homeward(item) then s"d:p$j:$WithinMark" else item.loc
 
 // Whether a callee's location is the storage its parameter at `j` points at, in place -- not storage
 // reached through a pointer read out of it, which may be anybody's.
@@ -9500,14 +9615,14 @@ private frame_closed(ft: &FrameTrack, arg: TExpr) -> bool
     for p in reach(ft, first)
         if !own_point(p.0) then return false
 
-    true
+    !link_points(ft) || frame_closed(ft, arg)
 end frame_closed
 
 // Whether a point is storage of this frame: a local, a parameter's copy, or a value made in place --
 // not an address from anywhere else, nor a heap object. A box (`%b`) and a buffer literal (`%l`) are
 // heap objects: a `[x; n]` is always a buffer of its own, and a `[a, b]` is laid in the frame only
 // where it is handed straight to a call that keeps nothing of it, so no address of it is ever kept.
-private own_point(name: string) -> bool = name != "?" && !name.starts_with("%b") && !name.starts_with("%l")
+own_point(name: string) -> bool = name != "?" && !name.starts_with("%b") && !name.starts_with("%l")
 
 // What a conversion to `&sync` makes of a closure: one held by value, as every closure that crosses
 // a domain is.
@@ -9672,6 +9787,12 @@ private rule_core(ft: &FrameTrack, e: TExpr) -> Option[string] = *e.kind match
         val held = ft.core_of(n)
 
         if held.is_some() then held else moved_core(ft, n, "", ty)
+    TStructNew(st, args) ->
+        val lent = if ft.lends then lent_core(ft, st, args) else None
+
+        if lent.is_some() then lent
+        else if may_hold_pointer(ft.cx, texpr_type(e)) then first_core(ft, args)
+        else None
     TBox(v, _) -> frame_core(ft, v)
     TErase(v, _, _) -> frame_core(ft, v)
 
@@ -9728,6 +9849,41 @@ private rule_core(ft: &FrameTrack, e: TExpr) -> Option[string] = *e.kind match
 
     // Everything else that is made of other values holds what they do (`value_parts`).
     _ -> if may_hold_pointer(ft.cx, texpr_type(e)) then first_core(ft, value_parts(e)) else None
+
+// **The view a closure written at a `@scoped` or `@bounded` parameter borrows, as a refusal says it**: it is
+// stored with no owner (`borrowed_capture`), so nothing but what this frame holds keeps the elements there. A
+// closure read back out of the object that ran it, and held past the frame, views what the frame has let go
+// of -- its own array, a buffer's elements, or a view it was handed for the call. One of a module array lasts.
+private lent_core(ft: &FrameTrack, st: &StructType, args: Buf[TExpr]) -> Option[string]
+    for c in 0..<args.len()
+        if c >= st.fields.len() || !borrowed_capture(st, st.fields[c].1) || lasting_view(ft, args[c], 0) then continue
+
+        viewed_local(ft, args[c], 0) match
+            Some(n) -> return Some(s"a view of '$n', a local of '${ft.owner}'")
+            None -> return Some(s"'${st.fields[c].0}', a view borrowed from '${ft.owner}'")
+    end for
+
+    None
+end lent_core
+
+// Whether a view is one of an array in module storage, by itself or through the locals bound once to it.
+private lasting_view(ft: &FrameTrack, e: TExpr, depth: int) -> bool
+    if depth > 16 then return false
+
+    *e.kind match
+        TSlice(base, _, _, _, _) ->
+            if is_array_type(texpr_type(base)) then lasting_storage(place_loc(ft.org, base)) != ""
+            else lasting_view(ft, base, depth + 1)
+        TViewAs(v, _) -> lasting_view(ft, v, depth + 1)
+        TLoad(n, _) ->
+            if stable_name(ft.org, n) == "" then return false
+
+            for item in ft.decls
+                if item.0 == n then return lasting_view(ft, item.1, depth + 1)
+
+            false
+        _ -> false
+end lasting_view
 
 // The frame storage a call's answer may be made of: an argument's, where the callee answers with it,
 // or what the storage an argument points at holds, where the callee answers with what it reads
@@ -10365,13 +10521,22 @@ private is_place(ft: &FrameTrack, e: TExpr) -> bool = *e.kind match
 // **What every local's storage may hold the address of**, worked out once a walk asks: a fixpoint over
 // every value put into it, every store through a pointer, and every call, which only adds, so it
 // settles. A parameter's storage holds what its caller handed over, which is `?`.
-private settle_points(ft: &FrameTrack)
+settle_points(ft: &FrameTrack)
     if ft.pointed then return
 
     ft.pointed = true
 
-    for p in ft.params
-        if may_hold_pointer(ft.cx, p.1) then add_point(ft, p.0, ("?", ""))
+    for i in 0..<ft.params.len()
+        val p = ft.params[i]
+
+        if !may_hold_pointer(ft.cx, p.1) then continue
+
+        val from = if ft.lent then lent_point(i) else "?"
+
+        add_point(ft, p.0, (from, ""))
+
+        if ft.lent then add_point(ft, from, (from, ""))
+    end for
 
     var changed = true
 
@@ -10402,6 +10567,8 @@ private settle_points(ft: &FrameTrack)
         end for
 
         for s in ft.stores
+            if ft.lent && !leads_on(ft.cx, texpr_type(s.1)) then continue
+
             var vals: Buf[(string, string)] = buf()
 
             addrs(ft, s.1, &vals, 0)
@@ -10416,7 +10583,7 @@ private settle_points(ft: &FrameTrack)
     end while
 end settle_points
 
-private add_point(ft: &FrameTrack, holder: string, p: (string, string)) -> bool = add_point_at(ft, holder, "", p)
+add_point(ft: &FrameTrack, holder: string, p: (string, string)) -> bool = add_point_at(ft, holder, "", p)
 
 // A point, with the field of its holder it sits in (`FrameTrack.fields`). What changes is only whether
 // the holder may hold the address at all, which is what the fixpoint works out.
@@ -10435,7 +10602,7 @@ private add_point_at(ft: &FrameTrack, holder: string, field: string, p: (string,
     true
 end add_point_at
 
-private push_point(out: *Buf[(string, string)], p: (string, string))
+push_point(out: *Buf[(string, string)], p: (string, string))
     for item in *out
         if item.0 == p.0 then return
 
@@ -10461,7 +10628,7 @@ private deref_level(ft: &FrameTrack, level: Buf[(string, string)]) -> Buf[(strin
 end deref_level
 
 // Everything reachable from what the points hold, at any depth past them.
-private reach(ft: &FrameTrack, start: Buf[(string, string)]) -> Buf[(string, string)]
+reach(ft: &FrameTrack, start: Buf[(string, string)]) -> Buf[(string, string)]
     var out: Buf[(string, string)] = buf()
     var level = start
 
@@ -10490,7 +10657,7 @@ end reach
 // says it, and `?` for an address from anywhere else. A field or element in place holds what its
 // value does; a read through a pointer holds what the storage it points at does; a call answers what
 // its summaries say it answers (`answer_points`).
-private addrs(ft: &FrameTrack, e: TExpr, out: *Buf[(string, string)], depth: int)
+addrs(ft: &FrameTrack, e: TExpr, out: *Buf[(string, string)], depth: int)
     if depth > 32
         push_point(out, ("?", ""))
         return
@@ -10546,9 +10713,15 @@ private addrs(ft: &FrameTrack, e: TExpr, out: *Buf[(string, string)], depth: int
                 addrs(ft, left, out, depth + 1)
                 addrs(ft, right, out, depth + 1)
             end if
-        TCall(name, args, ty, _) -> if may_hold_pointer(ft.cx, ty) then answer_points(ft, name, args, ty, out, depth)
-        TVCall(recv, _, args, ty, _) -> if may_hold_pointer(ft.cx, ty) then any_points(ft, with_receiver(recv, args), out, depth)
-        TCallPtr(_, args, _, ty) -> if may_hold_pointer(ft.cx, ty) then any_points(ft, args, out, depth)
+        TCall(name, args, ty, _) ->
+            if ft.lent then link_answer(ft, e, args, ty, out, depth)
+            else if may_hold_pointer(ft.cx, ty) then answer_points(ft, e, name, args, ty, out, depth)
+        TVCall(recv, _, args, ty, _) ->
+            if ft.lent then link_answer(ft, e, with_receiver(recv, args), ty, out, depth)
+            else if may_hold_pointer(ft.cx, ty) then any_points(ft, with_receiver(recv, args), out, depth)
+        TCallPtr(_, args, _, ty) ->
+            if ft.lent then link_answer(ft, e, args, ty, out, depth)
+            else if may_hold_pointer(ft.cx, ty) then any_points(ft, args, out, depth)
         TIntLit(_, _) -> ()
         TStrLit(_) -> ()
         TCStrLit(_) -> ()
@@ -10634,13 +10807,20 @@ end store_targets
 // through an argument, where the callee answers with what it reads that far in (`read_answers_of`).
 // A callee with no body here answers only what it is said to; an object's or a function pointer's
 // answers anything it was handed (`any_points`).
-private answer_points(ft: &FrameTrack, name: string, args: Buf[TExpr], ty: Type, out: *Buf[(string, string)],
+private answer_points(ft: &FrameTrack, e: TExpr, name: string, args: Buf[TExpr], ty: Type, out: *Buf[(string, string)],
                       depth: int)
+    // What it answers from elsewhere, once that is asked (`link_points`).
+    val links = if ft.linked && leads_on(ft.cx, ty) then Some(call_links(ft, e, args.len())) else None
+
+    if links is Some(known) && known.answers then push_point(out, ("?", ""))
+
     for i in 0..<args.len()
         val arg = args[i]
         var level: Buf[(string, string)] = buf()
 
         addrs(ft, arg, &level, depth + 1)
+
+        if links is Some(known) && known.answered[i] then push_led(ft, all_led(ft, level), out)
 
         if answers_arg(ft.cx, name, args, i, ty, false)
             for p in level
@@ -10707,7 +10887,9 @@ private call_points(ft: &FrameTrack, c: TExpr) -> bool
         TCallPtr(_, args, _, _) -> handed = args
         _ -> return false
 
-    var changed = false
+    var changed = ft.linked && link_call(ft, c, handed)
+
+    if ft.lent then return changed
 
     for j in 0..<handed.len()
         val arg = handed[j]
@@ -10876,7 +11058,7 @@ private call_locs(ft: &FrameTrack, c: TExpr, j: usize, steps: int, path: string)
             val asked = with_own(path, made_type(ft.org, args[j]))
 
             for item in (if steps == 0 then keeps_of(ft.cx, name, j) else read_path_of(ft.cx, name, j, steps, asked)).locs
-                out.push(item.loc)
+                out.push(if steps == 0 then item.loc else followed_loc(item, j))
         TVCall(recv, slot, args, _, _) ->
             for item in (if steps == 0 then vcall_keeps(ft.cx, recv, slot, j) else vcall_reads(ft.cx, recv, slot, j))
                 out.push(item.1.loc)
@@ -10886,7 +11068,7 @@ private call_locs(ft: &FrameTrack, c: TExpr, j: usize, steps: int, path: string)
                 val said = made_type(ft.org, with_receiver(recv, args)[j])
 
                 for item in bodies_reads(ft.cx, recv, slot, own, j, steps, with_own(path, said))
-                    out.push(item.1.loc)
+                    out.push(followed_loc(item.1, j))
             end if
         TCallPtr(callee, _, _, _) ->
             for item in (if steps == 0 then pointer_keeps(ft.cx, callee, j) else pointer_reads(ft.cx, callee, j, steps, path))
@@ -11039,7 +11221,7 @@ private path_stop(b: u8) -> bool =
     b == u8('.') || b == u8('[') || b == u8('>') || b == u8('{') || b == u8('?') || b == u8('*') || b == u8(':')
 
 // A local whose type holds no address -- unless a local of the same name elsewhere in the body does.
-private flat_local(ft: &FrameTrack, name: string) -> bool
+flat_local(ft: &FrameTrack, name: string) -> bool
     if !holds_string(ft.flat, name) then return false
 
     for b in ft.binds

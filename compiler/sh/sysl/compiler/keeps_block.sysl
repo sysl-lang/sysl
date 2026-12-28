@@ -334,6 +334,9 @@ private struct BlockTrack
     // The closures it found kept past a turn of the loop that builds them, each with why: their box
     // cannot be built in the frame, whatever their mode (`site_name`).
     turned_out: Buf[(string, string)]
+
+    // Every local with what it was declared with.
+    decls: Buf[(string, TExpr)] = buf()
 end BlockTrack
 
 // Every place one body keeps the address of a block's local where it outlives the block. The entry
@@ -364,6 +367,7 @@ private block_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
 
     walk_block_stmts(f.body, stmt_walk(false, s -> s match
         TRefDecl(n, _, place) -> bt.refs.push((n, place))
+        TVarDecl(n, _, init, _) -> bt.decls.push((n, init))
         _ -> ()))
 
     val base = TWalk(false, e -> block_expr_event(bt, e), w -> block_store(bt, w.place, w.value),
@@ -641,6 +645,12 @@ private roots_of(bt: &BlockTrack, e: TExpr, out: *Buf[string])
             if bt.probe then closure_roots(bt, st.base, args, out)
 
             if may_hold_pointer(bt.cx, texpr_type(e)) then roots_of_all(bt, args, out)
+
+            // A view a scope's job borrows is held by no count, so its array has to last as long as the scope.
+            if !bt.probe
+                for c in 0..<args.len()
+                    if c < st.fields.len() && borrowed_capture(st, st.fields[c].1) then viewed_root(bt, args[c], out, 0)
+            end if
         TLoad(n, ty) ->
             if !may_hold_pointer(bt.cx, ty) then return
 
@@ -701,6 +711,27 @@ private roots_of(bt: &BlockTrack, e: TExpr, out: *Buf[string])
         // Everything else that is made of other values holds what they do (`value_parts`).
         _ -> if may_hold_pointer(bt.cx, texpr_type(e)) then roots_of_all(bt, value_parts(e), out)
 end roots_of
+
+// The array of a block's a value views, or holds a view of (`keeps.sysl`'s `viewed_local`).
+private viewed_root(bt: &BlockTrack, e: TExpr, out: *Buf[string], depth: int)
+    if depth > 16 then return
+
+    *e.kind match
+        TSlice(base, _, _, _, _) ->
+            if !is_array_type(texpr_type(base)) then viewed_root(bt, base, out, depth + 1)
+            else if frame_root_of(bt.refs, base) is Some(root)
+                if bt.sc.home_of(root.0) > 0 then add_root(out, root.0)
+            end if
+        TLoad(n, _) ->
+            for item in bt.decls
+                if item.0 == n then viewed_root(bt, item.1, out, depth + 1)
+        TViewAs(v, _) -> viewed_root(bt, v, out, depth + 1)
+        TField(r, _, _) -> viewed_root(bt, r, out, depth + 1)
+        TStructNew(_, args) ->
+            for x in args
+                viewed_root(bt, x, out, depth + 1)
+        _ -> ()
+end viewed_root
 
 // The variables a closure literal may hold the address of, each as the probe's root: a capture it
 // could hold by reference, read from a local of this body.

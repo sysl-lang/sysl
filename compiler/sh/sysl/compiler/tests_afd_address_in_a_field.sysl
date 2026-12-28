@@ -375,6 +375,147 @@ afd_object_wrapped_twice()
     println(*out)
     """, "0\n")
 
+// A frame that lends `a`, whose `peer` is another of its locals, to `step`.
+private const afd_linked: string = raw"""
+    struct Core
+        pages: *int
+        held: *int
+        peer: *Core
+
+    static var glob: Core = Core(&zero, &zero, null)
+
+    link(c: *Core) = c.peer = &glob
+
+    run()
+        var x = 7
+        var b = Core(&x, &x, null)
+        var a = Core(&x, &x, null)
+
+        a.peer = &b
+        step(&a)
+
+    """
+
+@test("a callee that points what it is handed at module storage, and stores an address there, lets it out")
+afd_callee_links_outside()
+    afd_refused([afd_linked + raw"""
+    step(c: *Core)
+        c.peer = &glob
+        c.peer.held = c.pages
+    """, afd_linked + raw"""
+    step(c: *Core)
+        link(c)
+        c.peer.held = c.pages
+    """, afd_linked + raw"""
+    step(c: *Core)
+        c.peer.peer = &glob
+        c.peer.peer.held = c.pages
+    """], "'step' lets what it reads through its parameter 'c' outlive the call")
+end afd_callee_links_outside
+
+// The same frame, doing `frame` once `a.peer` holds `&b`. `move` stores through `peer`, and `far` a step further.
+private afd_linking(decls: string, frame: string) -> string = afd_linking_head + decls + raw"""
+
+    run()
+        var x = 7
+        var b = Core(&x, &x, null)
+        var a = Core(&x, &x, null)
+
+        a.peer = &b
+
+    """ + frame + raw"""
+
+        println(*a.pages)
+    end run
+
+    run()
+    """
+
+private const afd_linking_head: string = raw"""
+    struct Core
+        pages: *int
+        held: *int
+        peer: *Core
+
+    static var glob: Core = Core(&zero, &zero, null)
+
+    move(c: *Core) = c.peer.held = c.pages
+    far(c: *Core) = c.peer.peer.held = c.pages
+
+    """
+
+private const afd_link_then_move: string = "    link(&a)\n    move(&a)\n"
+private const afd_moved: string = "'move' lets what it reads through its parameter 'c' outlive the call (it is stored in " +
+    "'c.peer.held'), and what is read through '&"
+
+@test("module storage linked in by one callee is seen by the next, wherever the address of it was found")
+afd_links_found()
+    afd_refused([afd_linking("link(c: *Core) = c.peer = &glob", afd_link_then_move),
+        afd_linking("static var gp: *Core = &glob\nlink(c: *Core) = c.peer = gp", afd_link_then_move),
+        afd_linking("find(n: int) -> *Core = if n == 0 then &glob else find(n - 1)\nlink(c: *Core) = c.peer = find(3)",
+                    afd_link_then_move),
+        afd_linking("struct Way\n    to: *Core\nstatic var gw: Way = Way(&glob)\njoin(c: *Core, w: *Way) = c.peer = w.to\n" +
+                    "link(c: *Core) = join(c, &gw)", afd_link_then_move),
+        afd_linking("struct Hold\n    inner: Core\n    n: int\nstatic var table: Buf[&Hold] = buf()\n" +
+                    "link(c: *Core) = c.peer = &table[0].inner",
+                    "    table.push(Hold(Core(&zero, &zero, null), 1))\n" + afd_link_then_move),
+        afd_linking("the_glob() -> *Core = &glob", "    a.peer = the_glob()\n    move(&a)\n")], afd_moved + "a'")
+end afd_links_found
+
+@test("module storage linked in by a branch, a loop, a local, a pattern, or a callee that calls itself")
+afd_links_on_the_way()
+    afd_refused([afd_linking("link(c: *Core)\n    var to = c.peer\n\n    if c.held == null then to = &glob\n\n    c.peer = to\n",
+                             afd_link_then_move),
+        afd_linking("struct Way\n    to: *Core\nfill(w: *Way) = w.to = &glob\n" +
+                    "link(c: *Core)\n    var w = Way(null)\n\n    fill(&w)\n    c.peer = w.to\n", afd_link_then_move),
+        afd_linking("enum Where\n    Here\n    There(to: *Core)\nwhere_to(n: int) -> Where = if n == 0 then Here else There(&glob)\n" +
+                    "link(c: *Core) = where_to(1) match\n    There(to) -> c.peer = to\n    Here -> ()\n", afd_link_then_move),
+        afd_linking("link(c: *Core, n: int)\n    if n == 0 then c.peer = &glob else again(c, n - 1)\n" +
+                    "again(c: *Core, n: int) = link(c, n)", "    link(&a, 2)\n    move(&a)\n")], afd_moved + "a'")
+    afd_refused([afd_linking("link(c: *Core)\n    var p = c\n\n    while p.peer != null\n        p = p.peer\n\n    p.peer = &glob\n",
+                             "    link(&a)\n    far(&a)\n"),
+        afd_linking("link(c: Core) = c.peer.peer = &glob", "    link(a)\n    far(&a)\n")],
+        "'far' lets what it reads through its parameter 'c' outlive the call")
+end afd_links_on_the_way
+
+@test("module storage linked in by a closure, a trait's object, or a call through a pointer")
+afd_links_by_a_call()
+    afd_refused([afd_linking("link(c: *Core)\n    val f = () -> c.peer = &glob\n\n    f()\n", afd_link_then_move),
+        afd_linking("with(f: &Fn() -> unit) = f()", "    with(() -> a.peer = &glob)\n    move(&a)\n"),
+        afd_linking("trait Linker\n    join(self, c: *Core)\nstruct G\n    n: int\nimpl Linker for G\n" +
+                    "    join(self, c: *Core) = c.peer = &glob\nlink(c: *Core, l: &Linker) = l.join(c)",
+                    "    link(&a, G(1))\n    move(&a)\n"),
+        afd_linking("link(c: *Core) = c.peer = &glob\ngo(c: *Core, f: *extern(*Core) -> unit) = f(c)",
+                    "    go(&a, &link)\n    move(&a)\n")], afd_moved + "a'")
+end afd_links_by_a_call
+
+@test("module storage linked into one local and copied to another is reached from the other")
+afd_links_copied()
+    afd_refused([afd_linking("link(c: *Core) = c.peer = &glob", "    link(&a)\n    b.peer = a.peer\n    move(&b)\n")],
+                afd_moved + "b'")
+
+@test("a callee that links nothing an address can be stored through, or links elsewhere, lets nothing out")
+afd_links_nothing()
+    afd_prints(afd_linking("link(c: *Core) = c.held = &zero", afd_link_then_move), "7\n")
+    afd_prints(afd_linking("link(c: *Core, d: *Core) = c.peer = d", "    link(&a, &b)\n    move(&a)\n"), "7\n")
+    afd_prints(afd_linking("link(c: *Core)\n    glob.peer = &glob\n    println(*c.pages)\n", afd_link_then_move), "7\n7\n")
+    afd_prints(afd_linking("link(c: *Core) = c.peer = &glob",
+                           "    var d = Core(&zero, &zero, null)\n\n    link(&d)\n    move(&a)\n"), "7\n")
+    afd_prints(afd_linking("find() -> *Core = &glob\nlink(c: *Core) = println(*find().pages + *c.pages)",
+                           afd_link_then_move), "7\n7\n")
+end afd_links_nothing
+
+// Each call's argument is the call inside it, so following an argument twice at each would take 2^28 steps.
+@test("what a long chain of calls answers is followed once along the chain")
+afd_links_along_a_chain()
+    var chain = "&a"
+
+    for i in 0..<28 do chain = s"pick($chain, &b)"
+
+    afd_prints(afd_linking("pick(c: *Core, d: *Core) -> *Core = if c.peer == null then d else c",
+                           s"    b.peer = &a\n\n    val p = $chain\n\n    move(p)\n"), "7\n")
+end afd_links_along_a_chain
+
 // -- the address of a part of what a place held -------------------------------------------------------
 
 @test("the address of a part of what a place holds is let out though the place is written over")
