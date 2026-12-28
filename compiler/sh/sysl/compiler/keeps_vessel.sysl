@@ -478,3 +478,66 @@ private made_answer(cx: &KeepsCx, name: string, depth: int) -> bool
     cx.made.put(key, ok)
     ok
 end made_answer
+
+// Whether every answer of a function is an object it made, whatever was put in the object: `inner(up) = Sc(Some(up))`
+// answers one that leads to `up`, and never `up` itself.
+answers_new_box(cx: &KeepsCx, name: string, depth: int = 0) -> bool
+    val found = cx.find(name)
+
+    if found.is_none() || depth > 8 then return false
+
+    val g = found.unwrap()
+    val key = s"+$name"
+
+    cx.made.get(key) match
+        Some(v) -> return v
+        None -> ()
+
+    cx.made.put(key, false)
+
+    val answers: Buf[TExpr] = buf()
+
+    walk_block_stmts(g.body, stmt_walk(false, s -> s match
+        TReturn(v) -> if v.is_some() then answers.push(v.unwrap())
+        _ -> ()))
+
+    if g.body.result.is_some() then answers.push(g.body.result.unwrap())
+
+    var ok = !answers.is_empty()
+
+    for v in answers
+        if ok && !new_box(cx, g, v, depth + 1) then ok = false
+
+    cx.made.put(key, ok)
+    ok
+end answers_new_box
+
+private new_box(cx: &KeepsCx, f: TFunc, e: TExpr, depth: int) -> bool
+    if depth > 8 then return false
+
+    *e.kind match
+        TBox(_, _) -> true
+        TCall(name, _, _, _) -> answers_new_box(cx, name, depth + 1)
+        TLoad(n, _) ->
+            val u = uses_of(cx, f, n)
+
+            if !u.declared || u.other then return false
+
+            for v in u.values
+                if !new_box(cx, f, v, depth + 1) then return false
+
+            true
+        TSeq(exprs) -> !exprs.is_empty() && new_box(cx, f, exprs[exprs.len() - 1], depth + 1)
+        TBlockExpr(b) -> new_box_of(cx, f, b, depth)
+        TIf(_, then_block, else_block, _) ->
+            else_block.is_some() && new_box_of(cx, f, then_block, depth) && new_box_of(cx, f, else_block.unwrap(), depth)
+        TMatch(_, arms, _) ->
+            for arm in arms
+                if !new_box_of(cx, f, arm.body, depth) then return false
+
+            true
+        _ -> false
+end new_box
+
+private new_box_of(cx: &KeepsCx, f: TFunc, b: TBlock, depth: int) -> bool =
+    b.result.is_some() && new_box(cx, f, b.result.unwrap(), depth + 1)
