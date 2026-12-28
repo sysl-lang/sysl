@@ -92,12 +92,10 @@ struct FpaSum
     promises: Buf[CallPromise]
 
     // **Module storage a caller reaches by way of the call**, which `foreign` does not say: where in the answer
-    // its address sits, and where a heap object that holds it was stored through a parameter; and, by parameter,
-    // the paths stored in such storage here. In a body all of it is the root `o`, module storage as `g` is. Only
-    // where that is followed (`Fpa.links`).
-    outer: Buf[Buf[FStep]] = buf()
-    outer_at: Buf[(usize, Buf[FStep])] = buf()
-    into_outer: Buf[(usize, Buf[FStep])] = buf()
+    // its address sits, and where it was stored through a parameter, itself or in a heap object that holds it; each
+    // with the root it has here (`module_root`). Only where that is followed (`Fpa.links`).
+    outer: Buf[(Buf[FStep], string)] = buf()
+    outer_at: Buf[(usize, Buf[FStep], string)] = buf()
 end FpaSum
 
 // The analysis of a whole program, with the tables that name steps, paths, roots and pairs of them by
@@ -148,7 +146,13 @@ struct Fpa
     // **Whether what a body lets out by the way is followed besides** (`fpa_let_out_at`): what a callee stores of
     // one parameter back in what that parameter itself reaches, and module storage a call answers (`FpaSum.outer`).
     // Every other question is answered without either, since neither lets a parameter's own value outlive a call.
+    //
+    // **Then a store through a pointer says where in what that points at it lands** (`through_of`), so that one
+    // field linked to module storage is told apart from the next, and an address of module storage says the type
+    // of what it points at (`module_root`), so that a box, whose interior is one cell, is not taken for storage
+    // whose address it merely holds. `inside` is the types each of those holds in place.
     links: bool = false
+    inside: Map[string, Buf[string]] = map()
 
     // The analysis, which is alive for as long as anything asks this one a question.
     an(&self) -> &Analysis = self.owner.get().unwrap()
@@ -613,7 +617,6 @@ private summarize(fb: &FBody) -> &FpaSum
         end if
 
     summarize_lent(fb, sum)
-    summarize_outer(fb, sum)
 
     var seen: Map[string, bool] = map()
 
@@ -650,10 +653,9 @@ private written_through(fb: &FBody, sum: &FpaSum, name: string, dest: usize, at:
 
         i += 1
 
-        if a.root == "g" && !deep
-            sum_foreign(fb.fx(), sum, dest, at)
-        else if is_module(a)
-            if fb.fx().links then sum_outer(fb.fx(), sum, &sum.outer_at, dest, if deep then inside else at)
+        if is_module(a)
+            if fb.fx().links then sum_outer_at(fb.fx(), sum, dest, if deep then inside else at, a.root)
+            else if !deep then sum_foreign(fb.fx(), sum, dest, at)
         else if a.root.starts_with("p")
             val src = param_of(a.root)
 
@@ -705,15 +707,6 @@ private summarize_lent(fb: &FBody, sum: &FpaSum)
         end if
 end summarize_lent
 
-// The parameter paths stored in module storage a call answered (`FpaSum.into_outer`), likewise.
-private summarize_outer(fb: &FBody, sum: &FpaSum)
-    if !fb.cells.has("$outer") then return
-
-    for a in reachable(fb, cell(fb, "$outer"))
-        if a.root.starts_with("p")
-            sum_outer(fb.fx(), sum, &sum.into_outer, param_of(a.root), without_tilde(a.path))
-end summarize_outer
-
 // What the answer is made of: a parameter's value where it sits, and through each heap object it
 // holds, what that object holds, one `*` further in. Inside a heap object the place is the object
 // itself, whatever deeper: its interior is one cell (M28) -- except a raw-pointer or view field of a
@@ -730,7 +723,7 @@ private answer_from(fb: &FBody, sum: &FpaSum, atoms: Buf[FAtom], prefix: Buf[FSt
         if a.root.starts_with("p")
             sum_answer(fb.fx(), sum, param_of(a.root), a.pid, a.path, o)
         else if is_module(a)
-            if fb.fx().links then sum_module_answer(fb.fx(), sum, o)
+            if fb.fx().links then sum_outer(fb.fx(), sum, o, a.root)
         else if a.root.starts_with("h:")
             sum_fresh(fb.fx(), sum, o)
 
@@ -752,30 +745,178 @@ private val SEEN_FRESH: u64 = 4 << 60
 private val SEEN_LENT: u64 = 5 << 60
 private val SEEN_FOREIGN: u64 = 6 << 60
 private val SEEN_OUTER: u64 = 7 << 60
+private val SEEN_OUTER_AT: u64 = 8 << 60
 
-// Module storage's address: named in the body, or come to by a call (`FpaSum.outer`).
-private is_module(a: FAtom) -> bool = a.root == "g" || a.root == "o"
-
-private sum_module_answer(fx: &Fpa, sum: &FpaSum, off: Buf[FStep])
-    val k = SEEN_OUTER | u64(path_id(fx, off))
+private sum_outer(fx: &Fpa, sum: &FpaSum, off: Buf[FStep], root: string)
+    val k = SEEN_OUTER | u64(pair_id(fx, root_id(fx, root), path_id(fx, off)))
 
     if sum.seen.has(k) then return
 
     sum.seen.put(k, true)
-    sum.outer.push(off)
-    sum.size += 1
-end sum_module_answer
-
-// A parameter and a path through it, once in the list it is of.
-private sum_outer(fx: &Fpa, sum: &FpaSum, list: *Buf[(usize, Buf[FStep])], i: usize, path: Buf[FStep])
-    val id = path_id(fx, path)
-
-    for item in *list
-        if item.0 == i && path_id(fx, item.1) == id then return
-
-    list.push((i, path))
+    sum.outer.push((off, root))
     sum.size += 1
 end sum_outer
+
+private sum_outer_at(fx: &Fpa, sum: &FpaSum, dest: usize, at: Buf[FStep], root: string)
+    val k = SEEN_OUTER_AT | (u64(dest) << 32) | u64(pair_id(fx, root_id(fx, root), path_id(fx, at)))
+
+    if sum.seen.has(k) then return
+
+    sum.seen.put(k, true)
+    sum.outer_at.push((dest, at, root))
+    sum.size += 1
+end sum_outer_at
+
+// -- module storage, by what it is of -----------------------------------------------------------------
+
+// Module storage's address: `g`, or `g:` and the type it points at, or into, where that is known.
+private is_module(a: FAtom) -> bool = a.root == "g" || a.root.starts_with(TypedModule)
+
+private val TypedModule = "g:"
+
+// The root of an address of module storage that is, or is inside, a value of type `t`.
+private module_root(fx: &Fpa, t: Type) -> string
+    if !is_told_apart(t) then return "g"
+
+    val key = type_key(t)
+
+    if !fx.inside.has(key)
+        var names: Buf[string] = buf()
+
+        types_inside(t, &names)
+        fx.inside.put(key, names)
+    end if
+
+    TypedModule + key
+end module_root
+
+// Whether storage of a type is known by it: not one that stands for others.
+private is_told_apart(t: Type) -> bool = t match
+    Struct(_) -> true
+    Enum(_) -> true
+    Ptr(_, _, _) -> true
+    Ref(_, _, _) -> true
+    Slice(_, _) -> true
+    Array(_, elem, _) -> is_told_apart(*elem)
+    _ -> false
+
+// Every type a value of `t` holds in place, itself among them, or `?` where one is open.
+private types_inside(t: Type, names: *Buf[string])
+    val key = type_key(t)
+
+    for n in *names
+        if n == key then return
+
+    names.push(key)
+
+    t match
+        Abstract(_, _) | Trait(_, _, _) | Unknown -> names.push("?")
+        Volatile(inner) -> types_inside(*inner, names)
+        Array(_, elem, _) -> types_inside(*elem, names)
+        Vector(_, elem, _) -> types_inside(*elem, names)
+        Pack(elems) ->
+            for x in elems
+                types_inside(x, names)
+        Struct(d) ->
+            for item in d.fields
+                types_inside(item.1, names)
+        Results(d) ->
+            for item in d.fields
+                types_inside(item.1, names)
+        Enum(d) ->
+            for v in d.variants
+                for item in v.fields
+                    types_inside(item.1, names)
+        Constrained(d) -> types_inside(d.base, names)
+        _ -> ()
+end types_inside
+
+// Whether an address is one a pointer to a `key` may be: any but module storage's of a type that holds no `key`.
+private may_aim_at(fx: &Fpa, a: FAtom, key: string) -> bool
+    if key == "" || !a.root.starts_with(TypedModule) then return true
+
+    fx.inside.get(a.root[TypedModule.bytes.len..<a.root.bytes.len]) match
+        Some(names) -> holds_string(names, key) || holds_string(names, "?")
+        None -> true
+end may_aim_at
+
+// **What a pointer read somewhere may be, by what it points at**: module storage no such pointer points at is
+// dropped, and what is known of it no closer is known by the pointer. One a cast answers is known by the cast.
+private aimed(fb: &FBody, e: TExpr, v: Buf[FAtom]) -> Buf[FAtom]
+    val into = texpr_type(e) match
+        Ptr(inner, _, _) -> *inner
+        Slice(elem, _) -> *elem
+        _ -> return v
+
+    if !is_told_apart(into) then return v
+
+    val fx = fb.fx()
+    val key = type_key(into)
+    val cast = *e.kind match
+        TCast(_, _) -> true
+        _ -> false
+    var out: Buf[FAtom] = buf()
+
+    for a in v
+        if !is_module(a) then out.push(a)
+        else if cast || a.root == "g" then out.push(atom(fb, a.off, module_root(fx, into), a.path))
+        else if may_aim_at(fx, a, key) then out.push(a)
+
+    out
+end aimed
+
+// **Where in what a pointer points at a place is**, for a store through it: what the pointer points at (`^`, with
+// the type), then the fields and elements from there, all in place. Nothing for a place in a local's own storage.
+private through_of(fb: &FBody, place: TExpr) -> Buf[FStep]
+    val none: Buf[FStep] = buf()
+
+    *place.kind match
+        TLoad(name, _) -> fb.refs.get(name) match
+            Some(p) -> through_of(fb, p)
+            None -> none
+        TDeref(op, _) -> aim_step(fb, texpr_type(op))
+        TField(recv, index, ty) ->
+            val rt = texpr_type(recv)
+            val from = if pointee_of(rt).is_some() && !is_slice_t(rt) then aim_step(fb, rt) else through_of(fb, recv)
+
+            if from.is_empty() then none else concat(from, one_step(typed_step(fb, s".$index", field_nominal(ty), ty)))
+        TIndex(recv, _, ty) ->
+            val rt = texpr_type(recv)
+
+            if !is_array_t(rt) then return aim_step(fb, rt)
+
+            val from = through_of(fb, recv)
+
+            if from.is_empty() then none else concat(from, one_step(typed_step(fb, "[]", nominal(ty), ty)))
+        _ -> none
+end through_of
+
+private aim_step(fb: &FBody, pointer: Type) -> Buf[FStep]
+    val key = pointee_of(pointer) match
+        Some(t) -> if is_told_apart(t) then type_key(t) else ""
+        None -> ""
+
+    one_step(step(fb, AimMark, key))
+end aim_step
+
+private val AimMark = "^"
+
+// Where the part of a written path that `through_of` made begins, or its length.
+private aim_mark(at: Buf[FStep]) -> usize
+    for i in 0..<at.len()
+        if at[i].s == AimMark then return i
+
+    at.len()
+end aim_mark
+
+private from_step(p: Buf[FStep], n: usize) -> Buf[FStep]
+    var out: Buf[FStep] = buf()
+
+    for i in n..<p.len()
+        out.push(p[i])
+
+    out
+end from_step
 
 private sum_kept(fx: &Fpa, sum: &FpaSum, i: usize, path: Buf[FStep])
     if covered(fx, &sum.seen, SEEN_KEPT | (u64(i) << 32), without_tilde(path)) then return
@@ -1256,7 +1397,8 @@ private project_one(fb: &FBody, a: FAtom, st: FStep, out: *Buf[FAtom])
     if a.root.starts_with("p")
         out.push(at_place(fb, buf(), a, extend(a.path, st)))
     else if is_module(a)
-        out.push(a)
+        // What module storage holds is an address from anywhere else.
+        out.push(if a.root != "g" && st.s == "*" then atom(fb, buf(), "g", buf()) else a)
     else
         // An address: what the storage it points at holds, at the place it points.
         if st.s == "*"
@@ -1721,6 +1863,17 @@ private types_along(fx: &Fpa, root: Type, path: Buf[FStep]) -> Option[Buf[Type]]
 
         var next: Buf[Type] = buf()
 
+        // What a pointer points at, said by a store through it (`through_of`).
+        if st.s == AimMark
+            for t in cur
+                if step_type(t, "*") is Some(got) then next.push(got)
+
+            if next.is_empty() then return None
+
+            cur = next
+            continue
+        end if
+
         for t in cur
             val got = step_type(t, st.s)
 
@@ -2172,7 +2325,9 @@ private eval(fb: &FBody, e: TExpr) -> Buf[FAtom]
         TCast(operand, _) -> eval(fb, operand)
         _ -> eval_kind(fb, e)
 
-    if v.is_empty() then v else if fpa_holds(fb.fx(), texpr_type(e)) then distinct(v) else buf()
+    if v.is_empty() then v
+    else if !fpa_holds(fb.fx(), texpr_type(e)) then buf()
+    else distinct(if fb.fx().links then aimed(fb, e, v) else v)
 end eval
 
 // A string an operator builds is bytes of its own; any other operator's value may be made of whatever
@@ -2301,13 +2456,15 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
         else if op == "slot_pop" && vals.len() == 2 && fpa_holds(fb.fx(), elem) then
             project(fb, vals[0], typed_step(fb, "*", nominal(elem), elem))
         else
-            if op == "slot_place" && vals.len() > 2 then store_at(fb, vals[0], vals[2])
+            val through = if fb.fx().links && !args.is_empty() then aim_step(fb, texpr_type(args[0])) else buf()
 
-            if op == "slot_put" && vals.len() == 2 then store_at(fb, vals[0], vals[1])
+            if op == "slot_place" && vals.len() > 2 then store_at(fb, vals[0], vals[2], through)
+
+            if op == "slot_put" && vals.len() == 2 then store_at(fb, vals[0], vals[1], through)
 
             // A run's slots each hold an element read out of it, as `src[k]` reads one.
             if op == "slot_place_run" && vals.len() > 2 && fpa_holds(fb.fx(), elem) then
-                store_at(fb, vals[0], distinct(project(fb, vals[2], typed_step(fb, "*", nominal(elem), elem))))
+                store_at(fb, vals[0], distinct(project(fb, vals[2], typed_step(fb, "*", nominal(elem), elem))), through)
 
             buf()
     TAtomic(_, address, ops, _, _, _) ->
@@ -2860,7 +3017,9 @@ private addr(fb: &FBody, place: TExpr) -> Buf[FAtom] = *place.kind match
     // Module storage declared of a type that holds no address is given none by a store through a pointer to it: the
     // four words a `Buf` never given storage reads as its core are such (`sysl.buf`'s `NoCore`).
     TGlobal(_, ty, _) ->
-        if fb.fx().links && !fpa_holds(fb.fx(), ty) then buf() else single(atom(fb, buf(), "g", buf()))
+        if !fb.fx().links then single(atom(fb, buf(), "g", buf()))
+        else if fpa_holds(fb.fx(), ty) then single(atom(fb, buf(), module_root(fb.fx(), ty), buf()))
+        else buf()
     TField(recv, index, ty) ->
         val rt = texpr_type(recv)
         val st = typed_step(fb, s".$index", field_nominal(ty), ty)
@@ -2921,12 +3080,17 @@ private store(fb: &FBody, place: TExpr, v: Buf[FAtom])
 
     watch_at(fb, node_id(place))
 
-    if !held.is_empty() then store_at(fb, at, held)
+    if !held.is_empty()
+        val through = if fb.fx().links && captured_variable(fb, place).is_none() then through_of(fb, place) else buf()
+
+        store_at(fb, at, held, through)
+    end if
 end store
 
 // A value stored at each address: into what a local or a heap object holds there, through a
-// parameter, or into module storage.
-private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom])
+// parameter, or into module storage. `through` is where in what the address points at (`through_of`), which a
+// local's or a heap object's address says itself.
+private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom], through: Buf[FStep] = buf())
     if v.is_empty() then return
 
     for a in at
@@ -2943,7 +3107,8 @@ private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom])
             // along the address's path points (`.0` for the pointer a handle holds in its first
             // field), or anywhere inside that; a value of the parameter stored back into what it points
             // at is not kept by that.
-            val at_path = if inside then extend(a.path, tilde_step()) else a.path
+            val aimed_at = if inside then extend(a.path, tilde_step()) else a.path
+            val at_path = if through.is_empty() then aimed_at else concat(aimed_at, through)
             val at_id = path_id(fb.fx(), at_path)
             var out: Buf[FAtom] = buf()
 
@@ -2961,9 +3126,6 @@ private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom])
 
             add_to(fb, dest_cell(fb, dest, at_path, at_id), held)
             note_let_out(fb, held)
-        else if a.root == "o"
-            add_to(fb, "$outer", v)
-            note_let_out(fb, v)
         else
             keep(fb, v)
 end store_at
@@ -3275,9 +3437,6 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
         for p in sum.lent[k]
             lend(fb, argument_along(fb, args, argv, k, p, &memo))
 
-        for item in sum.into_outer
-            if item.0 == k then store_at(fb, single(atom(fb, buf(), "o", buf())), argument_along(fb, args, argv, k, item.1, &memo))
-
         // What the answer cannot hold by its type is not answered (M35). A path through a pointer is
         // left as the summary says: through a box it reaches what the box holds, whose type is not the
         // argument's, and a raw pointer may point into a box too -- `Buf`'s `&*self.core` is the
@@ -3307,6 +3466,12 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
 
         for g in groups
             if g.0 != d || g.2.is_empty() then continue
+
+            // One that says where in what is pointed at it lands is a place of its own.
+            if aim_mark(g.1) < g.1.len()
+                store_through(fb, argv[d], g.1, g.2, &memo)
+                continue
+            end if
 
             for a in written_at(fb, argv[d], g.1, &memo)
                 if !place_of.has(a.key)
@@ -3340,13 +3505,13 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
         if w.0 < argv.len()
             var memo: Map[u32, Buf[FAtom]] = map()
 
-            store_at(fb, written_at(fb, argv[w.0], w.1, &memo), single(atom(fb, buf(), "o", buf())))
+            store_through(fb, argv[w.0], w.1, single(atom(fb, buf(), w.2, buf())), &memo)
         end if
 
     for o in sum.outer
-        val held = single(atom(fb, buf(), "o", buf()))
+        val held = single(atom(fb, buf(), o.1, buf()))
 
-        if has_deref(o) then into_made(fb, blob, o, held) else join_into(&out, placed(fb, held, o))
+        if has_deref(o.0) then into_made(fb, blob, o.0, held) else join_into(&out, placed(fb, held, o.0))
 
     for o in sum.fresh
         val k = inside_kind(o)
@@ -3405,6 +3570,32 @@ private written_at(fb: &FBody, v: Buf[FAtom], at: Buf[FStep], memo: *Map[u32, Bu
 
     along_shared(fb, v, at, memo)
 end written_at
+
+// **A callee's store that says where in what a pointer points at it lands** (`through_of`): the pointer is the
+// argument read along the path before that, and the place is stepped to from there. What a heap object stored
+// there holds (`~` at the end) is anywhere in what is stored at that place.
+private store_through(fb: &FBody, v: Buf[FAtom], at: Buf[FStep], held: Buf[FAtom], memo: *Map[u32, Buf[FAtom]])
+    val mark = aim_mark(at)
+
+    if mark == at.len()
+        store_at(fb, written_at(fb, v, at, memo), held)
+        return
+    end if
+
+    val whole = without_tilde(at)
+    val key = at[mark].n
+    val vals = if whole.len() < at.len() then anywhere_in(fb, held) else held
+    val through = from_step(whole, mark)
+    var place: Buf[FAtom] = buf()
+
+    for a in written_at(fb, v, prefix_of(at, mark), memo)
+        if may_aim_at(fb.fx(), a, key) then place.push(a)
+
+    for i in mark + 1..<whole.len()
+        place = addr_step(fb, place, whole[i])
+
+    store_at(fb, place, vals, through)
+end store_through
 
 private has_box_step(p: Buf[FStep]) -> bool
     for st in p
