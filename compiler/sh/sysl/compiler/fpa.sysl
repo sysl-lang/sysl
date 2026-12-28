@@ -90,6 +90,14 @@ struct FpaSum
     // What a caller is promised of each parameter (`call_promise`). The paths above say what the body
     // does; a call is held to the promise, as every caller is by the keeps analysis (`apply_inner`).
     promises: Buf[CallPromise]
+
+    // **Module storage a caller reaches by way of the call**, which `foreign` does not say: where in the answer
+    // its address sits, and where a heap object that holds it was stored through a parameter; and, by parameter,
+    // the paths stored in such storage here. In a body all of it is the root `o`, module storage as `g` is. Only
+    // where that is followed (`Fpa.links`).
+    outer: Buf[Buf[FStep]] = buf()
+    outer_at: Buf[(usize, Buf[FStep])] = buf()
+    into_outer: Buf[(usize, Buf[FStep])] = buf()
 end FpaSum
 
 // The analysis of a whole program, with the tables that name steps, paths, roots and pairs of them by
@@ -136,6 +144,11 @@ struct Fpa
     // The captures a closure's body assigns, or stores in a part of (`captured_key`): each is a variable of the
     // body that wrote the closure, held by reference.
     assigned: Map[string, bool]
+
+    // **Whether what a body lets out by the way is followed besides** (`fpa_let_out_at`): what a callee stores of
+    // one parameter back in what that parameter itself reaches, and module storage a call answers (`FpaSum.outer`).
+    // Every other question is answered without either, since neither lets a parameter's own value outlive a call.
+    links: bool = false
 
     // The analysis, which is alive for as long as anything asks this one a question.
     an(&self) -> &Analysis = self.owner.get().unwrap()
@@ -186,9 +199,20 @@ struct FBody
     // has grown, which says whether a path followed earlier is still what following it would give.
     rooted: int
 
+    // What each store and call lets out, while that is being asked (`fpa_let_out_at`).
+    watch: Option[&FLetOut] = None
+
     // The whole-program analysis, which is alive for as long as any of its bodies is walked.
     fx(&self) -> &Fpa = self.owner.get().unwrap()
 end FBody
+
+// The storage of a body's own -- a local's, a heap object's -- that each store in it (by its place's node) and
+// each call (by its own) puts the address of in module storage or in what a parameter reaches, whatever the
+// address is held in there. `at` is the one under way.
+struct FLetOut
+    at: usize
+    by: Map[usize, Buf[string]]
+end FLetOut
 
 // **What one application of a summary at a call was made from, and what it answered**: the summary
 // by its size (a function's summary is only ever replaced by a larger one), each argument's atoms by
@@ -204,7 +228,7 @@ struct FApplied
 
 // Every function's summary, callees first; a function whose summary grows sends its callers round
 // again until none does.
-fpa_analyze(a: &Analysis, funcs: Buf[TFunc]) -> &Fpa
+fpa_analyze(a: &Analysis, funcs: Buf[TFunc], links: bool = false) -> &Fpa
     var index: Map[string, usize] = map()
 
     for i in 0..<funcs.len()
@@ -212,7 +236,7 @@ fpa_analyze(a: &Analysis, funcs: Buf[TFunc]) -> &Fpa
 
     // One box every walk shares, so the walk counter a cell's `read` is stamped with is one count.
     val fx: &Fpa = Fpa(a, funcs, index, buf(), map(), map(), 0, fpa_tracing(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), 0, map(), map(),
-                       destructors_by_type(a), map(), map())
+                       destructors_by_type(a), map(), map(), links)
 
     // The steps every walk takes, first, so the constants below name them.
     step_in(fx, "~", "", 0)
@@ -589,6 +613,7 @@ private summarize(fb: &FBody) -> &FpaSum
         end if
 
     summarize_lent(fb, sum)
+    summarize_outer(fb, sum)
 
     var seen: Map[string, bool] = map()
 
@@ -625,14 +650,16 @@ private written_through(fb: &FBody, sum: &FpaSum, name: string, dest: usize, at:
 
         i += 1
 
-        if a.root == "g"
-            if !deep then sum_foreign(fb.fx(), sum, dest, at)
+        if a.root == "g" && !deep
+            sum_foreign(fb.fx(), sum, dest, at)
+        else if is_module(a)
+            if fb.fx().links then sum_outer(fb.fx(), sum, &sum.outer_at, dest, if deep then inside else at)
         else if a.root.starts_with("p")
             val src = param_of(a.root)
 
             if !deep
                 sum_write(fb.fx(), sum, dest, src, a.path, at)
-            else if src != dest || between_captures(fb, dest, a.path, at)
+            else if src != dest || fb.fx().links || between_captures(fb, dest, a.path, at)
                 if a.path.is_empty() && !asked && dest < fb.f.params.len()
                     reach = reach_at(fb.fx(), fb.f.params[dest].1, at)
                     asked = true
@@ -678,6 +705,15 @@ private summarize_lent(fb: &FBody, sum: &FpaSum)
         end if
 end summarize_lent
 
+// The parameter paths stored in module storage a call answered (`FpaSum.into_outer`), likewise.
+private summarize_outer(fb: &FBody, sum: &FpaSum)
+    if !fb.cells.has("$outer") then return
+
+    for a in reachable(fb, cell(fb, "$outer"))
+        if a.root.starts_with("p")
+            sum_outer(fb.fx(), sum, &sum.into_outer, param_of(a.root), without_tilde(a.path))
+end summarize_outer
+
 // What the answer is made of: a parameter's value where it sits, and through each heap object it
 // holds, what that object holds, one `*` further in. Inside a heap object the place is the object
 // itself, whatever deeper: its interior is one cell (M28) -- except a raw-pointer or view field of a
@@ -693,6 +729,8 @@ private answer_from(fb: &FBody, sum: &FpaSum, atoms: Buf[FAtom], prefix: Buf[FSt
 
         if a.root.starts_with("p")
             sum_answer(fb.fx(), sum, param_of(a.root), a.pid, a.path, o)
+        else if is_module(a)
+            if fb.fx().links then sum_module_answer(fb.fx(), sum, o)
         else if a.root.starts_with("h:")
             sum_fresh(fb.fx(), sum, o)
 
@@ -713,6 +751,31 @@ private val SEEN_WRITE: u64 = 3 << 60
 private val SEEN_FRESH: u64 = 4 << 60
 private val SEEN_LENT: u64 = 5 << 60
 private val SEEN_FOREIGN: u64 = 6 << 60
+private val SEEN_OUTER: u64 = 7 << 60
+
+// Module storage's address: named in the body, or come to by a call (`FpaSum.outer`).
+private is_module(a: FAtom) -> bool = a.root == "g" || a.root == "o"
+
+private sum_module_answer(fx: &Fpa, sum: &FpaSum, off: Buf[FStep])
+    val k = SEEN_OUTER | u64(path_id(fx, off))
+
+    if sum.seen.has(k) then return
+
+    sum.seen.put(k, true)
+    sum.outer.push(off)
+    sum.size += 1
+end sum_module_answer
+
+// A parameter and a path through it, once in the list it is of.
+private sum_outer(fx: &Fpa, sum: &FpaSum, list: *Buf[(usize, Buf[FStep])], i: usize, path: Buf[FStep])
+    val id = path_id(fx, path)
+
+    for item in *list
+        if item.0 == i && path_id(fx, item.1) == id then return
+
+    list.push((i, path))
+    sum.size += 1
+end sum_outer
 
 private sum_kept(fx: &Fpa, sum: &FpaSum, i: usize, path: Buf[FStep])
     if covered(fx, &sum.seen, SEEN_KEPT | (u64(i) << 32), without_tilde(path)) then return
@@ -837,6 +900,8 @@ end add_to
 // Where in a value a kept part sat says nothing more, and a parameter's path already kept, or one it
 // extends, holds this one too.
 private keep(fb: &FBody, atoms: Buf[FAtom])
+    note_let_out(fb, atoms)
+
     var out: Buf[FAtom] = buf()
 
     for a in atoms
@@ -861,6 +926,23 @@ private lend(fb: &FBody, atoms: Buf[FAtom])
 
     add_to(fb, "$lent", out)
 end lend
+
+// Notes which of the body's own storage a value let out leads to, for the store or the call under way.
+private note_let_out(fb: &FBody, atoms: Buf[FAtom])
+    fb.watch match
+        Some(w) ->
+            var roots = w.by.get(w.at).unwrap_or(buf())
+
+            for a in reachable(fb, atoms)
+                if !a.root.starts_with("p") && !holds_string(roots, a.root) then roots.push(a.root)
+
+            w.by.put(w.at, roots)
+        None -> ()
+end note_let_out
+
+// The store or the call whose effects come next.
+private watch_at(fb: &FBody, id: usize) =
+    if fb.watch is Some(w) then w.at = id
 
 // -- atoms and paths ------------------------------------------------------------------------------
 
@@ -1173,7 +1255,7 @@ private project_one(fb: &FBody, a: FAtom, st: FStep, out: *Buf[FAtom])
 
     if a.root.starts_with("p")
         out.push(at_place(fb, buf(), a, extend(a.path, st)))
-    else if a.root == "g"
+    else if is_module(a)
         out.push(a)
     else
         // An address: what the storage it points at holds, at the place it points.
@@ -2239,11 +2321,14 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
         join_into(&out, vals)
         out
     TCall(name, args, _, _) -> call(fb, e, name, args, eval_each(fb, args))
-    TVCall(recv, slot, args, ty, _) -> vcall(fb, recv, slot, args, eval_each(fb, args), ty)
+    TVCall(recv, slot, args, ty, _) -> vcall(fb, e, recv, slot, args, eval_each(fb, args), ty)
     TCallPtr(callee, args, _, _) ->
         eval(fb, callee)
 
         val argv = eval_each(fb, args)
+
+        watch_at(fb, node_id(e))
+
         val marks = underlying(texpr_type(callee)) match
             CFn(_, _, ks) -> ks
             _ -> buf()
@@ -2772,7 +2857,10 @@ private addr(fb: &FBody, place: TExpr) -> Buf[FAtom] = *place.kind match
     TLoad(name, _) -> fb.refs.get(name) match
         Some(p) -> addr(fb, p)
         None -> single(atom(fb, buf(), s"l:$name", buf()))
-    TGlobal(_, _, _) -> single(atom(fb, buf(), "g", buf()))
+    // Module storage declared of a type that holds no address is given none by a store through a pointer to it: the
+    // four words a `Buf` never given storage reads as its core are such (`sysl.buf`'s `NoCore`).
+    TGlobal(_, ty, _) ->
+        if fb.fx().links && !fpa_holds(fb.fx(), ty) then buf() else single(atom(fb, buf(), "g", buf()))
     TField(recv, index, ty) ->
         val rt = texpr_type(recv)
         val st = typed_step(fb, s".$index", field_nominal(ty), ty)
@@ -2831,6 +2919,8 @@ private store(fb: &FBody, place: TExpr, v: Buf[FAtom])
     val held = if !has_param_value(v) then v
     else held_by_place(fb, v, place_reach(fb.fx(), place, PLACE_STORE, texpr_type(place), buf()))
 
+    watch_at(fb, node_id(place))
+
     if !held.is_empty() then store_at(fb, at, held)
 end store
 
@@ -2858,7 +2948,7 @@ private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom])
             var out: Buf[FAtom] = buf()
 
             for b in v
-                if b.rid != a.rid || between_captures(fb, param_of(a.root), b.path, at_path)
+                if b.rid != a.rid || fb.fx().links || between_captures(fb, param_of(a.root), b.path, at_path)
                     if !b.root.starts_with("p") || !covered(fb.fx(), &fb.thru, u64(pair_id(fb.fx(), pair_id(fb.fx(), a.rid, b.rid), at_id)) << 32, without_tilde(b.path))
                         out.push(moved(fb, buf(), b))
 
@@ -2870,6 +2960,10 @@ private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom])
             else held_by_place(fb, out, param_reach(fb, dest, at_path, at_id))
 
             add_to(fb, dest_cell(fb, dest, at_path, at_id), held)
+            note_let_out(fb, held)
+        else if a.root == "o"
+            add_to(fb, "$outer", v)
+            note_let_out(fb, v)
         else
             keep(fb, v)
 end store_at
@@ -2905,6 +2999,8 @@ end dest_cell
 // A call by name: its summary applied to the arguments, or its declaration where no body is in sight.
 private call(fb: &FBody, e: TExpr, name: string, args: Buf[TExpr], argv: Buf[Buf[FAtom]]) -> Buf[FAtom]
     val ty = texpr_type(e)
+
+    watch_at(fb, node_id(e))
 
     fb.fx().index.get(name) match
         Some(i) ->
@@ -3179,6 +3275,9 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
         for p in sum.lent[k]
             lend(fb, argument_along(fb, args, argv, k, p, &memo))
 
+        for item in sum.into_outer
+            if item.0 == k then store_at(fb, single(atom(fb, buf(), "o", buf())), argument_along(fb, args, argv, k, item.1, &memo))
+
         // What the answer cannot hold by its type is not answered (M35). A path through a pointer is
         // left as the summary says: through a box it reaches what the box holds, whose type is not the
         // argument's, and a raw pointer may point into a box too -- `Buf`'s `&*self.core` is the
@@ -3236,6 +3335,18 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
 
             store_at(fb, written_at(fb, argv[w.0], w.1, &memo), single(atom(fb, buf(), "g", buf())))
         end if
+
+    for w in sum.outer_at
+        if w.0 < argv.len()
+            var memo: Map[u32, Buf[FAtom]] = map()
+
+            store_at(fb, written_at(fb, argv[w.0], w.1, &memo), single(atom(fb, buf(), "o", buf())))
+        end if
+
+    for o in sum.outer
+        val held = single(atom(fb, buf(), "o", buf()))
+
+        if has_deref(o) then into_made(fb, blob, o, held) else join_into(&out, placed(fb, held, o))
 
     for o in sum.fresh
         val k = inside_kind(o)
@@ -3351,8 +3462,12 @@ end has_deref
 // A call through an object, answered by the object's type: a callable keeps what its type marks
 // `@keeps`, any other trait what its method declares `@keeps` -- every argument where the call
 // answers a task. The answer may be made of any argument, or of what the object holds.
-private vcall(fb: &FBody, recv: TExpr, slot: int, args: Buf[TExpr], argv: Buf[Buf[FAtom]], ty: Type) -> Buf[FAtom]
+private vcall(fb: &FBody, e: TExpr, recv: TExpr, slot: int, args: Buf[TExpr], argv: Buf[Buf[FAtom]],
+              ty: Type) -> Buf[FAtom]
     val rv = eval(fb, recv)
+
+    watch_at(fb, node_id(e))
+
     val rt = texpr_type(recv)
     var assocs: Buf[(string, Type)] = buf()
     var callable = false
@@ -3570,6 +3685,60 @@ fpa_written(fx: &Fpa, name: string, i: usize) -> Buf[(usize, Buf[FStep], bool)]
 
     out
 end fpa_written
+
+// **The analysis asked again of a few bodies and all they call, with what is let out by the way followed besides**
+// (`Fpa.links`), for `fpa_let_out_at`. So little asks that, that nothing of it is worked out until something does.
+fpa_with_links(fx: &Fpa, names: Buf[string]) -> &Fpa
+    var taken: Buf[bool] = buf()
+    var work: Buf[usize] = buf()
+
+    for _ in 0..<fx.funcs.len()
+        taken.push(false)
+
+    for n in names
+        if fx.index.get(n) is Some(fi) then work.push(fi)
+
+    while !work.is_empty()
+        val fi = work[work.len() - 1]
+
+        work.truncate(work.len() - 1)
+
+        if taken[fi] then continue
+
+        taken[fi] = true
+
+        for c in fpa_callees(fx, fx.funcs[fi])
+            work.push(c)
+    end while
+
+    var funcs: Buf[TFunc] = buf()
+
+    for i in 0..<fx.funcs.len()
+        if taken[i] then funcs.push(fx.funcs[i])
+
+    fpa_analyze(fx.an(), funcs, true)
+end fpa_with_links
+
+// **Which storage of its own each store and each call of a body lets out** (`FLetOut.by`), into module storage or
+// what a parameter reaches: the body, which has settled, walked once more with that noted. A local's storage is
+// `l:<name>`, a value's made in place `l:$t<node>`, and a heap object's or an array literal's `h:<node>`. The
+// analysis is one `fpa_with_links` made.
+fpa_let_out_at(fx: &Fpa, name: string) -> Map[usize, Buf[string]]
+    val out: &FLetOut = FLetOut(0, map())
+
+    fx.index.get(name) match
+        Some(fi) ->
+            fx.bodies.get(fi) match
+                Some(fb) ->
+                    fb.watch = Some(out)
+                    settle(fb)
+                    fb.watch = None
+                    forget_applied(fx, fi)
+                None -> ()
+        None -> ()
+
+    out.by
+end fpa_let_out_at
 
 // The field of a struct of `count` fields a path first steps into, where it does: a path that is
 // empty, or begins anywhere else, is of the whole value.
