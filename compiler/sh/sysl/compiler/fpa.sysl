@@ -133,6 +133,10 @@ struct Fpa
     drops: Map[string, string]
     hidden: Map[usize, Buf[TExpr]]
 
+    // The captures a closure's body assigns, or stores in a part of (`captured_key`): each is a variable of the
+    // body that wrote the closure, held by reference.
+    assigned: Map[string, bool]
+
     // The analysis, which is alive for as long as anything asks this one a question.
     an(self) -> &Analysis = self.owner.get().unwrap()
 end Fpa
@@ -208,7 +212,7 @@ fpa_analyze(a: &Analysis, funcs: Buf[TFunc]) -> &Fpa
 
     // One box every walk shares, so the walk counter a cell's `read` is stamped with is one count.
     val fx: &Fpa = Fpa(a, funcs, index, buf(), map(), map(), 0, fpa_tracing(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), 0, map(), map(),
-                       destructors_by_type(a), map())
+                       destructors_by_type(a), map(), map())
 
     // The steps every walk takes, first, so the constants below name them.
     step_in(fx, "~", "", 0)
@@ -2463,15 +2467,10 @@ private read_through(fb: &FBody, v: Buf[FAtom], t: Type, levels: int) -> Buf[FAt
         None -> v
 end read_through
 
-// **A closure is judged where it is written**: what its body lets out of what it captured is let out
-// by the body that captured it, however the closure is run -- here, by a callee behind a `&Fn`, whose
-// call names no body, or by one that promised to finish with it (`@bounded`, `@scoped`), whose promise
-// is about the closure and says nothing of what the closure does.
-//
-// What the body stores through another capture goes where that one points, and into a captured variable
-// it may hold by reference, where the variable is. What it stores through something it is handed when
-// it is called goes to storage of whoever calls it: a call that names the closure's body answers for that
-// itself, as for any function, and no call does once the closure's type is erased (`erased_lets_out`).
+// **What a closure's body stores in a variable it captured is stored where the closure is written**: the call that
+// names its body reads the captures by value, so it cannot see the variable (`Fpa.assigned`). Everything else the
+// body does with a capture is the call's to answer for, as any function's is, wherever the call names it, and
+// `erased_lets_out`'s where none does.
 private closure_lets_out(fb: &FBody, e: TExpr, st: &StructType, args: Buf[TExpr], held: Buf[FAtom])
     if held.is_empty() || !is_closure_literal(Struct(st)) then return
 
@@ -2480,15 +2479,43 @@ private closure_lets_out(fb: &FBody, e: TExpr, st: &StructType, args: Buf[TExpr]
     if found.is_none() then return
 
     val sum = fb.fx().sums[found.unwrap()]
+    val name = heap_site(e)
+
+    for w in sum.writes
+        if w.1 != 0 || w.0 != 0 || w.3.is_empty() then continue
+
+        val slot = fpa_path_field(tail(w.3), args.len())
+
+        if slot.is_none() || !fb.fx().assigned.has(captured_key(st.base, slot.unwrap())) then continue
+
+        // The environment the body reads its captures out of, which is what its `*self` points at. A store
+        // may add to it, so each path is followed afresh.
+        add_to(fb, name, held)
+
+        var from: Map[u32, Buf[FAtom]] = map()
+        val env = single(atom(fb, buf(), name, buf()))
+
+        store_at(fb, stored_at(fb, args[slot.unwrap()]), anywhere_in(fb, summary_along(fb, env, w.2, &from)))
+    end for
+end closure_lets_out
+
+// What `Fpa.assigned` calls capture `k` of the closure of this base.
+private captured_key(base: string, k: usize) -> string = s"$base:$k"
+
+// **A closure whose type is erased is called where no body is named**, so everything its body does with its
+// captures is done here. What it stores through something it is handed goes to storage nothing in sight
+// answers for, and is kept. `env` is the closure's address, erased from `value`.
+private erased_lets_out(fb: &FBody, value: TExpr, env: Buf[FAtom])
+    if env.is_empty() then return
+
+    val found = erased_closure(value).and_then((b) -> fb.fx().index.get(closure_body_name(b)))
+
+    if found.is_none() then return
+
+    val sum = fb.fx().sums[found.unwrap()]
 
     if sum.kept.is_empty() then return
 
-    // The environment the body reads its captures out of, which is what its `*self` points at.
-    val name = heap_site(e)
-
-    add_to(fb, name, held)
-
-    val env = single(atom(fb, buf(), name, buf()))
     var memo: Map[u32, Buf[FAtom]] = map()
 
     for p in sum.kept[0]
@@ -2497,46 +2524,23 @@ private closure_lets_out(fb: &FBody, e: TExpr, st: &StructType, args: Buf[TExpr]
     for p in sum.lent[0]
         lend(fb, summary_along(fb, env, p, &memo))
 
-    val refs = fb.fx().an().closure_refs.get(st.base).unwrap_or(buf())
-
     for w in sum.writes
-        if w.1 != 0 || w.0 != 0 then continue
+        if w.1 != 0 then continue
 
         // A store may add to the environment, so each path is followed afresh.
         var from: Map[u32, Buf[FAtom]] = map()
         val got = anywhere_in(fb, summary_along(fb, env, w.2, &from))
-        var into: Map[u32, Buf[FAtom]] = map()
 
-        store_at(fb, written_at(fb, env, w.3, &into), got)
+        if w.0 != 0
+            keep(fb, got)
+        else
+            var into: Map[u32, Buf[FAtom]] = map()
 
-        val slot = if w.3.is_empty() then None else fpa_path_field(tail(w.3), args.len())
-
-        if slot.is_some()
-            val k = slot.unwrap()
-
-            if k < refs.len() && refs[k] then store_at(fb, stored_at(fb, args[k]), got)
+            store_at(fb, written_at(fb, env, w.3, &into), got)
         end if
     end for
-end closure_lets_out
-
-// **A closure whose type is erased is called where no body is named**, so what its body stores of a
-// capture through something it is handed goes to storage nothing in sight answers for, and is kept.
-// `env` is the closure's address, erased from `value`.
-private erased_lets_out(fb: &FBody, value: TExpr, env: Buf[FAtom])
-    if env.is_empty() then return
-
-    val base = erased_closure(value)
-
-    if base.is_none() then return
-
-    fb.fx().index.get(closure_body_name(base.unwrap())) match
-        Some(i) ->
-            var memo: Map[u32, Buf[FAtom]] = map()
-
-            for w in fb.fx().sums[i].writes
-                if w.1 == 0 && w.0 != 0 then keep(fb, anywhere_in(fb, summary_along(fb, env, w.2, &memo)))
-        None -> ()
 end erased_lets_out
+
 
 // Whether a closure's body stores a capture through something it is handed when it is called.
 fpa_hands_out(fx: &Fpa, base: string) -> bool
@@ -2773,7 +2777,11 @@ private captured_variable(fb: &FBody, place: TExpr) -> Option[TExpr]
             val refs = fb.fx().an().closure_refs.get(base).unwrap_or(buf())
             val k = usize(index)
 
-            if k < refs.len() && refs[k] then Some(place) else None
+            if k >= refs.len() || !refs[k] then return None
+
+            if !fb.fx().assigned.has(captured_key(base, k)) then fb.fx().assigned.put(captured_key(base, k), true)
+
+            Some(place)
         TIndex(recv, _, _) -> if is_array_t(texpr_type(recv)) then captured_variable(fb, recv) else None
         _ -> None
 end captured_variable
@@ -3031,6 +3039,12 @@ private traced_apply(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv:
     r
 end traced_apply
 
+// Whether what a callee does with path `p` of argument `k` is covered by its promise to let the argument go
+// (`CallPromise`): of the argument itself, and of a closure only as a whole -- what its body lets out of a capture
+// is the closure's doing, and the callee promised nothing of that.
+private promised_away(args: Buf[TExpr], k: usize, p: Buf[FStep]) -> bool =
+    !has_deref(p) && (p.is_empty() || k >= args.len() || !is_closure_literal(texpr_type(args[k])))
+
 // What a callee's path `p` of argument `k` leads to. **All a callee can read through a callable whose type is
 // erased is what its call answers**, so where the closure behind one is in sight, a path through it leads to
 // what that closure's body answers of its captures rather than to every capture it holds.
@@ -3097,7 +3111,7 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
         var reached: Map[u32, Buf[FAtom]] = map()
 
         for w in sum.writes
-            if w.1 == k && w.0 < argv.len() && !(promise == Finishes && !has_deref(w.2))
+            if w.1 == k && w.0 < argv.len() && !(promise == Finishes && promised_away(args, k, w.2))
                 val g = group_of.get((u64(w.0) << 32) | u64(path_id(fb.fx(), w.3))).unwrap()
                 val pid = path_id(fb.fx(), w.2)
                 val got = reached.get(pid) match
@@ -3127,7 +3141,7 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
         for p in sum.kept[k]
             val got = argument_along(fb, args, argv, k, p, &memo)
 
-            if promise == Unpromised || has_deref(p) then keep(fb, got)
+            if promise == Unpromised || !promised_away(args, k, p) then keep(fb, got)
             else if promise == ScopeHolds
                 var scope: Map[u32, Buf[FAtom]] = map()
 
