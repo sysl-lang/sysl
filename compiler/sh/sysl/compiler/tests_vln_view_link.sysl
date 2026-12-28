@@ -338,3 +338,215 @@ vln_handed_in()
     over([Head(null, 7); 4])
     held()
     """, "7\n8\n")
+
+// -- what is no storage from elsewhere, and what leads there by the way --
+//
+// **A buffer, a map or an object a call answered is nobody's storage by name**, and holds a pointer for as long as
+// the frame runs: only what leads to module storage, or to what a parameter reaches, lets one out
+// (`fpa_let_out_at`).
+
+private val vln_more = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.{Map, map}
+
+    struct Reg
+        last: *Head
+        many: Buf[*Head]
+
+        note(*self, p: *Head) = self.last = p
+        add(*self, p: *Head) = self.many.push(p)
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    struct Desk
+        reg: *Reg
+        own: *Head
+
+    static var office: Reg = Reg(null, buf())
+    static var bag: Buf[*Head] = buf()
+    static var slots: []*Head = [null; 4]
+    static var both: Pair = Pair(&pooled, &pooled)
+
+    reg() -> Reg = Reg(null, buf())
+    boxed() -> &Reg = Reg(null, buf())
+    fill_buf(b: *Buf[*Head], s: []Head) = b.push(&s[0])
+    loop_gray(h: *Heap) = h.gray.next = h.gray
+    fresh() -> &Pair = Pair(null, &pooled)
+    cur() -> *Head = &pooled
+    cur2() -> *Head = cur()
+    link2(o: *Head, p: *Head) = link(o, p)
+    put_out(p: *Head) = cur().next = p
+    desk() -> Desk = Desk(&office, null)
+    joined() -> Pair = Pair(null, &pooled)
+    fill_far(l: *Pair) = l.far.next = l.near
+    seat(d: *Desk) = d.reg = &office
+    seat2(d: *Desk) = seat(d)
+    settle_desk(d: *Desk) = d.reg.last = d.own
+    settle_desk2(d: *Desk) = settle_desk(d)
+    hang(l: *Pair, n: *Head) = l.far = n
+
+    """
+
+@test("a pointer through a view kept in a buffer, a map or an object of the frame's own is accepted")
+vln_kept_here()
+    vln_sound(vln_more + raw"""
+    run()
+        var home: []Head = [Head(null, 5); 4]
+        var room: [4]Head = [Head(null, 6); 4]
+        var b: Buf[*Head] = buf()
+        var pairs: Buf[Pair] = buf()
+        var m: Map[int, *Head] = map()
+        var ps: []*Head = [null; 4]
+
+        b.push(&home[0])
+        fill_buf(&b, home)
+        fill_buf(&b, room[..])
+        b.push(first(room[..]))
+        pairs.push(Pair(&home[0], &pooled))
+        m.put(1, &home[0])
+        m.put(2, &pooled)
+        ps[0] = &home[0]
+        println(b[0].word, b[1].word, b[2].word, b[3].word)
+        println(pairs[0].near.word, m.get(1).unwrap().word, ps[0].word)
+
+        var r = reg()
+
+        r.many.push(&home[0])
+        r.add(&home[1])
+        r.note(&home[2])
+        println(r.many[0].word, r.many[1].word, r.last.word)
+
+        val o = boxed()
+
+        o.last = &home[0]
+        o.note(&home[1])
+        o.note(first(room[..]))
+        o.many.push(&home[1])
+        println(o.last.word, o.many[0].word)
+    end run
+
+    run()
+    """, "5 5 6 6\n5 5 5\n5 5 5\n6 5\n")
+
+@test("a store in the frame's own array is accepted, whatever else the holder was linked to")
+vln_beside_a_link()
+    vln_sound(vln_more + raw"""
+    called()
+        var home: []Head = [Head(null, 5); 4]
+        var h = heap(&home[0])
+
+        park(&h)
+        loop_gray(&h)
+        println(h.gray.next.word)
+    end called
+
+    stored()
+        var home: []Head = [Head(null, 6); 4]
+        var h = heap(&home[0])
+
+        park(&h)
+        h.gray.next = &home[1]
+        println(h.gray.next.word)
+    end stored
+
+    objects()
+        var home: []Head = [Head(null, 7); 4]
+        val o = fresh()
+        var d = desk()
+
+        o.near = &home[0]
+        o.near.next = &home[1]
+        d.own = &home[2]
+        println(o.near.next.word, d.own.word)
+    end objects
+
+    called()
+    stored()
+    objects()
+    println(pooled.next == null, office.last == null)
+    """, "5\n6\n7 7\ntrue true\n")
+
+@test("and so is one in what a buffer's element leads to, where the elements hold module storage beside it")
+vln_in_an_element()
+    vln_sound(vln_more + raw"""
+    run()
+        var home: []Head = [Head(null, 5); 4]
+        var b: Buf[Pair] = buf()
+
+        b.push(Pair(null, &pooled))
+        b[0].near = &home[0]
+        b[0].near.next = &home[1]
+        println(b[0].near.next.word, b[0].far.word)
+        link(b[0].near, &home[2])
+        println(b[0].near.next == &home[2])
+    end run
+
+    run()
+    println(pooled.next == null)
+    """, "5 1\ntrue\ntrue\n")
+
+// Each body with the declarations it uses, refused.
+private vln_more_refused(cells: []string)
+    var out: []string = [""; cells.len]
+
+    for i in 0..<cells.len
+        out[i] = vln_home + cells[i] + vln_more
+
+    vln_refused(out, "the address of an array literal in")
+end vln_more_refused
+
+@test("module storage reached through a fresh object, a buffer or a struct a call answers is refused")
+vln_led_by_a_value()
+    vln_more_refused(["    val o = fresh()\n    o.far.next = &home[0]\n",
+                      "    val o = fresh()\n    link(o.far, &home[0])\n",
+                      "    val o: &Pair = Pair(null, &pooled)\n    o.far.next = &home[0]\n",
+                      "    val r = &office\n    r.many.push(&home[0])\n",
+                      "    var b: Buf[*Head] = buf()\n    b.push(&pooled)\n    b[0].next = &home[0]\n",
+                      "    var b: Buf[*Head] = buf()\n    b.push(&pooled)\n    b.pop().unwrap().next = &home[0]\n",
+                      "    var b: Buf[*Reg] = buf()\n    b.push(&office)\n    b[0].many.push(&home[0])\n",
+                      "    var b: Buf[Pair] = buf()\n    b.push(Pair(null, &pooled))\n    b[0].far.next = &home[0]\n",
+                      "    var o: Option[*Head] = Some(&pooled)\n    o.unwrap().next = &home[0]\n",
+                      "    val d = desk()\n    d.reg.last = &home[0]\n",
+                      "    var l = joined()\n    l.near = &home[0]\n    fill_far(&l)\n",
+                      "    val o = both\n    o.far.next = &home[0]\n",
+                      "    val ps = slots\n    ps[0] = &home[0]\n"])
+
+@test("and through a call's answer, two callees, a link a callee makes, or a closure's answer")
+vln_led_by_a_call()
+    vln_more_refused(["    val q = cur2()\n    q.next = &home[0]\n",
+                      "    link2(cur(), &home[0])\n",
+                      "    put_out(&home[0])\n",
+                      "    var d = Desk(null, &home[0])\n    seat2(&d)\n    settle_desk2(&d)\n",
+                      "    var l = Pair(&home[0], null)\n    hang(&l, cur())\n    fill_far(&l)\n",
+                      "    val f = () -> &pooled\n    f().next = &home[0]\n",
+                      "    val q = if home.len > 3 then &pooled else &home[0]\n    q.next = &home[1]\n"])
+
+@test("and through a field of a parameter")
+vln_led_by_a_parameter()
+    val callers = ["    into(&desk())\n\ninto(d: *Desk)\n" + vln_home + "    d.reg.last = &home[0]\n",
+                   "    into(&desk())\n\ninto(d: *Desk)\n" + vln_home +
+                       "    var e = Desk(d.reg, &home[0])\n    settle_desk(&e)\n"]
+
+    vln_refused([callers[0] + vln_more, callers[1] + vln_more], "the address of an array literal in 'into'")
+
+// TODO: un-ignore when a map's storage is followed as a buffer's is: what `get` answers is not known to be what
+// `put` was given.
+@test(ignore: "a pointer to module storage read back out of a map is not followed")
+vln_map() =
+    vln_more_refused(["    var m: Map[int, *Head] = map()\n    m.put(1, &pooled)\n    m.get(1).unwrap().next = &home[0]\n"])
+
+// TODO: un-ignore when what a function pointer answers is asked of the functions it may be.
+@test(ignore: "what a call through a function pointer answers is not known to be module storage")
+vln_pointer_answer() = vln_more_refused(["    val f = &cur\n    val q = f()\n    q.next = &home[0]\n"])
+
+// TODO: un-ignore when a store in a closure's body is asked about where the closure is called.
+@test(ignore: "a store a closure makes of an address it captures is not followed to its caller")
+vln_closure_store() =
+    vln_more_refused(["    val q = &pooled\n    val f = () -> q.next = &home[0]\n    f()\n"])
+
+// TODO: un-ignore when the elements of a buffer are told apart from one another.
+@test(ignore: "a buffer that holds both the frame's storage and module storage does not say which an element is")
+vln_buffer_of_both() =
+    vln_more_refused(["    var b: Buf[*Head] = buf()\n    b.push(&pooled)\n    b.push(&home[0])\n    b[0].next = &home[1]\n"])

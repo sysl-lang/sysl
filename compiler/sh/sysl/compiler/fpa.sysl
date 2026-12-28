@@ -1121,8 +1121,8 @@ end add_to
 //
 // Where in a value a kept part sat says nothing more, and a parameter's path already kept, or one it
 // extends, holds this one too.
-private keep(fb: &FBody, atoms: Buf[FAtom])
-    note_let_out(fb, atoms)
+private keep(fb: &FBody, atoms: Buf[FAtom], noted: bool = true)
+    if noted then note_let_out(fb, atoms)
 
     var out: Buf[FAtom] = buf()
 
@@ -3184,6 +3184,8 @@ end store
 private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom], through: Buf[FStep] = buf())
     if v.is_empty() then return
 
+    val untold = fb.watch.is_some() && untold_in_box(at)
+
     for a in at
         // An address held somewhere inside a value -- at an offset in it (`.0` of a buffer, a variant's
         // payload), or anywhere at or below one (`~`) -- is still the address of its own root's
@@ -3216,10 +3218,26 @@ private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom], through: Buf[FStep] 
             else held_by_place(fb, out, param_reach(fb, dest, at_path, at_id))
 
             add_to(fb, dest_cell(fb, dest, at_path, at_id), held)
-            note_let_out(fb, held)
+            if !untold then note_let_out(fb, held)
         else
-            keep(fb, v)
+            keep(fb, v, !untold)
 end store_at
+
+// **Whether an address read out of a box may as well be the body's own as anyone else's**: a box's interior is one
+// cell, so `b[0].near` of a `Buf` whose elements hold `&pooled` in `.far` may be either. Nothing is said to be let
+// out by a store there, since a correct program would be refused for what the box holds beside.
+private untold_in_box(at: Buf[FAtom]) -> bool
+    var own = false
+    var other = false
+
+    for a in at
+        if a.off.is_empty() || a.off[0].id != TILDE then continue
+
+        if a.root.starts_with("l:") || a.root.starts_with("h:") then own = true else other = true
+    end for
+
+    own && other
+end untold_in_box
 
 // **A closure's captures are each a value of their own**, all read through its one `*self`: whether what is
 // read along `path` and stored through parameter `dest` along `at` is one capture stored where another
