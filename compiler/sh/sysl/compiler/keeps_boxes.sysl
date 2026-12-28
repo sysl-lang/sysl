@@ -22,7 +22,7 @@ val BoxMark = "\u{1}box "
 
 is_box_mark(k: KeptAt) -> bool = k.how.starts_with(BoxMark)
 
-private marked_box(k: KeptAt) -> string = k.how[BoxMark.bytes.len..<k.how.bytes.len]
+marked_box(k: KeptAt) -> string = k.how[BoxMark.bytes.len..<k.how.bytes.len]
 
 // The local whose box a stable local names: itself, or the one it was made another name of (`val u = t`); `""`
 // for a local that names no one object.
@@ -89,7 +89,7 @@ may_hold_box(o: &Origins, p: KeptAt, t: Type) -> bool
 end may_hold_box
 
 // The local a location is in, or the box a local names (`d:@c` of `d:@c.open`); a location in neither is itself.
-private root_of(loc: string) -> string =
+root_of(loc: string) -> string =
     if loc.starts_with("l:") then "l:" + local_of(loc)
     else if loc.starts_with("d:@") then "d:@" + local_of(loc[1..<loc.bytes.len])
     else loc
@@ -153,7 +153,7 @@ same_together(a: Buf[(KeptAt, KeptAt)], b: Buf[(KeptAt, KeptAt)]) -> bool
     true
 end same_together
 
-private met(together: Buf[(KeptAt, KeptAt)], mark: KeptAt, address: KeptAt) -> bool
+met(together: Buf[(KeptAt, KeptAt)], mark: KeptAt, address: KeptAt) -> bool
     for item in together
         if same_keep(item.0, mark) && same_keep(item.1, address) then return true
 
@@ -169,6 +169,16 @@ apart_after(together: Buf[(KeptAt, KeptAt)], clear: string) -> Buf[(KeptAt, Kept
 
     if out.len() == together.len() then together else out
 end apart_after
+
+// The same once the container the local `name` holds is known to hold nothing (`keeps_taken.sysl`).
+apart_from(together: Buf[(KeptAt, KeptAt)], name: string) -> Buf[(KeptAt, KeptAt)]
+    var out: Buf[(KeptAt, KeptAt)] = buf()
+
+    for item in together
+        if !in_box(item.0, name) && !in_box(item.1, name) then out.push(item)
+
+    out
+end apart_from
 
 // **What a box no local names any more leaves behind**, its local being about to name another: an address still in
 // it is held from now on by whatever holds the box, and so is each box in it. Answered are what stays held as it
@@ -233,18 +243,82 @@ mark_carried(o: &Origins, e: TExpr, p: KeptAt) -> Option[bool]
         _ -> None
 end mark_carried
 
-// Whether a value of `t` may keep an object of type `inner` alive, or point at one. A `weak` reference does not.
-private holds_box(t: Type, inner: Type, seen: *Buf[string], depth: int) -> bool
+// **Whether a mark's place keeps its box alive**: a `weak T` does not, so a box held there alone goes with the frame.
+// It may be read back out (`w.get()`), so the mark is carried through it as through any other reference, and what
+// is read is held where that is put. A place whose type is not known is taken to.
+keeps_alive(cx: &KeepsCx, o: &Origins, p: KeptAt) -> bool
+    val inner = box_type(o, p)
+
+    if inner.is_none() then return true
+
+    var seen: Buf[string] = buf()
+    var strongly: Buf[string] = buf()
+
+    // A place that can hold no such box at all holds an address read out of one, which is no weaker for it.
+    held_as(cx, o, p.loc) match
+        Some(t) -> !holds_box(t, inner.unwrap(), &seen, 0) || holds_box(t, inner.unwrap(), &strongly, 0, false)
+        None -> true
+end keeps_alive
+
+// The type of the place a location says, where it is a module variable, a local, or a field of the box a local names.
+private held_as(cx: &KeepsCx, o: &Origins, loc: string) -> Option[Type]
+    if loc.starts_with("g:") then return module_type(cx, loc)
+    if !loc.starts_with("l:") && !loc.starts_with("d:@") then return None
+
+    val from = root_of(loc)
+    val n = local_of(if from.starts_with("l:") then from else from[1..<from.bytes.len])
+    val init = o.inits.get(n)
+
+    if init.is_none() then return None
+
+    var t = texpr_type(init.unwrap())
+
+    if from.starts_with("d:@")
+        t = underlying(t) match
+            Ref(inner, _, _) -> *inner
+            _ -> return None
+    end if
+
+    var rest = loc[from.bytes.len..<loc.bytes.len]
+
+    while rest != ""
+        val d = underlying(t) match
+            Struct(d) -> d
+            _ -> return None
+
+        var next: Option[Type] = None
+
+        for i in 0..<d.fields.len()
+            val step = field_step("", underlying(t), int(i))
+
+            if rest == step || rest.starts_with(step + ".")
+                next = Some(d.fields[i].1)
+                rest = rest[step.bytes.len..<rest.bytes.len]
+                break
+            end if
+        end for
+
+        if next.is_none() then return None
+
+        t = next.unwrap()
+    end while
+
+    Some(t)
+end held_as
+
+// Whether a value of `t` may lead to an object of type `inner`, by a `weak` reference only where `weakly` says so.
+holds_box(t: Type, inner: Type, seen: *Buf[string], depth: int, weakly: bool = true) -> bool
     if depth > 32 then return true
 
     val shown = type_show(t)
 
     underlying(t) match
-        Weak(_) -> false
-        Ptr(at, _, _) -> type_eq(underlying(*at), underlying(inner)) || holds_box(*at, inner, seen, depth + 1)
-        Ref(at, _, _) -> type_eq(underlying(*at), underlying(inner)) || holds_box(*at, inner, seen, depth + 1)
-        Slice(elem, _) -> holds_box(*elem, inner, seen, depth + 1)
-        Array(_, elem, _) -> holds_box(*elem, inner, seen, depth + 1)
+        Weak(at) ->
+            weakly && (type_eq(underlying(*at), underlying(inner)) || holds_box(*at, inner, seen, depth + 1, weakly))
+        Ptr(at, _, _) -> type_eq(underlying(*at), underlying(inner)) || holds_box(*at, inner, seen, depth + 1, weakly)
+        Ref(at, _, _) -> type_eq(underlying(*at), underlying(inner)) || holds_box(*at, inner, seen, depth + 1, weakly)
+        Slice(elem, _) -> holds_box(*elem, inner, seen, depth + 1, weakly)
+        Array(_, elem, _) -> holds_box(*elem, inner, seen, depth + 1, weakly)
         Trait(_, _, _) -> true
         Struct(d) ->
             if holds_string(*seen, shown) then return false
@@ -252,12 +326,12 @@ private holds_box(t: Type, inner: Type, seen: *Buf[string], depth: int) -> bool
             seen.push(shown)
 
             for item in d.fields
-                if holds_box(item.1, inner, seen, depth + 1) then return true
+                if holds_box(item.1, inner, seen, depth + 1, weakly) then return true
 
             false
         Results(d) ->
             for item in d.fields
-                if holds_box(item.1, inner, seen, depth + 1) then return true
+                if holds_box(item.1, inner, seen, depth + 1, weakly) then return true
 
             false
         Enum(d) ->
@@ -267,7 +341,7 @@ private holds_box(t: Type, inner: Type, seen: *Buf[string], depth: int) -> bool
 
             for v in d.variants
                 for item in v.fields
-                    if holds_box(item.1, inner, seen, depth + 1) then return true
+                    if holds_box(item.1, inner, seen, depth + 1, weakly) then return true
 
             false
         _ -> false
@@ -347,7 +421,9 @@ box_holders(m: &HeldMoves, name: string, args: Buf[TExpr], callee_loc: string, p
     for a in args
         if may_hold_box(m.org, p, texpr_type(a)) && !carries(a) && !holders(m, a, p, &out, 0) then outside = true
 
-    if outside || out.is_empty() then out.push("")
+    // A box read out of another (`keeps_third.sysl`), handed to a callee that nothing leads out of for such a box, is
+    // put in itself or nowhere.
+    if outside || (out.is_empty() && !is_third(p)) then out.push("")
 
     out
 end box_holders
@@ -363,7 +439,7 @@ end place_holders
 
 // Adds each local that what `e` leads to is reached through, or is false where it leads to storage the body did
 // not make: a parameter's, a module variable's, or what a call answers out of either.
-private holders(m: &HeldMoves, e: TExpr, p: KeptAt, out: *Buf[string], depth: int) -> bool
+holders(m: &HeldMoves, e: TExpr, p: KeptAt, out: *Buf[string], depth: int) -> bool
     if depth > 16 then return false
 
     *e.kind match
@@ -469,7 +545,7 @@ private made_with(init: TExpr, index: int) -> Option[TExpr] = *init.kind match
     _ -> None
 
 // Whether what is held at `p` is inside the box the local `n` names.
-private in_box(p: KeptAt, n: string) -> bool
+in_box(p: KeptAt, n: string) -> bool
     if p.loc.starts_with("l:") then return local_of(p.loc) == n && !(is_box_mark(p) && is_own_mark(p))
 
     p.loc.starts_with("d:@") && local_of(p.loc[1..<p.loc.bytes.len]) == n
@@ -505,7 +581,7 @@ boxes_let_out(st: &PathState, out_there: &Fn(KeptAt) -> bool, lasts: &Fn(KeptAt)
     out
 end boxes_let_out
 
-private holds_keep(marks: Buf[KeptAt], k: KeptAt) -> bool
+holds_keep(marks: Buf[KeptAt], k: KeptAt) -> bool
     for m in marks
         if same_keep(m, k) then return true
 

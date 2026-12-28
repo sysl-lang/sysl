@@ -930,21 +930,82 @@ run()
 ```
 
 Writing something that lasts over the address first (`t.p = &zero`) makes it fine, whichever name of the object
-it is written through. So does writing another object into the field that held this one (`h.t = other`), where the
-address is stored after the object was put there. What only one branch puts in the table and only another stores
-the address in is fine too.
+it is written through. So does writing another object into the field that held this one (`h.t = other`), whether the
+address was stored before the object was put there or after. What only one branch puts in the table and only another
+stores the address in is fine too.
 
-**Nothing is seen to leave a buffer or a map**: an object that was pushed and popped again counts as still in it,
-so an address stored in the object, before the push or after the pop, is refused where the buffer is kept. Make the object that takes the address one
-that was never in the buffer.
+An object that already holds the address may be put in another one the function made, or in a buffer, as long as
+nothing that outlives the function still holds it at a way out. That goes for a put the function does itself and for
+one a function it calls does, where that only passes the object on (`push`, a map's `put`). A function that looks
+**inside** the object may copy the address out of it, so what it answers or stores counts as holding the address
+itself. And the address is read out of the object by whatever leads there: `c.open[0].p` is `t.p` while `t` is in `c`,
+and may not be kept or answered either.
+
+**An object taken out of a buffer is in it no longer**, where that leaves nothing in the buffer: a body that makes a
+buffer, puts one object in it and takes it out again (`pop`, `remove`, `swap_remove`, `clear`, `Option`'s `take`, or a
+function of the program's own that does one of these) may store an address in the object, before it is put there or
+after, and keep the buffer. What is counted is how many are in there, up to two, and not which one came out, so where two were pushed and one was popped,
+either counts as still there. So does one that may not have been taken out on some way there, one taken from a buffer
+that is one of several in an array or another buffer, and any object in a buffer that has a second name, that was
+handed to something the check does not read, or that was not empty where the body declared it. Nothing is seen to leave
+a map. An object **built** around the address (`Entry(&n)`) is not followed so: handing it to anything that keeps it is
+refused there, so build it with something that lasts and store the address after.
+
+An object a `weak T` refers to is not kept by it, so what holds only the `weak T` may be kept; the object read back
+out of it (`w.get()`) is held where that is put.
+
+**An object put in another is held by every name of the other**, where it was put there through a third object too:
+after `val u = h.inner`, `h.inner.t = t` puts `t` in what `u` names, so `held = u` lets out an address in `t`. The
+other names may be locals, fields and elements of other objects, what a callee copied, or a parameter or a module
+variable `h.inner` was made from; one that names a different object (`h.inner` was written over first, or `h` has
+another field) holds nothing of it. The elements of a buffer are not told apart, nor are two buffers of one object:
+what is put through one element may be in any that was read out before.
+
+**A callee may move an address about in the storage it is handed, as long as all of that is the caller's own.**
+Two locals that point at each other can be lent to a function that reads a pointer out of one and stores it in
+the other. Once any callee has pointed one of them at storage from elsewhere (module storage, an object it made,
+or whatever an `extern` answered), what is stored through that pointer outlives the caller, and is refused:
+
+```sysl
+static var zero = 0
+
+struct Core
+    pages: *int
+    held: *int
+    peer: *Core
+
+static var spare: Core = Core(&zero, &zero, null)
+
+link(c: *Core) = c.peer = &spare
+
+step(c: *Core) = c.peer.held = c.pages
+
+run()
+    var n = 1
+    var b = Core(&n, &n, null)
+    var a = Core(&n, &n, &b)
+
+    link(&a)
+    step(&a)
+```
+
+```error
+'step' lets what it reads through its parameter 'c' outlive the call (it is stored in 'c.peer.held'), and what is read through '&a' holds the address of a local of 'run'
+```
+
+Without the call of `link` the same program is fine. A callee that stores the address of a plain value
+(`c.held = &zero`) changes nothing, since no pointer can be stored through it.
 
 **What the check does not see yet**, and accepts although a pointer is left behind:
 
-- an object holding the address of a local that is read back through a `weak T` (`kept = w.get()`);
 - what is read further in than one pointer through a struct built inside another struct's literal around a
   pointer parameter (`Outer(Inner(c))`, then `t.inner.c.d.p` in a callee handed `&t`);
 - a parameter put in a view that a struct's field holds, where the struct is handed over as a trait's object
-  and a method reads it back out.
+  and a method reads it back out;
+- a view lent to a scope's thread whose elements only a local of the scope's own body keeps, which ends before the
+  scope joins the thread, and a local holding a lent view that is written over while the scope still runs;
+- a callable a `@bounded` member leaves in an object the frame was handed: that its runs are finished is the
+  member's promise.
 
 #### Taken back before it returns
 
@@ -1194,7 +1255,11 @@ println(*cell)
 
 **A scope keeps what it was lent.** A caller is promised that what it hands to a `@scoped` parameter is
 finished with before the scope ends, so a function handed the scope that stores it in module storage —
-the scope's own method or any other — is refused where it is written.
+the scope's own method or any other — is refused where it is written. The function that owns the scope may read
+a closure back out of it and run it, and may let it out only where everything the closure borrows lasts: a view
+it captured is held by no count, so one of the function's own array, of a buffer, or of a view the function was
+handed is refused, stored or answered, and one of a module array is not. The same holds of a callable that a
+`@bounded` member leaves in an object of the function's own.
 
 **A local holding a copy of the parameter is followed along the same ways.** Written over with
 something else on every way to where it is stored, answered or its address handed over, it no longer holds the

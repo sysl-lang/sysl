@@ -87,14 +87,28 @@ struct HeldMoves
     asked: string = ""
     further: bool = false
 
+    // The local naming the box the address asked about is in, while what is asked goes no further than the box
+    // whole, or ""; and whether each body looks inside a box of each type, once asked (`keeps_opened.sysl`).
+    closed: string = ""
+    opened: Map[string, bool] = map()
+
     // Where each expression is, what each pointer points at, and each location's pieces, once worked out
     // (`place_at`, `pointed_at`, `cut`).
     spots: Map[usize, (TExpr, string)] = map()
     bases: Map[usize, (TExpr, string)] = map()
     cuts: Map[string, Buf[string]] = map()
 
+    // What each container that is followed holds on the way `now` is of, and every name a `defer` of the body
+    // says, once gathered (`keeps_taken.sysl`).
+    occupied: Buf[Occupied] = buf()
+    waits: Option[Buf[string]] = None
+
+    // The boxes the body reads out of others, once gathered (`keeps_third.sysl`).
+    thirds: Option[&Thirds] = None
+
     // The way to the piece about to be asked.
     on_way(*self, st: &PathState)
+        self.occupied = st.occupied
         self.now = st.pending
         self.together = st.together
         self.stamp = st.held_stamp
@@ -131,6 +145,7 @@ moved_events(m: &HeldMoves, walk: &Fn(&TWalk) -> unit, evs: &EvBuf)
 
     val ops = ops_of(walk)
 
+    if m.boxes then third_events(m, walk, ops, evs)
     if ops.is_empty() then return
 
     if m.steady
@@ -176,6 +191,8 @@ moved_events(m: &HeldMoves, walk: &Fn(&TWalk) -> unit, evs: &EvBuf)
 
         put_on(m, movers_of(m, ops, p, by), p, by, evs, held)
     end while
+
+    if m.boxes then name_thirds(m, evs)
 end moved_events
 
 // Whether nothing a piece does moves what `p` holds.
@@ -305,6 +322,18 @@ private movers_of(m: &HeldMoves, ops: Buf[MoveOp], p: KeptAt, by: int) -> Buf[(u
 
                 puts = all
             end if
+
+            if is_box_mark(p) && !puts.is_empty()
+                val third = third_puts(m, ops[k], p, puts)
+
+                if !third.is_empty()
+                    var all: Buf[Put] = buf()
+
+                    all.extend(puts[..])
+                    all.extend(third[..])
+                    puts = all
+                end if
+            end if
         end if
 
         if !puts.is_empty() then out.push((k, puts))
@@ -392,7 +421,7 @@ private written_local(place: TExpr) -> string = *place.kind match
     TLoad(n, _) -> n
     _ -> ""
 
-private store_op(name: string, place: Option[TExpr], v: TExpr) -> MoveOp
+store_op(name: string, place: Option[TExpr], v: TExpr) -> MoveOp
     var one: Buf[TExpr] = buf()
 
     one.push(v)
@@ -456,9 +485,10 @@ moves_worked_out() -> usize = worked_moves
 struct OpPuts
     op: MoveOp
     puts: Map[usize, Buf[Put]]
+    thirds: Option[Buf[ThirdMove]] = None
 end OpPuts
 
-private puts_of(m: &HeldMoves, op: MoveOp) -> &OpPuts
+puts_of(m: &HeldMoves, op: MoveOp) -> &OpPuts
     val done = if op.call is Some(e) then node_id(e) else node_id(op.value.unwrap())
     val place = if op.place is Some(at) then node_id(at) else 0
     val key = s"$done|$place|${op.name}"
@@ -477,7 +507,9 @@ private place_key(p: KeptAt) -> string = s"${p.left}|${if p.exact then "!" else 
 
 // The number the walk gives what `place_key` says of `p`.
 private place_number(m: &HeldMoves, p: KeptAt) -> usize
-    val key = place_key(p)
+    // What a call does with a box is told by the box's type besides.
+    val kind = if is_box_mark(p) then box_type(m.org, p).map(t -> type_show(t)).unwrap_or("") else ""
+    val key = if kind == "" then place_key(p) else s"${place_key(p)}|$kind"
 
     if m.numbers.get(key) is Some(known) then return known
 
@@ -487,7 +519,39 @@ private place_number(m: &HeldMoves, p: KeptAt) -> usize
     out
 end place_number
 
-private moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[Put]
+moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[Put]
+    val home = address_box(m, p)
+    val all = moved_whole(m, op, p)
+
+    if home == "" || all.is_empty() then return all
+    if op.call is Some(e)
+        if call_opens(m, e, home) then return all
+    end if
+
+    // Put somewhere in its box alone, the address is where the box's mark says (`keeps_opened.sysl`).
+    m.closed = home
+
+    val apart_from_box = moved_whole(m, op, p)
+
+    m.closed = ""
+
+    if apart_from_box.len() == all.len() then return all
+
+    var marked = false
+
+    for k in m.now
+        if !is_box_mark(k) || marked_box(k) != home then continue
+
+        val puts = moved_whole(m, op, k)
+
+        if !puts.is_empty() then marked = true
+        if op.call.is_some() && puts_past(m, home, puts) then return all
+    end for
+
+    if marked then apart_from_box else all
+end moved_afresh
+
+private moved_whole(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[Put]
     var out: Buf[Put] = buf()
 
     m.marking = if is_box_mark(p) then Some(p) else None
@@ -587,7 +651,7 @@ private moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[Put]
         _ -> ()
 
     out
-end moved_afresh
+end moved_whole
 
 // Whether the value of `e`, which `carried` found to hold what `p` does, is the one pointer `p` holds
 // (`KeptAt.exact`): `p`'s own place read whole, one of the values of a branch or a local, or what a callee
@@ -1137,7 +1201,7 @@ private mark_moved(m: &HeldMoves, args: Buf[TExpr], item: KeptAt, loc: string, p
 
     if ty is Some(t)
         // Read at the place the box is held at, it may be an address out of the box.
-        if !may_hold_box(m.org, p, t) && (m.further || is_loose_mark(p) || !may_hold_address(t)) then return
+        if !may_hold_box(m.org, p, t) && (m.further || is_loose_mark(p) || !is_or_holds_address(t)) then return
     end if
 
     if !is_nowhere(loc)
@@ -1149,13 +1213,13 @@ private mark_moved(m: &HeldMoves, args: Buf[TExpr], item: KeptAt, loc: string, p
         push_put(out, Put(at, 0))
 end mark_moved
 
-private may_hold_address(t: Type) -> bool = underlying(t) match
+is_or_holds_address(t: Type) -> bool = underlying(t) match
     Ptr(_, _, _) -> true
     Slice(_, _) -> true
     Enum(d) ->
         for v in d.variants
             for item in v.fields
-                if may_hold_address(item.1) then return true
+                if is_or_holds_address(item.1) then return true
 
         false
     _ -> false
@@ -1231,10 +1295,33 @@ end made_type
 
 // **Whether the value of `e` may be what `p` holds**: read out of the place itself, out of a local given
 // it, answered by a call that reads it, or built around any of those.
-private carried(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
+carried(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
     if depth > 24 then return true
     if is_integer_type(texpr_type(e)) || !may_hold_pointer(m.cx, texpr_type(e)) then return false
 
+    val home = address_box(m, p)
+
+    if home == "" then return carried_by(m, e, p, depth)
+
+    // An address in a box: through the box whole only where the box is all that is handed on.
+    val was = m.closed
+    val leads = leads_to_box(m.org, home, texpr_type(e))
+
+    if was != "" && (!leads || call_opens(m, e, home)) then m.closed = ""
+
+    val out = if m.closed != "" && is_load_of(e, home) then false
+        else m.closed == "" && leads && carries_box(m, e, home, p, depth) || reads_boxed(m, e, home, p, depth) ||
+            carried_by(m, e, p, depth)
+
+    m.closed = was
+    out
+end carried
+
+private is_load_of(e: TExpr, n: string) -> bool = *e.kind match
+    TLoad(x, _) -> x == n
+    _ -> false
+
+private carried_by(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
     if is_box_mark(p)
         if mark_carried(m.org, e, p) is Some(said) then return said
     end if
@@ -1286,7 +1373,7 @@ private carried(m: &HeldMoves, e: TExpr, p: KeptAt, depth: int) -> bool
                 if carried(m, x, p, depth + 1) then return true
 
             false
-end carried
+end carried_by
 
 // **Whether a place is inside what `p` holds points at**: `&c.q.m`, where `c.q` holds `&h`, is `&h.m`, and
 // dangles when `h` ends though `c.q` is written over first. The address of the place `p` is held in (`&c.q`)
@@ -1530,7 +1617,7 @@ private held_in(m: &HeldMoves, loc: string, p: KeptAt) -> bool
         Some(d) -> d.0 == 0 && (d.1 == 0 || m.any_depth || holds_step(m.deeper(p), d.1))
 end held_in
 
-private holds_step(xs: Buf[int], n: int) -> bool
+holds_step(xs: Buf[int], n: int) -> bool
     for x in xs
         if x == n || (x > 64 && n > 0) then return true
 
@@ -1678,7 +1765,7 @@ end named
 // `inner`, the steps the other way, and the path the first of the former takes, its elements all alike.
 // Two elements told by different constants are apart; any others may be one. A place nobody can name
 // (`?`) may be any inside what is named before it.
-private apart(outer: string, inner: string) -> Option[(int, int, string)] = cuts_apart(pieces(outer), pieces(inner))
+apart(outer: string, inner: string) -> Option[(int, int, string)] = cuts_apart(pieces(outer), pieces(inner))
 
 // The place of an expression, and what a pointer points at, are worked out once for each node a walk meets, and
 // a location is cut once: every thing held is compared with every place a call is handed.

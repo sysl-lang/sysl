@@ -1,0 +1,768 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **An object taken out of a container is in it no longer** (`keeps_taken.sysl`): `c.open.push(t)`, `c.open.pop()`,
+// then `t.p = &n`, and `held = c` keeps nothing of the frame's. And **an object read back through a `weak T` is held
+// where it is put** (`keeps_boxes.sysl`). `reference/memory.md § Keeping is read off bodies` is the specification.
+//
+// The axes: **what takes it out** (`pop`, `remove`, `swap_remove`, `clear`, `take`, a store over it, a callee) x **what
+// else is in there** (the object twice, another, a slot that holds nothing) x **where from** (another container, one of
+// several alike, a second name) x **the way there** (one branch, a loop, a condition's later term, an early return) x
+// **who still has it** (what `pop` answered, a copy, a view).
+//
+// Every program refused here leaves a pointer into a frame that has gone, and ASan says so with the check off.
+
+private val ppo_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+
+    static var zero = 0
+
+    struct Tx
+        p: *int
+
+    struct Cn
+        open: Buf[&Tx]
+
+    struct Hd
+        t: &Tx
+
+    struct Hs
+        b: Buf[&Hd]
+
+    struct Op
+        t: Option[&Tx]
+
+    struct Tw
+        a: Buf[&Tx]
+        b: Buf[&Tx]
+        last: Option[&Tx]
+
+    struct Bo
+        b: Buf[Option[&Tx]]
+
+    struct Bb
+        b: Buf[Buf[&Tx]]
+
+    struct Ba
+        b: [2]Option[&Tx]
+
+    struct Tn
+        f0: Option[&Tx]
+        f1: Buf[&Tx]
+        f2: int
+        f3: int
+        f4: int
+        f5: int
+        f6: int
+        f7: int
+        f8: int
+        f9: int
+        f10: Buf[&Tx]
+
+    struct Wk
+        w: weak Tx
+
+    static var kt: Option[&Tx] = None
+    static var kc: Option[&Cn] = None
+    static var kh: Option[&Hd] = None
+    static var ko: Option[&Op] = None
+    static var ktw: Option[&Tw] = None
+    static var kbo: Option[&Bo] = None
+    static var kbb: Option[&Bb] = None
+    static var kba: Option[&Ba] = None
+    static var ktn: Option[&Tn] = None
+    static var kw: Option[&Wk] = None
+    static var kv: []const &Tx = []
+
+    put(c: &Cn, t: &Tx) = c.open.push(t)
+    takes(c: &Cn) -> Option[&Tx] = c.open.pop()
+
+    """
+
+private val ppo_said =
+    "'&n' is the address of a local of 'run', and 'run' lets it out of 't.p' — store the value itself, or storage that lasts"
+
+private ppo_outcome(text: string, run: bool) -> (string, int)
+    val root = make_temp_dir("sysl-ppo").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", ppo_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = if run then capture(exe, [], "", [], true) else capture("true", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end ppo_outcome
+
+private ppo_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = ppo_outcome(text, true)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end ppo_prints
+
+// Each cell is what comes before `run` and the body of it, which has a local `n`, an object `t` it made and a
+// buffer's holder `c`.
+private ppo_refused(cells: [](string, string))
+    if xvr_no_library() then return
+
+    for cell in cells
+        val out = ppo_outcome(cell.0 + raw"""
+    run()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+    """ + cell.1 + raw"""
+
+    run()
+    """, false)
+
+        assert_eq(out.1, -1, cell.1)
+        assert(out.0.index_of(ppo_said).is_some(), cell.1 + out.0)
+    end for
+end ppo_refused
+
+// -- taken out ------------------------------------------------------------------------------------------
+
+@test("an object taken out of a buffer may be given a local's address where the buffer is kept")
+ppo_taken_out()
+    ppo_prints(raw"""
+    popped()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        c.open.push(t)
+
+        val u = c.open.pop()
+
+        t.p = &n
+        println(*u.unwrap().p)
+        kc = Some(c)
+    end popped
+
+    removed()
+        var n = 2
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        c.open.push(t)
+        c.open.remove(0)
+        t.p = &n
+        kc = Some(c)
+    end removed
+
+    swap_removed()
+        var n = 3
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        put(c, t)
+        c.open.swap_remove(0)
+        t.p = &n
+        kc = Some(c)
+    end swap_removed
+
+    cleared()
+        var n = 4
+        val t: &Tx = Tx(&zero)
+        val v: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        c.open.push(t)
+        c.open.push(v)
+        c.open.clear()
+        t.p = &n
+        kc = Some(c)
+    end cleared
+
+    wrapped()
+        var n = 5
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        put(c, t)
+
+        val u = takes(c)
+
+        t.p = &n
+        println(*u.unwrap().p)
+        kc = Some(c)
+    end wrapped
+
+    plain()
+        var n = 6
+        val t: &Tx = Tx(&zero)
+        val b: Buf[&Tx] = buf()
+
+        b.push(t)
+        b.pop()
+        t.p = &n
+        kc = Some(Cn(b))
+    end plain
+
+    given_first()
+        var n = 7
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        c.open.push(t)
+        t.p = &n
+        println(*c.open.pop().unwrap().p)
+        kc = Some(c)
+    end given_first
+
+    option_taken()
+        var n = 8
+        val t: &Tx = Tx(&zero)
+        val c: &Op = Op(None)
+
+        c.t = Some(t)
+
+        val u = c.t.take()
+
+        t.p = &n
+        println(*u.unwrap().p)
+        ko = Some(c)
+    end option_taken
+
+    left() -> usize = kc.unwrap().open.len()
+
+    popped()
+    println(left())
+    removed()
+    println(left())
+    swap_removed()
+    println(left())
+    cleared()
+    println(left())
+    wrapped()
+    println(left())
+    plain()
+    println(left())
+    given_first()
+    println(left())
+    option_taken()
+    println(ko.unwrap().t.is_none())
+    """, "1\n0\n0\n0\n0\n5\n0\n0\n7\n0\n8\ntrue\n")
+
+@test("and on every way there: both branches, a loop's rounds, a loop that drains it")
+ppo_every_way()
+    ppo_prints(raw"""
+    both(b: bool)
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        c.open.push(t)
+
+        if b then c.open.pop() else c.open.remove(0)
+
+        t.p = &n
+        kc = Some(c)
+    end both
+
+    rounds()
+        var n = 2
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        for i in 0..<3
+            c.open.push(t)
+
+            if c.open.pop() is None then return
+
+        t.p = &n
+        kc = Some(c)
+    end rounds
+
+    drained()
+        var n = 3
+        val t: &Tx = Tx(&zero)
+        val c: &Cn = Cn(buf())
+
+        c.open.push(t)
+
+        while c.open.pop() is Some(x)
+            println(*x.p)
+
+        t.p = &n
+        kc = Some(c)
+    end drained
+
+    left() -> usize = kc.unwrap().open.len()
+
+    both(true)
+    println(left())
+    both(false)
+    println(left())
+    rounds()
+    println(left())
+    drained()
+    println(left())
+    """, "0\n0\n0\n0\n0\n")
+
+// -- still there ----------------------------------------------------------------------------------------
+
+@test("one left behind is still there: the object twice, another beside it, a slot that holds nothing")
+ppo_left_behind()
+    ppo_refused([
+        ("", raw"""
+        c.open.push(t)
+        put(c, t)
+        c.open.pop()
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        c.open.push(t)
+        c.open.push(Tx(&zero))
+        c.open.pop()
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        c.open.push(t)
+        c.open.push(Tx(&zero))
+        c.open.truncate(1)
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        c.open.push(t)
+        c.open.pop()
+        c.open.push(t)
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        c.open.push(Tx(&zero))
+        c.open.insert(0, t)
+        c.open.pop()
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        val d: &Bo = Bo(buf())
+
+        d.b.push(None)
+        d.b.push(Some(t))
+        d.b.remove(0)
+        t.p = &n
+        kbo = Some(d)
+    """),
+    ])
+
+@test("one read in place is still there, and one somebody else has is held by them")
+ppo_read_or_held()
+    ppo_refused([
+        ("", raw"""
+        c.open.push(t)
+
+        val u = c.open[0]
+
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        c.open.push(t)
+
+        val u = c.open.get(0)
+
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        c.open.push(t)
+
+        val u = c.open.pop()
+
+        t.p = &n
+        kt = u
+    """),
+        ("", raw"""
+        val d: &Hs = Hs(buf())
+
+        d.b.push(Hd(t))
+
+        val u = d.b.pop()
+
+        t.p = &n
+        kh = u
+    """),
+        ("", raw"""
+        val d: &Cn = Cn(buf())
+
+        c.open.push(t)
+        d.open.push(c.open.pop().unwrap())
+        t.p = &n
+        kc = Some(d)
+    """),
+        ("", raw"""
+        val d: &Tw = Tw(buf(), buf(), None)
+
+        d.a.push(t)
+        d.last = d.a.pop()
+        t.p = &n
+        ktw = Some(d)
+    """),
+        ("", raw"""
+        c.open.push(t)
+        kv = c.open[0..<1]
+        c.open.pop()
+        t.p = &n
+    """),
+        (raw"""
+    copies(c: &Cn) -> Option[&Tx]
+        kt = Some(c.open[0])
+        c.open.pop()
+    """, raw"""
+        c.open.push(t)
+        copies(c)
+        t.p = &n
+    """),
+        (raw"""
+    puts_back(c: &Cn)
+        val u = c.open.pop()
+
+        if u is Some(x) then c.open.push(x)
+    """, raw"""
+        c.open.push(t)
+        puts_back(c)
+        t.p = &n
+        kc = Some(c)
+    """),
+    ])
+
+@test("what another container gives up leaves this one as it was, one of several alike among them")
+ppo_another_container()
+    ppo_refused([
+        ("", raw"""
+        val d: &Tw = Tw(buf(), buf(), None)
+
+        d.a.push(t)
+        d.b.pop()
+        t.p = &n
+        ktw = Some(d)
+    """),
+        ("", raw"""
+        val d: &Cn = Cn(buf())
+
+        c.open.push(t)
+        d.open.push(t)
+        d.open.pop()
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        val d: &Bb = Bb(buf())
+
+        d.b.push(buf())
+        d.b.push(buf())
+        d.b[0].push(t)
+        d.b[1].pop()
+        t.p = &n
+        kbb = Some(d)
+    """),
+        ("", raw"""
+        val d: &Ba = Ba([None, None])
+
+        d.b[0] = Some(t)
+        d.b[1].take()
+        t.p = &n
+        kba = Some(d)
+    """),
+        ("", raw"""
+        val d: &Tn = Tn(None, buf(), 0, 0, 0, 0, 0, 0, 0, 0, buf())
+
+        d.f10.push(t)
+        d.f1.clear()
+        d.f1.pop()
+        t.p = &n
+        ktn = Some(d)
+    """),
+        ("", raw"""
+        val b = c.open
+
+        b.push(t)
+        c.open.push(Tx(&zero))
+        c.open.pop()
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        var d: &Cn = Cn(buf())
+
+        d.open.push(t)
+        kc = Some(d)
+        d = Cn(buf())
+        t.p = &n
+    """),
+    ])
+
+@test("one that may not have been taken out is there: a branch, a later term, a guard, an early way out")
+ppo_perhaps_not()
+    ppo_refused([
+        ("", raw"""
+        c.open.push(t)
+
+        if zero == 1 then c.open.pop()
+
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        c.open.push(t)
+
+        if zero == 1 && c.open.pop().is_some() then println(1)
+
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        c.open.push(t)
+
+        val b = zero == 1 && c.open.pop().is_some()
+
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        c.open.push(t)
+
+        while zero == 1 && c.open.pop().is_some()
+            println(1)
+
+        t.p = &n
+        kc = Some(c)
+    """),
+        (raw"""
+    early(c: &Cn, t: &Tx)
+        c.open.push(t)
+
+        if zero == 0 then return
+
+        c.open.pop()
+    """, raw"""
+        early(c, t)
+        t.p = &n
+        kc = Some(c)
+    """),
+        (raw"""
+    asks(c: &Cn, o: Option[int]) -> Option[int]
+        val x = o?
+
+        c.open.pop()
+        Some(x)
+    """, raw"""
+        c.open.push(t)
+        asks(c, None)
+        t.p = &n
+        kc = Some(c)
+    """),
+        (raw"""
+    breaks(c: &Cn)
+        loop
+            if zero == 0 then break
+
+            c.open.pop()
+    """, raw"""
+        c.open.push(t)
+        breaks(c)
+        t.p = &n
+        kc = Some(c)
+    """),
+        (raw"""
+    more(c: &Cn, t: &Tx) -> bool
+        c.open.push(t)
+        false
+    """, raw"""
+        c.open.push(t)
+
+        zero match
+            x if more(c, t) -> println(1)
+            _ -> c.open.pop()
+
+        t.p = &n
+        kc = Some(c)
+    """),
+    ])
+
+@test("a loop's later rounds put in and take out as its first does, its condition among them")
+ppo_loops()
+    ppo_refused([
+        ("", raw"""
+        for i in 0..<3
+            c.open.pop()
+            c.open.push(t)
+
+        t.p = &n
+        kc = Some(c)
+    """),
+        (raw"""
+    more(c: &Cn, t: &Tx) -> bool
+        c.open.push(t)
+        c.open.len() < 3
+    """, raw"""
+        while more(c, t)
+            zero += 0
+
+        c.open.pop()
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        c.open.push(t)
+
+        do
+            kc = Some(Cn(c.open.copy()))
+            t.p = &n
+        while c.open.pop().is_none()
+    """),
+        ("", raw"""
+        loop
+            c.open.push(t)
+
+            if zero == 0 then break
+
+            c.open.pop()
+
+        t.p = &n
+        kc = Some(c)
+    """),
+        ("", raw"""
+        loop
+            val x = if zero == 0
+                c.open.push(t)
+                c.open.push(t)
+                break
+            else 1
+
+        c.open.pop()
+        t.p = &n
+        kc = Some(c)
+    """),
+    ])
+
+@test("a container of a program's own is empty only where its count says so of the slots it takes from")
+ppo_own_container()
+    ppo_refused([
+        (raw"""
+    struct Sk
+        elems: []&Tx
+        last: usize
+
+    static var ks: Option[&Sk] = None
+
+    popk(s: &Sk)
+        if s.last == 0 then return
+
+        slot_pop(s.elems, s.last)
+        s.last -= 1
+    """, raw"""
+        val d: &Sk = Sk(slot_storage(8), 0)
+
+        slot_place(d.elems, 0, t)
+        popk(d)
+        t.p = &n
+        ks = Some(d)
+    """),
+        (raw"""
+    struct Sk
+        a: []&Tx
+        b: []&Tx
+        na: usize
+        nb: usize
+
+    static var ks: Option[&Sk] = None
+
+    cut(s: &Sk, n: usize)
+        if n < s.nb
+            s.na = n
+            s.nb = n
+            slot_vacate(s.a, n)
+            slot_vacate(s.b, n)
+    """, raw"""
+        val d: &Sk = Sk(slot_storage(8), slot_storage(8), 0, 0)
+
+        slot_place(d.a, 0, t)
+        d.na = 1
+        cut(d, 0)
+        t.p = &n
+        ks = Some(d)
+    """),
+        (raw"""
+    struct Sk
+        a: []&Tx
+        n: usize
+
+    static var ks: Option[&Sk] = None
+
+    half(s: &Sk)
+        s.n -= 1
+
+        if s.n == 0 then return
+
+        slot_pop(s.a, s.n)
+    """, raw"""
+        val d: &Sk = Sk(slot_storage(8), 0)
+
+        slot_place(d.a, 0, t)
+        d.n = 1
+        half(d)
+        t.p = &n
+        ks = Some(d)
+    """),
+    ])
+
+// -- through a weak reference ---------------------------------------------------------------------------
+
+@test("an object read back through a weak reference is held where it is put, and is not kept by the reference")
+ppo_weak()
+    ppo_refused([
+        ("", raw"""
+        val h: &Wk = Wk(t)
+
+        t.p = &n
+        kt = h.w.get()
+    """),
+        ("", raw"""
+        val b: Buf[weak Tx] = buf()
+
+        b.push(t)
+        t.p = &n
+        kt = b[0].get()
+    """),
+    ])
+
+    ppo_prints(raw"""
+    run()
+        var n = 1
+        val t: &Tx = Tx(&zero)
+        val h: &Wk = Wk(t)
+
+        t.p = &n
+        println(*h.w.get().unwrap().p)
+        kw = Some(h)
+    end run
+
+    run()
+    println(kw.unwrap().w.get().is_none())
+    """, "1\ntrue\n")
+end ppo_weak
