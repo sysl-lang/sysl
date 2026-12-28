@@ -35,6 +35,15 @@ struct Linked
     answers: bool
 end Linked
 
+// Where a call lands: what each body it may land in links, whether it may land in one that is not here, and all of
+// them joined, once that is settled. The call is held so that its node stays its own.
+struct CallLanding
+    call: TExpr
+    bodies: Buf[&Linked]
+    unknown: bool
+    joined: Option[&Linked]
+end CallLanding
+
 // What is known of every body asked about so far, and the walk that works out more of it: the bodies
 // waiting to be read, those that asked about each, and each one's own points, which only grow.
 struct Links
@@ -121,19 +130,18 @@ end link_answer
 // argument may be a call itself, and followed once for each body, a chain of calls would be followed as many
 // times over as the bodies of all its links multiply to.
 call_links(ft: &FrameTrack, c: TExpr, n: usize) -> &Linked
-    val out: &Linked = Linked(buf(), buf(), buf(), false)
-    val bodies = call_bodies(ft, c)
+    val call = call_landing(ft, c)
+
+    if call.joined is Some(done) then return done
+
+    val out: &Linked = Linked(buf(), buf(), buf(), call.unknown)
 
     for i in 0..<n
         out.params.push(false)
         out.answered.push(false)
 
-    if bodies.is_empty() then out.answers = true
-
-    for name in bodies
-        val known = linked(ft.cx, name)
-
-        if known.answers || ft.cx.find(name).is_none() then out.answers = true
+    for known in call.bodies
+        if known.answers then out.answers = true
 
         for i in 0..<n
             if i >= known.params.len() then break
@@ -145,8 +153,33 @@ call_links(ft: &FrameTrack, c: TExpr, n: usize) -> &Linked
             if m.0 < n && m.1 < n && !has_moved(out, m.0, m.1) then out.moved.push(m)
     end for
 
+    // While bodies are being read, what is known of them still grows.
+    if ft.cx.links.reading == "" then call.joined = Some(out)
+
     out
 end call_links
+
+// The bodies a call of this frame's may land in, worked out the first time it is asked about: a frame's calls are
+// followed again until nothing new is found, and each lands where it did.
+private call_landing(ft: &FrameTrack, c: TExpr) -> &CallLanding
+    val id = node_id(c)
+
+    ft.landings.get(id) match
+        Some(known) -> return known
+        None -> ()
+
+    val names = call_bodies(ft, c)
+    val out: &CallLanding = CallLanding(c, buf(), names.is_empty(), None)
+
+    for name in names
+        out.bodies.push(linked(ft.cx, name))
+
+        if ft.cx.find(name).is_none() then out.unknown = true
+    end for
+
+    ft.landings.put(id, out)
+    out
+end call_landing
 
 private holds_true(xs: Buf[bool]) -> bool
     for x in xs
@@ -203,7 +236,8 @@ private linked(cx: &KeepsCx, name: string) -> &Linked
 
     if asked_within
         ls.callers.get(name) match
-            Some(by) -> if !holds_string(by, ls.reading) then by.push(ls.reading)
+            // A body asks about each of its calls the first time it is read (`call_landing`), all in one go.
+            Some(by) -> if by[by.len() - 1] != ls.reading then by.push(ls.reading)
             None ->
                 var by: Buf[string] = buf()
 
