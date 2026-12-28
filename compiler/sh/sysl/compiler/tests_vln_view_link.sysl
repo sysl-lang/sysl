@@ -162,8 +162,9 @@ vln_object()
 
 @test("and through an arrow that lets out what it reads")
 vln_arrow()
-    vln_refused([vln_home + vln_heap + "    val f: (@lets_out *Heap) -> unit = x -> settle(x)\n    f(&h)\n"],
-                "holds the address of an array literal in 'run'")
+    vln_refused(["    through(x -> settle(x))\n\nthrough(f: (@lets_out *Heap) -> unit)\n" + vln_home + vln_heap +
+                     "    f(&h)\n"],
+                "holds the address of an array literal in 'through'")
 
 @test("a pointer a callee takes in the view it is handed is followed, answered or stored, whatever the view is of")
 vln_handed_on()
@@ -246,6 +247,67 @@ vln_not_let_out()
     println(pooled.next == null)
     """, "5 1\n5\ntrue\n")
 
+@test("a view let out through what was linked in moves its array, whatever raw pointers stay in the frame")
+vln_view_leaves()
+    vln_sound(raw"""
+    struct Mix
+        seen: []Head
+        at: *Head
+        far: *Mix
+
+    static var lasting: Mix = Mix([], null, null)
+
+    far(m: *Mix) = m.far = &lasting
+    publish(m: *Mix) = m.far.seen = m.seen
+
+    beside()
+        var home: []Head = [Head(null, 5); 4]
+        var other: []Head = [Head(null, 6); 4]
+        var m = Mix(home, &other[0], null)
+
+        far(&m)
+        publish(&m)
+        println(m.at.word)
+    end beside
+
+    same()
+        var home: []Head = [Head(null, 7); 4]
+        var m = Mix(home, &home[1], null)
+
+        far(&m)
+        publish(&m)
+        println(m.at.word)
+    end same
+
+    beside()
+    println(lasting.seen[3].word)
+    same()
+    println(lasting.seen[3].word)
+    lasting.seen = []
+    """, "6\n5\n7\n7\n")
+
+@test("a pointer read out of the elements of a view is no pointer into them")
+vln_read_out()
+    vln_sound(raw"""
+    next_of(s: []Head) -> *Head = s[0].next
+    take_next(h: *Heap, s: []Head) = h.gray = s[0].next
+
+    run()
+        var home: []Head = [Head(&pooled, 5); 4]
+        var h = heap(next_of(home))
+
+        park(&h)
+        settle(&h)
+        take_next(&h, home)
+        park(&h)
+        settle(&h)
+        println(pooled.next == &pooled, home[1].word)
+        pooled.next = null
+    end run
+
+    run()
+    """, "true 5\n")
+
 @test("storage a body was handed, and a buffer's, is its caller's to keep, as the page says")
 vln_handed_in()
     vln_sound(raw"""
@@ -265,7 +327,7 @@ vln_handed_in()
 
         b.push(Head(null, 8))
 
-        var h = heap(&b[..][0])
+        var h = heap(&b.view_mut()[0])
 
         park(&h)
         settle(&h)

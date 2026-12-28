@@ -7565,7 +7565,8 @@ struct FrameTrack
 
     // What a local holds. **A probe joins everything it was bound to**, since each closure a local
     // may hold is decided on its own; the rule's own walk names the first thing, as its refusal does.
-    core_of(&self, name: string) -> Option[string]
+    core_of(&self, held_in: string) -> Option[string]
+        val name = storage_of(held_in)
         var all = ""
 
         for item in self.held
@@ -8938,8 +8939,10 @@ private named_targets(ft: &FrameTrack, arg: TExpr, loc: string, i: int,
         for a in at
             if a.0 == "?" then push_point(&next, a)
 
+            val held_in = storage_of(a.0)
+
             for item in ft.fields
-                if item.0 == a.0 && paths_overlap(item.1, named_field(a.1, field.unwrap())) then
+                if item.0 == held_in && paths_overlap(item.1, named_field(a.1, field.unwrap())) then
                     push_point(&next, (item.2, if whole_of(ft, item.2, pointee) then "" else "#"))
         end for
 
@@ -9113,7 +9116,9 @@ end frame_hold_at
 
 // `name` holds `core`. The rule's walk keeps the first thing a local holds; a probe keeps each closure
 // it may hold, and stops once a round adds none.
-private frame_hold(ft: &FrameTrack, name: string, core: string)
+private frame_hold(ft: &FrameTrack, held_in: string, core: string)
+    val name = storage_of(held_in)
+
     if !ft.probe
         if ft.core_of(name).is_some() then return
 
@@ -10094,7 +10099,9 @@ end read_core
 //
 // **A view of a local array moves the array to the heap where it leaves the frame** (`escape.sysl`), so
 // reading one back gives only what the array's elements hold.
-private held_at(ft: &FrameTrack, name: string, base: string, path: string, ty: Type) -> Option[string]
+private held_at(ft: &FrameTrack, held_in: string, base: string, path: string, ty: Type) -> Option[string]
+    val name = storage_of(held_in)
+
     if !name.starts_with("%") && ft.core_of(name).is_none() && !holds_string(ft.by_call, name) then return None
 
     for item in ft.fields
@@ -10222,8 +10229,11 @@ private place_core(ft: &FrameTrack, place: TExpr) -> Option[string]
     settle_points(ft)
     place_points(ft, place, &ps, 0)
 
-    for p in ps
+    for q in ps
+        val p = pointed_into(ft, q)
+
         if own_point(p.0) && p.1 != "" then return Some(p.1)
+    end for
 
     None
 end place_core
@@ -10540,12 +10550,20 @@ end note_pattern
 // its receiver does, and the temporaries they take the address of with them.
 private made_point(kind: string, e: TExpr) -> string = s"$kind${node_id(e)}"
 
-// The storage of an array literal seen as a view, and how a refusal says its address: a buffer of its own, of
-// which nothing is said, or this frame's (`FrameTrack.viewed`).
+// The storage of an array literal seen as a view: a buffer of its own, or this frame's (`FrameTrack.viewed`).
 private literal_point(ft: &FrameTrack, e: TExpr) -> string = made_point(if ft.viewed then "%v" else "%l", e)
 
-private literal_said(ft: &FrameTrack) -> string =
-    if ft.viewed then s"the address of an array literal in '${ft.owner}'" else ""
+private val RawMark = "&"
+
+// **A raw pointer into such a literal, told apart from a view of it**, with how a refusal says it. A view that
+// leaves the frame moves the array to the heap, so of one nothing is said; both lead to one storage (`storage_of`).
+pointed_into(ft: &FrameTrack, p: (string, string)) -> (string, string) =
+    if !p.0.starts_with("%v") || p.0.ends_with(RawMark) then p
+    else (p.0 + RawMark, s"the address of an array literal in '${ft.owner}'")
+
+// The storage a point names, whichever way it was come to.
+private storage_of(name: string) -> string =
+    if name.starts_with("%v") && name.ends_with(RawMark) then name[0..<name.bytes.len - RawMark.bytes.len] else name
 
 // Whether a value of this type is followed to the storage it leads to: one that may hold a pointer, and, where
 // a pointer into what a view is of is asked about, any view, whatever its elements are.
@@ -10630,7 +10648,8 @@ add_point(ft: &FrameTrack, holder: string, p: (string, string)) -> bool = add_po
 
 // A point, with the field of its holder it sits in (`FrameTrack.fields`). What changes is only whether
 // the holder may hold the address at all, which is what the fixpoint works out.
-private add_point_at(ft: &FrameTrack, holder: string, field: string, p: (string, string)) -> bool
+private add_point_at(ft: &FrameTrack, held_in: string, field: string, p: (string, string)) -> bool
+    val holder = storage_of(held_in)
     var seen = false
 
     for item in ft.fields
@@ -10663,8 +10682,10 @@ private deref_level(ft: &FrameTrack, level: Buf[(string, string)]) -> Buf[(strin
             continue
         end if
 
+        val at = storage_of(p.0)
+
         for item in ft.points
-            if item.0 == p.0 then push_point(&out, (item.1, item.2))
+            if item.0 == at then push_point(&out, (item.1, item.2))
     end for
 
     out
@@ -10707,11 +10728,17 @@ addrs(ft: &FrameTrack, e: TExpr, out: *Buf[(string, string)], depth: int)
     end if
 
     *e.kind match
-        TAddrOf(place, _) -> place_points(ft, place, out, depth + 1)
+        TAddrOf(place, _) ->
+            var at: Buf[(string, string)] = buf()
+
+            place_points(ft, place, &at, depth + 1)
+
+            for p in at
+                push_point(out, pointed_into(ft, p))
         TTempAddr(_, _) -> push_point(out, (made_point("%t", e), s"the address of a value made in place in '${ft.owner}'"))
         TBox(_, _) -> push_point(out, (made_point("%b", e), ""))
-        TBufLit(_, _) -> push_point(out, (literal_point(ft, e), literal_said(ft)))
-        TBufFill(_, _, _) -> push_point(out, (literal_point(ft, e), literal_said(ft)))
+        TBufLit(_, _) -> push_point(out, (literal_point(ft, e), ""))
+        TBufFill(_, _, _) -> push_point(out, (literal_point(ft, e), ""))
         TLoad(n, ty) ->
             if !holds_address(ft, ty) then return
 
@@ -11189,7 +11216,9 @@ private into_handed(ft: &FrameTrack, handed: Buf[TExpr], loc: string, vals: Buf[
 end into_handed
 
 // A call may have put any of this frame's storage in what `name` names (`FrameTrack.by_call`).
-note_moved(ft: &FrameTrack, name: string, vals: Buf[(string, string)])
+note_moved(ft: &FrameTrack, held_in: string, vals: Buf[(string, string)])
+    val name = storage_of(held_in)
+
     if holds_string(ft.by_call, name) then return
 
     for v in vals
