@@ -1,0 +1,278 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.cstring
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+private extern "setenv" vln_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" vln_c_unsetenv(name: *u8) -> int
+
+// **A raw pointer taken through a view, let out by way of storage linked in from elsewhere** (`keeps_links.sysl`'s
+// `note_view_links`): `settle(&h)` puts what `h.gray` points at in what `h.ring` points at, which a call before it
+// made module storage. `reference/memory.md § A borrowed pointer cannot escape` is the specification: `&s[0]` may
+// go where `&a[0]` may and nowhere else.
+//
+// The axes: **what the view is of** (a literal of one value, of several, of bytes, a named array, a sub-view, a
+// struct's field) x **how the pointer is taken** (here, by a callee that answers it, by one that stores it) x
+// **what lets it out** (a call, two calls deep, a method, a trait object, an arrow, a pointer to the holder, a
+// store). Each has its sound neighbour, run at both ends of the optimizer under AddressSanitizer.
+
+private val vln_prelude = raw"""
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Heap
+        gray: *Head
+        ring: [2]*Head
+
+        tidy(*self) = settle(self)
+
+    struct Pages
+        home: []Head
+        n: int
+
+    struct Cell
+        at: *u8
+
+    struct Bytes
+        at: *u8
+        cell: *Cell
+
+    trait Sweeps
+        @keeps(h)
+        sweep(*self, h: *Heap)
+
+    struct Sweeper
+        n: int
+
+    impl Sweeps for Sweeper
+        sweep(*self, h: *Heap) = settle(h)
+
+    static var pooled: Head = Head(null, 1)
+    static var zero: u8 = 0
+    static var cell: Cell = Cell(&zero)
+
+    heap(b: *Head) -> Heap = Heap(b, [null; 2])
+    heap_of(s: []Head) -> Heap = Heap(&s[0], [null; 2])
+    first(s: []Head) -> *Head = &s[0]
+    aim(h: *Heap, s: []Head) = h.gray = &s[0]
+
+    shade(h: *Heap, o: *Head)
+        o.next = h.gray
+        h.gray = o
+
+    settle(h: *Heap)
+        for i in 0..<2
+            val q = h.ring[i]
+            if q != null
+                h.ring[i] = null
+                shade(h, q)
+
+    settle2(h: *Heap) = settle(h)
+    park(h: *Heap) = h.ring[0] = &pooled
+    link(o: *Head, p: *Head) = o.next = p
+    hook(b: *Bytes) = b.cell = &cell
+    fill(b: *Bytes) = b.cell.at = b.at
+
+    """
+
+struct VlnRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private vln_run(text: string, level: string) -> VlnRun
+    val root = make_temp_dir("sysl-vln").unwrap()
+
+    write_text(s"$root/main.sysl", vln_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    vln_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    vln_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return VlnRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> VlnRun(false, "could not be started", hooks)
+        Ok(o) -> VlnRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end vln_run
+
+// Prints `want` at both ends of the optimizer under AddressSanitizer, with the instrumentation in the binary.
+private vln_sound(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization]
+        val got = vln_run(text, level)
+
+        assert(got.ok, s"-O$level: $text${got.out}")
+        assert_eq(got.out, want, s"-O$level: $text")
+        assert(got.hooks > 0, s"-O$level: not instrumented")
+    end for
+end vln_sound
+
+// Each body is `run`'s, refused with `part` in what is said.
+private vln_refused(cells: []string, part: string)
+    if xvr_no_library() then return
+
+    for body in cells
+        val got = vln_run("run()\n" + body + "\nrun()\n", "0")
+
+        assert(!got.ok && got.out.contains(part), body + got.out)
+    end for
+end vln_refused
+
+private val vln_home = "    var home: []Head = [Head(null, 5); 4]\n"
+private val vln_heap = "    var h = heap(&home[0])\n    park(&h)\n"
+
+@test("a pointer through a view that a callee puts in what the holder was linked to is refused")
+vln_linked()
+    vln_refused([vln_home + vln_heap + "    settle(&h)\n",
+                 "    var home: []Head = [Head(null, 5), Head(null, 6)]\n" + vln_heap + "    settle(&h)\n",
+                 vln_home + vln_heap + "    settle2(&h)\n",
+                 vln_home + vln_heap + "    h.tidy()\n",
+                 vln_home + vln_heap + "    val at = &h\n    settle(at)\n",
+                 vln_home + "    val part = home[1..]\n    var h = heap(&part[0])\n    park(&h)\n    settle(&h)\n",
+                 "    val pages = Pages([Head(null, 5); 4], 4)\n    var h = heap(&pages.home[0])\n    park(&h)\n" +
+                     "    settle(&h)\n"],
+                "holds the address of an array literal in 'run'")
+
+@test("and through a trait object that keeps what it is handed")
+vln_object()
+    vln_refused([vln_home + vln_heap + "    var s = Sweeper(1)\n    val o: *Sweeps = &s\n    o.sweep(&h)\n"],
+                "a call through '*Sweeps' keeps its parameter 'h'")
+
+@test("and through an arrow that lets out what it reads")
+vln_arrow()
+    vln_refused([vln_home + vln_heap + "    val f: (@lets_out *Heap) -> unit = x -> settle(x)\n    f(&h)\n"],
+                "holds the address of an array literal in 'run'")
+
+@test("a pointer a callee takes in the view it is handed is followed, answered or stored, whatever the view is of")
+vln_handed_on()
+    val room = "    var room: [4]Head = [Head(null, 5); 4]\n"
+    val rest = "    park(&h)\n    settle(&h)\n"
+
+    vln_refused([vln_home + "    var h = heap_of(home)\n" + rest,
+                 vln_home + "    var h = heap(first(home))\n" + rest,
+                 vln_home + "    var h = heap(null)\n    aim(&h, home)\n" + rest,
+                 room + "    var h = heap_of(room[..])\n" + rest,
+                 room + "    var h = heap(null)\n    aim(&h, room[..])\n" + rest], "'settle' lets what it reads through")
+
+@test("a pointer into bytes is followed as one into anything else")
+vln_bytes()
+    val rest = "    var b = Bytes(&home[0], null)\n    hook(&b)\n    fill(&b)\n"
+
+    vln_refused(["    var home: []u8 = [7; 4]\n" + rest,
+                 "    var room: [4]u8 = [7; 4]\n    val home = room[..]\n" + rest], "'fill' lets what it reads through")
+
+@test("a store through a pointer to module storage, or through one linked in, is refused")
+vln_stored()
+    vln_refused([vln_home + "    val q = &pooled\n    q.next = &home[0]\n",
+                 vln_home + "    val q = &pooled\n    link(q, &home[0])\n",
+                 vln_home + vln_heap + "    h.ring[0].next = h.gray\n"], "the address of an array literal in 'run'")
+
+@test("a heap over a view with nothing foreign linked in is accepted, and reads its own storage")
+vln_own()
+    vln_sound(raw"""
+    run()
+        var home: []Head = [Head(null, 5); 4]
+        var h = heap(&home[0])
+
+        h.ring[0] = &home[1]
+        settle(&h)
+        println(h.gray.next.word)
+        settle2(&h)
+        h.tidy()
+        println(h.gray == &home[1])
+    end run
+
+    run()
+    """, "5\ntrue\n")
+
+@test("and so is one a callee made of the view, over a sub-view, a field or another literal")
+vln_own_neighbours()
+    vln_sound(raw"""
+    run()
+        var home: []Head = [Head(null, 5); 4]
+        var other: []Head = [Head(null, 6); 4]
+        val pages = Pages([Head(null, 7); 4], 4)
+        var h = heap_of(home[1..])
+
+        h.ring[0] = &other[0]
+        h.ring[1] = &pages.home[2]
+        settle(&h)
+        println(h.gray.word, h.gray.next.word, h.gray.next.next.word)
+    end run
+
+    run()
+    """, "7 6 5\n")
+
+@test("a holder linked to module storage that nothing is put in is accepted, and so is one that is taken back")
+vln_not_let_out()
+    vln_sound(raw"""
+    run()
+        var home: []Head = [Head(null, 5); 4]
+        var h = heap(&home[0])
+
+        park(&h)
+        println(h.gray.word, h.ring[0].word)
+
+        val q = &pooled
+
+        q.next = &home[0]
+        println(q.next.word)
+        q.next = null
+    end run
+
+    run()
+    println(pooled.next == null)
+    """, "5 1\n5\ntrue\n")
+
+@test("storage a body was handed, and a buffer's, is its caller's to keep, as the page says")
+vln_handed_in()
+    vln_sound(raw"""
+    import sysl.buf.{Buf, buf}
+
+    over(home: []Head)
+        var h = heap(&home[0])
+
+        park(&h)
+        settle(&h)
+        println(pooled.next.word)
+        pooled.next = null
+    end over
+
+    held()
+        var b: Buf[Head] = buf()
+
+        b.push(Head(null, 8))
+
+        var h = heap(&b[..][0])
+
+        park(&h)
+        settle(&h)
+        println(pooled.next.word)
+        pooled.next = null
+    end held
+
+    over([Head(null, 7); 4])
+    held()
+    """, "7\n8\n")

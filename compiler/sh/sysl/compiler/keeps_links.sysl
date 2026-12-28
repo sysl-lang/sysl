@@ -1,5 +1,6 @@
 module sh.sysl.compiler
 
+import sh.sysl.parsing.Span
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 
@@ -411,6 +412,62 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
         if !out.is_empty() then cx.an.view_links.put(f.name, out)
     end for
 end note_view_links
+
+// The storage a call may answer a raw pointer into, of what the views among its argument at `i` are of, where a
+// body is asked about that (`FrameTrack.viewed`): a callee that answers `&s[0]` answers no part of `s` itself, so
+// it is the field-path analysis that says so.
+viewed_answer(ft: &FrameTrack, name: string, args: Buf[TExpr], i: usize, ty: Type) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    if !ft.viewed || !carries_slice(texpr_type(args[i])) || !holds_raw_pointer(ty) then return out
+
+    ft.cx.an.field_paths match
+        Some(fx) -> if !fpa_answer_paths(fx, name, i).is_empty() then addrs(ft, args[i], &out, 0)
+        None -> ()
+
+    out
+end viewed_answer
+
+// The same of what a callee stores through another argument (`aim(&h, s)`, which sets `h.at = &s[0]`): each local
+// that one points at holds it. Says whether anything is new.
+viewed_stores(ft: &FrameTrack, c: TExpr) -> bool
+    if !ft.viewed then return false
+
+    *c.kind match
+        TCall(name, args, _, _) -> ft.cx.an.field_paths match
+            Some(fx) -> stores_viewed(ft, fx, name, args)
+            None -> false
+        _ -> false
+end viewed_stores
+
+private stores_viewed(ft: &FrameTrack, fx: &Fpa, name: string, args: Buf[TExpr]) -> bool
+    var changed = false
+
+    for i in 0..<args.len()
+        if !carries_slice(texpr_type(args[i])) then continue
+
+        for w in fpa_written(fx, name, i)
+            if w.0 >= args.len() || w.0 == i then continue
+
+            var into: Buf[(string, string)] = buf()
+            var vals: Buf[(string, string)] = buf()
+
+            addrs(ft, args[w.0], &into, 0)
+            addrs(ft, args[i], &vals, 0)
+
+            for t in into
+                if t.0 == "?" || flat_local(ft, t.0) then continue
+
+                note_moved(ft, t.0, vals)
+
+                for v in vals
+                    if add_point(ft, t.0, v) then changed = true
+            end for
+        end for
+    end for
+
+    changed
+end stores_viewed
 
 private note_linking_call(ft: &FrameTrack, c: TExpr, fault: (Scope, Span, string), out: *Buf[ViewLink])
     val handed = *c.kind match
