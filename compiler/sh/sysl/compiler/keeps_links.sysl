@@ -363,6 +363,123 @@ private reads_more(cx: &KeepsCx, name: string) -> bool
     more
 end reads_more
 
+// -- a raw pointer taken through a view --
+
+// **Where a frame lets out an address into an array it sees through a view, by way of storage linked in from
+// elsewhere**: the value it is let out by, as the rule refuses that for an array the frame names, and the storage
+// the value leads to. Whether the frame's address there is a raw pointer, and not a view, which moves its array to
+// the heap, is `view_aims.sysl`'s to say (`refuse_links`).
+struct ViewLink
+    value: TExpr
+    at: Span
+    how: string
+    reaches: Buf[string]
+end ViewLink
+
+// Asks the rule about each body that may do so again, its array literals read as storage of the frame's own
+// (`FrameTrack.viewed`): what it refuses then, of an address that something linked in from elsewhere is given.
+note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
+    for f in funcs
+        if !points_into_view(f) || module_bare(f.name) == "entry file" then continue
+
+        val faults: &KeepFaults = KeepFaults(buf())
+        val ft = frame_track(cx, faults, f, false, true)
+
+        walk_frame(ft, f)
+
+        if faults.items.is_empty() then continue
+
+        link_points(ft)
+
+        var out: Buf[ViewLink] = buf()
+
+        for item in faults.items
+            for c in ft.calls
+                note_linking_call(ft, c, item, &out)
+
+            for s in ft.stores
+                if s.1.span != item.1 then continue
+
+                var into: Buf[(string, string)] = buf()
+
+                place_points(ft, s.0, &into, 0)
+
+                if holds_elsewhere(into) then out.push(ViewLink(s.1, item.1, item.2, led_names(ft, s.1)))
+            end for
+        end for
+
+        if !out.is_empty() then cx.an.view_links.put(f.name, out)
+    end for
+end note_view_links
+
+private note_linking_call(ft: &FrameTrack, c: TExpr, fault: (Scope, Span, string), out: *Buf[ViewLink])
+    val handed = *c.kind match
+        TCall(_, args, _, _) -> args
+        TVCall(recv, _, args, _, _) -> with_receiver(recv, args)
+        TCallPtr(_, args, _, _) -> args
+        _ -> return
+
+    for arg in handed
+        if arg.span != fault.1 then continue
+
+        var linked = false
+
+        for h in handed
+            if holds_elsewhere(led_to(ft, h, 0)) then linked = true
+
+        if linked then out.push(ViewLink(arg, fault.1, fault.2, led_names(ft, arg)))
+    end for
+end note_linking_call
+
+private led_names(ft: &FrameTrack, e: TExpr) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for p in led_to(ft, e, 0)
+        out.push(p.0)
+
+    out
+end led_names
+
+private holds_elsewhere(ps: Buf[(string, string)]) -> bool
+    for p in ps
+        if p.0 == "?" then return true
+
+    false
+end holds_elsewhere
+
+// Whether a body may hold a raw pointer it took through a view: it takes an address through one, or hands one to
+// a call where something it declares, or the call's own answer, holds a raw pointer.
+private points_into_view(f: TFunc) -> bool
+    val body = with_result(f.body.stmts, f.body.result)
+
+    if !takes_address(body) then return false
+
+    val taken: &Counted = Counted(0)
+    val handed: &Counted = Counted(0)
+    val held: &Counted = Counted(0)
+
+    walk_stmts(body, TWalk(false, x -> *x.kind match
+        TAddrOf(place, _) -> if through_view(place) then taken.n = taken.n + 1
+        TCall(_, args, ty, _) ->
+            for a in args
+                if !carries_slice(texpr_type(a)) then continue
+
+                handed.n = handed.n + 1
+
+                if holds_raw_pointer(ty) then held.n = held.n + 1
+            end for
+        _ -> (), w -> (), s -> s match
+            TVarDecl(_, ty, _, _) -> if holds_raw_pointer(ty) then held.n = held.n + 1
+            _ -> ()))
+
+    taken.n > 0 || handed.n > 0 && held.n > 0
+end points_into_view
+
+private through_view(place: TExpr) -> bool = *place.kind match
+    TIndex(r, _, _) -> !is_array_type(texpr_type(r)) || through_view(r)
+    TField(r, _, _) -> through_view(r)
+    _ -> false
+
 private leads_to(ps: Buf[(string, string)], name: string) -> bool
     for p in ps
         if p.0 == name then return true

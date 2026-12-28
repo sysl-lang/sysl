@@ -127,8 +127,9 @@ private follow_aims(k: &AimWalk, result: Option[TExpr], leaves: string = "is ret
         None -> ()
 end follow_aims
 
-// The refusal of the first pointer that dangles, where a body has one.
-refuse_aims(p: TProgram, keeps: &KeptParams, w: *EscapeWalk, params: Buf[string], result: Option[TExpr],
+// The refusal of the first pointer that dangles, where a body has one. `body` is the function's name, or empty for
+// one that is no function's.
+refuse_aims(p: TProgram, keeps: &KeptParams, w: *EscapeWalk, body: string, params: Buf[string], result: Option[TExpr],
             leaves: string = "is returned", past: string = "the frame")
     if w.refusal.is_some() || !takes_address(w.body) then return
 
@@ -149,7 +150,27 @@ refuse_aims(p: TProgram, keeps: &KeptParams, w: *EscapeWalk, params: Buf[string]
             s"pointer takes no count of the storage it points into. ${aim_cure(o.aim)}"))
         return
     end for
+
+    keeps.an.view_links.get(body) match
+        Some(links) -> w.refusal = refuse_links(k, links)
+        None -> ()
 end refuse_aims
+
+// **The refusal of a pointer through a view that storage linked in from elsewhere is given** (`ViewLink`), which
+// is the rule's own: the first of them by whose value a raw pointer is held, here or in what it leads to.
+private refuse_links(k: &AimWalk, links: Buf[ViewLink]) -> Option[(Span, string)]
+    for l in links
+        var held = only_raw(aims(k, l.value))
+
+        for item in k.held
+            if holds_string(l.reaches, item.0) then join_aims(&held, only_raw(item.1))
+
+        for a in held
+            if a.name != "" || !holds_span(k.lent, a.at) then return Some((l.at, l.how))
+    end for
+
+    None
+end refuse_links
 
 // What a closure's own body lets out, whatever it is handed to keeps too, so the closure is what the refusal
 // names where the same pointer got out both ways.
@@ -176,7 +197,7 @@ private aim_cure(a: Aim) -> string =
 // Whether a body can take an address through a view of storage of its own at all: it takes a view of an
 // array or writes a literal, and it writes an address or hands a view to a call. Most bodies do not do both,
 // and are not walked.
-private takes_address(body: Buf[TStmt]) -> bool
+takes_address(body: Buf[TStmt]) -> bool
     val taken: &Counted = Counted(0)
     val viewed: &Counted = Counted(0)
 

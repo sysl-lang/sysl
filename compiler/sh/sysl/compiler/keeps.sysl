@@ -333,6 +333,7 @@ private hold_keeps(a: &Analysis, cx: &KeepsCx, funcs: Buf[TFunc], vals: Buf[TVal
         refuse_unbounded(cx, faults, f)
 
     refuse_jobs_let_out(cx, faults, funcs)
+    note_view_links(cx, funcs)
 
     var said: Buf[Span] = buf()
 
@@ -7558,6 +7559,10 @@ struct FrameTrack
     // to a scope the frame does not own, which `scope_view` and `lend_of` judge.
     lends: bool = true
 
+    // Whether an array literal seen as a view is read as storage of this frame's, as the array it is laid out as
+    // would be, rather than as a buffer of its own: what a raw pointer into one is held to (`note_view_links`).
+    viewed: bool = false
+
     // What a local holds. **A probe joins everything it was bound to**, since each closure a local
     // may hold is decided on its own; the rule's own walk names the first thing, as its refusal does.
     core_of(&self, name: string) -> Option[string]
@@ -7669,7 +7674,13 @@ end closure_markers_in
 private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> Buf[KeptAt]
     if !probe && module_bare(f.name) == "entry file" then return buf()
 
-    val ft = frame_track(cx, faults, f, probe)
+    walk_frame(frame_track(cx, faults, f, probe), f)
+end frame_walk
+
+// The same over locals already gathered (`frame_track`), which hold what the walk settled once it is done.
+walk_frame(ft: &FrameTrack, f: TFunc) -> Buf[KeptAt]
+    val cx = ft.cx
+    val probe = ft.probe
     val org = ft.org
 
     ft.changed = true
@@ -7735,16 +7746,19 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
             _ -> ()))
 
     w.taken_back
-end frame_walk
+end walk_frame
 
-// A body's locals as a frame's walk reads them, with every value put where `points` follows it.
-private frame_track(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> &FrameTrack
+// A body's locals as a frame's walk reads them, with every value put where `points` follows it; with `viewed`,
+// an array literal seen as a view is storage of the frame's (`FrameTrack.viewed`).
+frame_track(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool, viewed: bool = false) -> &FrameTrack
     val org = origins_of(cx, f)
     val written = plain_name(f.name)
     val ft: &FrameTrack = FrameTrack(cx, faults, func_home(cx.an, written), shown_name(cx.an, written),
                                      f.params, buf(), buf(), false, org, round_handles(cx, org, f), buf(),
                                      buf(), buf(), buf(), buf(), buf(), false, probe, buf(), buf(), buf(), buf(),
                                      buf(), buf(), buf(), false, None, buf(), buf(), false, buf(), buf())
+
+    ft.viewed = viewed
 
     walk_block_stmts(f.body, stmt_walk(false, s -> s match
         TRefDecl(n, _, place) -> ft.refs.push((n, place))
@@ -7758,7 +7772,7 @@ private frame_track(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) ->
     if !probe
         val points = TWalk(false, e -> note_point_expr(ft, e), w -> note_point_store(ft, w.place, w.value), s -> s match
             TVarDecl(n, ty, init, _) ->
-                if may_hold_pointer(cx, ty) then note_value(ft, n, "", init) else ft.flat.push(n)
+                if holds_address(ft, ty) then note_value(ft, n, "", init) else ft.flat.push(n)
             _ -> ())
 
         walk_block_stmts(f.body, with_effects(cx.drops, true, points))
@@ -8842,7 +8856,7 @@ end own_points
 // Follows what this frame's calls link into its storage from elsewhere as well, and says whether that was
 // still to do. **It is asked only where storage looks to be the frame's own**, which is the one thing it can
 // change, and which few frames ask.
-private link_points(ft: &FrameTrack) -> bool
+link_points(ft: &FrameTrack) -> bool
     if ft.linked then return false
 
     ft.linked = true
@@ -10100,7 +10114,7 @@ end held_at
 
 // Whether a point is an array's storage: a local declared with one, or one made in place to be viewed.
 private is_array_storage(ft: &FrameTrack, name: string) -> bool
-    if name.starts_with("%a") then return true
+    if name.starts_with("%a") || name.starts_with("%v") then return true
 
     for item in ft.decls
         if item.0 == name then return is_array_type(texpr_type(item.1))
@@ -10489,8 +10503,8 @@ private note_point_expr(ft: &FrameTrack, e: TExpr)
         TBox(v, _) -> ft.binds.push((made_point("%b", e), v, false))
         TBufLit(elems, _) ->
             for item in elems
-                ft.binds.push((made_point("%l", e), item, false))
-        TBufFill(v, _, _) -> ft.binds.push((made_point("%l", e), v, false))
+                ft.binds.push((literal_point(ft, e), item, false))
+        TBufFill(v, _, _) -> ft.binds.push((literal_point(ft, e), v, false))
         TSlice(base, _, _, _, _) -> note_made_array(ft, base)
         TConstView(v, _) -> note_made_array(ft, v)
         TViewAs(v, _) -> note_made_array(ft, v)
@@ -10522,6 +10536,17 @@ end note_pattern
 // The name of storage made in place by `e`: by its node, since the calls of a chain all start where
 // its receiver does, and the temporaries they take the address of with them.
 private made_point(kind: string, e: TExpr) -> string = s"$kind${node_id(e)}"
+
+// The storage of an array literal seen as a view, and how a refusal says its address: a buffer of its own, of
+// which nothing is said, or this frame's (`FrameTrack.viewed`).
+private literal_point(ft: &FrameTrack, e: TExpr) -> string = made_point(if ft.viewed then "%v" else "%l", e)
+
+private literal_said(ft: &FrameTrack) -> string =
+    if ft.viewed then s"the address of an array literal in '${ft.owner}'" else ""
+
+// Whether a value of this type is followed to the storage it leads to: one that may hold a pointer, and, where
+// a pointer into what a view is of is asked about, any view, whatever its elements are.
+private holds_address(ft: &FrameTrack, t: Type) -> bool = may_hold_pointer(ft.cx, t) || ft.viewed && is_view(t)
 
 // Whether an expression names storage -- a local, a field or element of one, what a pointer points at
 // -- rather than making a value.
@@ -10682,10 +10707,10 @@ addrs(ft: &FrameTrack, e: TExpr, out: *Buf[(string, string)], depth: int)
         TAddrOf(place, _) -> place_points(ft, place, out, depth + 1)
         TTempAddr(_, _) -> push_point(out, (made_point("%t", e), s"the address of a value made in place in '${ft.owner}'"))
         TBox(_, _) -> push_point(out, (made_point("%b", e), ""))
-        TBufLit(_, _) -> push_point(out, (made_point("%l", e), ""))
-        TBufFill(_, _, _) -> push_point(out, (made_point("%l", e), ""))
+        TBufLit(_, _) -> push_point(out, (literal_point(ft, e), literal_said(ft)))
+        TBufFill(_, _, _) -> push_point(out, (literal_point(ft, e), literal_said(ft)))
         TLoad(n, ty) ->
-            if !may_hold_pointer(ft.cx, ty) then return
+            if !holds_address(ft, ty) then return
 
             for item in ft.refs
                 if item.0 == n
@@ -10699,7 +10724,7 @@ addrs(ft: &FrameTrack, e: TExpr, out: *Buf[(string, string)], depth: int)
 
             contents_into(ft, n, out)
         TGlobal(_, ty, _) -> if may_hold_pointer(ft.cx, ty) then push_point(out, ("?", ""))
-        TField(r, _, ty) -> if may_hold_pointer(ft.cx, ty) then addrs(ft, r, out, depth + 1)
+        TField(r, _, ty) -> if holds_address(ft, ty) then addrs(ft, r, out, depth + 1)
         TIndex(r, _, ty) ->
             if !may_hold_pointer(ft.cx, ty) then return
 
@@ -10782,7 +10807,7 @@ end view_points
 
 // The storage an address taken of a place is: a local's own (as the refusal says it), what a pointer
 // the place is reached through points at, or module storage.
-private place_points(ft: &FrameTrack, place: TExpr, out: *Buf[(string, string)], depth: int)
+place_points(ft: &FrameTrack, place: TExpr, out: *Buf[(string, string)], depth: int)
     local_root(ft.refs, place) match
         Some(n) ->
             push_point(out, (n, frame_place(ft, place).unwrap_or(s"the address of a local of '${ft.owner}'")))
@@ -10806,7 +10831,7 @@ private place_points(ft: &FrameTrack, place: TExpr, out: *Buf[(string, string)],
 end place_points
 
 // The locals a store through a pointer may land in.
-private store_targets(ft: &FrameTrack, place: TExpr) -> Buf[string]
+store_targets(ft: &FrameTrack, place: TExpr) -> Buf[string]
     var ps: Buf[(string, string)] = buf()
     var out: Buf[string] = buf()
 
