@@ -7542,8 +7542,9 @@ struct FrameTrack
     asking: Buf[string]
 
     // Whether the body stores an address of its own in a box it made, so that its boxes are followed besides
-    // (`keeps_boxes.sysl`).
+    // (`keeps_boxes.sysl`); and the nodes whose value such a body answers (`answered_events`).
     boxes: bool = false
+    answers: Buf[usize] = buf()
 
     // Whether `points` holds what the calls link in from elsewhere besides (`keeps_links.sysl`), and whether
     // the body is read for what it links itself, each parameter leading to storage of its own (`lent_point`).
@@ -7694,6 +7695,9 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
     if !probe && fills_own_box(ft)
         ft.boxes = true
         moves.boxes = true
+
+        if may_hold_pointer(cx, f.ret_ty) then ft.answers = answered_nodes(f)
+
         w.leaves = Some((st, answer) -> boxes_leave(cx, f, w, moves, st, answer, let_out))
     end if
 
@@ -7791,7 +7795,7 @@ private boxes_leave(cx: &KeepsCx, f: TFunc, w: &FlowWalk, m: &HeldMoves, st: &Pa
     m.on_way(st)
 
     for item in boxes_let_out(st, k -> mark_outlasts(k) || answered && answers_held(m, answer.unwrap(), k),
-                              k -> !put_back_on_leaving(w, k.loc) && (!is_box_mark(k) || keeps_alive(cx, m.org, k)))
+                              k -> !put_back_on_leaving(w, k) && (!is_box_mark(k) || keeps_alive(cx, m.org, k)))
         out.push(item)
 end boxes_leave
 
@@ -8290,7 +8294,10 @@ private frame_stmt_events(ft: &FrameTrack, s: TStmt) -> Buf[FlowEv]
         mark_box(ft.org, evs, s)
 
         // Told last: what the statement puts in a container it may take out again.
-        if ft.moves is Some(m) then taken_events(m, Some(s), None, Span(0, 0), evs)
+        if ft.moves is Some(m)
+            failed_events(m, v -> walk_stmt(s, v), Span(0, 0), evs)
+            taken_events(m, Some(s), None, Span(0, 0), evs)
+        end if
     end if
 
     ft.hs.at = ""
@@ -8309,7 +8316,12 @@ private frame_expr_events(ft: &FrameTrack, e: TExpr) -> Buf[FlowEv]
     if ft.moves is Some(m)
         moved_events(m, v -> walk_texpr(e, with_effects(ft.cx.drops, true, v)), evs)
 
-        if ft.boxes then taken_events(m, None, Some(e), e.span, evs)
+        if ft.boxes
+            bound_events(m, e, evs)
+            answered_events(m, ft.answers, e, evs)
+            failed_events(m, v -> walk_texpr(e, v), e.span, evs)
+            taken_events(m, None, Some(e), e.span, evs)
+        end if
     end if
 
     ft.hs.at = ""
