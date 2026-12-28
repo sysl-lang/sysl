@@ -137,10 +137,11 @@ refuse_aims(p: TProgram, keeps: &KeptParams, w: *EscapeWalk, params: Buf[string]
 
     follow_aims(k, result, leaves, past)
 
-    for o in k.out
-        if o.aim.name == "" && holds_span(k.lent, o.aim.at) then continue
+    for met in k.out
+        if met.aim.name == "" && holds_span(k.lent, met.aim.at) then continue
 
-        val into = if o.aim.name != "" then s"'${shown_block_local(o.aim.name)}', an array of this frame,"
+        val o = let_out_of(k.out, met)
+        val into =if o.aim.name != "" then s"'${shown_block_local(o.aim.name)}', an array of this frame,"
         else o.aim.what
 
         w.refusal = Some((view_anchor(o.value),
@@ -149,6 +150,18 @@ refuse_aims(p: TProgram, keeps: &KeptParams, w: *EscapeWalk, params: Buf[string]
         return
     end for
 end refuse_aims
+
+// What a closure's own body lets out, whatever it is handed to keeps too, so the closure is what the refusal
+// names where the same pointer got out both ways.
+private let_out_of(out: Buf[AimOut], met: AimOut) -> AimOut
+    for o in out
+        if o.how == LET_OUT_HOW && o.aim.name == met.aim.name && o.aim.at == met.aim.at then return o
+
+    met
+end let_out_of
+
+// How a closure's body lets a capture out, as a refusal says it.
+val LET_OUT_HOW = "is let out by the closure that captures it"
 
 private aim_subject(an: &Analysis, v: TExpr) -> string = *v.kind match
     TLoad(name, _) -> s"'${shown_block_local(name)}' holds"
@@ -531,6 +544,7 @@ private aim_sinks(k: &AimWalk, e: TExpr) = *e.kind match
     TStore(place, v, _, _) -> aim_store(k, place, v, true)
     TCall(name, args, _, _) -> aim_call(k, e, name, args, true)
     TStructNew(st, args) -> aim_closure(k, st, args, true)
+    TErase(value, _, _) -> aim_erased(k, value)
     TVCall(recv, slot, args, _, _) ->
         for i in 0..<args.len()
             if object_declares_kept(k.keeps.an, texpr_type(recv), slot, i + 1)
@@ -598,7 +612,10 @@ end aim_into
 // (`captures_let_out`): what its body lets out of a capture is out however the closure is reached later -- called
 // here, behind a `&Fn`, or run by a scope. What it puts through another capture goes where that one points, and
 // what it puts through something it is handed when it is called, or answers, is asked at the call.
-private aim_closure(k: &AimWalk, st: &StructType, args: Buf[TExpr], settled: bool)
+//
+// With `erased`, what is asked is only what the body puts through something it is handed: the closure's type is
+// erased here, so no call that names the body is left to ask it (`aim_erased`).
+private aim_closure(k: &AimWalk, st: &StructType, args: Buf[TExpr], settled: bool, erased: bool = false)
     if !is_closure_literal(Struct(st)) then return
 
     k.keeps.index.get(s"${st.base}.call") match
@@ -614,13 +631,13 @@ private aim_closure(k: &AimWalk, st: &StructType, args: Buf[TExpr], settled: boo
 
                 if held.is_empty() then continue
 
-                for o in let_out(k, k.p.funcs[id], c, by_ref, held)
+                for o in let_out(k, k.p.funcs[id], c, by_ref, held, erased)
                     val of = held[usize(o.aim.param)]
                     var v: Buf[Aim] = buf()
 
                     v.push(Aim(of.name, of.at, of.what, of.param, of.raw || o.aim.raw, of.brief))
 
-                    val how = "is let out by the closure that captures it"
+                    val how = LET_OUT_HOW
 
                     o.route match
                         ByCapture(d, past) -> *args[d].kind match
@@ -631,9 +648,27 @@ private aim_closure(k: &AimWalk, st: &StructType, args: Buf[TExpr], settled: boo
             end for
 end aim_closure
 
+// A closure made into a `&Fn` or a `*Fn`: from its literal where that is in sight, and otherwise by what it holds.
+private aim_erased(k: &AimWalk, value: TExpr)
+    val base = erased_closure(value)
+
+    if base.is_none() || !fpa_hands_out(k.keeps.fx, base.unwrap()) then return
+
+    val made = *value.kind match
+        TBox(x, _) | TAddrOf(x, _) -> x
+        _ -> value
+
+    pointee(texpr_type(value)) match
+        Some(Struct(st)) ->
+            struct_parts(k.w, made) match
+                Some(parts) -> aim_closure(k, st, parts, true, true)
+                None -> aim_gone(k, value, aims(k, made), LET_OUT_HOW, "the frame")
+        _ -> ()
+end aim_erased
+
 // What a closure's body lets out of the capture at `c`, which holds `held`: each named by its place in `held`
 // (`Aim.param`), with where it went.
-private let_out(k: &AimWalk, f: TFunc, c: usize, by_ref: bool, held: Buf[Aim]) -> Buf[AimOut]
+private let_out(k: &AimWalk, f: TFunc, c: usize, by_ref: bool, held: Buf[Aim], erased: bool) -> Buf[AimOut]
     val body = aims_of(k.p, k.keeps, fresh_walk(with_result(f.body.stmts, f.body.result)), param_names(f))
     var seed: Buf[Aim] = buf()
     var out: Buf[AimOut] = buf()
@@ -648,9 +683,9 @@ private let_out(k: &AimWalk, f: TFunc, c: usize, by_ref: bool, held: Buf[Aim]) -
         if o.aim.param < 0 || o.how == "is returned" then continue
 
         o.route match
-            ByParam -> ()
+            ByParam -> if erased then out.push(o)
             ByCapture(d, _) if d == c -> ()
-            _ -> out.push(o)
+            _ -> if !erased then out.push(o)
     end for
 
     out
