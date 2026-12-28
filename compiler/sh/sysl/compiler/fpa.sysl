@@ -2876,7 +2876,7 @@ private erased_lets_out(fb: &FBody, value: TExpr, env: Buf[FAtom])
                 v
 
         if w.0 != 0
-            keep(fb, got)
+            keep(fb, got, fb.watch.is_none() || !hands_scope(fb.fx(), found.unwrap(), w.0))
             continue
         end if
 
@@ -2899,8 +2899,28 @@ private erased_lets_out(fb: &FBody, value: TExpr, env: Buf[FAtom])
     for item in groups
         var along: Map[u32, Buf[FAtom]] = map()
 
-        store_at(fb, written_at(fb, env, item.0, &along), item.1)
+        store_through(fb, env, item.0, item.1, &along)
 end erased_lets_out
+
+// **Whether a closure's parameter is the scope its body runs in** (`scope((s) -> …)`): one with a member that
+// promises to hold what it runs no longer than the scope does. What the body stores there is let go of before the
+// call that made the scope returns (`ScopeHolds`), so none of it outlives the frame that wrote the closure.
+private hands_scope(fx: &Fpa, body: usize, i: usize) -> bool
+    val ps = fx.funcs[body].params
+
+    if i >= ps.len() then return false
+
+    val at = type_key(ps[i].1)
+
+    for f in fx.funcs
+        if f.params.is_empty() || type_key(f.params[0].1) != at then continue
+
+        for k in 1..<f.params.len()
+            if call_promise(f, k) == ScopeHolds then return true
+    end for
+
+    false
+end hands_scope
 
 // Whether a closure's body stores a capture through something it is handed when it is called.
 fpa_hands_out(fx: &Fpa, base: string) -> bool
