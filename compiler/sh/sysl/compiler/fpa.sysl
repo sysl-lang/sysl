@@ -2516,7 +2516,13 @@ private erased_lets_out(fb: &FBody, value: TExpr, env: Buf[FAtom])
 
     if sum.kept.is_empty() then return
 
+    // Read first and stored after, each path once and each place once, as a call's writes are (`apply_inner`):
+    // a store that adds to what was read here has the body walked again.
     var memo: Map[u32, Buf[FAtom]] = map()
+    var reached: Map[u32, Buf[FAtom]] = map()
+    var group_of: Map[u32, usize] = map()
+    var groups: Buf[(Buf[FStep], Buf[FAtom])] = buf()
+    var group_has: Buf[Map[u64, bool]] = buf()
 
     for p in sum.kept[0]
         keep(fb, summary_along(fb, env, p, &memo))
@@ -2527,19 +2533,42 @@ private erased_lets_out(fb: &FBody, value: TExpr, env: Buf[FAtom])
     for w in sum.writes
         if w.1 != 0 then continue
 
-        // A store may add to the environment, so each path is followed afresh.
-        var from: Map[u32, Buf[FAtom]] = map()
-        val got = anywhere_in(fb, summary_along(fb, env, w.2, &from))
+        val pid = path_id(fb.fx(), w.2)
+        val got = reached.get(pid) match
+            Some(v) -> v
+            None ->
+                val v = anywhere_in(fb, summary_along(fb, env, w.2, &memo))
+
+                reached.put(pid, v)
+                v
 
         if w.0 != 0
             keep(fb, got)
-        else
-            var into: Map[u32, Buf[FAtom]] = map()
-
-            store_at(fb, written_at(fb, env, w.3, &into), got)
+            continue
         end if
+
+        val at = path_id(fb.fx(), w.3)
+
+        if !group_of.has(at)
+            group_of.put(at, groups.len())
+            groups.push((w.3, buf()))
+            group_has.push(map())
+        end if
+
+        // A buffer copied is a second name for the one buffer, so this adds to the group's.
+        val g = group_of.get(at).unwrap()
+        var into = groups[g].1
+        var has = group_has[g]
+
+        join_new(&into, &has, got)
     end for
+
+    for item in groups
+        var along: Map[u32, Buf[FAtom]] = map()
+
+        store_at(fb, written_at(fb, env, item.0, &along), item.1)
 end erased_lets_out
+
 
 
 // Whether a closure's body stores a capture through something it is handed when it is called.
