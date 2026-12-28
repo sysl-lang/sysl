@@ -2796,7 +2796,9 @@ println(halves())
 - **What a scoped thread borrows has to outlive the `scope` call, not only the body**, so the body's
   own locals, a nested block's and its temporaries are refused (Rust's `'env` against `'scope`). A
   helper handed `s`, and a wrapper forwarding to `spawn`, are held the same way. A scope nested in the
-  body may borrow the outer body's locals.
+  body may borrow the outer body's locals. A view whose elements are on the heap — of a `Buf`, or
+  answered by a call — may be the body's own: the thread holds a share of it until the scope has joined
+  it ([attributes](/reference/attributes/#scopedf--a-member-that-finishes-what-it-starts-before-its-scope-closes)).
 - **Every road to the scope is held the same way**: a closure the body builds and hands on — to a
   loop's helper, two closures deep, or bound to a local first — and a body handed to a helper along
   with `s` lend what they capture to `s` itself, so the body's locals are refused there too. A closure

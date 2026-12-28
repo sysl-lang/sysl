@@ -218,6 +218,36 @@ caller is held inside the scope call until the child is done. **A child that let
 what it answers, or through a pointer or a buffer — holds a share of that storage instead, taken and
 given back atomically, so what it let out may be read after the scope returns.
 
+**So does a child whose view may go before the child does.** The caller is held until the scope ends, but
+the body that starts the child is not: it returns first, and a view it made goes with it. A view the body
+captured from outside, or cut from one, is borrowed with no count where its variable is never written
+again; any other —
+answered by a call, taken of a `Buf`, handed to a helper along with the scope — is held until the scope
+lets go of the child:
+
+```sysl
+import sysl.buf.{Buf, buf}
+import sysl.threads.scope
+
+squares(n: int) -> []const int
+    val b: Buf[int] = buf()
+
+    for i in 0..<n do b.push(i * i)
+    b[..]
+end squares
+
+last(n: int) -> int = scope((s) ->
+    val made = squares(n)
+
+    s.spawn(() -> made[made.len - 1])).join()
+
+println(last(5))
+```
+
+```output
+16
+```
+
 ```sysl
 import sysl.buf.{Buf, buf}
 

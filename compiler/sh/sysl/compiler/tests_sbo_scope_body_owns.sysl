@@ -1,0 +1,466 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+
+// **A view a scope's body owns, lent to a thread of the scope.** A child written at a `@scoped` parameter
+// borrows the views it captures with no count, since the frame that opened the scope is blocked until the
+// child has finished. The body's own frame is not: it returns first, and what it made goes with it. So a
+// child holds a share of a view unless the view is known to be held outside the body
+// (`closure_mode.sysl`'s `views_outlive_child`).
+//
+// The axes: the view answered by a call, of a local `Buf`, in a struct, in a tuple, cut again, written over
+// after the spawn, or of a `var` outside; elements that are scalars, strings and references with a
+// destructor; the child started by the body, by a child of the same scope or of an inner one, by a helper
+// handed the scope, by a closure of the body, in a loop; the body left early; the library's scope and a
+// program's own; -O0 and the default level; the counted heap and AddressSanitizer. An array of the body's
+// own, and `scope_in`'s argument, are refused, since neither has an owner to count.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+// Printed exactly `want` at both ends of the optimizer giving back all it allocated, and again under
+// AddressSanitizer with the instrumentation in the binary.
+private vsb_sound(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization]
+        val counted = bvc_run(vsb_prelude() + text, level, false)
+
+        assert(counted.ok, s"-O$level: ${counted.out}${counted.err}")
+        assert_eq(counted.out, want, s"-O$level")
+        assert_eq(alloc_count_reported(counted.err), 0, s"-O$level: ${counted.err}")
+
+        val watched = bvc_run(vsb_prelude() + text, level, true)
+
+        assert(watched.ok, s"-O$level under ASan: ${watched.out}${watched.err}")
+        assert_eq(watched.out, want, s"-O$level under ASan")
+        assert(watched.hooks > 1, s"-O$level: ${watched.hooks} ASan report hooks, so it is not instrumented")
+    end for
+end vsb_sound
+
+private vsb_refused(text: string, part: string)
+    if xvr_no_library() then return
+
+    val out = bvc_run(vsb_prelude() + text, "0", false)
+
+    assert(!out.ok, out.out)
+    assert(out.out.contains(part), out.out)
+end vsb_refused
+
+// What every program here starts with: views made by a call, whose elements nothing else holds, and `pause`,
+// which a child waits through so that the body has returned before it reads.
+private vsb_prelude() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.{Map, map}
+    import sysl.threads.{Scope, scope, ScopedThread, scope_in, ScopeSlot}
+    import sysl.time.{sleep, millis}
+
+    struct Holds
+        v: []const int
+        n: int
+
+    struct Node
+        name: string
+
+    impl Drop for Node
+        drop(*self) = println(s"drop ${self.name}")
+
+    filled(n: int) -> Buf[int]
+        val b: Buf[int] = buf()
+
+        for i in 0..<4 do b.push(n + i)
+        b
+    end filled
+
+    made(n: int) -> []const int = filled(n)[..]
+
+    pause() = sleep(millis(20))
+
+    first(v: []const int) -> int
+        pause()
+        v[0]
+    end first
+
+    show(what: string, v: []const int) = println(s"$what ${first(v)}")
+
+    """
+
+// -- what the view is of --------------------------------------------------------------------------
+
+@test("a view a scope's body made is there for the thread it was lent to, whole, cut again or in a struct")
+vsb_views()
+    vsb_sound(raw"""
+        from_call() -> int = scope((s) ->
+            val w = made(4)
+
+            s.spawn(() -> first(w))).join()
+
+        of_buf() -> int = scope((s) ->
+            val b = filled(9)
+            val w = b[..]
+
+            s.spawn(() -> first(w))).join()
+
+        in_struct() -> int = scope((s) ->
+            val h = Holds(made(5), 2)
+
+            s.spawn(() -> first(h.v) * h.n)).join()
+
+        in_tuple() -> int = scope((s) ->
+            val h = (made(6), 2)
+
+            s.spawn(() -> first(h.0) * h.1)).join()
+
+        cut() -> int = scope((s) ->
+            val w = made(7)
+            val t = w[1..]
+
+            s.spawn(() -> first(t))).join()
+
+        println(from_call())
+        println(of_buf())
+        println(in_struct())
+        println(in_tuple())
+        println(cut())
+        """, "4\n9\n10\n12\n8\n")
+
+@test("strings and references in a view a scope's body made go after the join, not with the body")
+vsb_counted_elements()
+    vsb_sound(raw"""
+        words(a: string) -> []const string
+            val b: Buf[string] = buf()
+
+            b.push(s"$a-${a.len}")
+            b[..]
+
+        nodes(a: string) -> []const &Node
+            val b: Buf[&Node] = buf()
+
+            b.push(Node(s"$a-${a.len}"))
+            b[..]
+
+        of_strings() -> int = scope((s) ->
+            val w = words("abc")
+
+            s.spawn(() ->
+                pause()
+                println(w[0])
+                int(w[0].len))).join()
+
+        of_nodes()
+            scope((s) ->
+                val w = nodes("n")
+
+                s.spawn(() ->
+                    pause()
+                    println(w[0].name))
+                ())
+            println("scope ends")
+
+        println(of_strings())
+        of_nodes()
+        """, "abc-3\n5\nn-1\ndrop n-1\nscope ends\n")
+
+@test("a string, a Buf, a Map and a reference a scope's body made are held by the thread they are lent to")
+vsb_counted_captures()
+    vsb_sound(raw"""
+        keyed(k: string, n: int) -> Map[string, int]
+            var m: Map[string, int] = map()
+
+            m.put(k, n)
+            m
+
+        run() -> int = scope((s) ->
+            val text = s"text-${made(1).len}"
+            val b = filled(3)
+            val m = keyed("k", 4)
+            val n: &Node = Node("counted")
+
+            s.spawn(() ->
+                pause()
+                int(text.len) + b[0] + m.get("k").unwrap_or(0) + int(n.name.len))).join()
+
+        println(run())
+        """, "drop counted\n20\n")
+
+// -- who starts the thread ------------------------------------------------------------------------
+
+@test("a thread started by a scoped thread holds the views that thread owns, and those an outer scope outlasts")
+vsb_threads_of_threads()
+    vsb_sound(raw"""
+        lend(s: *Scope, w: []const int)
+            s.spawn(() -> show("helper", w))
+        end lend
+
+        by_thread() = scope((s) ->
+            s.spawn(() ->
+                val w = made(1)
+
+                s.spawn(() -> show("thread", w))
+                ()).join())
+
+        nested() = scope((o) ->
+            val v = made(2)
+
+            scope((s) ->
+                s.spawn(() ->
+                    o.spawn(() -> show("outer", v))
+                    ()))
+            ())
+
+        nested_handed() = scope((o) ->
+            val v = made(3)
+
+            scope((s) ->
+                s.spawn(() -> lend(o, v)))
+            ())
+
+        inner() = scope((o) ->
+            val v = made(4)
+
+            scope((s) ->
+                s.spawn(() -> show("inner", v)))
+            ())
+
+        by_thread()
+        nested()
+        nested_handed()
+        inner()
+        """, "thread 1\nouter 2\nhelper 3\ninner 4\n")
+
+@test("a thread started by a helper or a closure of the body, or in its loop, holds the view it is lent")
+vsb_handed_on()
+    vsb_sound(raw"""
+        lend(s: *Scope, w: []const int)
+            s.spawn(() -> show("helper", w))
+        end lend
+
+        helped() = scope((s) ->
+            val w = made(4)
+
+            lend(s, w)
+            ())
+
+        temporary() = scope((s) ->
+            lend(s, made(5))
+            ())
+
+        through_closure() = scope((s) ->
+            val w = made(6)
+            val go = (i: int) -> s.spawn(() -> show("closure", w[usize(i)..]))
+
+            go(1)
+            ())
+
+        looped() -> int
+            val all = scope((s) ->
+                val out: Buf[ScopedThread[int]] = buf()
+
+                for i in 0..<4
+                    val w = made(10 * i)
+
+                    out.push(s.spawn(() -> first(w)))
+                end for
+
+                out)
+            var t = 0
+
+            for h in all do t = t * 100 + h.join()
+            t
+
+        helped()
+        temporary()
+        through_closure()
+        println(looped())
+        """, "helper 4\nhelper 5\nclosure 7\n102030\n")
+
+@test("a view is there for the thread where the body returns early, or writes over what held it")
+vsb_left_and_written()
+    vsb_sound(raw"""
+        early(stop: bool) -> int = scope((s) ->
+            val w = made(7)
+
+            s.spawn(() -> show("early", w))
+            if stop then return 1
+            2)
+
+        written_over() = scope((s) ->
+            var w = made(8)
+
+            s.spawn(() -> show("over", w))
+            w = made(0)
+            ())
+
+        outer_written()
+            var v = made(9)
+
+            scope((s) ->
+                val w = v
+
+                s.spawn(() -> show("outer", w))
+                v = made(0)
+                ())
+
+        by_a_closure()
+            var v = made(10)
+            val set = () -> v = made(0)
+
+            scope((s) ->
+                val w = v
+
+                s.spawn(() -> show("closure", w))
+                set())
+
+        put(p: *[]const int) = *p = made(0)
+
+        by_address()
+            var v = made(11)
+            val p = &v
+
+            scope((s) ->
+                val w = v[1..]
+
+                s.spawn(() -> show("address", w))
+                put(p))
+
+        println(early(true))
+        println(early(false))
+        written_over()
+        outer_written()
+        by_a_closure()
+        by_address()
+        """, "early 7\n1\nearly 7\n2\nover 8\nouter 9\nclosure 10\naddress 12\n")
+
+@test("a program's own scope keeps the views of a body, a block and a loop until it runs its jobs")
+vsb_own_scope()
+    vsb_sound(raw"""
+        struct Pool
+            jobs: Buf[&sync Fn() -> int]
+
+            @scoped(f)
+            run(*self, f: &sync Fn() -> int) = self.jobs.push(f)
+
+            finish(*self)
+                for j in self.jobs do println(j())
+                self.jobs = buf()
+
+        pooled(body: *Pool -> ())
+            var p = Pool(buf())
+
+            body(&p)
+            p.finish()
+
+        by_body() = pooled((p) ->
+            val w = made(1)
+
+            p.run(() -> w[0]))
+
+        in_block()
+            var p = Pool(buf())
+
+            if made(0)[0] == 0
+                val w = made(2)
+
+                p.run(() -> w[0])
+            end if
+
+            p.finish()
+
+        in_loop()
+            var p = Pool(buf())
+
+            for i in 1..3
+                val w = made(10 * i)
+
+                p.run(() -> w[0])
+            end for
+
+            p.finish()
+
+        by_body()
+        in_block()
+        in_loop()
+        """, "1\n2\n10\n20\n30\n")
+
+// -- what stays as it was ---------------------------------------------------------------------------
+
+private vsb_ir(body: string) -> string = xvr_ir([("main.sysl", vsb_prelude() + raw"""
+    sum(v: []const int, n: int) -> int
+        var t = n
+
+        for x in v do t += x
+        t
+    end sum
+
+    """ + body + "\nprintln(run(made(1), Holds(made(2), 3)))\n")])
+
+@test("a view the body only captured, one cut from it and a struct of them are borrowed with no count")
+vsb_still_borrowed()
+    if xvr_no_library() then return
+
+    for use in ["s.spawn(() -> sum(v, 0)).join()",
+                "val t = v[1..]\n        s.spawn(() -> sum(t, 0)).join()",
+                "val t = v[1..]\n        s.spawn(() -> sum(t[1..], 0)).join()",
+                "s.spawn(() -> sum(h.v, h.n)).join()",
+                "val t = h.v\n        s.spawn(() -> sum(t, 0)).join()",
+                "val t = Holds(v[1..], 1)\n        s.spawn(() -> sum(t.v, t.n)).join()"]
+        val ir = vsb_ir(s"run(v: []const int, h: Holds) -> int\n    scope((s) ->\n        $use)\nend run\n")
+
+        assert(ir.contains("borrows = type"), s"$use: $ir")
+        assert(!ir.contains("arc.lend.open"), use)
+    end for
+
+    // The same of a local of the frame that opens the scope, and of a scope opened inside another's body.
+    for text in ["val w = made(4)\n    scope((s) ->\n        s.spawn(() -> sum(w, 0)).join())",
+                 "scope((o) ->\n        scope((s) ->\n            s.spawn(() -> sum(v, 0)).join()))"]
+        val ir = vsb_ir(s"run(v: []const int, h: Holds) -> int\n    $text\nend run\n")
+
+        assert(ir.contains("borrows = type"), s"$text: $ir")
+        assert(!ir.contains("arc.lend.open"), text)
+    end for
+end vsb_still_borrowed
+
+@test("a view a scope's body made is held with the record of its lend")
+vsb_counted()
+    if xvr_no_library() then return
+
+    val ir = vsb_ir(raw"""
+        run(v: []const int, h: Holds) -> int
+            scope((s) ->
+                val w = made(v[0])
+
+                s.spawn(() -> sum(w, h.n)).join())
+        end run
+        """)
+
+    assert(ir.contains("call ptr @arc.lend.open()"), ir)
+end vsb_counted
+
+@test("a view of an array of the body's own, and an address handed to 'scope_in', are refused as they were")
+vsb_refused_as_before()
+    vsb_refused(raw"""
+        run() -> int
+            scope((s) ->
+                var a = [1, 2, 3]
+                val w = a[..]
+
+                s.spawn(() -> println(w[0]))
+                a[0])
+
+        println(run())
+        """, "holds a view of 'a', a local of 'call'")
+
+    vsb_refused(raw"""
+        work(w: *int) = *w += 1
+
+        run()
+            var slots: [1]ScopeSlot = [ScopeSlot.new(); 1]
+
+            scope_in(slots[..], (s) ->
+                var n = 0
+
+                s.start(&work, &n))
+
+        run()
+        """, "'&n' is the address of a local of 'call'")
+end vsb_refused_as_before

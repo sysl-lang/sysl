@@ -222,9 +222,7 @@ private shares_outlive_scope(cx: &KeepsCx, funcs: Buf[TFunc], child: string) -> 
     if bounded_at(callee.unwrap(), call.1) then return true
     if !scoped_at(callee.unwrap(), call.1) then return false
 
-    val scope_base = *call.2.kind match
-        TCall(_, args, _, _) -> if args.is_empty() then "" else struct_behind(texpr_type(args[0]))
-        _ -> ""
+    val scope_base = scope_run_on(call.2)
 
     if scope_base == "" then return false
 
@@ -238,23 +236,38 @@ private shares_outlive_scope(cx: &KeepsCx, funcs: Buf[TFunc], child: string) -> 
 
         opened += 1
 
-        *at.unwrap().2.kind match
-            TCall(_, args, _, _) ->
-                for i in 0..<args.len()
-                    if i != at.unwrap().1 && reaches_struct(texpr_type(args[i]), scope_base) then return false
-            _ -> return false
+        if handed_a_scope(at.unwrap().2, at.unwrap().1, scope_base) then return false
     end for
 
-    if opened != 1 then return false
+    opened == 1 && !holds_a_scope(cx.an, body, scope_base)
+end shares_outlive_scope
 
-    cx.an.tables.struct_insts.get(body) match
+// The struct whose member a call runs its closure on, by its base, or empty where it names none.
+private scope_run_on(call: TExpr) -> string = *call.kind match
+    TCall(_, args, _, _) -> if args.is_empty() then "" else struct_behind(texpr_type(args[0]))
+    _ -> ""
+
+// Whether an argument of the call other than the body at `at` can lead to the scope.
+private handed_a_scope(call: TExpr, at: usize, scope_base: string) -> bool
+    *call.kind match
+        TCall(_, args, _, _) ->
+            for i in 0..<args.len()
+                if i != at && reaches_struct(texpr_type(args[i]), scope_base) then return true
+        _ -> return true
+
+    false
+end handed_a_scope
+
+// Whether a capture of the closure `body` can lead to the scope.
+private holds_a_scope(a: &Analysis, body: string, scope_base: string) -> bool
+    a.tables.struct_insts.get(body) match
         Some(Struct(st)) ->
             for fd in st.fields
-                if reaches_struct(fd.1, scope_base) then return false
-        _ -> return false
+                if reaches_struct(fd.1, scope_base) then return true
+        _ -> return true
 
-    true
-end shares_outlive_scope
+    false
+end holds_a_scope
 
 // The call in `f` handed the closure literal `base` as an argument, by position, with the call itself.
 private call_holding(f: TFunc, base: string) -> Option[(TFunc, usize, TExpr)]
@@ -646,17 +659,32 @@ end holds_by_reference
 // closure lives so the shares other threads take are atomic (`emit_lend.sysl`): it gains the field the
 // record of that is kept in, null where the closure is built.
 //
+// **So does one that may run after what owns a view it captured has gone** (`views_outlive_child`): a
+// child runs until its scope ends, and a view made in the scope's body has no owner past the body.
+//
 // Asked of the settled summaries (`fpa_capture_let_out`), once every check has read the closure as the
 // one that borrows. Changed in place, as the by-reference form is.
 count_let_out_views(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal])
     val fx = if a.field_paths.is_some() then a.field_paths.unwrap() else return
     var counting: Set[string] = set()
     var seen: Set[usize] = set()
+    var borrowing: Buf[&StructType] = buf()
 
     for i in 0..<a.tables.struct_insts.len()
         a.tables.struct_insts.at(i) match
-            Struct(st) -> if is_lending_closure(st) && lets_a_view_out(fx, st) then counting.add(st.base)
+            Struct(st) ->
+                if is_lending_closure(st)
+                    if lets_a_view_out(fx, st) then counting.add(st.base)
+                    else if captures_a_view(st) then borrowing.push(st)
             _ -> ()
+    end for
+
+    if !borrowing.is_empty()
+        val handed = closures_handed(funcs, vals)
+
+        for st in borrowing
+            if !views_outlive_child(a, fx, handed, st) then counting.add(st.base)
+    end if
 
     if counting.is_empty() then return
 
@@ -677,6 +705,260 @@ private lets_a_view_out(fx: &Fpa, st: &StructType) -> bool
 
     false
 end lets_a_view_out
+
+private captures_a_view(st: &StructType) -> bool
+    for item in st.fields
+        if lent_capture(st, item.1) then return true
+
+    false
+end captures_a_view
+
+// A closure literal handed to a call: the function that writes it -- empty in a module `val`'s
+// initializer -- with the call and which argument it is.
+private struct Handing
+    writer: Option[TFunc]
+    call: TExpr
+    at: usize
+end Handing
+
+// Where each closure literal of the program is handed to a call, by the closure's base.
+private closures_handed(funcs: Buf[TFunc], vals: Buf[TVal]) -> Map[string, Buf[Handing]]
+    var out: Map[string, Buf[Handing]] = map()
+
+    for f in funcs
+        note_handings(&out, Some(f), walk_body_of(f))
+
+    for v in vals
+        if v.init.is_some() then note_handings(&out, None, v.init.unwrap())
+
+    out
+end closures_handed
+
+private note_handings(out: *Map[string, Buf[Handing]], writer: Option[TFunc], e: TExpr)
+    walk_texpr(e, expr_walk(true, x -> *x.kind match
+        TCall(_, args, _, _) ->
+            for i in 0..<args.len()
+                val base = literal_handed(args[i])
+
+                if base == "" then continue
+
+                out.get(base) match
+                    Some(known) -> known.push(Handing(writer, x, i))
+                    None ->
+                        var first: Buf[Handing] = buf()
+
+                        first.push(Handing(writer, x, i))
+                        out.put(base, first)
+            end for
+        _ -> ()))
+end note_handings
+
+// **Whether what owns the views a scoped child captured is known to be there until the child has
+// finished**, so that it may borrow them with no count:
+//
+// - at a `@bounded` parameter the child has finished before the call it is handed to returns, and the
+//   frame that writes it is blocked in that call;
+// - at a `@scoped` one it runs until the scope ends, which is after the body it is written in has
+//   returned. So the body has to be the one the scope was opened for (`shares_outlive_scope`'s terms),
+//   and each view one the body captured, or cut from one (`held_outside`): its owner is in the frame
+//   that opened the scope, blocked in that call. That is the common child, and costs no count.
+//
+// Any other view -- made in the body, handed to a helper along with the scope, held by a child that
+// starts another -- may go before the child does, so the child holds a share of it.
+private views_outlive_child(a: &Analysis, fx: &Fpa, handed: Map[string, Buf[Handing]], child: &StructType) -> bool
+    val at = only_handing(handed, child.base)
+
+    if at.is_none() then return false
+
+    val run = at.unwrap()
+    val callee = *run.call.kind match
+        TCall(name, _, _, _) -> fx.index.get(name)
+        _ -> None
+
+    if callee.is_none() then return false
+
+    val f = fx.funcs[callee.unwrap()]
+
+    if bounded_at(f, run.at) then return true
+    if !scoped_at(f, run.at) || run.writer.is_none() then return false
+
+    val writer = run.writer.unwrap()
+
+    if !writer.name.ends_with(".call") then return false
+
+    val body = writer.name[0..<writer.name.bytes.len - ".call".bytes.len]
+    val opened = only_handing(handed, body)
+    val scope_base = scope_run_on(run.call)
+
+    if opened.is_none() || scope_base == "" then return false
+
+    if handed_a_scope(opened.unwrap().call, opened.unwrap().at, scope_base) || holds_a_scope(a, body, scope_base) then
+        return false
+
+    val held = captures_handed(run.call, run.at)
+
+    for k in 0..<child.fields.len()
+        if !lent_capture(child, child.fields[k].1) then continue
+        if k >= held.len() || !held_outside(a, fx, handed, writer, body, held[k]) then return false
+    end for
+
+    true
+end views_outlive_child
+
+// The one call a closure literal is handed to, and nothing where the tree holds none or several.
+private only_handing(handed: Map[string, Buf[Handing]], base: string) -> Option[Handing] =
+    handed.get(base) match
+        Some(all) -> if all.len() == 1 then Some(all[0]) else None
+        None -> None
+
+// What the closure literal at argument `at` of a call was built from, a capture at a time.
+private captures_handed(call: TExpr, at: usize) -> Buf[TExpr] = *call.kind match
+    TCall(_, args, _, _) -> construction_args(args[at])
+    _ -> buf()
+
+private construction_args(e: TExpr) -> Buf[TExpr] = *e.kind match
+    TStructNew(_, args) -> args
+    TBox(v, _) -> construction_args(v)
+    TErase(v, _, _) -> construction_args(v)
+    TCast(v, _) -> construction_args(v)
+    _ -> buf()
+
+// **Whether every count a value of the scope's body holds is held by one of the body's captures as well**:
+// the capture itself, a part of it held in place, a view cut from one, a struct built of such, or a local
+// that is one of these and is never written again. The capture has to be of a variable nothing writes
+// either (`steady`), since the frame that holds it lets go of a value written over. What is reached
+// through a pointer, a `Buf`, a box or a view's elements may be written over too, and is not followed;
+// nor is anything a call answered.
+private held_outside(a: &Analysis, fx: &Fpa, handed: Map[string, Buf[Handing]], writer: TFunc, body: string,
+                     e: TExpr) -> bool
+    val outside: &Fn(TExpr) -> bool = x -> held_outside(a, fx, handed, writer, body, x)
+
+    if !contains_counted(texpr_type(e)) then return true
+
+    *e.kind match
+        TLoad(name, _) ->
+            val init = only_init(writer, name)
+
+            init.is_some() && !written(a, fx, writer, LocalVar(name)) && outside(init.unwrap())
+        TField(recv, i, _) ->
+            if is_environment(recv) then steady(a, fx, handed, body, usize(i))
+            else in_place(texpr_type(recv)) && outside(recv)
+        TSlice(from, _, _, _, _) -> is_view(texpr_type(from)) && outside(from)
+        TCast(from, _) -> is_view(texpr_type(from)) && outside(from)
+        TStructNew(_, args) ->
+            for item in args
+                if !outside(item) then return false
+
+            true
+        _ -> false
+end held_outside
+
+// What the one declaration of a local starts it at, and nothing for a parameter, a loop's variable or a
+// pattern's.
+private only_init(f: TFunc, name: string) -> Option[TExpr]
+    var inits: Buf[TExpr] = buf()
+    val into = &inits
+
+    walk_texpr(walk_body_of(f), stmt_walk(true, s -> s match
+        TVarDecl(n, _, init, _) -> if n == name then into.push(init)
+        _ -> ()))
+
+    if inits.len() == 1 then Some(inits[0]) else None
+end only_init
+
+// A variable as one body names it: a local or a parameter, or the capture at a position of the closure
+// whose body it is.
+private enum VarHere
+    LocalVar(name: string)
+    CaptureVar(at: int)
+
+// **Whether the variable a closure's capture `k` was made from is never written once it is made**, by the
+// body that declares it or by any closure that reaches it. It is looked for from the body that declares
+// it, through each closure in between that captured it in turn; a closure whose making is not in sight
+// answers no.
+private steady(a: &Analysis, fx: &Fpa, handed: Map[string, Buf[Handing]], base: string, k: usize) -> bool
+    val at = only_handing(handed, base)
+
+    if at.is_none() || at.unwrap().writer.is_none() then return false
+
+    val writer = at.unwrap().writer.unwrap()
+    val held = captures_handed(at.unwrap().call, at.unwrap().at)
+
+    if k >= held.len() then return false
+
+    *held[k].kind match
+        TLoad(name, _) -> !written(a, fx, writer, LocalVar(name))
+        TField(recv, i, _) ->
+            if !is_environment(recv) || !writer.name.ends_with(".call") then return false
+
+            steady(a, fx, handed, writer.name[0..<writer.name.bytes.len - ".call".bytes.len], usize(i))
+        _ -> false
+end steady
+
+// Whether a body, or a closure written in it that captures the variable, writes the variable or a part of
+// it held in place, takes its address or makes a `ref` of it.
+private written(a: &Analysis, fx: &Fpa, f: TFunc, v: VarHere) -> bool
+    var places: Buf[TExpr] = buf()
+    var holders: Buf[(string, usize)] = buf()
+    val into = &places
+    val within = &holders
+
+    walk_texpr(walk_body_of(f), TWalk(true,
+        e ->
+            written_place(a, into, e)
+            *e.kind match
+                TStructNew(st, args) ->
+                    if is_closure_literal(Struct(st))
+                        for i in 0..<args.len()
+                            if part_of(args[i], v) then within.push((st.base, i))
+                _ -> (),
+        w -> into.push(w.place),
+        s -> s match
+            TRefDecl(_, _, place) -> into.push(place)
+            _ -> ()))
+
+    for p in places
+        if part_of(p, v) then return true
+
+    for h in holders
+        fx.index.get(s"${h.0}.call") match
+            Some(i) -> if written(a, fx, fx.funcs[i], CaptureVar(int(h.1))) then return true
+            None -> return true
+    end for
+
+    false
+end written
+
+// Whether a place is the variable, or a part of it held in place.
+private part_of(place: TExpr, v: VarHere) -> bool = *place.kind match
+    TLoad(name, _) -> v match
+        LocalVar(n) -> n == name
+        _ -> false
+    TField(recv, i, _) ->
+        if is_environment(recv)
+            v match
+                CaptureVar(at) -> at == i
+                _ -> false
+        else in_place(texpr_type(recv)) && part_of(recv, v)
+    TIndex(recv, _, _) -> !is_view(texpr_type(recv)) && part_of(recv, v)
+    TSlice(from, _, _, _, _) -> !is_view(texpr_type(from)) && part_of(from, v)
+    _ -> false
+
+// Whether `e` is the environment a closure's body reads its captures out of, `*self`.
+private is_environment(e: TExpr) -> bool = *e.kind match
+    TDeref(p, _) -> *p.kind match
+        TLoad(name, _) -> name == "self"
+        _ -> false
+    _ -> false
+
+// Whether a field of a value of this type is a part of the value, rather than read through a pointer.
+private in_place(t: Type) -> bool = underlying(t) match
+    Struct(_) -> true
+    _ -> false
+
+private is_view(t: Type) -> bool = underlying(t) match
+    Slice(_, _) -> true
+    _ -> false
 
 // The closure's last field becomes the record of its lend: the one a lent closure has already, under the
 // name that says its views are counted too, or one of its own.
