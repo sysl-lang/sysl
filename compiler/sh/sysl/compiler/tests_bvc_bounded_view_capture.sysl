@@ -393,6 +393,111 @@ bvc_parameter_kept()
              "plain 3 20\nbounded 3 21\narrow 3 22\nnamed 3 23\nlet 3 24\nnested 3 25\nlocal 3 26\n" +
              "pushed 3 27\npointer 3 28\n")
 
+@test("a view a closure stores in what it is handed is kept alive, whoever hands it over")
+bvc_stored_in_what_is_handed()
+    bvc_sound(raw"""
+        withm(p: *Holds, f: *Holds -> unit) = f(p)
+        withe(p: *Holds, f: &Fn(*Holds) -> unit) = f(p)
+        withb(p: Buf[[]int], f: &Fn(Buf[[]int]) -> unit) = f(p)
+
+        @bounded(f)
+        within(p: *Holds, f: &Fn(*Holds) -> unit) = f(p)
+
+        pass(p: *Holds, f: *Holds -> unit) = within(p, (q) -> f(q))
+
+        named_first(p: *Holds, v: []int)
+            val f: &Fn(*Holds) -> unit = (q) -> q.v = v
+            withe(p, f)
+
+        handed_on(p: *Holds, v: []int) = pass(p, (q) -> q.v = v)
+        pushed(p: Buf[[]int], v: []int) = withb(p, (q) -> q.push(v))
+
+        by_arrow(p: *Holds)
+            var a = [1, 2, 3]
+            val v = a[..]
+            withm(p, (q) -> q.v = v)
+
+        by_name(p: *Holds)
+            var a = [2, 2, 3]
+            val v = a[..]
+            val f = (q: *Holds) -> q.v = v
+            f(p)
+
+        by_erased(p: *Holds)
+            var a = [3, 2, 3]
+            named_first(p, a[..])
+
+        by_two(p: *Holds)
+            var a = [4, 2, 3]
+            handed_on(p, a[..])
+
+        by_buffer(p: Buf[[]int])
+            var a = [5, 2, 3]
+            pushed(p, a[..])
+
+        by_scopes() -> []int
+            var a = [6, 7, 3]
+            val v = a[..]
+            scope((s) -> scope((t) -> t.spawn(() -> v[1..]).join()))
+
+        run()
+            var h = Holds([], 0)
+
+            by_arrow(&h)
+            shown("arrow", h.v)
+            by_name(&h)
+            shown("name", h.v)
+            by_erased(&h)
+            shown("erased", h.v)
+            by_two(&h)
+            shown("two", h.v)
+
+            val b: Buf[[]int] = buf()
+
+            by_buffer(b)
+            shown("buffer", b[0])
+            shown("scopes", by_scopes())
+
+        run()
+        """, "arrow 3 1\nname 3 2\nerased 3 3\ntwo 3 4\nbuffer 3 5\nscopes 2 7\n")
+
+@test("a raw pointer a closure stores in what it is handed is refused, through an arrow and an erased one")
+bvc_pointer_stored_in_what_is_handed()
+    if xvr_no_library() then return
+
+    for callee in ["*Cur -> unit", "&Fn(*Cur) -> unit"]
+        val root = make_temp_dir("sysl-bvc").unwrap()
+
+        write_text(s"$root/main.sysl", raw"""
+            struct Cur
+                p: *int
+
+            peek(s: []int) -> *int = &s[0]
+
+            """ + s"withe(c: *Cur, f: $callee) = f(c)\n" + raw"""
+
+            run(c: *Cur)
+                var a = [1, 2, 3]
+                val p = peek(a[..])
+                withe(c, (q) -> q.p = p)
+
+            var z = 0
+            var c = Cur(&z)
+
+            run(&c)
+            println(*c.p)
+            """).unwrap()
+
+        val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(s"$root/built"))
+
+        remove_dir_all(root).unwrap_or(())
+
+        built match
+            Ok(_) -> assert(false, s"accepted through '$callee'")
+            Err(why) -> assert(failure_text(why).contains("'a', an array of this frame,"), failure_text(why))
+    end for
+end bvc_pointer_stored_in_what_is_handed
+
 // -- run where another domain may run it -------------------------------------------------------------
 
 @test("a view a '@bounded' '&sync Fn' answers or stores through a pointer is kept alive")
