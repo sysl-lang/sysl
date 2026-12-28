@@ -1,0 +1,94 @@
+module sh.sysl.compiler
+@tests
+
+// A call made while a view of a `Buf` is live, handed another `Buf` inside an `Option` or a `Result`.
+//
+// **A generic that lays its type arguments out in itself hides nothing behind them** (`checks.sysl`'s
+// `lays_out`): the callee's `Result[Buf[T], E]` is its own copy, as a `Buf[T]` argument is, so what it
+// writes there frees nothing the view reads. What reaches the caller's buffer through a reference, a
+// pointer, a closure or a field that is not a type argument is still refused.
+//
+// Every closure writes a `Buf[u8]` the check can see, by showing a value with a `Display` of its own,
+// so the call is not cleared by what its body does and the types alone decide.
+//
+// The programs and their checks go through `tests_vfp_view_false_positive.sysl`'s helpers, whose
+// refusal names the view `view`.
+
+private vlg_head() -> string =
+    "enum Bad\n    Named(s: string)\n    Worse\n\n" +
+    "impl Display for Bad\n    display(self, out: *Writer, fmt: FormatSpec) = display_str(\"bad\", out, fmt)\n\n" +
+    "bytes(n: long) -> Buf[u8]\n    val out: Buf[u8] = buf()\n\n    out.push(u8(n))\n    out\nend bytes\n\n" +
+    "enc(v: []u8, ok: bool) -> Result[Buf[u8], Bad]\n    if !ok then return Err(Worse)\n\n" +
+    "    val out: Buf[u8] = buf()\n\n    out.extend(v)\n    Ok(out)\nend enc\n\n"
+
+@test("a Result's map_err with a closure that shows its error, while a view is live")
+vlg_map_err()
+    if !vfp_ready() then return
+
+    vfp_accepted(vlg_head() +
+                 "f(ok: bool) -> Result[Buf[u8], string]\n    var b = bytes(7)\n    val view = b.view_mut()\n\n" +
+                 "    enc(view, ok).map_err(e -> s\"not: $e\")\nend f\n\n" +
+                 "run()\n    println(f(true).unwrap()[0])\n    println(f(false).unwrap_err())\n",
+                 "7\nnot: bad\n")
+
+@test("an Option of a Result, a tuple in one, and a generic struct of its arguments")
+vlg_nested_and_struct()
+    if !vfp_ready() then return
+
+    vfp_accepted(vlg_head() +
+                 "struct Two[A, B]\n    a: A\n    b: B\n\n" +
+                 "nested(o: Option[Result[Buf[u8], Bad]], e: Bad) -> int = s\"$e\".len() + (if o.is_some() then 1 else 0)\n\n" +
+                 "paired(o: Option[(Buf[u8], int)], e: Bad) -> int = s\"$e\".len() + (if o.is_some() then 2 else 0)\n\n" +
+                 "two(t: Two[Buf[u8], int], e: Bad) -> int = s\"$e\".len() + t.b\n\n" +
+                 "run()\n    var b = bytes(7)\n    val view = b.view_mut()\n\n" +
+                 "    println(nested(Some(enc(view, true)), Worse))\n    println(paired(Some((bytes(1), 2)), Worse))\n" +
+                 "    println(two(Two(bytes(1), 3), Worse))\n    println(view[0])\n",
+                 "4\n5\n6\n7\n")
+
+@test("the viewed buffer itself handed over in a Result and grown leaves the view on what it had")
+vlg_same_buffer_grown()
+    if !vfp_ready() then return
+
+    vfp_accepted(vlg_head() +
+                 "grow(r: Result[Buf[u8], Bad]) -> bool\n    val b = r.unwrap()\n\n" +
+                 "    for i in 0..<100000 do b.push(u8(i & 127))\n\n    b.len() == 100001\nend grow\n\n" +
+                 "run()\n    var b = bytes(7)\n    val view = b.view_mut()\n\n" +
+                 "    println(grow(Ok(b)))\n    println(view[0])\n    view[0] = 9\n    println(view[0])\n",
+                 "true\n7\n9\n")
+
+@test("a pointer or a reference to the buffer inside an Option is still refused")
+vlg_behind_refused()
+    if !vfp_ready() then return
+
+    vfp_refused(vlg_head() +
+                "wipe(o: Option[*Buf[u8]])\n    val p = o.unwrap()\n\n    *p = buf()\nend wipe\n\n" +
+                "run()\n    var b = bytes(7)\n    val view = b.view_mut()\n\n    wipe(Some(&b))\n    println(view[0])\n",
+                "'wipe' may write a 'Buf[byte]'")
+
+    vfp_refused(vlg_head() +
+                "struct Hold\n    b: Buf[u8]\n\n" +
+                "wipe(o: Option[&Hold])\n    val h = o.unwrap()\n\n    h.b = buf()\nend wipe\n\n" +
+                "run()\n    val h: &Hold = Hold(bytes(7))\n    val view = h.b.view_mut()\n\n" +
+                "    wipe(Some(h))\n    println(view[0])\n",
+                "'wipe' may write a 'Buf[byte]'")
+
+@test("a map_err whose closure captured the buffer and replaces it is still refused")
+vlg_capturing_closure_refused()
+    if !vfp_ready() then return
+
+    vfp_refused(vlg_head() +
+                "run()\n    var b = bytes(7)\n    val view = b.view_mut()\n\n" +
+                "    val r = enc(view, false).map_err(e ->\n        b = buf()\n        s\"$e\")\n\n" +
+                "    println(view[0])\n    println(r.is_ok())\n",
+                "may write a 'Buf[byte]'")
+
+@test("a generic whose field is a raw pointer still counts its argument as behind it")
+vlg_hidden_storage_refused()
+    if !vfp_ready() then return
+
+    vfp_refused(vlg_head() +
+                "struct Handle[T]\n    at: *u8\n\n" +
+                "wipe(h: Handle[Buf[u8]])\n    val p = ptr_cast[*Buf[u8]](h.at)\n\n    *p = buf()\nend wipe\n\n" +
+                "run()\n    var b = bytes(7)\n    val view = b.view_mut()\n\n" +
+                "    wipe(Handle[Buf[u8]](ptr_cast[*u8](&b)))\n    println(view[0])\n",
+                "'wipe' may write a 'Buf[byte]'")

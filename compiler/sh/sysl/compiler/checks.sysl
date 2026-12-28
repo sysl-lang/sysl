@@ -1129,9 +1129,10 @@ end unreachable_to
 
 // Whether a value of type `from` reaches a slot of type `t` that is somebody else's: one behind a
 // reference, a pointer or a view, or held by value under one (`behind`). A generic's arguments count
-// as behind, since its storage may be a raw pointer. A trait object reaches what every value the
-// program erased to that trait reaches; a C function pointer and anything unresolved are taken to
-// reach everything.
+// as behind, since its storage may be a raw pointer, unless it lays them out in itself (`lays_out`): the
+// `Buf` in a `Result[Buf[T], E]` is as much the holder's own copy as a lone one. A trait object reaches
+// what every value the program erased to that trait reaches; a C function pointer and anything
+// unresolved are taken to reach everything.
 private type_reaches(from: Type, t: Type, behind: bool, erased: Buf[(string, Type)],
                      seen: *Set[string]) -> bool
     val u = underlying(from)
@@ -1168,10 +1169,11 @@ private type_reaches(from: Type, t: Type, behind: bool, erased: Buf[(string, Typ
             any_type_reaches(d.fields, d.targs, t, behind, erased, seen)
         Results(d) -> any_type_reaches(d.fields, d.targs, t, behind, erased, seen)
         Enum(d) ->
-            for item in d.variants
-                if any_type_reaches(item.fields, d.targs, t, behind, erased, seen) then return true
+            var fields: Buf[(string, Type)] = buf()
 
-            false
+            for item in d.variants do fields.extend(item.fields.view())
+
+            any_type_reaches(fields, d.targs, t, behind, erased, seen)
         // A trait object reaches what the values the program put behind that trait reach.
         Trait(name, _, _) ->
             for item in erased
@@ -1191,10 +1193,24 @@ private any_type_reaches(fields: Buf[(string, Type)], targs: Buf[Type], t: Type,
         if type_reaches(item.1, t, behind, erased, seen) then return true
 
     for item in targs
-        if type_reaches(item, t, true, erased, seen) then return true
+        if type_reaches(item, t, behind || !lays_out(fields, targs, item), erased, seen) then return true
 
     false
 end any_type_reaches
+
+// Whether a generic holding `fields` keeps its type argument `arg` in its own storage and nowhere else:
+// some field is one, and every field is one of its type arguments, as the variants of `Option` and
+// `Result` are. Any other field -- a pointer, or a `usize` that may be an address -- may lead to an
+// `arg` this type says nothing of.
+private lays_out(fields: Buf[(string, Type)], targs: Buf[Type], arg: Type) -> bool
+    var held = false
+
+    for item in fields
+        if !has_type(targs, item.1) then return false
+        if item.1 == arg then held = true
+
+    held
+end lays_out
 
 // The file a typed body was written in, or an empty one where the body has no source of its own.
 func_home(a: &Analysis, name: string) -> Scope = a.tables.homes.get(name).unwrap_or(empty_scope())
