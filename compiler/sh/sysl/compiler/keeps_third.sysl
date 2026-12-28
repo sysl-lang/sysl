@@ -277,6 +277,7 @@ end rest_through
 private declared_as(m: &HeldMoves, op: MoveOp, r: ThirdRead) -> bool
     if op.name == "" || op.place.is_some() || op.value.is_none() then return false
     if stable_name(m.org, op.name) == "" || !m.org.inits.has(op.name) then return false
+    if names_new_box(m, op.name) then return false
 
     type_eq(texpr_type(op.value.unwrap()), texpr_type(r.read))
 end declared_as
@@ -417,12 +418,24 @@ private named_by(m: &HeldMoves, loc: string, held: string, at: Type) -> bool
 
     val n = held[2..<held.bytes.len]
 
-    if root_name(loc) != n || box_named(m.org, n) != "" then return false
+    if root_name(loc) != n || names_new_box(m, n) then return false
 
     thirds_of(m).locals.get(n) match
         Some(ty) -> is_ref(ty) && type_eq(pointed(ty), underlying(at))
         None -> false
 end named_by
+
+// Whether a local names an object its declaration made, or the call there did, which is no object that was there before.
+private names_new_box(m: &HeldMoves, n: string) -> bool
+    if stable_name(m.org, n) == "" then return false
+    if box_named(m.org, n) != "" then return true
+
+    m.org.inits.get(n) match
+        Some(init) -> *init.kind match
+            TCall(name, _, _, _) -> answers_new_box(m.cx, name)
+            _ -> false
+        None -> false
+end names_new_box
 
 // Whether `op` reaches the place it puts a box in through one of the type `at` that it reads out of memory: where the
 // body says so, one that may be what `k` holds, and where the callee does, any.
