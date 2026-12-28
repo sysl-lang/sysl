@@ -150,9 +150,12 @@ struct Fpa
     // **Then a store through a pointer says where in what that points at it lands** (`through_of`), so that one
     // field linked to module storage is told apart from the next, and an address of module storage says the type
     // of what it points at (`module_root`), so that a box, whose interior is one cell, is not taken for storage
-    // whose address it merely holds. `inside` is the types each of those holds in place.
+    // whose address it merely holds. By the type each is of, `module_types` is that type, `inside` the types it
+    // holds in place, and `leads` what it leads to (`module_leads`).
     links: bool = false
     inside: Map[string, Buf[string]] = map()
+    module_types: Map[string, Type] = map()
+    leads: Map[string, Buf[string]] = map()
 
     // The analysis, which is alive for as long as anything asks this one a question.
     an(&self) -> &Analysis = self.owner.get().unwrap()
@@ -785,10 +788,88 @@ private module_root(fx: &Fpa, t: Type) -> string
 
         types_inside(t, &names)
         fx.inside.put(key, names)
+        fx.module_types.put(key, t)
     end if
 
     TypedModule + key
 end module_root
+
+// **The addresses a value of type `t` in module storage leads to**, at any depth, by the type of what each points
+// at: every pointer, view and box it holds in place, and all that those reach. A path into a box stands for
+// everything in it, so what is read along one may be any of these.
+private module_leads(fx: &Fpa, t: Type) -> Buf[string]
+    val top = type_key(t)
+
+    fx.leads.get(top) match
+        Some(known) -> return known
+        None -> ()
+
+    var out: Buf[string] = buf()
+    var seen: Buf[string] = buf()
+    var work: Buf[Type] = buf()
+
+    work.push(t)
+
+    while !work.is_empty()
+        val cur = work[work.len() - 1]
+
+        work.truncate(work.len() - 1)
+
+        val key = type_key(cur)
+
+        if holds_string(seen, key) then continue
+
+        seen.push(key)
+
+        val at = pointee_of(cur) match
+            Some(to) ->
+                work.push(to)
+                module_root(fx, to)
+            None -> cur match
+                Abstract(_, _) | Trait(_, _, _) | Unknown -> "g"
+                _ ->
+                    parts_of(cur, &work)
+                    ""
+
+        if at != "" && !holds_string(out, at) then out.push(at)
+    end while
+
+    fx.leads.put(top, out)
+    out
+end module_leads
+
+// The types of what a value holds in place, one level in.
+private parts_of(t: Type, out: *Buf[Type])
+    t match
+        Array(_, elem, _) -> out.push(*elem)
+        Vector(_, elem, _) -> out.push(*elem)
+        Pack(elems) ->
+            for x in elems
+                out.push(x)
+        Struct(d) ->
+            for item in d.fields
+                out.push(item.1)
+        Results(d) ->
+            for item in d.fields
+                out.push(item.1)
+        Enum(d) ->
+            for v in d.variants
+                for item in v.fields
+                    out.push(item.1)
+        Volatile(inner) -> out.push(*inner)
+        Constrained(d) -> out.push(d.base)
+        _ -> ()
+end parts_of
+
+// What is read out of module storage of type `t`, as addresses.
+private module_value(fb: &FBody, t: Type) -> Buf[FAtom]
+    var out: Buf[FAtom] = buf()
+
+    for root in module_leads(fb.fx(), t)
+        out.push(atom(fb, buf(), root, buf()))
+
+    out
+end module_value
 
 // Whether storage of a type is known by it: not one that stands for others.
 private is_told_apart(t: Type) -> bool = t match
@@ -1397,8 +1478,15 @@ private project_one(fb: &FBody, a: FAtom, st: FStep, out: *Buf[FAtom])
     if a.root.starts_with("p")
         out.push(at_place(fb, buf(), a, extend(a.path, st)))
     else if is_module(a)
-        // What module storage holds is an address from anywhere else.
-        out.push(if a.root != "g" && st.s == "*" then atom(fb, buf(), "g", buf()) else a)
+        // What module storage of a known type holds is what a value of that type leads to.
+        if a.root == "g" || st.s != "*" then out.push(a)
+        else
+            fb.fx().module_types.get(a.root[TypedModule.bytes.len..<a.root.bytes.len]) match
+                Some(t) ->
+                    for b in module_value(fb, t)
+                        out.push(b)
+                None -> out.push(atom(fb, buf(), "g", buf()))
+        end if
     else
         // An address: what the storage it points at holds, at the place it points.
         if st.s == "*"
@@ -2351,7 +2439,10 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
     TLoad(name, _) -> fb.refs.get(name) match
         Some(place) -> eval(fb, place)
         None -> copy_of(cell(fb, s"l:$name"))
-    TGlobal(_, ty, _) -> if fpa_holds(fb.fx(), ty) then single(atom(fb, buf(), "g", buf())) else buf()
+    TGlobal(_, ty, _) ->
+        if !fpa_holds(fb.fx(), ty) then buf()
+        else if fb.fx().links then module_value(fb, ty)
+        else single(atom(fb, buf(), "g", buf()))
     TAddrOf(place, _) -> addr(fb, place)
     TTempAddr(value, _) ->
         val name = s"l:$$t${node_id(e)}"
