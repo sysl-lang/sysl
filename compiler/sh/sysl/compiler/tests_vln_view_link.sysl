@@ -4,6 +4,7 @@ module sh.sysl.compiler
 import sysl.text.cstring
 import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
 import sysl.process.capture
+import sysl.time.monotonic
 
 private extern "setenv" vln_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
 private extern "unsetenv" vln_c_unsetenv(name: *u8) -> int
@@ -1073,3 +1074,71 @@ vln_no_node_beside()
 
     vln_refused(out, "the address of an array literal in")
 end vln_no_node_beside
+
+// -- what the check costs --
+
+// The bodies of a program whose links are followed through everything they call.
+private vln_asked(body: string) -> string
+    val root = make_temp_dir("sysl-vln").unwrap()
+
+    write_text(s"$root/main.sysl", vln_prelude + body + "\n\nrun()\n").unwrap()
+
+    val read = packaged_compilation_of(root, host_target()).unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+
+    val done = analyze_bodies(read.units, read.target)
+
+    assert(done.reported.is_empty(), body + analysis_report(done.reported))
+
+    var out = ""
+
+    for n in done.an.field_paths.unwrap().linked
+        if !n.starts_with("sysl.") then out = out + module_bare(n) + "\n"
+
+    out
+end vln_asked
+
+@test("a body is asked what it links, with all it calls, only where something it does could be refused")
+vln_asked_only_where_it_may_be_refused()
+    if xvr_no_library() then return
+
+    val home = "run()\n    var home: []Head = [Head(null, 5); 4]\n"
+    val own = home + "    var near = Head(null, 2)\n    val q = &near\n"
+
+    // What a closure stores in the frame's own, in what a parameter points at or in what may be a node.
+    assert_eq(vln_asked(own + "    val f = () -> q.next = &home[0]\n    f()\n"), "")
+    assert_eq(vln_asked(own + "    val f = () -> link(q, &home[0])\n    f()\n"), "")
+    assert_eq(vln_asked(home + "    into(&pooled)\n\ninto(q: *Head)\n    var far = Head(null, 2)\n" +
+                        "    val p = &far\n    val f = () -> q.next = p.next\n    f()\n"), "")
+    assert_eq(vln_asked(home + "    println(home[0].word)\n"), "")
+
+    // And the neighbours that are asked: a closure that captures module storage's address, a store and a call.
+    assert_eq(vln_asked("static var by: []Head = []\n\n" + home + "    val q = &pooled\n    val p = &by[0]\n" +
+                        "    val f = () -> q.next = p\n    f()\n"), "run\n")
+    assert_eq(vln_asked("static var by: []Head = []\n\n" + home + "    by = home\n    link(&pooled, &home[0])\n"), "run\n")
+end vln_asked_only_where_it_may_be_refused
+
+@test("what a function answers through many ways, each a call that answers in as many, is asked once")
+vln_many_ways_answered()
+    if xvr_no_library() then return
+
+    var text = "static var by: []Head = []\n\nway4(k: int) -> *Head = &pooled\n\n"
+
+    for down in 0..<4
+        val level = 3 - down
+
+        text = text + s"way$level(k: int) -> *Head\n"
+
+        for i in 0..<64
+            text = text + s"    if k == $i then return way${level + 1}(k + $i)\n"
+
+        text = text + s"    way${level + 1}(k)\n\n"
+    end for
+
+    val began = monotonic().us
+
+    vln_asked(text + "run()\n    var home: []Head = [Head(null, 5); 4]\n    by = home\n    val f = &way0\n" +
+              "    f(1).next = &home[0]\n")
+    assert((monotonic().us - began) / 1000 < 5000)
+end vln_many_ways_answered

@@ -415,17 +415,24 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
 
         walk_frame(ft, f)
 
-        if linking.is_empty() && ft.faults.items.is_empty() then continue
+        // What follows is worked out for a body and all it calls, which may be the whole program, so it is asked of no
+        // body that nothing below could refuse.
+        val outward = linking_module(cx, f, linking)
+
+        if outward.is_empty() && ft.faults.items.is_empty() then continue
 
         names.push(f.name)
         tracks.push(ft)
         bodies.push(f)
-        closures.push(linking)
+        closures.push(outward)
     end for
 
     if names.is_empty() || cx.an.field_paths.is_none() then return
 
     val whole = cx.an.field_paths.unwrap()
+
+    whole.linked = names
+
     val fx = fpa_with_links(whole, names)
     var foreign: Option[&Fpa] = None
     var allocated: Option[Map[string, bool]] = None
@@ -446,7 +453,7 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
         for made in closures[i]
             note_closure_links(ft, fx, bodies[i], made, let_out, &out)
 
-        val answered = module_calls(cx, bodies[i])
+        val answered = if any_unmet(ft, met) then module_calls(cx, bodies[i]) else map()
 
         if !answered.is_empty()
             val by_pointer = fpa_let_out_at(fpa_with_links(whole, one_name(names[i]), answered), names[i])
@@ -516,6 +523,14 @@ private links_of(ft: &FrameTrack, let_out: Map[usize, Buf[string]]) -> Buf[ViewL
     out
 end links_of
 
+// Whether a refusal of the body is not among those already met, which is all another analysis of it could add.
+private any_unmet(ft: &FrameTrack, met: Buf[ViewLink]) -> bool
+    for item in ft.faults.items
+        if !has_link(met, item.1) then return true
+
+    false
+end any_unmet
+
 private has_link(ls: Buf[ViewLink], at: Span) -> bool
     for l in ls
         if l.at == at then return true
@@ -555,7 +570,22 @@ module_address(cx: &KeepsCx, vals: Map[string, TExpr], e: TExpr, depth: int) -> 
         _ -> false
 end module_address
 
+// Whether every way a function answers is an address of module storage. Each function is asked once at each depth, since
+// every way one answers may be a call that answers in as many.
 private answers_module(cx: &KeepsCx, name: string, depth: int) -> bool
+    val key = s"$depth $name"
+
+    cx.module_answers.get(key) match
+        Some(told) -> return told
+        None -> ()
+
+    val told = all_ways_module(cx, name, depth)
+
+    cx.module_answers.put(key, told)
+    told
+end answers_module
+
+private all_ways_module(cx: &KeepsCx, name: string, depth: int) -> bool
     val found = cx.find(name)
 
     if found.is_none() then return false
@@ -568,7 +598,7 @@ private answers_module(cx: &KeepsCx, name: string, depth: int) -> bool
         if w.failure.is_some() || !module_address(cx, vals, w.value, depth) then return false
 
     !ways.is_empty()
-end answers_module
+end all_ways_module
 
 // The function a callee is the address of, written there or as what its local is declared as.
 private function_named(vals: Map[string, TExpr], callee: TExpr) -> Option[string] = *callee.kind match
@@ -634,6 +664,28 @@ private linking_closures(cx: &KeepsCx, f: TFunc) -> Buf[TExpr]
 
     if found.items.is_empty() || takes_address(body) then found.items else buf()
 end linking_closures
+
+// Of those, the ones that capture an address certain to be module storage's: no other lets anything out that
+// `note_closure_links` would note.
+private linking_module(cx: &KeepsCx, f: TFunc, linking: Buf[TExpr]) -> Buf[TExpr]
+    var out: Buf[TExpr] = buf()
+
+    if linking.is_empty() then return out
+
+    val vals = settled_vals(f)
+
+    for made in linking
+        *made.kind match
+            TStructNew(_, args) ->
+                for a in args
+                    if module_address(cx, vals, a, 0)
+                        out.push(made)
+                        break
+                end for
+            _ -> ()
+
+    out
+end linking_module
 
 // Notes each capture of a closure that its body stores in module storage another capture is the address of, where the
 // closure is run. What it stores there, a raw pointer or a view, is `view_aims.sysl`'s to say (`refuse_captured`).
