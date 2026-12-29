@@ -2876,7 +2876,7 @@ private erased_lets_out(fb: &FBody, value: TExpr, env: Buf[FAtom])
                 v
 
         if w.0 != 0
-            keep(fb, got, fb.watch.is_none() || !hands_scope(fb.fx(), found.unwrap(), w.0))
+            keep(fb, got)
             continue
         end if
 
@@ -2902,25 +2902,32 @@ private erased_lets_out(fb: &FBody, value: TExpr, env: Buf[FAtom])
         store_through(fb, env, item.0, item.1, &along)
 end erased_lets_out
 
-// **Whether a closure's parameter is the scope its body runs in** (`scope((s) -> …)`): one with a member that
-// promises to hold what it runs no longer than the scope does. What the body stores there is let go of before the
-// call that made the scope returns (`ScopeHolds`), so none of it outlives the frame that wrote the closure.
-private hands_scope(fx: &Fpa, body: usize, i: usize) -> bool
-    val ps = fx.funcs[body].params
+// **Whether an argument is a closure that runs in a scope the call makes** (`scope((s) -> …)`): one handed a type
+// with a member that promises to hold what it runs no longer than the scope does (`ScopeHolds`). The callee hands
+// that scope to its threads, so its summary says the closure's captures are kept, and they are let go of before
+// the call returns. What the closure itself lets out is told where it is written (`view_aims.sysl`).
+private runs_in_scope(fx: &Fpa, arg: TExpr) -> bool
+    val found = texpr_type(arg) match
+        Struct(d) if is_closure_literal(texpr_type(arg)) -> fx.index.get(closure_body_name(d.base))
+        _ -> None
 
-    if i >= ps.len() then return false
+    if found.is_none() then return false
 
-    val at = type_key(ps[i].1)
+    val ps = fx.funcs[found.unwrap()].params
 
-    for f in fx.funcs
-        if f.params.is_empty() || type_key(f.params[0].1) != at then continue
+    for i in 1..<ps.len()
+        val at = type_key(ps[i].1)
 
-        for k in 1..<f.params.len()
-            if call_promise(f, k) == ScopeHolds then return true
+        for f in fx.funcs
+            if f.params.is_empty() || type_key(f.params[0].1) != at then continue
+
+            for k in 1..<f.params.len()
+                if call_promise(f, k) == ScopeHolds then return true
+        end for
     end for
 
     false
-end hands_scope
+end runs_in_scope
 
 // Whether a closure's body stores a capture through something it is handed when it is called.
 fpa_hands_out(fx: &Fpa, base: string) -> bool
@@ -3552,10 +3559,12 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
         // callable is finished with when it returns, and what a scoped member runs is held by the scope
         // its receiver points at, so it goes where that scope is. The promise is about the argument
         // itself; what is read through a pointer it holds is kept as the summary says.
+        val noted = fb.watch.is_none() || k >= args.len() || !runs_in_scope(fb.fx(), args[k])
+
         for p in sum.kept[k]
             val got = argument_along(fb, args, argv, k, p, &memo)
 
-            if promise == Unpromised || !promised_away(args, k, p) then keep(fb, got)
+            if promise == Unpromised || !promised_away(args, k, p) then keep(fb, got, noted)
             else if promise == ScopeHolds
                 var scope: Map[u32, Buf[FAtom]] = map()
 
