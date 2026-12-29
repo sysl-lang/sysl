@@ -722,8 +722,12 @@ private header_text(e: *Emit) -> string = s"{ i${e.word_bits}, ptr, i${e.word_bi
 // is queued rather than run, and the queue is last in, first out. **A destroy edge gives back what a
 // `return` at its suspension would, and in the same order**, so for the length of it the drain is
 // stood down: a release on the edge runs where it is made, an awaited task's own edge running whole
-// before the next thing its awaiter lets go of, as it would after a `return`. The flag is put back
-// after; anything the drain had already queued is run once either way.
+// before the next thing its awaiter lets go of, as it would after a `return`.
+//
+// **The list is set aside with the flag.** A release on the edge starts a drain of its own, which runs
+// until the list is empty, and the drain further up has siblings of the task queued there and holds
+// the first of them as the place to go on from (`arc.reap`'s `%next`). So the edge begins with an
+// empty list and the queue is put back after it: the siblings wait their turn, after the whole frame.
 private task_destroy(e: *Emit) -> string
     val tls = e.target.thread_local_storage()
     val fetch = if tls then "" else s"  %s = call ptr @${reaper_slot_symbol()}()\n"
@@ -733,10 +737,14 @@ private task_destroy(e: *Emit) -> string
         "define private void @sysl.task.destroy(ptr %h) {\n" +
         "entry:\n" +
         fetch +
+        s"  %head = getelementptr %arc.reaper, ptr $slot, i32 0, i32 0\n" +
         s"  %flag = getelementptr %arc.reaper, ptr $slot, i32 0, i32 1\n" +
+        "  %queued = load ptr, ptr %head\n" +
         "  %was = load i8, ptr %flag\n" +
+        "  store ptr null, ptr %head\n" +
         "  store i8 0, ptr %flag\n" +
         "  call void @llvm.coro.destroy(ptr %h)\n" +
+        "  store ptr %queued, ptr %head\n" +
         "  store i8 %was, ptr %flag\n" +
         "  ret void\n" +
         "}\n"))
