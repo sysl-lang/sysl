@@ -1,0 +1,776 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **What stands beside a raw pointer that is let out through storage linked in from elsewhere** (`ViewLink`), read off
+// the order a body's statements run in:
+//
+// - a view of the same array, kept in module storage or in the very object the pointer is put in, holds the array for
+//   as long as it is there (`reference/memory.md § A borrowed pointer cannot escape`), so the pointer dangles only
+//   where the view may not be kept or may be replaced (`view_beside`);
+// - a pointer that may be to storage the program allocated is the programmer's to store through, unless it is plain
+//   here that this one is module storage's (`plainly_module`).
+//
+// Either question is answered no wherever the body is not simple enough to say, and what that leaves is what the
+// field-path analysis said.
+
+// -- where in a body something is --
+
+// One block on the way to a node: its statements, its value the last of them, which one the node is in, and whether
+// the block is run again and again.
+struct BodyStep
+    items: Buf[TStmt]
+    at: usize
+    looped: bool
+end BodyStep
+
+private struct Blocks
+    items: Buf[(Buf[TStmt], bool)]
+
+// The blocks on the way to a node of a body, outermost first; none where the node is not in it.
+steps_to(f: TFunc, id: usize) -> Buf[BodyStep]
+    var out: Buf[BodyStep] = buf()
+    var items = with_result(f.body.stmts, f.body.result)
+    var looped = false
+
+    loop
+        val at = item_with(items, id)
+
+        if at.is_none() then return out
+
+        out.push(BodyStep(items, at.unwrap(), looped))
+
+        val inner = block_with(items[at.unwrap()], id)
+
+        if inner.is_none() then return out
+
+        items = inner.unwrap().0
+        looped = inner.unwrap().1
+    end loop
+end steps_to
+
+private item_with(items: Buf[TStmt], id: usize) -> Option[usize]
+    for i in 0..<items.len()
+        if has_node(items[i], id) then return Some(i)
+
+    None
+end item_with
+
+private has_node(s: TStmt, id: usize) -> bool
+    val found: &Counted = Counted(0)
+
+    walk_stmt(s, expr_walk(false, x -> if node_id(x) == id then found.n = found.n + 1))
+    found.n > 0
+end has_node
+
+// The outermost block a statement holds that the node is in.
+private block_with(s: TStmt, id: usize) -> Option[(Buf[TStmt], bool)]
+    val found: &Blocks = Blocks(buf())
+
+    walk_stmt(s, TWalk(false, x -> blocks_of(x, found), w -> (), t -> t match
+        TDefer(stmts, _) -> found.items.push((stmts, false))
+        _ -> ()))
+
+    for b in found.items
+        if item_with(b.0, id).is_some() then return Some(b)
+
+    None
+end block_with
+
+private blocks_of(x: TExpr, out: &Blocks)
+    *x.kind match
+        TIf(_, yes, no, _) ->
+            add_block(out, yes)
+            add_opt_block(out, no)
+        TMatch(_, arms, _) ->
+            for a in arms
+                add_block(out, a.body)
+        TBlockExpr(b) -> add_block(out, b)
+        TWhile(_, body, no, _) ->
+            out.items.push((body, true))
+            add_opt_block(out, no)
+        TDoWhile(body, _, no, _) ->
+            out.items.push((body, true))
+            add_opt_block(out, no)
+        TLoop(body, _) -> out.items.push((body, true))
+        TFor(_, _, _, _, _, body, no, _) ->
+            out.items.push((body, true))
+            add_opt_block(out, no)
+        TCFor(_, _, _, body, no, _) ->
+            out.items.push((body, true))
+            add_opt_block(out, no)
+        TForEach(_, _, _, body, no, _) ->
+            out.items.push((body, true))
+            add_opt_block(out, no)
+        _ -> ()
+end blocks_of
+
+private add_block(out: &Blocks, b: TBlock) = out.items.push((with_result(b.stmts, b.result), false))
+
+private add_opt_block(out: &Blocks, b: Option[TBlock]) =
+    if b is Some(x) then add_block(out, x)
+
+// The place and the value of a statement that is one plain store and nothing else.
+private as_store(s: TStmt) -> Option[(TExpr, TExpr)] = s match
+    TWriteStmt(w) -> if w.dispatch.is_none() && w.op == "=" then Some((w.place, w.value)) else None
+    TExprStmt(x) -> *x.kind match
+        TStore(place, v, _, _) -> Some((place, v))
+        _ -> None
+    _ -> None
+
+private as_call(s: TStmt) -> Option[TExpr] = s match
+    TExprStmt(x) -> *x.kind match
+        TCall(_, _, _, _) -> Some(x)
+        _ -> None
+    _ -> None
+
+// Whether running a statement may leave the block it is in before its end.
+private may_leave(s: TStmt) -> bool
+    val out: &Counted = Counted(0)
+
+    walk_stmt(s, TWalk(false, x -> *x.kind match
+        TTry(_, _, _, _, _, _, _) -> out.n = out.n + 1
+        _ -> (), w -> (), t -> t match
+            TReturn(_) | TBecome(_) | TBreak(_, _) | TContinue(_) -> out.n = out.n + 1
+            _ -> ()))
+
+    out.n > 0
+end may_leave
+
+// The pointer a place is reached through, where it is reached through one and by fields alone after that, or by
+// elements too (`elements`).
+private base_pointer(place: TExpr, elements: bool) -> Option[TExpr] = *place.kind match
+    TDeref(op, _) -> Some(op)
+    TField(r, _, _) -> if pointee(texpr_type(r)).is_some() then Some(r) else base_pointer(r, elements)
+    TIndex(r, _, _) -> if elements && is_array_type(texpr_type(r)) then base_pointer(r, elements) else None
+    _ -> None
+
+// -- a view kept beside --
+
+// **Whether the array each root is, let out by the node `at` (a store's place, or a call), is held by a view of it that
+// is certain to be kept wherever the pointer is.** Each must be what a literal of the body's own made, held in a local
+// that is never given another.
+view_beside(cx: &KeepsCx, fx: &Fpa, f: TFunc, at: TExpr, roots: Buf[string]) -> bool
+    val vals = settled_vals(f)
+    val steps = steps_to(f, node_id(at))
+
+    if roots.is_empty() || steps.is_empty() then return false
+
+    for root in roots
+        var home: Option[string] = None
+
+        for (name, init) in vals
+            if is_literal(init) && s"h:${node_id(init)}" == root then home = Some(name)
+
+        if home.is_none() || !kept_beside(cx, fx, f, vals, steps, at, home.unwrap()) then return false
+    end for
+
+    true
+end view_beside
+
+private is_literal(e: TExpr) -> bool = *e.kind match
+    TBufLit(_, _) -> true
+    TBufFill(_, _, _) -> true
+    _ -> false
+
+private kept_beside(cx: &KeepsCx, fx: &Fpa, f: TFunc, vals: Map[string, TExpr], steps: Buf[BodyStep], at: TExpr,
+                    home: string) -> bool
+    // An array made anew each time round a loop is let go of with the view of it the last time kept, so the pointer
+    // must be put where the last one was, every time.
+    val again = made_in_loop(steps, home)
+
+    for level in 0..<steps.len()
+        val here = steps[level]
+
+        for i in 0..<here.items.len()
+            val kept = keeps_view(cx, vals, here.items[i], home)
+
+            if kept.is_none() then continue
+
+            val k = kept.unwrap()
+            val direct = as_store(here.items[here.at])
+            val stored = direct.is_some() && node_id(direct.unwrap().0) == node_id(at)
+
+            if i == here.at && !(stored && node_id(k.place) == node_id(at)) then continue
+
+            val beside = stored && beside_store(here.items, i, here.at, k.place, at)
+
+            if !k.certain && !beside then continue
+
+            if (i > here.at || again) && leaves_between(here.items, i, here.at) then continue
+
+            if again && !(beside && level == steps.len() - 1) then continue
+
+            if !replaced(cx, fx, f, vals, steps, level, i, k, home) then return true
+        end for
+    end for
+
+    false
+end kept_beside
+
+private made_in_loop(steps: Buf[BodyStep], home: string) -> bool
+    var looped = false
+
+    for s in steps
+        if s.looped then looped = true
+
+        for item in s.items
+            if item is TVarDecl(name, _, _, _) && name == home then return looped
+    end for
+
+    true
+end made_in_loop
+
+private leaves_between(items: Buf[TStmt], a: usize, b: usize) -> bool
+    val from = if a < b then a else b
+    val to = if a < b then b else a
+
+    for i in from..to
+        if may_leave(items[i]) then return true
+
+    false
+end leaves_between
+
+// A statement that keeps a view: the place it is put, here or in the callee that puts it there, whether that is
+// certain to be module storage, and the callee.
+private struct KeptView
+    place: TExpr
+    certain: bool
+    callee: Option[string]
+end KeptView
+
+private keeps_view(cx: &KeepsCx, vals: Map[string, TExpr], s: TStmt, home: string) -> Option[KeptView]
+    if as_store(s) is Some(st)
+        if !holds_view(vals, st.1, home, 0) || !outward(st.0) then return None
+
+        return Some(KeptView(st.0, certain_place(cx, vals, st.0), None))
+    end if
+
+    if as_call(s) is Some(c)
+        *c.kind match
+            TCall(name, args, _, _) ->
+                for i in 0..<args.len()
+                    if holds_view(vals, args[i], home, 0) && callee_keeps(cx, vals, name, args, i) is Some(place)
+                        return Some(KeptView(place, true, Some(name)))
+            _ -> ()
+    end if
+
+    None
+end keeps_view
+
+// Whether a value is a counted view of the array a local holds, or holds one in place.
+private holds_view(vals: Map[string, TExpr], e: TExpr, home: string, depth: int) -> bool
+    if depth > 8 then return false
+
+    *e.kind match
+        TLoad(name, _) ->
+            if name == home then return true
+
+            vals.get(name) match
+                Some(init) -> holds_view(vals, init, home, depth + 1)
+                None -> false
+        TSlice(base, _, _, _, _) -> !is_array_type(texpr_type(base)) && holds_view(vals, base, home, depth + 1)
+        TStructNew(_, args) ->
+            for a in args
+                if holds_view(vals, a, home, depth + 1) then return true
+
+            false
+        _ -> false
+end holds_view
+
+// Whether a place is out of the frame's own locals: module storage, or reached through a pointer.
+private outward(place: TExpr) -> bool = *place.kind match
+    TGlobal(_, _, _) -> true
+    TField(r, _, _) -> pointee(texpr_type(r)).is_some() || outward(r)
+    TDeref(_, _) -> true
+    _ -> false
+
+private certain_place(cx: &KeepsCx, vals: Map[string, TExpr], place: TExpr) -> bool
+    if in_module(place) then return true
+
+    val base = base_pointer(place, false)
+
+    base.is_some() && module_address(cx, vals, base.unwrap(), 0)
+end certain_place
+
+// Whether a view and a pointer are put in one object: through one pointer, held in a local that is never given
+// another, or read by fields from one with nothing between the two that may change it.
+private beside_store(items: Buf[TStmt], i: usize, j: usize, view_at: TExpr, at: TExpr) -> bool
+    if node_id(view_at) == node_id(at) then return true
+
+    val a = base_pointer(view_at, false)
+    val b = base_pointer(at, false)
+
+    if a.is_none() || b.is_none() then return false
+
+    val hops = same_pointer(a.unwrap(), b.unwrap())
+
+    if hops < 0 then return false
+
+    val from = if i < j then i else j
+    val to = if i < j then j else i
+
+    for n in from..to
+        if writes_local(items[n], root_local(a.unwrap())) then return false
+
+        if hops > 0 && n != from && n != to then return false
+    end for
+
+    true
+end beside_store
+
+// How many fields two pointers are read through where they are one path from one local, or -1.
+private same_pointer(a: TExpr, b: TExpr) -> int = (*a.kind, *b.kind) match
+    (TLoad(x, _), TLoad(y, _)) -> if x == y then 0 else -1
+    (TField(r, i, _), TField(s, j, _)) ->
+        val n = same_pointer(r, s)
+
+        if i == j && n >= 0 then n + 1 else -1
+    (TDeref(r, _), TDeref(s, _)) ->
+        val n = same_pointer(r, s)
+
+        if n >= 0 then n + 1 else -1
+    _ -> -1
+
+private root_local(e: TExpr) -> string = *e.kind match
+    TLoad(name, _) -> name
+    TField(r, _, _) -> root_local(r)
+    TDeref(r, _) -> root_local(r)
+    _ -> ""
+
+// Whether a statement may give a local another value: it writes it, or lends its address.
+private writes_local(s: TStmt, name: string) -> bool
+    val found: &Counted = Counted(0)
+    val meets = (place: TExpr) -> if *place.kind is TLoad(n, _) && n == name then found.n = found.n + 1
+
+    walk_stmt(s, TWalk(false, x -> *x.kind match
+        TStore(place, _, _, _) -> meets(place)
+        TUpdate(place, _, _, _, _, _, _) -> meets(place)
+        TAddrOf(place, _) -> meets(place)
+        _ -> (), w -> meets(w.place), t -> t match
+            TRefDecl(_, _, place) -> meets(place)
+            _ -> ()))
+
+    found.n > 0
+end writes_local
+
+// Where a callee puts the view it is handed as argument `i`, where that is module storage however it runs: a store of
+// it in a statement of its own that nothing leaves before.
+private callee_keeps(cx: &KeepsCx, vals: Map[string, TExpr], name: string, args: Buf[TExpr], i: usize) -> Option[TExpr]
+    val found = cx.find(name)
+
+    if found.is_none() then return None
+
+    val f = found.unwrap()
+
+    if f.marks.is_async() || i >= f.params.len() then return None
+
+    val inner = settled_vals(f)
+
+    for s in with_result(f.body.stmts, f.body.result)
+        if may_leave(s) then return None
+
+        if as_store(s) is Some(st)
+            val taken = *st.1.kind match
+                TLoad(n, _) -> n == f.params[i].0 && !written_in(f, n)
+                _ -> false
+
+            if !taken then continue
+
+            if certain_place(cx, inner, st.0) then return Some(st.0)
+
+            if base_pointer(st.0, false) is Some(b) && *b.kind is TLoad(n, _) && !written_in(f, n)
+                for d in 0..<args.len()
+                    if d < f.params.len() && f.params[d].0 == n && module_address(cx, vals, args[d], 0) then return Some(st.0)
+            end if
+        end if
+    end for
+
+    None
+end callee_keeps
+
+private written_in(f: TFunc, name: string) -> bool
+    for s in with_result(f.body.stmts, f.body.result)
+        if writes_local(s, name) then return true
+
+    false
+end written_in
+
+// **Whether something that runs once the view is kept may put another in its place**: a store in what comes after it, in
+// any of a loop's body it is in, or in what is held back until the frame leaves; or one in what those call.
+private replaced(cx: &KeepsCx, fx: &Fpa, f: TFunc, vals: Map[string, TExpr], steps: Buf[BodyStep], level: usize,
+                 i: usize, k: KeptView, home: string) -> bool
+    var after: Buf[TStmt] = buf()
+    var looped = false
+
+    for l in 0..level
+        val s = steps[l]
+        val keeping = if l == level then i else s.at
+
+        if s.looped then looped = true
+
+        for j in 0..<s.items.len()
+            if j != keeping && (looped || j > keeping) then after.push(s.items[j])
+    end for
+
+    walk_block_stmts(f.body, stmt_walk(false, t -> t match
+        TDefer(stmts, _) ->
+            for d in stmts
+                after.push(d)
+        _ -> ()))
+
+    var called: Buf[string] = buf()
+
+    if k.callee is Some(name) then called.push(name)
+
+    val seen: &Counted = Counted(0)
+    val unseen: &Counted = Counted(0)
+
+    for s in after
+        walk_stmt(s, TWalk(false, x -> *x.kind match
+            TStore(place, v, _, _) -> if overwrites(k.place, place) && !holds_view(vals, v, home, 0) then seen.n = seen.n + 1
+            TUpdate(place, _, _, _, _, _, _) -> if overwrites(k.place, place) then seen.n = seen.n + 1
+            TCall(name, _, _, _) -> called.push(name)
+            TCallPtr(_, _, _, _) -> unseen.n = unseen.n + 1
+            TVCall(_, _, _, _, _) -> unseen.n = unseen.n + 1
+            _ -> (),
+            w -> if overwrites(k.place, w.place) && !holds_view(vals, w.value, home, 0) then seen.n = seen.n + 1, t -> ()))
+    end for
+
+    seen.n > 0 || calls_overwrite(fx, called, unseen.n > 0, k.place)
+end replaced
+
+// Whether a store in one of these, or in what they call, may put something where `kept` is. Where a call is by a
+// pointer or an object, any function may be what it calls.
+private calls_overwrite(fx: &Fpa, names: Buf[string], any: bool, kept: TExpr) -> bool
+    var taken: Map[usize, bool] = map()
+    var work: Buf[usize] = buf()
+
+    if any
+        for i in 0..<fx.funcs.len()
+            work.push(i)
+    else
+        for n in names
+            if fx.index.get(n) is Some(i) then work.push(i)
+    end if
+
+    while !work.is_empty()
+        val i = work[work.len() - 1]
+
+        work.truncate(work.len() - 1)
+
+        if taken.has(i) then continue
+
+        taken.put(i, true)
+
+        if stores_over(fx.funcs[i], kept) then return true
+
+        if !any
+            for c in fpa_callees(fx, fx.funcs[i])
+                work.push(c)
+    end while
+
+    false
+end calls_overwrite
+
+private stores_over(f: TFunc, kept: TExpr) -> bool
+    val seen: &Counted = Counted(0)
+    val own = node_id(kept)
+    val meets = (place: TExpr) -> if node_id(place) != own && overwrites(kept, place) then seen.n = seen.n + 1
+
+    walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
+        TStore(place, _, _, _) -> meets(place)
+        TUpdate(place, _, _, _, _, _, _) -> meets(place)
+        _ -> (), w -> meets(w.place), t -> ()))
+
+    seen.n > 0
+end stores_over
+
+// Whether a store in `place` may be one in what `kept` is, by their types: in the same field of the same struct, in
+// something that holds one in place, or through a pointer straight to a value of its type.
+private overwrites(kept: TExpr, place: TExpr) -> bool
+    if !outward(place) && base_pointer(place, true).is_none() then return false
+
+    val put = texpr_type(kept)
+
+    *kept.kind match
+        TField(r, i, _) ->
+            val holder = fpa_type_name(pointee(texpr_type(r)).unwrap_or(texpr_type(r)))
+
+            *place.kind match
+                TField(s, j, _) ->
+                    if i == j && fpa_type_name(pointee(texpr_type(s)).unwrap_or(texpr_type(s))) == holder then return true
+                _ -> if fpa_type_name(texpr_type(place)) == fpa_type_name(put) then return true
+
+            fpa_holds_in_place(texpr_type(place), holder)
+        _ ->
+            // A whole value was put there: a store of any view may be in it.
+            carries_slice(texpr_type(place))
+end overwrites
+
+// -- an address that is plainly module storage's --
+
+// **Whether what a store or a call puts a value through is plainly an address of module storage**, though the storage
+// it is read out of holds others beside: an element by number of a buffer or an array whose elements are all told, a
+// field of one, or a local as it was last given a value.
+plainly_module(cx: &KeepsCx, fx: &Fpa, f: TFunc, at: TExpr, value: TExpr) -> bool
+    val steps = steps_to(f, node_id(at))
+
+    if steps.is_empty() then return false
+
+    *at.kind match
+        TCall(name, args, _, _) ->
+            for i in 0..<args.len()
+                if args[i].span != value.span then continue
+
+                for w in fpa_written(fx, name, i)
+                    if w.0 < args.len() && told_module(cx, f, steps, args[w.0]) then return true
+            end for
+
+            false
+        _ -> base_pointer(at, true) match
+            Some(b) -> told_module(cx, f, steps, b)
+            None -> false
+end plainly_module
+
+private told_module(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr) -> bool = told(f, steps, e, 0) match
+    Some(v) -> module_address(cx, settled_vals(f), branch_answered(cx, v).unwrap_or(v), 0)
+    None -> false
+
+// What a call answers whose body is one choice by whether a parameter is a number, handed a number.
+private branch_answered(cx: &KeepsCx, e: TExpr) -> Option[TExpr]
+    *e.kind match
+        TCall(name, args, _, _) ->
+            val found = cx.find(name)
+
+            if found.is_none() || !found.unwrap().body.stmts.is_empty() || found.unwrap().body.result.is_none() then
+                return None
+
+            val f = found.unwrap()
+
+            *f.body.result.unwrap().kind match
+                TIf(cond, yes, no, _) ->
+                    if cond.len() != 1 || no.is_none() then return None
+
+                    val met = cond[0] match
+                        TCondTest(c) -> number_met(f, args, c)
+                        _ -> None
+
+                    if met.is_none() then return None
+
+                    val taken = if met.unwrap() then yes else no.unwrap()
+
+                    if taken.stmts.is_empty() then taken.result else None
+                _ -> None
+        _ -> None
+end branch_answered
+
+private number_met(f: TFunc, args: Buf[TExpr], c: TExpr) -> Option[bool]
+    *c.kind match
+        TCompare(operands, cmps) ->
+            if cmps.len() != 1 || cmps[0].op != "==" || cmps[0].dispatch.is_some() then return None
+
+            val with = number(operands[1])
+
+            *operands[0].kind match
+                TLoad(name, _) ->
+                    for i in 0..<args.len()
+                        if i < f.params.len() && f.params[i].0 == name && number(args[i]) >= 0 && with >= 0
+                            return Some(number(args[i]) == with)
+                _ -> ()
+        _ -> ()
+
+    None
+end number_met
+
+// The expression a value is given by, as far as the body says so plainly.
+private told(f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: int) -> Option[TExpr]
+    if depth > 8 then return None
+
+    *e.kind match
+        TLoad(name, _) -> last_given(f, steps, name) match
+            Some(given) -> told(f, given.1, given.0, depth + 1)
+            None -> None
+        TField(r, i, _) ->
+            if pointee(texpr_type(r)).is_some() then return None
+
+            told(f, steps, r, depth + 1) match
+                Some(v) -> *v.kind match
+                    TStructNew(_, args) -> if usize(i) < args.len() then told(f, steps, args[usize(i)], depth + 1) else None
+                    _ -> None
+                None -> None
+        TIndex(r, index, _) -> *r.kind match
+            TLoad(name, _) -> element_given(f, steps, name, index, depth)
+            _ -> None
+        TDeref(op, _) -> *op.kind match
+            TCall(name, args, _, _) ->
+                if !is_buf_slot(name) || args.len() != 2 then return None
+
+                *args[0].kind match
+                    TLoad(b, _) -> pushed(f, steps, b, args[1], depth)
+                    _ -> None
+            _ -> None
+        _ -> Some(e)
+end told
+
+private is_buf_slot(name: string) -> bool = name.starts_with(module_qualify("sysl.buf", "Buf") + ".index_place.")
+private is_buf_push(name: string) -> bool = name.starts_with(module_qualify("sysl.buf", "Buf") + ".push.")
+private is_buf_new(name: string) -> bool = name.starts_with(module_qualify("sysl.buf", "buf") + ".")
+
+private number(e: TExpr) -> i64 = *e.kind match
+    TIntLit(n, _) -> n.to_long().unwrap_or(-1)
+    TCast(from, _) -> number(from)
+    _ -> -1
+
+// What a local was last given before a place in a body, and where, with nothing between that may have given it another.
+private last_given(f: TFunc, steps: Buf[BodyStep], name: string) -> Option[(TExpr, Buf[BodyStep])]
+    var level = steps.len()
+
+    while level > 0
+        level -= 1
+
+        val s = steps[level]
+        var i = s.at
+
+        while i > 0
+            i -= 1
+
+            if s.items[i] is TVarDecl(n, _, init, _) && n == name then return Some((init, up_to(steps, level, i)))
+
+            if as_store(s.items[i]) is Some(st) && *st.0.kind is TLoad(n, _) && n == name
+                return Some((st.1, up_to(steps, level, i)))
+
+            if writes_local(s.items[i], name) then return None
+        end while
+
+        if s.looped
+            for item in s.items
+                if writes_local(item, name) then return None
+    end while
+
+    None
+end last_given
+
+private up_to(steps: Buf[BodyStep], level: usize, at: usize) -> Buf[BodyStep]
+    var out: Buf[BodyStep] = buf()
+
+    for i in 0..<level
+        out.push(steps[i])
+
+    out.push(BodyStep(steps[level].items, at, steps[level].looped))
+    out
+end up_to
+
+// An element by number of an array or a literal held in a local that is written nowhere but by element here.
+private element_given(f: TFunc, steps: Buf[BodyStep], name: string, index: TExpr, depth: int) -> Option[TExpr]
+    val n = number(index)
+
+    if n < 0 then return None
+
+    var level = steps.len()
+
+    while level > 0
+        level -= 1
+
+        val s = steps[level]
+        var i = s.at
+
+        while i > 0
+            i -= 1
+
+            if s.items[i] is TVarDecl(d, _, init, _) && d == name
+                val elems = *init.kind match
+                    TArrayLit(es, _) -> es
+                    TBufLit(es, _) -> es
+                    _ -> buf()
+
+                return if usize(n) < elems.len() then told(f, up_to(steps, level, i), elems[usize(n)], depth + 1) else None
+            end if
+
+            if as_store(s.items[i]) is Some(st) && *st.0.kind is TIndex(r, at, _) && *r.kind is TLoad(d, _) && d == name
+                val m = number(at)
+
+                if m == n then return told(f, up_to(steps, level, i), st.1, depth + 1)
+
+                if m >= 0 then continue
+            end if
+
+            if uses_otherwise(s.items[i], name) then return None
+        end while
+
+        if s.looped then return None
+    end while
+
+    None
+end element_given
+
+// The element by number of a buffer made here, of those pushed one after another.
+private pushed(f: TFunc, steps: Buf[BodyStep], name: string, index: TExpr, depth: int) -> Option[TExpr]
+    val n = number(index)
+    var puts: Buf[(TExpr, Buf[BodyStep])] = buf()
+
+    if n < 0 then return None
+
+    var level = steps.len()
+
+    while level > 0
+        level -= 1
+
+        val s = steps[level]
+        var i = s.at
+
+        while i > 0
+            i -= 1
+
+            if s.items[i] is TVarDecl(d, _, init, _) && d == name
+                val fresh = *init.kind match
+                    TCall(made, args, _, _) -> is_buf_new(made) && args.is_empty()
+                    _ -> false
+
+                if !fresh || usize(n) >= puts.len() then return None
+
+                val put = puts[puts.len() - 1 - usize(n)]
+
+                return told(f, put.1, put.0, depth + 1)
+            end if
+
+            if as_call(s.items[i]) is Some(c) && *c.kind is TCall(called, args, _, _) && is_buf_push(called) &&
+               args.len() == 2 && *args[0].kind is TLoad(d, _) && d == name
+                puts.push((args[1], up_to(steps, level, i)))
+                continue
+            end if
+
+            if uses_otherwise(s.items[i], name) then return None
+        end while
+
+        if s.looped then return None
+    end while
+
+    None
+end pushed
+
+// Whether a statement does anything with a local that holds elements but read one or store through one.
+private uses_otherwise(s: TStmt, name: string) -> bool
+    val all: &Counted = Counted(0)
+    val read: &Counted = Counted(0)
+    val reads = (x: TExpr) -> if *x.kind is TLoad(n, _) && n == name then read.n = read.n + 1
+    val writes = (place: TExpr) -> *place.kind match
+        // The element itself is given another value, and which one is not asked.
+        TIndex(r, _, _) -> if *r.kind is TLoad(n, _) && n == name then all.n = all.n + 1
+        TDeref(op, _) -> if *op.kind is TCall(called, _, _, _) && is_buf_slot(called) then all.n = all.n + 1
+        _ -> ()
+
+    walk_stmt(s, TWalk(false, x -> *x.kind match
+        TLoad(n, _) -> if n == name then all.n = all.n + 1
+        TIndex(r, _, _) -> reads(r)
+        TLen(r, _) -> reads(r)
+        TCall(called, args, _, _) -> if is_buf_slot(called) && !args.is_empty() then reads(args[0])
+        TStore(place, _, _, _) -> writes(place)
+        TUpdate(place, _, _, _, _, _, _) -> writes(place)
+        // An element's address may be written through later.
+        TAddrOf(place, _) -> writes(place)
+        _ -> (), w -> writes(w.place), t -> ()))
+
+    all.n > read.n
+end uses_otherwise

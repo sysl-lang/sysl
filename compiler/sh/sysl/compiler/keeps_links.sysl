@@ -379,6 +379,9 @@ struct ViewLink
     // Where the value is what a closure captures, which its body stores in what other captures point at: the body,
     // this capture's place in the environment, and those of the others.
     closure: Option[(string, usize, Buf[usize])] = None
+
+    // The place of the store that lets the value out, or the call, where one does.
+    by: Option[TExpr] = None
 end ViewLink
 
 // Asks the rule about each body that may do so again, its array literals read as storage of the frame's own
@@ -393,6 +396,8 @@ end ViewLink
 // a call through a function pointer answers, and what a closure's capture points at. The analysis says of either what
 // it may be, and a pointer that may as well be a node the program allocated is the programmer's to store through. Nor
 // is either refused where a view of the same array is let out as well, which may hold it for as long (`view_left`).
+//
+// **Every other way out is held to the same two** (`dangling_links`), by a view that is certain to be kept.
 note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
     var names: Buf[string] = buf()
     var tracks: Buf[&FrameTrack] = buf()
@@ -420,12 +425,23 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
 
     if names.is_empty() || cx.an.field_paths.is_none() then return
 
-    val fx = fpa_with_links(cx.an.field_paths.unwrap(), names)
+    val whole = cx.an.field_paths.unwrap()
+    val fx = fpa_with_links(whole, names)
+    var foreign: Option[&Fpa] = None
+    var allocated: Option[Map[string, bool]] = None
 
     for i in 0..<names.len()
         val ft = tracks[i]
         val let_out = fpa_let_out_at(fx, names[i])
-        var out = links_of(ft, let_out)
+        val met = links_of(ft, let_out)
+
+        if !met.is_empty() && foreign.is_none()
+            allocated = Some(fpa_allocated(cx.an, funcs))
+            foreign = Some(fpa_with_links(whole, names, map(), allocated))
+        end if
+
+        var out = if met.is_empty() then met
+        else dangling_links(cx, whole, ft, bodies[i], met, let_out, fpa_let_out_at(foreign.unwrap(), names[i]))
 
         for made in closures[i]
             note_closure_links(ft, fx, bodies[i], made, let_out, &out)
@@ -433,15 +449,50 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
         val answered = module_calls(cx, bodies[i])
 
         if !answered.is_empty()
-            val by_pointer = fpa_let_out_at(fpa_with_links(cx.an.field_paths.unwrap(), one_name(names[i]), answered), names[i])
+            val by_pointer = fpa_let_out_at(fpa_with_links(whole, one_name(names[i]), answered), names[i])
+            var more: Buf[ViewLink] = buf()
 
             for l in links_of(ft, by_pointer)
-                if !has_link(out, l.at) && !any_view_left(ft, bodies[i], l.reaches, by_pointer) then out.push(l)
+                if !has_link(met, l.at) && !any_view_left(ft, bodies[i], l.reaches, by_pointer) then more.push(l)
+
+            if !more.is_empty()
+                if allocated.is_none() then allocated = Some(fpa_allocated(cx.an, funcs))
+
+                val told = fpa_let_out_at(fpa_with_links(whole, one_name(names[i]), answered, allocated), names[i])
+
+                for l in dangling_links(cx, whole, ft, bodies[i], more, by_pointer, told)
+                    out.push(l)
+            end if
         end if
 
         if !out.is_empty() then cx.an.view_links.put(names[i], out)
     end for
 end note_view_links
+
+// Of the refusals `let_out` bears out, those of a pointer that is put where nothing but module storage, or what a
+// parameter reaches, can be, and that no view kept beside it holds the array of (`keeps_beside.sysl`). `foreign` is
+// what is let out where an address the program was given may be of storage it allocated.
+private dangling_links(cx: &KeepsCx, whole: &Fpa, ft: &FrameTrack, f: TFunc, met: Buf[ViewLink],
+                       let_out: Map[usize, Buf[string]], foreign: Map[usize, Buf[string]]) -> Buf[ViewLink]
+    val certain = links_of(ft, foreign)
+    var out: Buf[ViewLink] = buf()
+
+    for l in met
+        val at = l.by.unwrap()
+
+        if !has_link(certain, l.at) && !plainly_module(cx, whole, f, at, l.value) then continue
+
+        val roots = let_out.get(node_id(at)).unwrap_or(buf())
+        var led: Buf[string] = buf()
+
+        for n in l.reaches
+            if holds_string(roots, own_root(n)) && !holds_string(led, own_root(n)) then led.push(own_root(n))
+
+        if !view_beside(cx, whole, f, at, led) then out.push(l)
+    end for
+
+    out
+end dangling_links
 
 private one_name(name: string) -> Buf[string]
     var out: Buf[string] = buf()
@@ -456,10 +507,10 @@ private links_of(ft: &FrameTrack, let_out: Map[usize, Buf[string]]) -> Buf[ViewL
 
     for item in ft.faults.items
         for c in ft.calls
-            note_linking(ft, call_args(c).view(), item, let_out.get(node_id(c)), &out)
+            note_linking(ft, call_args(c).view(), item, c, let_out.get(node_id(c)), &out)
 
         for s in ft.stores
-            note_linking(ft, [s.1], item, let_out.get(node_id(s.0)), &out)
+            note_linking(ft, [s.1], item, s.0, let_out.get(node_id(s.0)), &out)
     end for
 
     out
@@ -489,7 +540,7 @@ end module_calls
 // Whether a value is an address of module storage on every path: one taken of it here, a local declared as one and
 // never given another value, or what a call answers where each way it answers is one. One read out of a variable is
 // not: it may point at anything the program has allocated.
-private module_address(cx: &KeepsCx, vals: Map[string, TExpr], e: TExpr, depth: int) -> bool
+module_address(cx: &KeepsCx, vals: Map[string, TExpr], e: TExpr, depth: int) -> bool
     if depth > 8 then return false
 
     *e.kind match
@@ -528,14 +579,14 @@ private function_named(vals: Map[string, TExpr], callee: TExpr) -> Option[string
     _ -> None
 
 // Whether a place is module storage, or in it, reached through no pointer.
-private in_module(place: TExpr) -> bool = *place.kind match
+in_module(place: TExpr) -> bool = *place.kind match
     TGlobal(_, _, _) -> true
     TField(r, _, _) -> pointee(texpr_type(r)).is_none() && in_module(r)
     TIndex(r, _, _) -> is_array_type(texpr_type(r)) && in_module(r)
     _ -> false
 
 // What each local of a body holds that is declared once and is never written, nor lent by its address.
-private settled_vals(f: TFunc) -> Map[string, TExpr]
+settled_vals(f: TFunc) -> Map[string, TExpr]
     val inits: Map[string, TExpr] = map()
     val unsettled: Map[string, bool] = map()
 
@@ -698,8 +749,8 @@ end leads_to_any
 
 // Notes the value a refusal is of, among those a call or a store is handed, where storage that value leads to is
 // among what is let out there (`roots`).
-private note_linking(ft: &FrameTrack, values: []const TExpr, fault: (Scope, Span, string), roots: Option[Buf[string]],
-                     out: *Buf[ViewLink])
+private note_linking(ft: &FrameTrack, values: []const TExpr, fault: (Scope, Span, string), by: TExpr,
+                     roots: Option[Buf[string]], out: *Buf[ViewLink])
     if roots is Some(rs)
         for v in values
             if v.span != fault.1 then continue
@@ -708,7 +759,7 @@ private note_linking(ft: &FrameTrack, values: []const TExpr, fault: (Scope, Span
 
             for n in led
                 if holds_string(rs, own_root(n))
-                    out.push(ViewLink(v, fault.1, fault.2, led))
+                    out.push(ViewLink(v, fault.1, fault.2, led, None, Some(by)))
                     break
         end for
     end if
