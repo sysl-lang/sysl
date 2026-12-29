@@ -43,7 +43,7 @@ compiler says so at the call (`reference/memory.md § @crossing`).
 
 ## Index
 
-[`DEFAULT_STACK`](#default_stack) [`barrier`](#barrier) [`channel`](#channel) [`current`](#current) [`scope`](#scope) [`scope_in`](#scope_in) [`spawn`](#spawn) [`spawn_on`](#spawn_on) [`tls_place`](#tls_place) [`tls_room`](#tls_room) [`yield_now`](#yield_now) [`Barrier`](#barrier-1) [`Channel`](#channel-1) [`Condvar`](#condvar) [`Mutex`](#mutex) [`Scope`](#scope-1) [`ScopedThread`](#scopedthread) [`ScopeSlot`](#scopeslot) [`SleepLock`](#sleeplock) [`SlotScope`](#slotscope) [`Thread`](#thread) [Display for Barrier](#display-for-barrier) [Display for Channel\[T\]](#display-for-channelt) [Display for Condvar](#display-for-condvar) [Display for Mutex\[T\]](#display-for-mutext) [Display for Scope](#display-for-scope) [Display for ScopedThread\[R\]](#display-for-scopedthreadr) [Display for ScopeSlot](#display-for-scopeslot) [Display for SleepLock](#display-for-sleeplock) [Display for SlotScope](#display-for-slotscope) [Display for Thread](#display-for-thread) [Lock for SleepLock](#lock-for-sleeplock)
+[`DEFAULT_STACK`](#default_stack) [`barrier`](#barrier) [`channel`](#channel) [`current`](#current) [`scope`](#scope) [`scope_in`](#scope_in) [`spawn`](#spawn) [`spawn_on`](#spawn_on) [`stack_bounds`](#stack_bounds) [`tls_place`](#tls_place) [`tls_room`](#tls_room) [`yield_now`](#yield_now) [`Barrier`](#barrier-1) [`Channel`](#channel-1) [`Condvar`](#condvar) [`Mutex`](#mutex) [`Scope`](#scope-1) [`ScopedThread`](#scopedthread) [`ScopeSlot`](#scopeslot) [`SleepLock`](#sleeplock) [`SlotScope`](#slotscope) [`StackBounds`](#stackbounds) [`Thread`](#thread) [Display for Barrier](#display-for-barrier) [Display for Channel\[T\]](#display-for-channelt) [Display for Condvar](#display-for-condvar) [Display for Mutex\[T\]](#display-for-mutext) [Display for Scope](#display-for-scope) [Display for ScopedThread\[R\]](#display-for-scopedthreadr) [Display for ScopeSlot](#display-for-scopeslot) [Display for SleepLock](#display-for-sleeplock) [Display for SlotScope](#display-for-slotscope) [Display for Thread](#display-for-thread) [Lock for SleepLock](#lock-for-sleeplock)
 
 ## Constants
 
@@ -191,6 +191,43 @@ It answers `None` where the slice leaves no stack once the word and the thread-l
 laid in it, and where the system would not start the thread. On a hosted target the stack is handed
 to pthreads, which asks for at least its `PTHREAD_STACK_MIN` -- 16 KiB on macOS, 128 KiB under glibc
 on aarch64 -- and is trimmed to whole 16 KiB pages first.
+
+### `stack_bounds`
+
+```sysl
+stack_bounds() -> Option[StackBounds]
+```
+
+The bounds of the stack the calling thread is running on, or `None` where they are not known.
+
+What a program that recurses as deeply as its input asks -- an interpreter, a parser -- compares the
+address of a local with, to stop while there is room to say so:
+
+```sysl
+import sysl.threads.stack_bounds
+
+val limit = stack_bounds().unwrap().low + 65536
+var here: u8 = 0
+
+println(usize(&here) > limit)
+```
+
+It answers for **any** thread: the main one, one `spawn` started, and one C made that called in. A
+thread on storage the program gave it (`spawn_on`) is answered that storage, less the thread's own
+word and what trimming to whole pages took.
+
+**On a fiber's own stack the answer is `None`** (`sysl.fiber`), and so it is on any stack the system
+did not give the thread, a signal handler's own among them: the system knows the thread's stack and
+not the one it was switched to, so the answer is given only where the caller is running inside it. A
+fiber's own bounds are its `Stack`'s `low()` and `high()`, which whoever started it holds.
+
+**The main thread's stack is as large as its limit allows when this is called** (`ulimit -s`). On
+Linux it is grown as it is used, so an unlimited one reaches down to the nearest mapping there is
+now, and one made later may come closer.
+
+The bounds of a thread do not move while it runs, that apart, so a program asks once per thread and
+keeps the answer: on Linux the main thread's is read out of `/proc`. On a target with no C library
+the program answers `sysl_thread_stack` itself (`sysl.threads.sys`).
 
 ### `tls_place`
 
@@ -545,6 +582,20 @@ exactly as for `Scope`.
 | Member | Signature | Description |
 |---|---|---|
 | `start` | `start[T](*self, body: *extern(*T) -> unit, arg: *T)` | Starts `body` on a thread of its own in the next free slot, handing it `arg`, which may be the address of the caller's local: the thread is joined before the `scope_in` call that lent `self` returns, which is the promise `@scoped(arg)` writes. |
+
+### `StackBounds`
+
+```sysl
+struct StackBounds
+    low: usize
+    size: usize
+```
+
+Where a thread's stack is, as `stack_bounds` answers it.
+
+| Member | Signature | Description |
+|---|---|---|
+| `high` | `high(self) -> usize` | The address just past the stack's highest byte. |
 
 ### `Thread`
 

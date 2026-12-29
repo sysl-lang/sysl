@@ -7,6 +7,7 @@ import sysl.raw.ptr_cast
 import sysl.slices.as_mut_ptr
 import sysl.sync.*
 import sysl.math.min
+import sysl.testing.skip
 import sysl.time.{millis, monotonic, sleep}
 
 // What a channel promises, checked where it can be checked deterministically — which is most of it,
@@ -351,6 +352,336 @@ spawn_odd_stack_is_rounded() -> unit
 
     assert(spawn(&run_deep, &*d, 8 * 1024 * 1024 + 1).unwrap().join())
     assert_eq(d.answer, deep_sum(1500))
+
+// -- where the running thread's stack is -------------------------------------------------------------
+
+// What a thread found out about its own stack: the bounds it was answered, the stack pointer, the address
+// of a local, and the lowest address it recursed down to where `sink` said to.
+private struct Bounds
+    sink: bool
+    low: usize
+    size: usize
+    here: usize
+    local: usize
+    deepest: usize
+    met: Atomic[int]
+
+private no_bounds(sink: bool) -> &sync Bounds = Bounds(sink, 0, 0, 0, 0, 0, Atomic(0))
+
+// How much is left alone at the bottom of a stack recursed down, for the frame that turns back and
+// whatever a signal or the C library puts below it.
+private const STACK_MARGIN: usize = 65536
+
+// Recurses until the stack pointer is less than `STACK_MARGIN` above `low`, and answers it. The
+// array is written by the frame below and read after the call, so no frame can be folded into another.
+private sink_to(low: usize, up: []u8) -> usize
+    var pad: [1024]u8 = [0; 1024]
+    val here = running_at()
+
+    up[1] = 1
+
+    if here < low + STACK_MARGIN then return here
+
+    val deepest = sink_to(low, pad[..])
+
+    if pad[1] == 1 then deepest else 0
+end sink_to
+
+private find_bounds(b: *Bounds) -> unit
+    var top: [2]u8 = [0; 2]
+
+    b.here = running_at()
+    b.local = usize(&top[0])
+
+    stack_bounds() match
+        Some(s) ->
+            b.low = s.low
+            b.size = s.size
+        None -> return
+
+    if b.sink then b.deepest = sink_to(b.low, top[..])
+end find_bounds
+
+private assert_inside(b: *Bounds)
+    assert(b.size > 0, "the thread was answered no bounds")
+    assert(b.here >= b.low && b.here < b.low + b.size, "the stack pointer is outside the bounds")
+
+    // AddressSanitizer may keep a local in a frame of its own, off the stack.
+#if !sanitize_address
+    assert(b.local >= b.low && b.local < b.low + b.size, "a local is outside the bounds")
+#endif
+
+    if b.sink then assert(b.deepest >= b.low && b.deepest < b.low + STACK_MARGIN, "it stopped short")
+end assert_inside
+
+@test("stb_ the main thread's bounds hold a local, and it recurses down to near the low one")
+stb_main_thread()
+    val b = no_bounds(true)
+
+    find_bounds(&*b)
+    assert_inside(&*b)
+
+    val s = stack_bounds().unwrap()
+
+    assert_eq(s.low, b.low)
+    assert_eq(s.high(), b.low + b.size)
+end stb_main_thread
+
+@test("stb_ a spawned thread's bounds hold a local, and it recurses down to near the low one")
+stb_spawned()
+    val b = no_bounds(true)
+
+    assert(spawn(&find_bounds, &*b).unwrap().join())
+    assert_inside(&*b)
+
+@test("stb_ a thread asked for 8 MiB is answered as much, and may use it")
+stb_big_stack()
+    val b = no_bounds(true)
+
+    assert(spawn(&find_bounds, &*b, 8 * 1024 * 1024).unwrap().join())
+    assert_inside(&*b)
+    assert(b.size >= 8 * 1024 * 1024)
+
+// The lowest byte is the thread's to use: a bound that counted the guard page in would fault here.
+private touch_lowest(b: *Bounds) -> unit
+    find_bounds(b)
+
+    val lowest: *u8 = ptr_cast(b.low)
+
+    *lowest = 7
+    b.met.store(int(*lowest))
+end touch_lowest
+
+@test("stb_ the lowest byte of a thread's bounds is above its guard page")
+stb_lowest_byte()
+    val b = no_bounds(false)
+
+    assert(spawn(&touch_lowest, &*b).unwrap().join())
+    assert_inside(&*b)
+    assert_eq(b.met.load(), 7)
+
+@test("stb_ a thread on storage the program gave is answered that storage, in whole pages")
+stb_given_stack()
+    var room: [262144]u8 = [0; 262144]
+    val b = no_bounds(true)
+    val base = usize(&room[0])
+
+    assert(spawn_on(room[..], &find_bounds, &*b).unwrap().join())
+    assert_inside(&*b)
+
+    // The thread's id word comes first, 16-aligned, and the stack is trimmed to 16 KiB pages.
+    val first = (base + 15) / 16 * 16 + 16
+
+    assert_eq(b.low, (first + 16383) / 16384 * 16384)
+    assert_eq(b.low + b.size, (base + room.len) / 16384 * 16384)
+end stb_given_stack
+
+// Both threads are inside their stacks at once: each waits to be met before it goes.
+private meet(b: *Bounds) -> unit
+    find_bounds(b)
+    b.met.store(1)
+
+    while b.met.load() != 2 do yield_now()
+end meet
+
+@test("stb_ two threads running at once have bounds that do not overlap, nor the main thread's")
+stb_two_threads()
+    val a = no_bounds(false)
+    val b = no_bounds(false)
+    val one = spawn(&meet, &*a).unwrap()
+    val two = spawn(&meet, &*b).unwrap()
+
+    while a.met.load() != 1 || b.met.load() != 1 do yield_now()
+
+    a.met.store(2)
+    b.met.store(2)
+    assert(one.join())
+    assert(two.join())
+    assert_inside(&*a)
+    assert_inside(&*b)
+
+    val m = stack_bounds().unwrap()
+
+    assert(a.low + a.size <= b.low || b.low + b.size <= a.low, "the two threads' bounds overlap")
+    assert(a.low + a.size <= m.low || m.high() <= a.low, "the first overlaps the main thread's")
+    assert(b.low + b.size <= m.low || m.high() <= b.low, "the second overlaps the main thread's")
+end stb_two_threads
+
+#if posix
+private extern "pthread_create" c_create(t: *u64, attr: *const u8, body: *extern(*u8) -> *u8,
+                                         arg: *u8) -> int
+private extern "pthread_join" c_join(t: u64, result: **u8) -> int
+
+private foreign_body(arg: *u8) -> *u8
+    find_bounds(ptr_cast(arg))
+    null
+
+@test("stb_ a thread C's own pthread_create made is answered its bounds")
+stb_foreign_thread()
+    val b = no_bounds(true)
+    var t: u64 = 0
+
+    assert_eq(c_create(&t, null, &foreign_body, ptr_cast(&*b)), 0)
+    assert_eq(c_join(t, null), 0)
+    assert_inside(&*b)
+end stb_foreign_thread
+
+private extern "fork" c_fork() -> int
+private extern "waitpid" c_waitpid(pid: int, status: *int, options: int) -> int
+private extern "_exit" c_exit(code: int) -> unit
+
+// The child's only thread is a copy of this one, on this one's stack; it reports by its exit code.
+private fork_and_ask(b: *Bounds) -> unit
+    find_bounds(b)
+
+    val child = c_fork()
+
+    if child == 0
+        val same = stack_bounds() match
+            Some(s) -> s.low == b.low && s.size == b.size
+            None -> false
+
+        c_exit(if same then 9 else 1)
+    end if
+
+    var left = 0
+
+    if child > 0 && c_waitpid(child, &left, 0) == child then b.met.store(left)
+end fork_and_ask
+
+@test("stb_ a child forked from a spawned thread is answered that thread's bounds")
+stb_forked_child()
+    val b = no_bounds(false)
+
+    assert(spawn(&fork_and_ask, &*b).unwrap().join())
+    assert_inside(&*b)
+    assert_eq(b.met.load(), 9 * 256)
+end stb_forked_child
+
+// `struct rlimit`, and the number both systems give the stack's.
+private struct Limit
+    now: u64
+    most: u64
+
+private const RLIMIT_STACK: int = 3
+
+private extern "getrlimit" c_getrlimit(what: int, r: *Limit) -> int
+private extern "setrlimit" c_setrlimit(what: int, r: *const Limit) -> int
+
+// The main thread's bounds once its limit is `bytes`, recursed down to the bottom of; `None` where the
+// machine's hard limit is lower.
+private limited_to(bytes: u64) -> Option[&sync Bounds]
+    var r = Limit(0, 0)
+
+    assert_eq(c_getrlimit(RLIMIT_STACK, &r), 0)
+
+    if r.most < bytes then return None
+
+    r.now = bytes
+    assert_eq(c_setrlimit(RLIMIT_STACK, &r), 0)
+
+    val b = no_bounds(true)
+
+    find_bounds(&*b)
+    assert_inside(&*b)
+    Some(b)
+end limited_to
+
+// Whether the bounds are of about the size the limit was set to. Under AddressSanitizer macOS leaves the
+// main thread the stack it began with, whatever the limit becomes, and answers that one.
+private assert_sized(b: *Bounds, least: usize, most: usize)
+#if macos && sanitize_address
+    ()
+#else
+    assert(b.size > least && b.size <= most, s"${b.size}")
+#endif
+end assert_sized
+
+// Whether the main thread's stack has room to grow past its bounds. An emulator (Rosetta running an
+// x86-64 program on Linux) maps all of it at the start with a mapping of its own right below, and then
+// no limit makes it larger.
+private may_grow() -> bool
+#if linux
+    val low = stack_bounds().unwrap().low
+    val at = usize(c_mmap(ptr_cast(low - 65536), 65536, 0, 0x100022, -1, 0))
+
+    at == low - 65536 && c_munmap(ptr_cast(at), 65536) == 0
+#else
+    true
+#endif
+end may_grow
+
+@test("stb_ a main thread whose limit was raised is answered the room it now has, and may use it")
+stb_raised_limit()
+    if !may_grow() then skip("the main thread's stack is mapped whole here, and cannot grow")
+
+    limited_to(32 * 1024 * 1024) match
+        Some(b) -> assert_sized(&*b, 31 * 1024 * 1024, 33 * 1024 * 1024)
+        None -> ()
+
+@test("stb_ a main thread whose limit was lowered is answered the room it still has")
+stb_lowered_limit()
+    val b = limited_to(2 * 1024 * 1024).unwrap()
+
+    assert_sized(&*b, 1024 * 1024, 2 * 1024 * 1024 + 65536)
+
+@test("stb_ a limit lowered to less than the stack has already grown to is still answered")
+stb_lowered_below_the_stack()
+    var top: [2]u8 = [0; 2]
+
+    // Down to about 4 MiB below here first, so the kernel has grown the stack that far.
+    assert(sink_to(running_at() - 4 * 1024 * 1024, top[..]) > 0)
+
+    val b = limited_to(512 * 1024).unwrap()
+
+    assert_sized(&*b, 256 * 1024, 512 * 1024 + 65536)
+end stb_lowered_below_the_stack
+#endif
+
+#if linux
+private extern "mmap" c_mmap(at: *u8, len: usize, prot: int, flags: int, fd: int, offset: long) -> *u8
+private extern "munmap" c_munmap(at: *u8, len: usize) -> int
+private extern "sysconf" c_sysconf(name: int) -> long
+
+@test("stb_ a main thread with a mapping just below its stack is answered what the kernel will grow it to")
+stb_mapping_below()
+    if !may_grow() then skip("the main thread's stack is mapped whole here, and cannot grow")
+
+    val before = stack_bounds().unwrap()
+    val len: usize = 65536
+
+    // Readable and writable, private, anonymous, at that address and nowhere else.
+    val got = usize(c_mmap(ptr_cast(before.low - len), len, 3, 0x100022, -1, 0))
+
+    assert_eq(got, before.low - len)
+
+    val b = no_bounds(true)
+
+    find_bounds(&*b)
+    assert_inside(&*b)
+    assert_eq(b.low, before.low + 256 * usize(c_sysconf(30)))
+    assert_eq(b.low + b.size, before.high())
+end stb_mapping_below
+
+@test("stb_ an unlimited main thread is answered bounds that hold a local")
+stb_unlimited()
+    var r = Limit(0, 0)
+
+    assert_eq(c_getrlimit(RLIMIT_STACK, &r), 0)
+
+    if r.most != u64::Max then skip("the machine's hard limit is not unlimited")
+    if !may_grow() then skip("the main thread's stack is mapped whole here, and cannot grow")
+
+    r.now = u64::Max
+    assert_eq(c_setrlimit(RLIMIT_STACK, &r), 0)
+
+    val b = no_bounds(false)
+
+    find_bounds(&*b)
+    assert_inside(&*b)
+    assert(b.size > 64 * 1024 * 1024)
+end stb_unlimited
+#endif
 
 @test("spawn_on runs a thread on storage the program owns")
 spawn_on_a_given_stack() -> unit

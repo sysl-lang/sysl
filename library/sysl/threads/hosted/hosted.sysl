@@ -141,6 +141,108 @@ supply_self() -> u64
 #endif
 end supply_self
 
+#if macos
+private extern "pthread_get_stackaddr_np" c_stackaddr(t: u64) -> *u8
+private extern "pthread_get_stacksize_np" c_stacksize(t: u64) -> usize
+#elif posix
+private extern "pthread_getattr_np" c_getattr(t: u64, attr: *u8) -> int
+private extern "pthread_attr_getstack" c_attr_getstack(attr: *const u8, stack: **u8, size: *usize) -> int
+private extern "sysl_on_main_thread" c_on_main() -> int
+private extern "getauxval" c_getauxval(kind: ulong) -> ulong
+private extern "mmap" c_mmap(at: *u8, len: usize, prot: int, flags: int, fd: int, offset: long) -> *u8
+private extern "munmap" c_munmap(at: *u8, len: usize) -> int
+
+private const AT_PAGESZ: ulong = 6
+private const AT_RANDOM: ulong = 25
+
+// `MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE`.
+private const PROBE_MAPPING: int = 0x104022
+
+// The kernel lays a program's arguments and environment above the main thread's stack, in at most
+// three quarters of 8 MiB, and `AT_RANDOM`'s bytes among them.
+private const ARGUMENTS_MOST: usize = 8388608
+
+// How many pages Linux keeps between a stack that grows and the mapping below it: a stack is refused
+// the page that would bring it closer (`stack_guard_gap`, 256 unless the kernel was started with
+// another).
+private const GAP_PAGES: usize = 256
+
+// Whether the stack is the one the process began on, which the kernel grows as it is used. The thread
+// has to be the main one, since another may be running on storage inside the main one's stack; and the
+// address has to be there too, since a child forked from another thread runs its main thread on that
+// thread's stack.
+private grows(low: usize, size: usize) -> bool
+    if c_on_main() == 0 then return false
+
+    val random = usize(c_getauxval(AT_RANDOM))
+
+    random >= low && random - low < size + ARGUMENTS_MOST
+
+// Whether nothing is mapped in the `len` bytes at `at`, found by mapping them with no access and giving
+// them back. A kernel older than 4.17 reads the address as a hint, and answers another where it is taken.
+private is_free(at: usize, len: usize) -> bool
+    val got = usize(c_mmap(ptr_cast(at), len, 0, PROBE_MAPPING, -1, 0))
+
+    if got == usize::Max then return false
+
+    c_munmap(ptr_cast(got), len)
+    got == at
+end is_free
+#endif
+
+// **The guard page is outside both systems' answers**, and a stack the program gave is answered as it
+// was given. The main thread's is the size its limit (`RLIMIT_STACK`) allows when it is asked.
+//
+// **glibc stops the main thread's stack at the mapping below it where the limit reaches further**, as
+// an unlimited one does; the kernel stops growing it `GAP_PAGES` sooner, so those are taken off. They
+// are not where the stack has its lowest page already, since it need not grow to it: a limit lowered
+// after the stack grew past it, or an emulator that maps the whole stack at the start.
+@export("sysl_thread_stack")
+supply_stack(low: *usize, size: *usize) -> int
+#if macos
+    val me = c_pthread_self()
+    val n = c_stacksize(me)
+
+    *low = usize(c_stackaddr(me)) - n
+    *size = n
+    0
+#elif posix
+    var attr: [ATTR_WORDS]u64 = [0; ATTR_WORDS]
+    val a: *u8 = ptr_cast(&attr[0])
+    var e = c_getattr(c_pthread_self(), a)
+
+    if e != 0 then return host_status(e)
+
+    var at: *u8 = null
+    var n: usize = 0
+
+    e = c_attr_getstack(a, &at, &n)
+    c_attr_destroy(a)
+
+    if e != 0 then return host_status(e)
+
+    var base = usize(at)
+
+    if grows(base, n)
+        val page = usize(c_getauxval(AT_PAGESZ))
+        val gap = GAP_PAGES * page
+
+        if base < gap || !is_free(base - gap, gap) && is_free(base, page)
+            if n <= gap then return UNSUPPORTED
+
+            base += gap
+            n -= gap
+        end if
+    end if
+
+    *low = base
+    *size = n
+    0
+#else
+    UNSUPPORTED
+#endif
+end supply_stack
+
 @export("sysl_thread_yield")
 supply_yield() -> int
 #if posix

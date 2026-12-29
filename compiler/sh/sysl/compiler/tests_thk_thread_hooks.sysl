@@ -26,7 +26,7 @@ private val thk_nm: string = "/opt/homebrew/opt/llvm/bin/llvm-nm"
 // frame, so it is started on a scope -- `scope_in`, whose records and stack are the program's own,
 // since a kernel has no heap to give a thread.
 private val thk_program: string = raw"""
-    import sysl.threads.{Condvar, Mutex, ScopeSlot, channel, current, scope_in, yield_now}
+    import sysl.threads.{Condvar, Mutex, ScopeSlot, channel, current, scope_in, stack_bounds, yield_now}
 
     private struct State
         m: Mutex[int]
@@ -50,12 +50,13 @@ private val thk_program: string = raw"""
         var ch = channel(slots[..])
 
         ch.try_send(int(current().id))
+        ch.try_send(if stack_bounds().is_some() then 1 else 0)
         yield_now()
         s.m.with((n) -> *n)
     end probe_threads
     """
 
-// The six hooks, answered as a kernel's stubs would be: enough to link, nothing to run.
+// The seven hooks, answered as a kernel's stubs would be: enough to link, nothing to run.
 private val thk_hooks: string = raw"""
     @export("sysl_thread_spawn")
     k_spawn(entry: *extern(*u8) -> unit, arg: *u8, stack: *u8, stack_len: usize, tls: *u8,
@@ -69,6 +70,9 @@ private val thk_hooks: string = raw"""
 
     @export("sysl_thread_self")
     k_self() -> u64 = 1
+
+    @export("sysl_thread_stack")
+    k_stack(low: *usize, size: *usize) -> int = -38
 
     @export("sysl_thread_yield")
     k_yield() -> int = 0
@@ -119,7 +123,7 @@ private val thk_libc_names: []const string = ["pthread_create", "pthread_join", 
     "os_sync_wait_on_address", "os_sync_wake_by_address_any", "os_sync_wake_by_address_all"]
 
 private val thk_hook_names: []const string = ["sysl_thread_spawn", "sysl_thread_join",
-    "sysl_thread_self", "sysl_thread_yield", "sysl_futex_wait", "sysl_futex_wake"]
+    "sysl_thread_self", "sysl_thread_stack", "sysl_thread_yield", "sysl_futex_wait", "sysl_futex_wake"]
 
 // -- the link line ----------------------------------------------------------------------------------
 
@@ -216,9 +220,9 @@ thk_unanswered_hooks_are_refused()
     assert(said.1.contains(s"error: this program reaches 'sysl.threads', and '$thk_target' has no " +
         "operating system under it for the standard library to answer a thread or a futex with, so " +
         "the program answers it: define 'sysl_futex_wait', 'sysl_futex_wake', 'sysl_thread_join', " +
-        "'sysl_thread_self', 'sysl_thread_spawn', 'sysl_thread_yield' with '@export', each taking " +
-        "what its 'extern' in 'sysl.threads.sys' declares and answering zero, a count or an id, or a " +
-        "failure's code negated"), said.1)
+        "'sysl_thread_self', 'sysl_thread_spawn', 'sysl_thread_stack', 'sysl_thread_yield' with " +
+        "'@export', each taking what its 'extern' in 'sysl.threads.sys' declares and answering zero, " +
+        "a count or an id, or a failure's code negated"), said.1)
 
     assert(!said.1.contains("pthread"), said.1)
 
