@@ -386,6 +386,39 @@ private val vln_more = raw"""
     settle_desk(d: *Desk) = d.reg.last = d.own
     settle_desk2(d: *Desk) = settle_desk(d)
     hang(l: *Pair, n: *Head) = l.far = n
+    run_it(f: () -> unit) = f()
+
+    by_pointer() -> *Head
+        val f = &cur
+
+        f()
+
+    """
+
+// Nodes the program allocates itself, which nothing here knows of, and module storage that keeps a view.
+private val vln_nodes = raw"""
+    import sysl.raw.ptr_cast
+
+    extern "malloc" c_malloc(n: usize) -> *u8
+    extern "free" c_free(p: *Head) -> unit
+
+    struct Shelf
+        kept: []Head
+        at: *Head
+
+    static var shelf: Shelf = Shelf([], null)
+
+    the_shelf() -> *Shelf = &shelf
+    keep_view(s: []Head) = shelf.kept = s
+
+    node() -> *Head
+        val p = ptr_cast[*Head](c_malloc(16))
+
+        p.next = null
+        p.word = 7
+        p
+
+    pick(i: int) -> *Head = if i == 0 then &pooled else node()
 
     """
 
@@ -551,22 +584,292 @@ vln_scope()
     vln_refused([vln_home + "    val p = &home[0]\n    scope((s) -> s.spawn(() -> link(&pooled, p)))\n" +
                      "\nimport sysl.threads.*\n"], "outlive")
 
-// TODO: un-ignore when a map's storage is followed as a buffer's is: what `get` answers is not known to be what
-// `put` was given.
+// **What a function pointer or a closure lets out is refused only where the address is certain to be module storage's**
+// (`module_address`), and no view of the array is let out beside it (`any_view_left`): one that may be a node the
+// program allocated, or an array that a kept view holds, leaves nothing dangling.
+
+@test("module storage answered through a function pointer is refused, bound, handed on or through another function")
+vln_pointer_answer() =
+    vln_more_refused(["    val f = &cur\n    val q = f()\n    q.next = &home[0]\n",
+                      "    val f = &cur\n    f().next = &home[0]\n",
+                      "    val f = &cur\n    link(f(), &home[0])\n",
+                      "    val f = &cur2\n    f().next = &home[0]\n",
+                      "    val f = &by_pointer\n    f().next = &home[0]\n"])
+
+@test("a raw pointer a closure stores in module storage it captured the address of is refused")
+vln_closure_store()
+    val said = "a closure that captures this stores a raw pointer into"
+
+    vln_refused([vln_home + "    val q = &pooled\n    val f = () -> q.next = &home[0]\n    f()\n",
+                 vln_home + "    val q = &pooled\n    val f = () -> link(q, &home[2])\n    f()\n",
+                 vln_home + "    val q = &pooled\n    val f: &Fn() -> unit = () -> q.next = &home[0]\n    f()\n",
+                 vln_home + "    val q = &pooled\n    run_it(() -> q.next = &home[0])\n" + vln_more,
+                 vln_home + "    val q = cur()\n    val f = () -> q.next = &home[0]\n    f()\n" + vln_more,
+                 "    var room: [4]Head = [Head(null, 5); 4]\n    val home = room[..]\n    val q = &pooled\n" +
+                     "    val f = () -> q.next = &home[0]\n    f()\n"], said)
+end vln_closure_store
+
+@test("a function pointer whose answer may be the frame's, an object's or a node's is accepted")
+vln_pointer_neighbours()
+    vln_sound(vln_more + vln_nodes + raw"""
+    same(p: *Head) -> *Head = p
+    either(p: *Head) -> *Head = if p != null then p else &pooled
+
+    own()
+        var home: []Head = [Head(null, 5); 4]
+        val f = &same
+        val g = &either
+
+        f(&home[1]).next = &home[0]
+        g(&home[2]).next = &home[1]
+        println(home[1].next.word, home[2].next.word)
+
+    object()
+        var home: []Head = [Head(null, 5); 4]
+        val f = &fresh
+        val o = f()
+
+        o.near = &home[0]
+        println(o.near.word, o.far.word)
+
+    node_or_pooled()
+        var home: []Head = [Head(null, 5); 4]
+        val f = &pick
+        val q = f(1)
+
+        q.next = &home[0]
+        println(q.next.word)
+        c_free(q)
+
+    replaced()
+        var home: []Head = [Head(null, 5); 4]
+        var f = &cur
+
+        f = &node
+
+        val q = f()
+
+        q.next = &home[0]
+        println(q.next.word)
+        c_free(q)
+    end replaced
+
+    beside()
+        var home: []Head = [Head(null, 5); 4]
+        val f = &the_shelf
+        val s = f()
+
+        s.kept = home
+        s.at = &home[0]
+        println(shelf.at.word)
+
+    read()
+        var home: []Head = [Head(null, 5); 4]
+        val f = &cur
+
+        home[0].next = f()
+        f().word = 9
+        println(home[0].next.word)
+
+    own()
+    object()
+    node_or_pooled()
+    replaced()
+    beside()
+    println(shelf.at.word)
+    read()
+    """, "5 5\n5 1\n5\n5\n5\n5\n9\n")
+end vln_pointer_neighbours
+
+@test("a closure that stores in the frame's own, or in what may be a node, or beside a view that is kept is accepted")
+vln_closure_neighbours()
+    vln_sound(vln_more + vln_nodes + raw"""
+    own()
+        var home: []Head = [Head(null, 5); 4]
+        val q = &home[1]
+        val o = fresh()
+        val f = () ->
+            q.next = &home[0]
+            o.near = &home[2]
+        val g: &Fn() -> unit = () -> o.near.next = q
+
+        f()
+        g()
+        println(home[1].next.word, home[2].next.next.word, o.far.word)
+    end own
+
+    may_be_a_node()
+        var home: []Head = [Head(null, 5); 4]
+        val q = pick(1)
+        val f = () -> q.next = &home[0]
+
+        f()
+        println(q.next.word)
+        c_free(q)
+
+    a_node_kept()
+        var home: []Head = [Head(null, 5); 4]
+
+        shelf.at = node()
+
+        val s = &shelf
+        val f = () -> s.at.next = &home[0]
+
+        f()
+        println(shelf.at.next.word)
+        c_free(shelf.at)
+        shelf.at = null
+    end a_node_kept
+
+    by_the_closure()
+        var home: []Head = [Head(null, 5); 4]
+        val s = &shelf
+        val f = () ->
+            s.kept = home
+            s.at = &home[0]
+
+        f()
+
+    by_another()
+        var home: []Head = [Head(null, 6); 4]
+        val s = &shelf
+        val g = () -> s.kept = home
+        val f = () -> s.at = &home[0]
+
+        g()
+        f()
+
+    by_the_body()
+        var room: [4]Head = [Head(null, 7); 4]
+        val home = room[..]
+        val s = &shelf
+
+        s.kept = home
+
+        val f = () -> s.at = &home[0]
+
+        f()
+    end by_the_body
+
+    by_a_callee()
+        var home: []Head = [Head(null, 8); 4]
+        val s = &shelf
+
+        keep_view(home)
+
+        val f = () -> s.at = &home[0]
+
+        f()
+    end by_a_callee
+
+    by_the_answer() -> []Head
+        var room: [4]Head = [Head(null, 9); 4]
+        val home = room[..]
+        val s = &shelf
+        val f = () -> s.at = &home[0]
+
+        f()
+        home
+
+    an_element()
+        var home: []Head = [Head(&pooled, 5); 4]
+        val s = &shelf
+        val f = () -> s.at = home[0].next
+
+        f()
+
+    own()
+    may_be_a_node()
+    a_node_kept()
+    by_the_closure()
+    println(shelf.at.word)
+    by_another()
+    println(shelf.at.word)
+    by_the_body()
+    println(shelf.at.word)
+    by_a_callee()
+    println(shelf.at.word)
+
+    val held = by_the_answer()
+
+    println(shelf.at.word, held.len)
+    an_element()
+    println(shelf.at.word)
+    """, "5 5 1\n5\n5\n5\n6\n7\n8\n9 4\n1\n")
+end vln_closure_neighbours
+
+@test("a map that holds module storage beside a node or the frame's own is read back and stored through")
+vln_map_neighbours()
+    vln_sound(vln_more + vln_nodes + raw"""
+    run()
+        var home: []Head = [Head(null, 5); 4]
+        var m: Map[int, *Head] = map()
+
+        m.put(1, &pooled)
+        m.put(2, node())
+        m.put(3, &home[1])
+        m.get(2).unwrap().next = &home[0]
+        m.get(3).unwrap().next = &home[0]
+        println(m.get(2).unwrap().next.word, home[1].next.word)
+        c_free(m.get(2).unwrap())
+    end run
+
+    run()
+    """, "5 5\n")
+end vln_map_neighbours
+
+// `reference/memory.md § A borrowed pointer cannot escape`: a pointer into a literal is good while "a view of the same
+// literal is kept beside it, which holds the storage".
+@test("a pointer kept in module storage beside a view that holds its array is accepted, and one replaced with it")
+vln_beside_a_view()
+    vln_sound(vln_more + vln_nodes + raw"""
+    fill(n: usize)
+        var other: []Head = [Head(null, n); 4]
+
+        shelf.at = &other[0]
+        shelf.kept = other
+
+    fill(5)
+    println(shelf.at.word)
+    fill(6)
+    println(shelf.at.word)
+    shelf.at = null
+    shelf.kept = []
+    println(shelf.kept.len)
+    """, "5\n6\n0\n")
+end vln_beside_a_view
+
+// TODO: un-ignore when a view that is replaced is known to have held the last of what a pointer beside it points into.
+// The body that keeps the two is the one of `vln_beside_a_view`, which is correct: what differs is what runs after it.
+@test(ignore: "a pointer kept beside a view is not held to that view's being kept")
+vln_view_replaced() =
+    vln_refused([vln_home + "    shelf.at = &home[0]\n    shelf.kept = home\n\n" + vln_more + vln_nodes +
+                     "\nrun()\nshelf.kept = []\nprintln(shelf.at.word)\n"], "outlive")
+
+// TODO: un-ignore when what `get` answers is known to be what `put` was given for the same key. The analysis says of a
+// map what it may hold, and `vln_map_neighbours` stores through a node held beside module storage, of which it
+// knows nothing.
 @test(ignore: "a pointer to module storage read back out of a map is not followed")
 vln_map() =
     vln_more_refused(["    var m: Map[int, *Head] = map()\n    m.put(1, &pooled)\n    m.get(1).unwrap().next = &home[0]\n"])
 
-// TODO: un-ignore when what a function pointer answers is asked of the functions it may be.
-@test(ignore: "what a call through a function pointer answers is not known to be module storage")
-vln_pointer_answer() = vln_more_refused(["    val f = &cur\n    val q = f()\n    q.next = &home[0]\n"])
-
-// TODO: un-ignore when a store in a closure's body is asked about where the closure is called.
-@test(ignore: "a store a closure makes of an address it captures is not followed to its caller")
-vln_closure_store() =
-    vln_more_refused(["    val q = &pooled\n    val f = () -> q.next = &home[0]\n    f()\n"])
-
-// TODO: un-ignore when the elements of a buffer are told apart from one another.
+// TODO: un-ignore when the elements of a buffer are told apart from one another. The same body with `b[1].next` is
+// correct (`vln_buffer_neighbour`).
 @test(ignore: "a buffer that holds both the frame's storage and module storage does not say which an element is")
 vln_buffer_of_both() =
     vln_more_refused(["    var b: Buf[*Head] = buf()\n    b.push(&pooled)\n    b.push(&home[0])\n    b[0].next = &home[1]\n"])
+
+@test("a store through the element of a buffer that is the frame's own is accepted, module storage beside it")
+vln_buffer_neighbour() =
+    vln_sound(vln_more + raw"""
+    run()
+        var home: []Head = [Head(null, 5); 4]
+        var b: Buf[*Head] = buf()
+
+        b.push(&pooled)
+        b.push(&home[0])
+        b[1].next = &home[1]
+        println(home[0].next.word)
+
+    run()
+    """, "5\n")

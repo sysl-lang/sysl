@@ -160,6 +160,14 @@ end refuse_aims
 // is the rule's own: the first of them by whose value a raw pointer is held, here or in what it leads to.
 private refuse_links(k: &AimWalk, links: Buf[ViewLink]) -> Option[(Span, string)]
     for l in links
+        if l.closure is Some(c)
+            val met = refuse_captured(k, l, c.0, c.1, c.2)
+
+            if met.is_some() then return met
+
+            continue
+        end if
+
         var held = only_raw(aims(k, l.value))
 
         for item in k.held
@@ -171,6 +179,53 @@ private refuse_links(k: &AimWalk, links: Buf[ViewLink]) -> Option[(Span, string)
 
     None
 end refuse_links
+
+// The same where a closure's body, `name`, is what lets the value out: a raw pointer into the storage its capture at
+// `c` leads to, put through one of the captures in `outward`, which point at module storage.
+private refuse_captured(k: &AimWalk, l: ViewLink, name: string, c: usize, outward: Buf[usize]) -> Option[(Span, string)]
+    k.keeps.index.get(name) match
+        None -> return None
+        Some(id) ->
+            var by_ref = false
+            val held = *l.value.kind match
+                TAddrOf(place, _) ->
+                    by_ref = true
+                    aims(k, place)
+                _ -> aims(k, l.value)
+
+            if held.is_empty() then return None
+
+            val gone_out = let_out(k, k.p.funcs[id], c, by_ref, held, false)
+
+            // A view the body lets out as well may hold the array for as long as the pointer is there.
+            for o in gone_out
+                if !held[usize(o.aim.param)].raw && !o.aim.raw then return None
+
+            for o in gone_out
+                val a = held[usize(o.aim.param)]
+                val gone = o.route match
+                    ByCapture(d, _) -> holds_index(outward, d)
+                    _ -> false
+
+                if !gone || a.name == "" && holds_span(k.lent, a.at) then continue
+
+                val into = if a.name != "" then s"'${shown_block_local(a.name)}', an array of this frame,"
+                else a.what
+
+                return Some((view_anchor(l.value),
+                    s"a closure that captures this stores a raw pointer into $into in module storage, so it would " +
+                    s"outlive the frame — a pointer takes no count of the storage it points into. ${aim_cure(a)}"))
+            end for
+
+    None
+end refuse_captured
+
+private holds_index(xs: Buf[usize], i: usize) -> bool
+    for x in xs
+        if x == i then return true
+
+    false
+end holds_index
 
 // What a closure's own body lets out, whatever it is handed to keeps too, so the closure is what the refusal
 // names where the same pointer got out both ways.
