@@ -1,0 +1,397 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+
+// **An argument with no type until a parameter gives it one waits for the parameter, in a call of a
+// type's own members as in a call of functions** (`reference/declarations.md § Overloading a
+// member`): `[]`, `None`, `.Ripe`, `null` and a closure fit a candidate that can read them, the other
+// arguments choose, and a call only such an argument could settle is ambiguous.
+
+private oea_ran(src: string) -> string = xvr_ran([("main.sysl", src)])
+
+// That a program is refused, and that what it is told holds each of these.
+private oea_refused(src: string, wants: []const string)
+    val said = xvr_ir([("main.sysl", src)])
+
+    for want in wants
+        assert(said.contains(want), s"'$want' in: $said")
+
+@test("an empty array literal waits for its parameter in a call of an overloaded method, as in a function's")
+oea_empty_array()
+    if xvr_no_library() then return
+
+    assert_eq(oea_ran(raw"""
+        struct S
+            n: int
+
+            f(self, a: string, xs: []const int) -> int = 1
+            f(self, a: int, xs: []const int) -> int = 2
+
+        f(a: string, xs: []const int) -> int = 1
+        f(a: int, xs: []const int) -> int = 2
+
+        println(f("x", []), f(3, []), S(1).f("x", []), S(1).f(3, []))
+        """), "1 2 1 2\n")
+
+@test("and of one taking '&self' or '*self', and of an associated function")
+oea_receivers()
+    if xvr_no_library() then return
+
+    assert_eq(oea_ran(raw"""
+        struct S
+            n: int
+
+            r(&self, a: string, xs: []const int) -> int = 1
+            r(&self, a: int, xs: []const int) -> int = 2
+            p(*self, a: string, xs: []const int) -> int = 1
+            p(*self, a: int, xs: []const int) -> int = 2
+            s(a: string, xs: []const int) -> int = 1
+            s(a: int, xs: []const int) -> int = 2
+
+        val h: &S = S(1)
+        var v = S(1)
+
+        println(h.r("x", []), h.r(3, []), v.p("x", []), v.p(3, []), S.s("x", []), S.s(3, []))
+        """), "1 2 1 2 1 2\n")
+
+@test("wherever it stands, twice, beside a bare literal, and with a default left out")
+oea_places()
+    if xvr_no_library() then return
+
+    assert_eq(oea_ran(raw"""
+        struct S
+            n: int
+
+            two(self, xs: []const int, a: string, ys: []const u8) -> int = 1
+            two(self, xs: []const int, a: int, ys: []const u8) -> int = 2
+            m(self, a: string, n: long, xs: []const int) -> int = 1
+            m(self, a: int, n: long, xs: []const int) -> int = 2
+            d(self, a: string, xs: []const int, z: int = 4) -> int = z
+            d(self, a: int, xs: []const int, z: int = 5) -> int = z
+            k(self, xs: []const int) -> int = 1
+            k(self, n: int) -> int = 2
+
+        val v = S(1)
+
+        println(v.two([], "x", []), v.two([], 3, []), v.m("x", 3, []), v.m(3, 3, []))
+        println(v.d("x", []), v.d(3, []), v.d(3, [], 9), v.k([]), v.k(3))
+        """), "1 2 1 2\n4 5 9 1 2\n")
+
+@test("at a slice and a fixed array, and never at a Buf, which no array literal is")
+oea_containers()
+    if xvr_no_library() then return
+
+    assert_eq(oea_ran(raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct S
+            n: int
+
+            w(self, a: string, xs: []int) -> usize = xs.len + 1
+            w(self, a: int, xs: []int) -> usize = xs.len + 2
+            b(self, a: string, xs: [0]int) -> int = 1
+            b(self, a: int, xs: [0]int) -> int = 2
+            c(self, xs: Buf[int]) -> int = 1
+            c(self, xs: []const int) -> int = 2
+
+        val v = S(1)
+
+        println(v.w("x", []), v.w(3, []), v.b("x", []), v.b(3, []), v.c([]), v.c(buf[int]()))
+        """), "1 2 1 2 2 1\n")
+
+@test("a bare variant, a null pointer and a wrapped empty array wait as it does")
+oea_other_untyped()
+    if xvr_no_library() then return
+
+    assert_eq(oea_ran(raw"""
+        enum Colour
+            Red
+            Ripe
+
+        struct S
+            n: int
+
+            o(self, a: string, x: Option[int]) -> int = 1
+            o(self, a: int, x: Option[int]) -> int = 2
+            c(self, a: string, x: Colour) -> int = 1
+            c(self, a: int, x: Colour) -> int = 2
+            q(self, a: string, x: Option[[]const int]) -> int = 1
+            q(self, a: int, x: Option[[]const int]) -> int = 2
+            u(self, a: string, p: *int) -> int = 1
+            u(self, a: int, p: *int) -> int = 2
+
+        val v = S(1)
+
+        println(v.o("x", None), v.o(3, None), v.c("x", .Ripe), v.c(3, .Ripe))
+        println(v.q("x", Some([])), v.q(3, Some([])), v.u("x", null), v.u(3, null))
+        """), "1 2 1 2\n1 2 1 2\n")
+
+@test("a closure and a trailing block are read at each of a type's own overloads, as at each function")
+oea_closures()
+    if xvr_no_library() then return
+
+    assert_eq(oea_ran(raw"""
+        l(a: string, g: int -> int) -> int = g(1)
+        l(a: int, g: int -> int) -> int = g(10)
+        k(g: int -> int) -> int = g(1)
+        k(n: int) -> int = 7
+
+        struct S
+            n: int
+
+            l(self, a: string, g: int -> int) -> int = g(1)
+            l(self, a: int, g: int -> int) -> int = g(10)
+            k(self, g: int -> int) -> int = g(1)
+            k(self, n: int) -> int = 7
+            on(self, a: string, f: &Fn() -> unit) = f()
+            on(self, a: int, f: &Fn() -> unit)
+                f()
+                f()
+
+        val v = S(1)
+
+        println(l("x", x -> x + 1), l(3, x -> x + 1), k(x -> x + 1), k(3))
+        println(v.l("x", x -> x + 1), v.l(3, x -> x + 1), v.k(x -> x + 1), v.k(3))
+
+        v.on("x"):
+            println("one")
+
+        v.on(3):
+            println("two")
+        """), "2 11 2 7\n2 11 2 7\none\ntwo\ntwo\n")
+
+@test("on a generic type, in a generic body, and beside a member with type parameters of its own")
+oea_generics()
+    if xvr_no_library() then return
+
+    assert_eq(oea_ran(raw"""
+        struct Box[T]
+            v: T
+
+            f(self, x: T, xs: []const T) -> string = "T"
+            f(self, x: string, xs: []const T) -> string = "string"
+            h[U](self, x: []const U, xs: []const int) -> string = "Us"
+            h(self, x: string, xs: []const int) -> string = "string"
+            map[U](self, a: int, f: T -> U) -> U = f(self.v)
+            map[U](self, a: string, f: T -> U) -> U = f(self.v)
+
+        body[T](b: Box[T], x: T) -> string = b.f(x, []) + " " + b.f("s", [])
+
+        val b = Box(1)
+
+        println(b.f(1, []), b.f("x", []), body(b, 3), b.h([1], []), b.h("x", []))
+        println(b.map(1, x -> s"<$x>"), b.map("a", x -> x + 1))
+        """), "T string T string Us string\n<1> 2\n")
+
+// guards: a call that resolved before an untyped argument waited keeps the member it meant
+@test("a member solved from the whole call is still the one it meant")
+oea_solved_member_kept()
+    if xvr_no_library() then return
+
+    assert_eq(oea_ran(raw"""
+        struct S
+            n: int
+
+            g[T](self, a: T, xs: []const int) -> string = "solved"
+            g(self, a: string, xs: []const int) -> string = "written"
+
+        println(S(1).g("x", []), S(1).g(3, []))
+        """), "solved solved\n")
+
+@test("several implementations of one trait, a trait's member beside the type's own, a bound and an object")
+oea_traits()
+    if xvr_no_library() then return
+
+    assert_eq(oea_ran(raw"""
+        trait Put[A]
+            put(self, a: A, xs: []const int) -> string
+
+        trait Own
+            own(self, a: int, xs: []const int) -> string
+
+        struct W
+            n: int
+
+            own(self, a: string, xs: []const int) -> string = "own"
+
+        impl Own for W
+            own(self, a: int, xs: []const int) -> string = "trait"
+
+        impl Put[string] for W
+            put(self, a: string, xs: []const int) -> string = "string"
+
+        impl Put[int] for W
+            put(self, a: int, xs: []const int) -> string = "int"
+
+        bound[T: Own](t: T) -> string = t.own(1, [])
+        one[T: Put[int]](t: T) -> string = t.put(1, [])
+        object(t: &Own) -> string = t.own(1, [])
+
+        val w = W(1)
+
+        println(w.put("x", []), w.put(1, []), w.own("x", []), w.own(1, []))
+        println(bound(w), one(w), object(W(1)))
+        """), "string int own trait\ntrait int trait\n")
+
+@test("the calls of a type callable at two signatures")
+oea_callable()
+    if xvr_no_library() then return
+
+    assert_eq(oea_ran(raw"""
+        struct Twin
+            k: int
+
+        impl Fn(string, []const int) -> int for Twin
+            call(*self, a: string, xs: []const int) -> int = 1
+
+        impl Fn(int, []const int) -> int for Twin
+            call(*self, a: int, xs: []const int) -> int = 2
+
+        var t = Twin(1)
+
+        println(t("x", []), t(3, []))
+        """), "1 2\n")
+
+@test("a shape's member and a written-out type's, by position and by name")
+oea_owners()
+    if xvr_no_library() then return
+
+    assert_eq(oea_ran(raw"""
+        trait Tag[T]
+            tag(self, x: []const T, n: string) -> string
+
+        impl[E] Tag[E] for []const E
+            tag(self, x: []const E, n: string) -> string = "shape"
+
+        trait Named
+            tag(self, x: []const int, n: int) -> string
+
+        impl Named for []const int
+            tag(self, x: []const int, n: int) -> string = "int"
+
+        val xs: []const int = [1, 2]
+
+        println(xs.tag([], "n"), xs.tag([], 3), xs.tag(x = [], n = "n"), xs.tag(n = 3, x = []))
+        """), "shape int shape int\n")
+
+@test("a member another module's trait gives, named and not named by the file")
+oea_other_module()
+    if xvr_no_library() then return
+
+    val boxes = "struct Box\n    n: int\n\n    size(self, a: string, xs: []const int) -> string = \"own\"\n" +
+                "    size(self) -> string = \"bare\"\n"
+    val weigh = "import boxes.Box\n\ntrait Weigh\n    size(self, a: int, xs: []const int) -> string\n\n" +
+                "impl Weigh for Box\n    size(self, a: int, xs: []const int) -> string = \"weigh\"\n"
+    val calls = "println(Box(0).size(\"x\", []), Box(0).size(1, []), Box(0).size())\n"
+
+    for named in ["import boxes.Box\nimport weigh.Weigh\n", "import boxes.Box\nimport weigh.other\n"]
+        assert_eq(xvr_ran([("main.sysl", named + "\n" + calls), ("boxes/b.sysl", "module boxes\n\n" + boxes),
+                           ("weigh/w.sysl", "module weigh\n\n" + weigh + "\nother() -> int = 1\n")]),
+                  "own weigh bare\n")
+end oea_other_module
+
+@test("a call only an untyped argument could settle is ambiguous, with the roster")
+oea_ambiguous()
+    if xvr_no_library() then return
+
+    oea_refused(raw"""
+        struct S
+            n: int
+
+            f(self, xs: []const int) -> int = 1
+            f(self, xs: []const string) -> int = 2
+
+        println(S(1).f([]))
+        """, ["'S.f' is ambiguous here — 2 of its declarations take these arguments",
+              "S.f(xs: []const int)\n", "S.f(xs: []const string)\n"])
+
+    oea_refused(raw"""
+        struct S
+            make(x: Option[int]) -> int = 1
+            make(x: Option[string]) -> int = 2
+        end S
+
+        println(S.make(None))
+        """, ["'S.make' is ambiguous here — 2 of its declarations take these arguments"])
+
+    oea_refused(raw"""
+        enum A
+            Raw
+            Ripe
+
+        enum B
+            Ripe
+            Rotten
+
+        struct S
+            n: int
+
+            f(self, x: A) -> int = 1
+            f(self, x: B) -> int = 2
+
+        println(S(1).f(.Ripe))
+        """, ["'S.f' is ambiguous here — 2 of its declarations take these arguments"])
+end oea_ambiguous
+
+@test("a call no overload takes still says so, an empty array among its arguments")
+oea_none_fits()
+    if xvr_no_library() then return
+
+    oea_refused(raw"""
+        struct S
+            n: int
+
+            f(self, a: string, xs: []const int) -> int = 1
+            f(self, a: int, xs: []const int) -> int = 2
+
+        println(S(1).f(true, []))
+        """, ["no 'S.f' takes these arguments — the declarations of that name are:"])
+
+@test("a type's own overloads refuse a name beside an empty array, as beside any argument")
+oea_named()
+    if xvr_no_library() then return
+
+    oea_refused(raw"""
+        struct S
+            n: int
+
+            f(self, a: string, xs: []const int) -> int = 1
+            f(self, a: int, xs: []const int) -> int = 2
+
+        println(S(1).f(a = "x", xs = []))
+        """, ["an argument given by name leaves nothing to tell them apart"])
+
+@test("between implementations of traits a closure chooses nothing, and the other arguments do")
+oea_trait_closures()
+    if xvr_no_library() then return
+
+    val decls = raw"""
+        trait Runs[A]
+            on(self, a: A, f: int -> int) -> int
+
+        trait One[A]
+            by(self, a: A) -> int
+
+        struct V
+            n: int
+
+        impl Runs[string] for V
+            on(self, a: string, f: int -> int) -> int = f(1)
+
+        impl Runs[int] for V
+            on(self, a: int, f: int -> int) -> int = f(a)
+
+        impl One[&Fn(int) -> int] for V
+            by(self, a: &Fn(int) -> int) -> int = a(1)
+
+        impl One[int] for V
+            by(self, a: int) -> int = a
+
+        """
+
+    assert_eq(oea_ran(decls + "println(V(1).on(\"x\", x -> x + 1), V(1).on(5, x -> x + 1), V(1).by(4))\n"),
+              "2 6 4\n")
+    oea_refused(decls + "println(V(1).by(x -> x + 1))\n",
+                ["'by' comes from 2 implementations of one trait on V, and the arguments do not say which was meant"])
+end oea_trait_closures

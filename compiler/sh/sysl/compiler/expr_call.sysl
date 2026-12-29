@@ -3920,10 +3920,7 @@ private same_refusal(said: Buf[Placed], count: usize, args: Buf[Expr]) -> bool
 end same_refusal
 
 // The declarations a call that fits `fitting` is left meaning: one where it is decided, several where
-// it is ambiguous, none where nothing fits. The arguments their position types are asked first
-// (`position_tie`), then the tie-breaks (`narrowed`), and what those leave tied is told apart by the
-// parts of the literals written out among the arguments (`element_candidates`), after which the same
-// questions are asked again of the declarations still standing.
+// it is ambiguous, none where nothing fits (`settled_at`).
 //
 // **Every question is asked of the value an argument is, at the parameter it fills**
 // (`types_beside`), so a name changes nothing but which parameter that is: `g(n = 3)` over a `u32`
@@ -3933,29 +3930,57 @@ private settled_overload(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Ty
     if fitting.len() < 2 then return fitting
 
     val values = argument_values(args)
-    val beside = types_beside(cx, fitting, fitted, args)
-    val natural = natural_types(cx, values)
-    val tie = position_tie(cx, fitting, beside, values)
-    val chosen = if tie.is_empty() then narrowed(cx, fitting, beside, values, natural) else tie
+    var declared: Buf[usize] = buf()
+    var generic: Buf[bool] = buf()
+
+    for i in 0..<fitting.len()
+        val d = called_declaration(cx, fitting[i]).decl
+
+        declared.push(d.params.len() + d.marks.const_slots.len())
+        generic.push(!d.tparams.is_empty())
+
+    keys_at(fitting, settled_at(cx, declared, generic, types_beside(cx, fitting, fitted, args), values,
+                                natural_types(cx, values)))
+end settled_overload
+
+// The same of candidates described rather than named, answering the indices that survive: a type's
+// members are decided by it too, where an argument has no type until a parameter gives it one
+// (`member_call.sysl`'s `chosen_member`). The arguments their position types are asked first
+// (`position_tie`), then the tie-breaks (`narrowed_at`), and what those leave tied is told apart by
+// the parts of the literals written out among the arguments (`element_candidates`), after which the
+// same questions are asked again of the candidates still standing.
+//
+// `beside` is each candidate's parameter types put in the order the arguments fill them, one at least
+// for every argument, `values` the arguments without their names, and `natural` their own types.
+settled_at(cx: &Analyzer, declared: Buf[usize], generic: Buf[bool], beside: Buf[Buf[Type]],
+           values: Buf[Expr], natural: Buf[Option[Type]]) -> Buf[usize]
+    val tie = position_tie(cx, generic, beside, values)
+    val chosen = if tie.is_empty() then narrowed_at(cx, declared, generic, beside, values, natural)
+                 else tie
 
     if chosen.len() < 2 then return chosen
 
-    var at: Buf[usize] = buf()
-
-    for i in 0..<fitting.len()
-        if holds_string(chosen, fitting[i]) then at.push(i)
-
-    val kept = element_candidates(cx, beside, at, values, natural)
+    val kept = element_candidates(cx, beside, chosen, values, natural)
 
     if kept.is_empty() || kept.len() == chosen.len() then return chosen
+    if kept.len() == 1 then return kept
 
-    var fitted_here: Buf[Buf[Type]] = buf()
+    var declared_here: Buf[usize] = buf()
+    var generic_here: Buf[bool] = buf()
+    var beside_here: Buf[Buf[Type]] = buf()
 
     for k in kept
-        fitted_here.push(fitted[k])
+        declared_here.push(declared[k])
+        generic_here.push(generic[k])
+        beside_here.push(beside[k])
 
-    settled_overload(cx, keys_at(fitting, kept), fitted_here, args)
-end settled_overload
+    var out: Buf[usize] = buf()
+
+    for i in settled_at(cx, declared_here, generic_here, beside_here, values, natural)
+        out.push(kept[i])
+
+    out
+end settled_at
 
 // What an ambiguous call is told of a part of its literals that no declaration it fits holds.
 private overload_element_note(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
@@ -4029,8 +4054,9 @@ param_named(params: Buf[Param], name: string) -> usize
 end param_named
 
 // Which of the declarations a call fits is the one meant (`reference/declarations.md §
-// Overloading`): the three tie-breaks, in order, stopping as soon as one leaves a single answer.
-// Empty where nothing fits, one key where the call is decided, and several where it is ambiguous.
+// Overloading`): the three tie-breaks, in order, stopping as soon as one leaves a single answer. The
+// candidates are described rather than named, and what is answered is the indices that survive: none
+// where nothing fits, one where the call is decided, and several where it is ambiguous.
 //
 // 1. **A candidate that needed no default fitted the call as written**, and beats one that did.
 // 2. **A candidate whose parameters are exactly the arguments' own types** beats one reached by a
@@ -4043,23 +4069,6 @@ end param_named
 //    them provided they fitted at identical types. Candidates fitted at DIFFERENT types stay
 //    ambiguous, since choosing between them would rank one conversion above another.
 //
-// `beside` is each candidate's parameter types put in the order the arguments fill them
-// (`types_beside`), `values` the arguments without their names, and `natural` their own types.
-private narrowed(cx: &Analyzer, fitting: Buf[string], beside: Buf[Buf[Type]], values: Buf[Expr],
-                 natural: Buf[Option[Type]]) -> Buf[string]
-    var declared: Buf[usize] = buf()
-    var generic: Buf[bool] = buf()
-
-    for i in 0..<fitting.len()
-        val d = called_declaration(cx, fitting[i]).decl
-
-        declared.push(d.params.len() + d.marks.const_slots.len())
-        generic.push(!d.tparams.is_empty())
-
-    keys_at(fitting, narrowed_at(cx, declared, generic, beside, values, natural))
-end narrowed
-
-// The tie-breaks over candidates described rather than named, answering the indices that survive:
 // `declared` is each candidate's parameter count, `generic` whether it was solved for its
 // parameters, `taken` the types it took the call at, and `natural` each argument's own type. It is
 // the whole of the rule, so a member answered by several implementations of one trait
@@ -4535,14 +4544,14 @@ end signed_bits
 // is typed by its position or the candidates agree at every one that is, the one candidate whose
 // parameters are exactly the other arguments' own types where there is one, and otherwise every
 // candidate still in the running. `beside` is what each argument stands at (`types_beside`).
-private position_tie(cx: &Analyzer, fitting: Buf[string], beside: Buf[Buf[Type]],
-                     args: Buf[Expr]) -> Buf[string]
-    var spelled: Buf[string] = buf()
+private position_tie(cx: &Analyzer, generic: Buf[bool], beside: Buf[Buf[Type]],
+                     args: Buf[Expr]) -> Buf[usize]
+    var spelled: Buf[usize] = buf()
     var types: Buf[Buf[Type]] = buf()
 
-    for i in 0..<fitting.len()
-        if called_declaration(cx, fitting[i]).decl.tparams.is_empty()
-            spelled.push(fitting[i])
+    for i in 0..<generic.len()
+        if !generic[i]
+            spelled.push(i)
             types.push(beside[i])
 
     if spelled.len() < 2 then return buf()
@@ -4558,7 +4567,7 @@ private position_tie(cx: &Analyzer, fitting: Buf[string], beside: Buf[Buf[Type]]
 
     // **Exactness still decides, over the arguments that have a type of their own**, as it does
     // between two widths: a literal's natural type picks the candidate written at it.
-    var exact: Buf[string] = buf()
+    var exact: Buf[usize] = buf()
 
     for j in 0..<spelled.len()
         var all = true
