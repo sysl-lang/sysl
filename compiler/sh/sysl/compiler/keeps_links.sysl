@@ -375,6 +375,10 @@ struct ViewLink
     at: Span
     how: string
     reaches: Buf[string]
+
+    // Where the value is what a closure captures, which its body stores in what other captures point at: the body,
+    // this capture's place in the environment, and those of the others.
+    closure: Option[(string, usize, Buf[usize])] = None
 end ViewLink
 
 // Asks the rule about each body that may do so again, its array literals read as storage of the frame's own
@@ -384,21 +388,34 @@ end ViewLink
 // object a call answered is storage of nobody's it can name, and may hold the pointer for as long as the frame runs.
 // So the store or the call it refuses is asked of the field-path analysis too, which says what is let out there
 // field by field (`fpa_let_out_at`).
+//
+// **Two ways out are asked about only where the address is certain to be module storage's** (`module_address`): what
+// a call through a function pointer answers, and what a closure's capture points at. The analysis says of either what
+// it may be, and a pointer that may as well be a node the program allocated is the programmer's to store through. Nor
+// is either refused where a view of the same array is let out as well, which may hold it for as long (`view_left`).
 note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
     var names: Buf[string] = buf()
     var tracks: Buf[&FrameTrack] = buf()
+    var bodies: Buf[TFunc] = buf()
+    var closures: Buf[Buf[TExpr]] = buf()
 
     for f in funcs
-        if !points_into_view(f) || module_bare(f.name) == "entry file" then continue
+        if module_bare(f.name) == "entry file" then continue
+
+        val linking = linking_closures(cx, f)
+
+        if linking.is_empty() && !points_into_view(f) then continue
 
         val ft = frame_track(cx, KeepFaults(buf()), f, false, true)
 
         walk_frame(ft, f)
 
-        if ft.faults.items.is_empty() then continue
+        if linking.is_empty() && ft.faults.items.is_empty() then continue
 
         names.push(f.name)
         tracks.push(ft)
+        bodies.push(f)
+        closures.push(linking)
     end for
 
     if names.is_empty() || cx.an.field_paths.is_none() then return
@@ -408,19 +425,276 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
     for i in 0..<names.len()
         val ft = tracks[i]
         val let_out = fpa_let_out_at(fx, names[i])
-        var out: Buf[ViewLink] = buf()
+        var out = links_of(ft, let_out)
 
-        for item in ft.faults.items
-            for c in ft.calls
-                note_linking(ft, call_args(c).view(), item, let_out.get(node_id(c)), &out)
+        for made in closures[i]
+            note_closure_links(ft, fx, bodies[i], made, let_out, &out)
 
-            for s in ft.stores
-                note_linking(ft, [s.1], item, let_out.get(node_id(s.0)), &out)
-        end for
+        val answered = module_calls(cx, bodies[i])
+
+        if !answered.is_empty()
+            val by_pointer = fpa_let_out_at(fpa_with_links(cx.an.field_paths.unwrap(), one_name(names[i]), answered), names[i])
+
+            for l in links_of(ft, by_pointer)
+                if !has_link(out, l.at) && !any_view_left(ft, bodies[i], l.reaches, by_pointer) then out.push(l)
+        end if
 
         if !out.is_empty() then cx.an.view_links.put(names[i], out)
     end for
 end note_view_links
+
+private one_name(name: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    out.push(name)
+    out
+end one_name
+
+// The refusals of a body that what is let out there bears out.
+private links_of(ft: &FrameTrack, let_out: Map[usize, Buf[string]]) -> Buf[ViewLink]
+    var out: Buf[ViewLink] = buf()
+
+    for item in ft.faults.items
+        for c in ft.calls
+            note_linking(ft, call_args(c).view(), item, let_out.get(node_id(c)), &out)
+
+        for s in ft.stores
+            note_linking(ft, [s.1], item, let_out.get(node_id(s.0)), &out)
+    end for
+
+    out
+end links_of
+
+private has_link(ls: Buf[ViewLink], at: Span) -> bool
+    for l in ls
+        if l.at == at then return true
+
+    false
+end has_link
+
+// -- addresses certain to be module storage's --
+
+// The calls through a function pointer in a body that answer an address of module storage whatever they do, by node.
+private module_calls(cx: &KeepsCx, f: TFunc) -> Map[usize, bool]
+    val out: Map[usize, bool] = map()
+    val vals = settled_vals(f)
+
+    walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
+        TCallPtr(_, _, _, _) -> if module_address(cx, vals, x, 0) then out.put(node_id(x), true)
+        _ -> ()))
+
+    out
+end module_calls
+
+// Whether a value is an address of module storage on every path: one taken of it here, a local declared as one and
+// never given another value, or what a call answers where each way it answers is one. One read out of a variable is
+// not: it may point at anything the program has allocated.
+private module_address(cx: &KeepsCx, vals: Map[string, TExpr], e: TExpr, depth: int) -> bool
+    if depth > 8 then return false
+
+    *e.kind match
+        TAddrOf(place, _) -> in_module(place)
+        TLoad(name, _) -> vals.get(name) match
+            Some(init) -> module_address(cx, vals, init, depth + 1)
+            None -> false
+        TCall(name, _, _, _) -> answers_module(cx, name, depth + 1)
+        TCallPtr(callee, _, _, _) -> function_named(vals, callee) match
+            Some(name) -> answers_module(cx, name, depth + 1)
+            None -> false
+        _ -> false
+end module_address
+
+private answers_module(cx: &KeepsCx, name: string, depth: int) -> bool
+    val found = cx.find(name)
+
+    if found.is_none() then return false
+
+    val f = found.unwrap()
+    val vals = settled_vals(f)
+    val ways = ways_answered(f)
+
+    for w in ways
+        if w.failure.is_some() || !module_address(cx, vals, w.value, depth) then return false
+
+    !ways.is_empty()
+end answers_module
+
+// The function a callee is the address of, written there or as what its local is declared as.
+private function_named(vals: Map[string, TExpr], callee: TExpr) -> Option[string] = *callee.kind match
+    TFuncAddr(name, _, _) -> Some(name)
+    TLoad(local, _) -> vals.get(local).and_then((init) -> *init.kind match
+        TFuncAddr(name, _, _) -> Some(name)
+        _ -> None)
+    _ -> None
+
+// Whether a place is module storage, or in it, reached through no pointer.
+private in_module(place: TExpr) -> bool = *place.kind match
+    TGlobal(_, _, _) -> true
+    TField(r, _, _) -> pointee(texpr_type(r)).is_none() && in_module(r)
+    TIndex(r, _, _) -> is_array_type(texpr_type(r)) && in_module(r)
+    _ -> false
+
+// What each local of a body holds that is declared once and is never written, nor lent by its address.
+private settled_vals(f: TFunc) -> Map[string, TExpr]
+    val inits: Map[string, TExpr] = map()
+    val unsettled: Map[string, bool] = map()
+
+    walk_block_stmts(f.body, TWalk(false, e -> *e.kind match
+        TStore(place, _, _, _) -> unsettle(unsettled, place)
+        TUpdate(place, _, _, _, _, _, _) -> unsettle(unsettled, place)
+        TAddrOf(place, _) -> unsettle(unsettled, place)
+        _ -> (), w -> unsettle(unsettled, w.place), s -> s match
+            TVarDecl(name, _, init, _) ->
+                if inits.has(name) then unsettled.put(name, true)
+
+                inits.put(name, init)
+            TRefDecl(_, _, place) -> unsettle(unsettled, place)
+            _ -> ()))
+
+    var out: Map[string, TExpr] = map()
+
+    for (name, init) in inits
+        if !unsettled.has(name) then out.put(name, init)
+
+    out
+end settled_vals
+
+private unsettle(unsettled: Map[string, bool], place: TExpr) =
+    if *place.kind is TLoad(name, _) then unsettled.put(name, true)
+
+// -- a pointer let out by a closure --
+
+private struct Written
+    items: Buf[TExpr]
+
+// The closures a body writes that store one thing they capture in what another points at, where one may be a view.
+private linking_closures(cx: &KeepsCx, f: TFunc) -> Buf[TExpr]
+    val found: &Written = Written(buf())
+
+    if cx.an.field_paths.is_none() then return found.items
+
+    val fx = cx.an.field_paths.unwrap()
+    val body = with_result(f.body.stmts, f.body.result)
+
+    walk_stmts(body, expr_walk(false, x -> *x.kind match
+        TStructNew(st, args) ->
+            if args.len() > 1 && is_closure_literal(Struct(st)) && fpa_links_captures(fx, st.base) then found.items.push(x)
+        _ -> ()))
+
+    if found.items.is_empty() || takes_address(body) then found.items else buf()
+end linking_closures
+
+// Notes each capture of a closure that its body stores in module storage another capture is the address of, where the
+// closure is run. What it stores there, a raw pointer or a view, is `view_aims.sysl`'s to say (`refuse_captured`).
+private note_closure_links(ft: &FrameTrack, fx: &Fpa, f: TFunc, made: TExpr, let_out: Map[usize, Buf[string]],
+                           out: *Buf[ViewLink])
+    val vals = settled_vals(f)
+    val roots = run_lets_out(f, made, let_out)
+
+    if roots.is_empty() then return
+
+    *made.kind match
+        TStructNew(st, args) ->
+            for c in 0..<args.len()
+                val led = led_names(ft, args[c])
+                var outward: Buf[usize] = buf()
+
+                for link in fpa_capture_links(fx, st.base, args.len())
+                    if link.1 == c && module_address(ft.cx, vals, args[link.0], 0) then outward.push(link.0)
+
+                if outward.is_empty() || !any_root(roots, led) || any_view_left(ft, f, led, let_out, literal_base(texpr_type(made))) then
+                    continue
+
+                out.push(ViewLink(args[c], args[c].span, "", led, Some((s"${st.base}.call", c, outward))))
+            end for
+        _ -> ()
+end note_closure_links
+
+// The storage of a body's own that is let out where a closure it writes is run: by each call it is handed to or that
+// calls it, and where its type is erased, after which no call names its body.
+private run_lets_out(f: TFunc, made: TExpr, let_out: Map[usize, Buf[string]]) -> Buf[string]
+    val out: &LetOutRoots = LetOutRoots(buf())
+    val base = literal_base(texpr_type(made))
+
+    walk_block_stmts(f.body, expr_walk(false, x ->
+        if runs_closure(x, base) && let_out.get(node_id(x)) is Some(found)
+            for r in found
+                if !holds_string(out.items, r) then out.items.push(r)))
+
+    out.items
+end run_lets_out
+
+private struct LetOutRoots
+    items: Buf[string]
+
+private runs_closure(x: TExpr, base: Option[string]) -> bool
+    *x.kind match
+        TErase(value, _, _) -> return literal_base(texpr_type(value)) == base
+        _ -> ()
+
+    for a in call_args(x)
+        if literal_base(texpr_type(a)) == base then return true
+
+    false
+end runs_closure
+
+// The closure a value is, or points at, by the base of its type.
+private literal_base(t: Type) -> Option[string] = t match
+    Struct(st) if is_closure_literal(t) -> Some(st.base)
+    _ -> pointee(t) match
+        Some(Struct(st)) if is_closure_literal(Struct(st)) -> Some(st.base)
+        _ -> None
+
+private any_root(roots: Buf[string], led: Buf[string]) -> bool
+    for n in led
+        if holds_string(roots, own_root(n)) then return true
+
+    false
+end any_root
+
+// **Whether something other than a raw pointer into any of this storage may be let out of a body**, which may be a
+// view that holds it: stored, handed to a call, captured by a closure other than `but`, or answered.
+private any_view_left(ft: &FrameTrack, f: TFunc, led: Buf[string], let_out: Map[usize, Buf[string]],
+                      but: Option[string] = None) -> bool
+    val left: &Counted = Counted(0)
+
+    walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
+        TStore(place, v, _, _) -> if view_left(ft, v, led, let_out.get(node_id(place)), but) then left.n = left.n + 1
+        TErase(value, _, _) -> if view_left(ft, value, led, let_out.get(node_id(x)), but) then left.n = left.n + 1
+        _ ->
+            for a in call_args(x)
+                if view_left(ft, a, led, let_out.get(node_id(x)), but) then left.n = left.n + 1,
+        w -> if view_left(ft, w.value, led, let_out.get(node_id(w.place)), but) then left.n = left.n + 1, s -> ()))
+
+    if left.n > 0 then return true
+
+    for w in ways_answered(f)
+        if !is_plain_pointer(texpr_type(w.value)) && leads_to_any(ft, w.value, led) then return true
+
+    false
+end any_view_left
+
+private view_left(ft: &FrameTrack, v: TExpr, led: Buf[string], roots: Option[Buf[string]], but: Option[string]) -> bool
+    if roots.is_none() || !any_root(roots.unwrap(), led) then return false
+
+    val base = literal_base(texpr_type(v))
+
+    if base.is_some() then return base != but
+
+    !is_plain_pointer(texpr_type(v)) && leads_to_any(ft, v, led)
+end view_left
+
+private is_plain_pointer(t: Type) -> bool = t match
+    Ptr(_, _, _) -> true
+    _ -> false
+
+private leads_to_any(ft: &FrameTrack, v: TExpr, led: Buf[string]) -> bool
+    for n in led_names(ft, v)
+        for m in led
+            if own_point(n) && storage_of(n) == storage_of(m) then return true
+
+    false
+end leads_to_any
 
 // Notes the value a refusal is of, among those a call or a store is handed, where storage that value leads to is
 // among what is let out there (`roots`).
