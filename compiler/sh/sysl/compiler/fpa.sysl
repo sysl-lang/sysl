@@ -157,6 +157,19 @@ struct Fpa
     module_types: Map[string, Type] = map()
     leads: Map[string, Buf[string]] = map()
 
+    // The calls through a function pointer, by node, that are known to answer an address of module storage.
+    module_calls: Map[usize, bool] = map()
+
+    // **Whether an address the program was given by something with no body here is followed as well** (`Foreign`), so
+    // that one of module storage is told from one that may be either. `allocated` are the types a pointer is made to
+    // out of such an address anywhere in the program, by what they are of: one read out of module storage may be to
+    // storage the program allocated.
+    foreign: bool = false
+    allocated: Map[string, bool] = map()
+
+    // The bodies whose links were asked about once this one was made (`note_view_links`), each with all it calls.
+    linked: Buf[string] = buf()
+
     // The analysis, which is alive for as long as anything asks this one a question.
     an(&self) -> &Analysis = self.owner.get().unwrap()
 end Fpa
@@ -235,7 +248,8 @@ struct FApplied
 
 // Every function's summary, callees first; a function whose summary grows sends its callers round
 // again until none does.
-fpa_analyze(a: &Analysis, funcs: Buf[TFunc], links: bool = false) -> &Fpa
+fpa_analyze(a: &Analysis, funcs: Buf[TFunc], links: bool = false, module_calls: Map[usize, bool] = map(),
+            allocated: Option[Map[string, bool]] = None) -> &Fpa
     var index: Map[string, usize] = map()
 
     for i in 0..<funcs.len()
@@ -244,6 +258,13 @@ fpa_analyze(a: &Analysis, funcs: Buf[TFunc], links: bool = false) -> &Fpa
     // One box every walk shares, so the walk counter a cell's `read` is stamped with is one count.
     val fx: &Fpa = Fpa(a, funcs, index, buf(), map(), map(), 0, fpa_tracing(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), 0, map(), map(),
                        destructors_by_type(a), map(), map(), links)
+
+    fx.module_calls = module_calls
+
+    if allocated is Some(types)
+        fx.foreign = true
+        fx.allocated = types
+    end if
 
     // The steps every walk takes, first, so the constants below name them.
     step_in(fx, "~", "", 0)
@@ -347,7 +368,7 @@ private struct FCallees
     out: Buf[usize]
 end FCallees
 
-private fpa_callees(fx: &Fpa, f: TFunc) -> Buf[usize]
+fpa_callees(fx: &Fpa, f: TFunc) -> Buf[usize]
     val c: &FCallees = FCallees(fx, map(), buf())
 
     walk_block_stmts(f.body, TWalk(false, e -> note_fpa_callees(c, e), w -> note_write_callee(c, w), s -> ()))
@@ -656,7 +677,7 @@ private written_through(fb: &FBody, sum: &FpaSum, name: string, dest: usize, at:
 
         i += 1
 
-        if is_module(a)
+        if is_module(a) || is_foreign(a)
             if fb.fx().links then sum_outer_at(fb.fx(), sum, dest, if deep then inside else at, a.root)
             else if !deep then sum_foreign(fb.fx(), sum, dest, at)
         else if a.root.starts_with("p")
@@ -725,7 +746,7 @@ private answer_from(fb: &FBody, sum: &FpaSum, atoms: Buf[FAtom], prefix: Buf[FSt
 
         if a.root.starts_with("p")
             sum_answer(fb.fx(), sum, param_of(a.root), a.pid, a.path, o)
-        else if is_module(a)
+        else if is_module(a) || is_foreign(a)
             if fb.fx().links then sum_outer(fb.fx(), sum, o, a.root)
         else if a.root.starts_with("h:")
             sum_fresh(fb.fx(), sum, o)
@@ -776,6 +797,26 @@ end sum_outer_at
 private is_module(a: FAtom) -> bool = a.root == "g" || a.root.starts_with(TypedModule)
 
 private val TypedModule = "g:"
+
+// **An address from something with no body here** (`Fpa.foreign`), an `extern`'s answer or a function pointer's: `x`, or
+// `x:` and the type it points at. It may be of storage the program allocated, which is the programmer's to store
+// through, and what is read through it is as little known.
+private is_foreign(a: FAtom) -> bool = a.root == Foreign || a.root.starts_with(TypedForeign)
+
+private val Foreign = "x"
+private val TypedForeign = "x:"
+
+private any_foreign(atoms: Buf[FAtom]) -> bool
+    for a in atoms
+        if is_foreign(a) then return true
+
+    false
+end any_foreign
+
+// What a call with no body in sight answers, where it is followed and none of the arguments is among it.
+private foreign_answer(fb: &FBody, ty: Type, out: Buf[FAtom]) -> Buf[FAtom] =
+    if !fb.fx().foreign || !out.is_empty() || !fpa_holds(fb.fx(), ty) then out
+    else single(atom(fb, buf(), Foreign, buf()))
 
 // The root of an address of module storage that is, or is inside, a value of type `t`.
 private module_root(fx: &Fpa, t: Type) -> string
@@ -871,6 +912,22 @@ private module_value(fb: &FBody, t: Type) -> Buf[FAtom]
     out
 end module_value
 
+// Whether an expression reads a field or an element that module storage holds, which may be whatever the program has
+// put there. A box's slot is no such read: what the box holds beside is all that is known of it.
+private reads_module(fb: &FBody, e: TExpr) -> bool
+    val place = *e.kind match
+        TField(_, _, _) -> true
+        TIndex(_, _, _) -> true
+        _ -> false
+
+    if !place then return false
+
+    for a in addr(fb, e)
+        if is_module(a) && a.off.is_empty() then return true
+
+    false
+end reads_module
+
 // Whether storage of a type is known by it: not one that stands for others.
 private is_told_apart(t: Type) -> bool = t match
     Struct(_) -> true
@@ -914,7 +971,8 @@ end types_inside
 
 // Whether an address is one a pointer to a `key` may be: any but module storage's of a type that holds no `key`.
 private may_aim_at(fx: &Fpa, a: FAtom, key: string) -> bool
-    if key == "" || !a.root.starts_with(TypedModule) then return true
+    // Either prefix is of two bytes.
+    if key == "" || !a.root.starts_with(TypedModule) && !a.root.starts_with(TypedForeign) then return true
 
     fx.inside.get(a.root[TypedModule.bytes.len..<a.root.bytes.len]) match
         Some(names) -> holds_string(names, key) || holds_string(names, "?")
@@ -939,9 +997,20 @@ private aimed(fb: &FBody, e: TExpr, v: Buf[FAtom]) -> Buf[FAtom]
     var out: Buf[FAtom] = buf()
 
     for a in v
-        if !is_module(a) then out.push(a)
+        if is_foreign(a)
+            // The type is entered as module storage's is, for what a value of it holds in place.
+            if cast || a.root == Foreign
+                module_root(fx, into)
+                out.push(atom(fb, a.off, TypedForeign + key, a.path))
+            else if may_aim_at(fx, a, key) then out.push(a)
+        else if !is_module(a) then out.push(a)
         else if cast || a.root == "g" then out.push(atom(fb, a.off, module_root(fx, into), a.path))
         else if may_aim_at(fx, a, key) then out.push(a)
+
+    if fx.foreign && fx.allocated.has(key) && reads_module(fb, e)
+        module_root(fx, into)
+        out.push(atom(fb, buf(), TypedForeign + key, buf()))
+    end if
 
     out
 end aimed
@@ -1487,6 +1556,7 @@ private project_one(fb: &FBody, a: FAtom, st: FStep, out: *Buf[FAtom])
                         out.push(b)
                 None -> out.push(atom(fb, buf(), "g", buf()))
         end if
+    else if is_foreign(a) then out.push(if st.s == "*" then atom(fb, buf(), Foreign, buf()) else a)
     else
         // An address: what the storage it points at holds, at the place it points.
         if st.s == "*"
@@ -2491,6 +2561,7 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
     TErase(value, _, _) ->
         val env = eval(fb, value)
 
+        watch_at(fb, node_id(e))
         erased_lets_out(fb, value, env)
         env
     TBufLit(elems, _) -> fresh_of(fb, e, eval_all(fb, elems))
@@ -2589,7 +2660,11 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
             if !marks_kept(marks, k) && marks_lets_out(marks, k) then keep(fb, reached_through(fb, argv[k]))
             join_into(&out, anywhere_in(fb, answered_arg(fb.fx(), texpr_type(e), args, k, argv[k])))
 
-        out
+        // One known to answer module storage's address answers no argument.
+        if fb.fx().module_calls.has(node_id(e)) && pointee_of(texpr_type(e)) is Some(to) then
+            single(atom(fb, buf(), module_root(fb.fx(), to), buf()))
+        else
+            foreign_answer(fb, texpr_type(e), out)
     TStep(task, wake) ->
         eval(fb, task)
         keep(fb, eval(fb, wake))
@@ -3213,6 +3288,9 @@ private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom], through: Buf[FStep] 
 
     val untold = fb.watch.is_some() && untold_in_box(at)
 
+    // An address that may be of storage the program allocated lets nothing out for certain, whatever else it may be.
+    val foreign = fb.fx().foreign && any_foreign(at)
+
     for a in at
         // An address held somewhere inside a value -- at an offset in it (`.0` of a buffer, a variant's
         // payload), or anywhere at or below one (`~`) -- is still the address of its own root's
@@ -3222,6 +3300,7 @@ private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom], through: Buf[FStep] 
 
         if a.root.starts_with("l:") || a.root.starts_with("h:")
             add_to(fb, a.root, if inside then anywhere_in(fb, v) else placed(fb, v, a.path))
+        else if foreign then ()
         else if a.root.starts_with("p")
             // Stored through a parameter, which is the caller's to place, where the parameter's value
             // along the address's path points (`.0` for the pointer a handle holds in its first
@@ -3330,7 +3409,7 @@ private call(fb: &FBody, e: TExpr, name: string, args: Buf[TExpr], argv: Buf[Buf
                 if k < d.params.len() && holds_string(d.answers, d.params[k].name)
                     join_into(&out, anywhere_in(fb, answered_arg(fb.fx(), ty, args, k, argv[k])))
 
-            return out
+            return foreign_answer(fb, ty, out)
         None -> ()
 
     var out: Buf[FAtom] = buf()
@@ -4017,7 +4096,11 @@ end fpa_written
 
 // **The analysis asked again of a few bodies and all they call, with what is let out by the way followed besides**
 // (`Fpa.links`), for `fpa_let_out_at`. So little asks that, that nothing of it is worked out until something does.
-fpa_with_links(fx: &Fpa, names: Buf[string]) -> &Fpa
+// `module_calls` are the calls through a function pointer that are known to answer module storage's address.
+//
+// `allocated`, where it is given, follows what the program was given by something with no body here (`Fpa.foreign`).
+fpa_with_links(fx: &Fpa, names: Buf[string], module_calls: Map[usize, bool] = map(),
+               allocated: Option[Map[string, bool]] = None) -> &Fpa
     var taken: Buf[bool] = buf()
     var work: Buf[usize] = buf()
 
@@ -4045,8 +4128,75 @@ fpa_with_links(fx: &Fpa, names: Buf[string]) -> &Fpa
     for i in 0..<fx.funcs.len()
         if taken[i] then funcs.push(fx.funcs[i])
 
-    fpa_analyze(fx.an(), funcs, true)
+    fpa_analyze(fx.an(), funcs, true, module_calls, allocated)
 end fpa_with_links
+
+// **The types the program makes a pointer to out of something else**, an address of another type, a number or an
+// `extern`'s answer, by the name `Fpa.allocated` takes: storage it allocates is come by in no other way.
+fpa_allocated(a: &Analysis, funcs: Buf[TFunc]) -> Map[string, bool]
+    val out: Map[string, bool] = map()
+
+    for f in funcs
+        walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
+            TCast(from, ty) ->
+                // The address of something declared is of nothing allocated, whatever it is read as.
+                val declared = *from.kind match
+                    TAddrOf(_, _) -> true
+                    _ -> false
+
+                if !declared && pointee_of_raw(ty) is Some(to)
+                    val was = pointee_of_raw(texpr_type(from))
+
+                    if was.is_none() || type_key(was.unwrap()) != type_key(to) then out.put(type_key(to), true)
+                end if
+            TIntoRaw(_, ty) -> if pointee_of_raw(ty) is Some(to) then out.put(type_key(to), true)
+            TCall(name, _, ty, _) ->
+                if pointee_of_raw(ty) is Some(to) && a.tables.externs.get(name).is_some() then out.put(type_key(to), true)
+            _ -> ()))
+
+    out
+end fpa_allocated
+
+// A type by the name these ask it by, and whether a value of `t` holds one of that name in place, or may.
+fpa_type_name(t: Type) -> string = type_key(t)
+
+fpa_holds_in_place(t: Type, name: string) -> bool
+    var names: Buf[string] = buf()
+
+    types_inside(t, &names)
+    holds_string(names, name) || holds_string(names, "?")
+end fpa_holds_in_place
+
+// Whether a closure's body stores what it captures in what a capture points at.
+fpa_links_captures(fx: &Fpa, base: string) -> bool
+    fx.index.get(closure_body_name(base)) match
+        Some(i) ->
+            for w in fx.sums[i].writes
+                if w.1 == 0 && w.0 == 0 then return true
+        None -> ()
+
+    false
+end fpa_links_captures
+
+// **Which capture of a closure its body stores in which other's own pointee** (`(to, from)`), in place there and
+// through no pointer on the way: `q.next = p`, and not `q.next.next = p`. The analysis is one `fpa_with_links` made.
+fpa_capture_links(fx: &Fpa, base: string, captures: usize) -> Buf[(usize, usize)]
+    var out: Buf[(usize, usize)] = buf()
+
+    fx.index.get(closure_body_name(base)) match
+        Some(i) ->
+            for w in fx.sums[i].writes
+                if w.1 != 0 || w.0 != 0 || aim_mark(w.3) != 2 then continue
+
+                val to = fpa_path_field(tail(w.3), captures)
+                val from = fpa_path_field(tail(w.2), captures)
+
+                if to.is_some() && from.is_some() then out.push((to.unwrap(), from.unwrap()))
+            end for
+        None -> ()
+
+    out
+end fpa_capture_links
 
 // **Which storage of its own each store and each call of a body lets out** (`FLetOut.by`), into module storage or
 // what a parameter reaches: the body, which has settled, walked once more with that noted. A local's storage is

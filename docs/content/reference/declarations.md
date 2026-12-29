@@ -3391,6 +3391,47 @@ println(B.of(1234567890123), B.of(18446744073709551615), B.of(60 * 52), B.of(Ulo
 long ulong long ulong
 ```
 
+**An argument with no type of its own is read at each candidate's parameter**, as a function's is:
+`[]`, `None`, `null`, a variant written `.Ripe` and a closure fit wherever the parameter can read
+them, and the other arguments choose.
+
+```sysl
+struct Log
+    n: int
+
+    add(self, name: string, tags: []const int) -> string = s"$name with ${tags.len}"
+    add(self, code: int, tags: []const int) -> string = s"#$code with ${tags.len}"
+
+println(Log(0).add("start", []))
+println(Log(0).add(7, []))
+```
+
+```output
+start with 0
+#7 with 0
+```
+
+Where such an argument is all that could tell two candidates apart, the call is ambiguous:
+
+```sysl
+struct Log
+    n: int
+
+    all(self, xs: []const int) -> int = 1
+    all(self, xs: []const string) -> int = 2
+
+println(Log(0).all([]))
+```
+
+```error
+'Log.all' is ambiguous here — 2 of its declarations take these arguments:
+    Log.all(xs: []const int)
+    Log.all(xs: []const string)
+```
+
+**The arguments of an overloaded member are given by position.** A call that names one is refused,
+with the advice to write them in declared order.
+
 **On a generic type the choice is made at the receiver's instantiation**, so a member taking `T`
 beside one taking `string` is two members on a `Box[int]` and the call picks by its arguments, in a
 generic body as well as outside one:

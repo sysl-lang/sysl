@@ -1,0 +1,174 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A parked task let go of with other counted things beside it.** Destroying its frame gives back
+// what the frame holds, and each of those releases drains the reaper's list to its end
+// (`emit_async.sysl`'s `task_destroy`), so what the task's owner had queued after the task has to be
+// out of that list for the length of it. Every program here says what is dropped, in order: a task's
+// frame whole, then the owner's next field. Each is built at `-O0` and at the default level, and both
+// have to print the same thing.
+
+private tds_outcome(program: string, level: string) -> string
+    val root = make_temp_dir("sysl-tds").unwrap()
+
+    write_text(s"$root/main.sysl", program).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return s"it did not build: ${failure_text(why)}"
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> if out.status.ok() then out.text else
+            s"it did not run to the end: ${out.text}${out.err.unwrap_or("")}"
+end tds_outcome
+
+private val tds_head = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Noisy
+        n: int
+
+    impl Drop for Noisy
+        drop(self) = println(s"drop ${self.n}")
+
+    async parked(mine: &Noisy) = await park((w) -> ())
+
+    """
+
+private tds_expect(body: string, expected: string)
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return
+
+    val program = s"$tds_head$body"
+
+    assert_eq(tds_outcome(program, "0"), expected)
+    assert_eq(tds_outcome(program, DefaultOptimization), expected)
+end tds_expect
+
+@test("a parked task followed by one counted field: the frame goes, then the field")
+tds_one_sibling()
+    tds_expect(raw"""
+        struct Held
+            t: Task[unit]
+            b: &Noisy
+
+        main()
+            val h: &Held = Held(parked(Noisy(1)), Noisy(2))
+
+            println(s"held ${h.b.n}")
+        """, "held 2\ndrop 1\ndrop 2\n")
+
+@test("a parked task between counted fields, and one that is the last field")
+tds_between_and_last()
+    tds_expect(raw"""
+        struct Held
+            a: &Noisy
+            t: Task[unit]
+            b: &Noisy
+            c: &Noisy
+            u: Task[unit]
+
+        main()
+            val h: &Held = Held(Noisy(1), parked(Noisy(2)), Noisy(3), Noisy(4), parked(Noisy(5)))
+
+            println(s"held ${h.b.n}")
+        """, "held 3\ndrop 1\ndrop 2\ndrop 3\ndrop 4\ndrop 5\n")
+
+@test("two parked tasks side by side, each with a sibling after it")
+tds_two_tasks()
+    tds_expect(raw"""
+        struct Held
+            t: Task[unit]
+            u: Task[unit]
+            b: &Noisy
+
+        main()
+            val h: &Held = Held(parked(Noisy(1)), parked(Noisy(2)), Noisy(3))
+
+            println(s"held ${h.b.n}")
+        """, "held 3\ndrop 1\ndrop 2\ndrop 3\n")
+
+@test("a frame that owns a task with a sibling, itself followed by one: what a return would give back, in its order")
+tds_nested_frames()
+    tds_expect(raw"""
+        struct Held
+            t: Task[unit]
+            b: &Noisy
+
+        async holds(h: &Held, last: &Noisy) = await park((w) -> ())
+
+        async done(h: &Held, last: &Noisy) = println("done")
+
+        main()
+            val o: &Held = Held(holds(Held(parked(Noisy(1)), Noisy(2)), Noisy(9)), Noisy(3))
+
+            block_on(done(Held(parked(Noisy(1)), Noisy(2)), Noisy(9)))
+            println(s"held ${o.b.n}")
+        """, "done\ndrop 9\ndrop 1\ndrop 2\nheld 3\ndrop 9\ndrop 1\ndrop 2\ndrop 3\n")
+
+@test("a buffer of parked tasks followed by a counted field")
+tds_buffer_of_tasks()
+    tds_expect(raw"""
+        struct Held
+            ts: Buf[Task[unit]]
+            b: &Noisy
+
+        make() -> &Held
+            var ts: Buf[Task[unit]] = buf()
+
+            ts.push(parked(Noisy(1)))
+            ts.push(parked(Noisy(2)))
+            Held(ts, Noisy(3))
+
+        main()
+            val h = make()
+
+            println(s"held ${h.b.n}")
+        """, "held 3\ndrop 1\ndrop 2\ndrop 3\n")
+
+@test("a task let go of by a destructor's own body, with the owner's fields still to go")
+tds_in_a_destructor()
+    tds_expect(raw"""
+        struct Owner
+            b: &Noisy
+            c: &Noisy
+
+        impl Drop for Owner
+            drop(self)
+                val t = parked(Noisy(1))
+
+                println("in drop")
+
+        main()
+            val o: &Owner = Owner(Noisy(2), Noisy(3))
+
+            println(s"held ${o.b.n}")
+        """, "held 2\nin drop\ndrop 1\ndrop 2\ndrop 3\n")
+
+@test("a parked task whose frame holds nothing counted leaves its siblings to the drain")
+tds_empty_frame()
+    tds_expect(raw"""
+        async idle() = await park((w) -> ())
+
+        struct Held
+            t: Task[unit]
+            b: &Noisy
+
+        main()
+            val h: &Held = Held(idle(), Noisy(2))
+
+            println(s"held ${h.b.n}")
+        """, "held 2\ndrop 2\n")
