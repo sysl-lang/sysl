@@ -3725,10 +3725,34 @@ private touch_statement(v: &Verdict, reach: &ReachSink, s: TStmt)
     if !touch_stmt(s) then v.refuse()
 
     s match
-        TAsm(_, _, effects, _) ->
-            if asm_may_write(effects.memory) then reach.writes.hide("inline assembly that may write memory")
+        TAsm(_, operands, effects, _) -> note_asm(reach.writes, operands, effects)
         _ -> ()
 end touch_statement
+
+// **What a block of assembly writes, by its claim.** One with a `writes` line stores through the
+// operands it names, and each may replace the whole of what its operand points at: the edges a store
+// `*p = v` writes. One that makes no claim may write anything, and one that says it writes no memory
+// writes no edge.
+note_asm(sink: &EdgeSink, operands: Buf[TAsmOperand], effects: AsmEffects)
+    if asm_may_write_any(effects)
+        sink.hide(asm_writes_what(effects))
+        return
+    end if
+
+    for op in operands
+        if op.dir == Out || !asm_may_write_through(effects, op.name) then continue
+
+        pointee_of_raw(op.ty) match
+            Some(held) ->
+                note_store(sink, set(), TExpr(op.name_at, TDeref(TExpr(op.name_at, TLoad(op.slot, op.ty)), held)))
+            None -> ()
+    end for
+end note_asm
+
+// What a report that names why a value is counted says of a block.
+asm_writes_what(effects: AsmEffects) -> string =
+    if effects.writes.is_empty() then "inline assembly that may write memory"
+    else "inline assembly that writes through its operands"
 
 // One node's part of its body's edge writes: a store, a slot form, a pointer cast a store could go
 // through, an atomic or a vector store through a pointer, and a call through a closure's table.

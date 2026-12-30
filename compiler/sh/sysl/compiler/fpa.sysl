@@ -2412,15 +2412,16 @@ private eval_stmt(fb: &FBody, s: TStmt)
                 _ -> ()
 
             eval_stmts(fb, stmts)
-        TAsm(_, operands, effects, _) -> eval_asm(fb, operands, effects.memory)
+        TAsm(_, operands, effects, _) -> eval_asm(fb, operands, effects)
         TContinue(_) -> ()
 end eval_stmt
 
 // **An `asm` block's outputs may be anything it was handed** (`node_effects.sysl`'s `asm_moves`, whose
 // reading of a block this is): each pointer that went in, whatever one of those reaches where the
 // block may read memory, or an address of the instructions' own, which is taken for module storage's.
-// A block that may write memory may store any of them wherever a pointer it was handed points.
-private eval_asm(fb: &FBody, operands: Buf[TAsmOperand], memory: AsmMemory)
+// A block that may write memory may store any of them wherever a pointer it was handed points, or, with
+// a `writes` line, wherever one of those it names does.
+private eval_asm(fb: &FBody, operands: Buf[TAsmOperand], effects: AsmEffects)
     var handed: Buf[FAtom] = buf()
 
     for op in operands
@@ -2432,7 +2433,7 @@ private eval_asm(fb: &FBody, operands: Buf[TAsmOperand], memory: AsmMemory)
 
     // Anywhere below, not one step below (`reached_through`): an `inout` pointer's output is its own
     // input the next time round, and a path that grew by a step each time would never settle.
-    if memory != MemoryAvoided then join_into(&left, reachable(fb, handed))
+    if effects.memory != MemoryAvoided then join_into(&left, reachable(fb, handed))
 
     join_into(&left, outside)
 
@@ -2441,10 +2442,8 @@ private eval_asm(fb: &FBody, operands: Buf[TAsmOperand], memory: AsmMemory)
         if op.dir != In && pointee_of_raw(op.ty).is_some() then
             store_at(fb, addr(fb, TExpr(span_zero(), TLoad(op.into_slot, op.ty))), left)
 
-    if !asm_may_write(memory) then return
-
     for op in operands
-        if op.dir == Out then continue
+        if op.dir == Out || !asm_may_write_through(effects, op.name) then continue
 
         val held = pointee_of_raw(op.ty)
 

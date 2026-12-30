@@ -3006,7 +3006,9 @@ nothing of memory is judged by its operands**: it may write what a writable poin
 to, and what a pointer stored there leads to in turn, so it is refused where that may be what is lent,
 or holds a reference, a string or a view, whose count it could change. A `*const` pointer is read
 through, and an integer is a number even where it was made from an address. A block that says
-`preserves memory` or `avoids memory` writes nothing.
+`preserves memory` or `avoids memory` writes nothing, and one with a
+[`writes` line](/reference/inline-assembly/#naming-what-a-block-writes-through) writes what the
+operands on it point at and nothing further.
 
 ```sysl target=aarch64-macos
 import sysl.threads.scope
