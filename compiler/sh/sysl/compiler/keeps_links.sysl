@@ -482,6 +482,30 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
             end if
         end if
 
+        // What is let out only by way of a closure the body has run, where that closure had the last word on what is
+        // stored through.
+        if any_unmet(ft, out) && runs_module_closure(cx, whole, bodies[i])
+            val ran = closures_ran(cx, whole)
+            val with_runs = fpa_with_links(whole, one_name(names[i]), unasked, map(), None, ran)
+            val by_run = fpa_let_out_at(with_runs, names[i])
+            var more: Buf[ViewLink] = buf()
+
+            for l in links_of(ft, by_run)
+                if has_link(out, l.at) || has_link(met, l.at) || any_view_left(ft, bodies[i], l.reaches, by_run) then continue
+
+                if came_last(cx, with_runs, bodies[i], l.by.unwrap(), l.value) && !taken_back(cx, ft, bodies[i], l) then more.push(l)
+            end for
+
+            if !more.is_empty()
+                if allocated.is_none() then allocated = Some(fpa_allocated(cx.an, funcs))
+
+                val told = fpa_let_out_at(fpa_with_links(whole, one_name(names[i]), unasked, map(), allocated, ran), names[i])
+
+                for l in dangling_links(cx, whole, ft, bodies[i], more, by_run, told)
+                    out.push(l)
+            end if
+        end if
+
         if !out.is_empty() then cx.an.view_links.put(names[i], out)
     end for
 end note_view_links
@@ -577,8 +601,8 @@ end has_link
 
 // -- addresses certain to be module storage's --
 
-// The calls through a function pointer or a `*Fn` in a body that answer an address of module storage whatever they do, by
-// node.
+// The calls through a function pointer, a `*Fn` or a `&Fn` in a body that answer an address of module storage whatever
+// they do, by node.
 private module_calls(cx: &KeepsCx, f: TFunc) -> Map[usize, bool]
     val out: Map[usize, bool] = map()
     val note = (x: TExpr) -> if module_address(cx, f, x, 0) then out.put(node_id(x), true)
@@ -605,7 +629,7 @@ module_address(cx: &KeepsCx, f: TFunc, e: TExpr, depth: int) -> bool
         TCall(name, _, _, _) -> answers_module(cx, name, depth + 1)
         TCallPtr(callee, _, _, _) -> pointer_answers_module(cx, f, e, callee, depth)
         TVCall(recv, _, _, _, _) ->
-            is_plain_pointer(texpr_type(recv)) && calls_closure(recv) && pointer_answers_module(cx, f, e, recv, depth)
+            calls_closure(recv) && pointer_answers_module(cx, f, e, recv, depth)
         _ -> false
 end module_address
 
@@ -660,7 +684,7 @@ settled_vals(cx: &KeepsCx, f: TFunc) -> Map[string, TExpr]
         TAddrOf(place, _) -> unsettle(unsettled, place)
         _ -> (), w -> unsettle(unsettled, w.place), s -> s match
             TVarDecl(name, _, init, _) ->
-                if inits.has(name) then unsettled.put(name, true)
+                if inits.has(name) || closure_assigns(cx, f, name) then unsettled.put(name, true)
 
                 inits.put(name, init)
             TRefDecl(_, _, place) -> unsettle(unsettled, place)

@@ -1,0 +1,485 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **What the closures a body runs leave behind them**, for the pointer that is let out through what one of them put
+// module storage in (`note_view_links`):
+//
+// - the field-path analysis reads a closure's body where its type is erased, and cannot tell whether it is ever run. A
+//   closure that is only kept, or handed to something that keeps it, may never be, so its module storage is followed
+//   only where something in sight runs it (`closures_ran`);
+// - the analysis has no order, and a pointer the body put there afterwards, or before a closure that is run later, is
+//   not the closure's. So a refusal is owed only where the closure had the last word (`came_last`).
+//
+// Either is answered no wherever the program does not say.
+
+// -- where a closure is written, and what it captures --
+
+private struct Found
+    n: int
+
+// Where each closure of a base is written, each with the body it is in, all found the first time any is asked for.
+private makers_of(cx: &KeepsCx, base: string) -> Buf[(TFunc, TExpr)]
+    if cx.makers.is_none()
+        val found: Map[string, Buf[(TFunc, TExpr)]] = map()
+
+        for f in cx.funcs
+            walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
+                TStructNew(st, _) ->
+                    if is_closure_literal(Struct(st))
+                        found.get(st.base) match
+                            Some(known) -> known.push((f, x))
+                            None ->
+                                var first: Buf[(TFunc, TExpr)] = buf()
+
+                                first.push((f, x))
+                                found.put(st.base, first)
+                    end if
+                _ -> ()))
+
+        cx.makers = Some(found)
+    end if
+
+    cx.makers.unwrap().get(base).unwrap_or(buf())
+end makers_of
+
+// The base of the closure a body is of.
+private base_of_body(f: TFunc) -> string = f.name[0..<f.name.bytes.len - ".call".bytes.len]
+
+// Whether an expression reads a capture in the body of the closure that captured it.
+captured_field(f: TFunc, e: TExpr) -> bool = *e.kind match
+    TField(r, _, _) -> *r.kind match
+        TDeref(op, _) -> is_closure_body(f) && names_local(op, "self")
+        _ -> false
+    _ -> false
+
+private names_local(e: TExpr, name: string) -> bool = *e.kind match
+    TLoad(n, _) -> n == name
+    _ -> false
+
+// Whether a closure holds its capture `k` by reference, so that what its body stores there the variable is given.
+private holds_by_ref(cx: &KeepsCx, base: string, k: usize) -> bool = cx.an.closure_refs.get(base) match
+    Some(refs) -> k < refs.len() && refs[k]
+    None -> false
+
+// What capture `k` of the closure a body is of may hold; none where the body gives it another.
+captured_values(cx: &KeepsCx, f: TFunc, k: usize) -> Buf[(TFunc, Buf[BodyStep], TExpr)]
+    var out: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
+
+    if capture_written(cx, f, k, 0) then return out
+
+    val by_ref = holds_by_ref(cx, base_of_body(f), k)
+
+    for m in makers_of(cx, base_of_body(f))
+        *m.1.kind match
+            // One held by reference is read as it is when the closure is run, whatever it was when that was written.
+            TStructNew(_, args) ->
+                if k < args.len() then out.push((m.0, if by_ref then buf() else steps_to(m.0, node_id(m.1)), args[k]))
+            _ -> ()
+
+    out
+end captured_values
+
+// Whether a closure a body writes captures the local by reference and may give it another value.
+closure_assigns(cx: &KeepsCx, f: TFunc, name: string) -> bool
+    cx.reassigned_in.get(f.name) match
+        Some(known) -> return known.has(name)
+        None -> ()
+
+    val found: Map[string, bool] = map()
+
+    walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
+        TStructNew(st, args) ->
+            if is_closure_literal(Struct(st))
+                for k in 0..<args.len()
+                    if !holds_by_ref(cx, st.base, k) || !base_writes(cx, st.base, k, 0) then continue
+
+                    if place_root(args[k]) is Some(local) then found.put(local, true)
+                end for
+            end if
+        _ -> ()))
+
+    cx.reassigned_in.put(f.name, found)
+    found.has(name)
+end closure_assigns
+
+private base_writes(cx: &KeepsCx, base: string, k: usize, depth: int) -> bool = cx.find(closure_body_name(base)) match
+    Some(body) -> capture_written(cx, body, k, depth)
+    None -> true
+
+// Whether a closure's body stores in its capture `k`, or lends its address, itself or in a closure that captures it.
+private capture_written(cx: &KeepsCx, f: TFunc, k: usize, depth: int) -> bool
+    if depth > 4 then return true
+
+    val found: &Found = Found(0)
+    val meets = (place: TExpr) -> if in_capture(f, place, k) then found.n = found.n + 1
+
+    walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
+        TStore(place, _, _, _) -> meets(place)
+        TUpdate(place, _, _, _, _, _, _) -> meets(place)
+        TAddrOf(place, _) -> meets(place)
+        TStructNew(st, args) ->
+            if is_closure_literal(Struct(st))
+                for j in 0..<args.len()
+                    if in_capture(f, args[j], k) && holds_by_ref(cx, st.base, j) && base_writes(cx, st.base, j, depth + 1)
+                        found.n = found.n + 1
+            end if
+        _ -> (), w -> meets(w.place), t -> t match
+            TRefDecl(_, _, place) -> meets(place)
+            _ -> ()))
+
+    found.n > 0
+end capture_written
+
+private in_capture(f: TFunc, place: TExpr, k: usize) -> bool = *place.kind match
+    TField(r, i, _) ->
+        if captured_field(f, place) then usize(i) == k
+        else pointee(texpr_type(r)).is_none() && in_capture(f, r, k)
+    TIndex(r, _, _) -> is_array_type(texpr_type(r)) && in_capture(f, r, k)
+    _ -> false
+
+// -- a buffer of functions --
+
+// Every value put in a buffer a body made empty and does nothing with but add to, read by number, go over and count;
+// none where it may hold another.
+all_pushed(cx: &KeepsCx, f: TFunc, seq: TExpr) -> Buf[(TFunc, Buf[BodyStep], TExpr)]
+    val out: &PushedAll = PushedAll(buf(), 0, 0, false)
+    val name = buffer_read(seq)
+
+    if name.is_none() || written_in(f, name.unwrap()) || closure_assigns(cx, f, name.unwrap()) then return buf()
+
+    val b = name.unwrap()
+
+    walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
+        TLoad(n, _) -> if n == b then out.all = out.all + 1
+        TForEach(_, _, s, _, _, _) -> if names_local(s, b) then out.known = out.known + 1
+        TCall(callee, args, _, _) ->
+            if !args.is_empty() && names_local(args[0], b)
+                if is_buf_push(callee) && args.len() == 2
+                    out.items.push((f, steps_to(f, node_id(x)), args[1]))
+                    out.known = out.known + 1
+                else if is_buf_slot(callee) || is_buf_reader(callee) then out.known = out.known + 1
+            end if
+        _ -> (), w -> (), s -> s match
+            TVarDecl(n, _, init, _) ->
+                if n == b then out.made = *init.kind match
+                    TCall(callee, args, _, _) -> args.is_empty() && is_buf_new(callee)
+                    _ -> false
+            _ -> ()))
+
+    if out.made && out.all == out.known then out.items else buf()
+end all_pushed
+
+private struct PushedAll
+    items: Buf[(TFunc, Buf[BodyStep], TExpr)]
+    all: int
+    known: int
+    made: bool
+end PushedAll
+
+private is_buf_reader(name: string) -> bool
+    val of = module_qualify("sysl.buf", "Buf")
+
+    name.starts_with(of + ".walk.") || name.starts_with(of + ".len.") || name.starts_with(of + ".is_empty.")
+end is_buf_reader
+
+// The local a buffer is read out of, itself or as a loop goes over it.
+private buffer_read(e: TExpr) -> Option[string] = *e.kind match
+    TLoad(n, _) -> Some(n)
+    TCall(name, args, _, _) -> if args.len() == 1 && is_buf_reader(name) then buffer_read(args[0]) else None
+    TAddrOf(place, _) -> buffer_read(place)
+    TDeref(op, _) -> buffer_read(op)
+    _ -> None
+
+// -- the closures that are run --
+
+// The bodies of the closures a node of a body runs, where the program says which they may be.
+private run_at(cx: &KeepsCx, f: TFunc, x: TExpr) -> Buf[string]
+    *x.kind match
+        TVCall(recv, _, _, _, _) ->
+            if calls_closure(recv) then return functions_held(cx, f, steps_to(f, node_id(x)), recv, 0).unwrap_or(buf())
+        TCall(callee, args, _, _) ->
+            var out: Buf[string] = buf()
+
+            // A closure whose type is not erased is called by its body's name.
+            if !args.is_empty() && literal_base(texpr_type(args[0])) is Some(base) && callee == closure_body_name(base) then
+                out.push(callee)
+
+            for k in 0..<args.len()
+                if !calls_closure(args[k]) || !runs_param(cx, callee, k, 0) then continue
+
+                for n in functions_held(cx, f, steps_to(f, node_id(x)), args[k], 0).unwrap_or(buf())
+                    out.push(n)
+            end for
+
+            return out
+        _ -> ()
+
+    buf()
+end run_at
+
+// Whether a callee runs the function it is handed as parameter `k` before it returns, or by the end of the scope that
+// it is a member of.
+private runs_param(cx: &KeepsCx, name: string, k: usize, depth: int) -> bool
+    val found = cx.find(name)
+
+    if found.is_none() || depth > 4 || k >= found.unwrap().params.len() then return false
+
+    val f = found.unwrap()
+
+    if call_promise(f, k) == ScopeHolds then return true
+
+    if f.marks.is_async() then return false
+
+    val p = f.params[k].0
+    val runs: &Found = Found(0)
+
+    walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
+        TVCall(recv, _, _, _, _) -> if names_local(recv, p) then runs.n = runs.n + 1
+        TCall(callee, args, _, _) ->
+            for j in 0..<args.len()
+                if names_local(args[j], p) && runs_param(cx, callee, j, depth + 1) then runs.n = runs.n + 1
+        _ -> ()))
+
+    runs.n > 0
+end runs_param
+
+// **The closures that point what they capture at module storage and are run where they are written**, or by a closure
+// written there that captured them, by base. `whole` is the analysis of the whole program.
+closures_ran(cx: &KeepsCx, whole: &Fpa) -> Map[string, bool]
+    if cx.ran is Some(known) then return known
+
+    val out: Map[string, bool] = map()
+
+    // Of each closure asked about, the bodies it may be run in.
+    val asked: Map[string, bool] = map()
+
+    for f in cx.funcs
+        if !is_closure_body(f) || !fpa_points_at_module(whole, f.name, 0) then continue
+
+        for m in makers_of(cx, base_of_body(f))
+            note_ran(cx, whole, m.0, asked, out)
+
+            for inner in closures_written(m.0)
+                if cx.find(closure_body_name(inner)) is Some(body) then note_ran(cx, whole, body, asked, out)
+        end for
+    end for
+
+    cx.ran = Some(out)
+    out
+end closures_ran
+
+private note_ran(cx: &KeepsCx, whole: &Fpa, f: TFunc, asked: Map[string, bool], out: Map[string, bool])
+    if asked.has(f.name) then return
+
+    asked.put(f.name, true)
+
+    walk_block_stmts(f.body, expr_walk(false, x ->
+        for n in run_at(cx, f, x)
+            if fpa_points_at_module(whole, n, 0) && n.ends_with(".call") then
+                out.put(n[0..<n.bytes.len - ".call".bytes.len], true)))
+end note_ran
+
+private struct Names
+    items: Buf[string]
+
+private closures_written(f: TFunc) -> Buf[string]
+    val out: &Names = Names(buf())
+
+    walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
+        TStructNew(st, _) -> if is_closure_literal(Struct(st)) then out.items.push(st.base)
+        _ -> ()))
+
+    out.items
+end closures_written
+
+// Whether a body, or anything it calls, writes one of them.
+runs_module_closure(cx: &KeepsCx, whole: &Fpa, f: TFunc) -> bool
+    val ran = closures_ran(cx, whole)
+
+    if ran.is_empty() then return false
+
+    var seen: Map[string, bool] = map()
+    var work: Buf[TFunc] = buf()
+
+    work.push(f)
+
+    while !work.is_empty()
+        val at = work[work.len() - 1]
+
+        work.truncate(work.len() - 1)
+
+        if seen.has(at.name) then continue
+
+        seen.put(at.name, true)
+
+        for base in closures_written(at)
+            if ran.has(base) then return true
+
+        for c in fpa_callees(whole, at)
+            work.push(whole.funcs[c])
+    end while
+
+    false
+end runs_module_closure
+
+// -- which had the last word --
+
+private enum Word
+    NoWord
+    ModuleWord
+    OtherWord
+end Word
+
+// **Whether what a store or a call puts a value through was last given its pointer by a closure that was run, or by a
+// callee that ran one**, before it or on an earlier turn of a loop it is in: no store of the body's own, and no call
+// that puts there what it is handed, comes between.
+came_last(cx: &KeepsCx, fx: &Fpa, f: TFunc, at: TExpr, value: TExpr) -> bool
+    *at.kind match
+        TCall(name, args, _, _) ->
+            for i in 0..<args.len()
+                if args[i].span != value.span then continue
+
+                for w in fpa_written(fx, name, i)
+                    if w.0 < args.len() && last_word(cx, fx, f, steps_to(f, node_id(at)), args[w.0], 0) then return true
+            end for
+
+            false
+        _ -> base_pointer(at, true) match
+            Some(p) -> last_word(cx, fx, f, steps_to(f, node_id(at)), p, 0)
+            None -> false
+end came_last
+
+private last_word(cx: &KeepsCx, fx: &Fpa, f: TFunc, steps: Buf[BodyStep], p: TExpr, depth: int) -> bool
+    if depth > 8 then return false
+
+    val root = read_root(p)
+
+    if root.is_none() then return false
+
+    var level = steps.len()
+
+    while level > 0
+        level -= 1
+
+        val s = steps[level]
+        var i = s.at
+        var wrapped = false
+
+        loop
+            if i == 0
+                // The turn before this one ended with what comes after.
+                if !s.looped || wrapped then break
+
+                wrapped = true
+                i = s.items.len()
+            end if
+
+            i -= 1
+
+            val item = s.items[i]
+
+            if item is TVarDecl(n, _, init, _) && n == root.unwrap()
+                return word_of(cx, fx, f, item, n) match
+                    ModuleWord -> true
+                    _ -> last_word(cx, fx, f, up_to(steps, level, i), init, depth + 1)
+
+            if gives(item, p) then return false
+
+            word_of(cx, fx, f, item, root.unwrap()) match
+                ModuleWord -> return true
+                OtherWord -> return false
+                NoWord -> ()
+
+            if wrapped && i <= s.at then break
+        end loop
+    end while
+
+    false
+end last_word
+
+// Whether a statement is a store of the pointer itself, or of what it is read out of.
+private gives(s: TStmt, p: TExpr) -> bool
+    if as_store(s) is Some(st) then return covers_place(st.0, p)
+
+    s match
+        TMultiAssign(writes) ->
+            for w in writes
+                if covers_place(w.place, p) then return true
+        _ -> ()
+
+    false
+end gives
+
+private covers_place(place: TExpr, p: TExpr) -> bool =
+    same_read(place, p) || (*p.kind match
+        TField(r, _, _) -> covers_place(place, r)
+        TDeref(op, _) -> covers_place(place, op)
+        TIndex(r, _, _) -> covers_place(place, r)
+        _ -> false)
+
+private same_read(a: TExpr, b: TExpr) -> bool = *a.kind match
+    TLoad(n, _) -> names_local(b, n)
+    TField(r, i, _) -> *b.kind match
+        TField(q, j, _) -> i == j && same_read(r, q)
+        _ -> false
+    TDeref(op, _) -> *b.kind match
+        TDeref(other, _) -> same_read(op, other)
+        _ -> false
+    _ -> false
+
+// The local a place is read out of, through whatever pointers.
+private read_root(e: TExpr) -> Option[string] = *e.kind match
+    TLoad(n, _) -> Some(n)
+    TField(r, _, _) -> read_root(r)
+    TIndex(r, _, _) -> read_root(r)
+    TDeref(op, _) -> read_root(op)
+    TAddrOf(place, _) -> read_root(place)
+    TErase(v, _, _) -> read_root(v)
+    _ -> None
+
+// The local a place is, or is held in, reached through no pointer.
+private place_root(e: TExpr) -> Option[string] = *e.kind match
+    TLoad(n, _) -> Some(n)
+    TField(r, _, _) -> if pointee(texpr_type(r)).is_some() then None else place_root(r)
+    TIndex(r, _, _) -> if is_array_type(texpr_type(r)) then place_root(r) else None
+    TAddrOf(place, _) -> place_root(place)
+    _ -> None
+
+private struct Said
+    lasting: bool
+    other: bool
+end Said
+
+// What a closure that is run leaves in what it captured, itself or by one it captured and runs in turn.
+private said_by(cx: &KeepsCx, fx: &Fpa, name: string, said: &Said, depth: int)
+    if fpa_points_at_module(fx, name, 0) then said.lasting = true
+    else if fpa_stores_handed(fx, name, 0) then said.other = true
+
+    if depth > 3 then return
+
+    if cx.find(name) is Some(body)
+        walk_block_stmts(body.body, expr_walk(false, x ->
+            for n in run_at(cx, body, x)
+                said_by(cx, fx, n, said, depth + 1)))
+end said_by
+
+// What the calls in a statement leave in what the local leads to. Where some leave module storage and some leave what
+// they were handed, which came last is not asked.
+private word_of(cx: &KeepsCx, fx: &Fpa, f: TFunc, s: TStmt, root: string) -> Word
+    val said: &Said = Said(false, false)
+
+    walk_stmt(s, expr_walk(false, x ->
+        for n in run_at(cx, f, x)
+            said_by(cx, fx, n, said, 0)
+
+        *x.kind match
+            TCall(callee, args, _, _) ->
+                for k in 0..<args.len()
+                    if fpa_points_at_module(fx, callee, k) then said.lasting = true
+                    else if read_root(args[k]) == Some(root) && fpa_stores_handed(fx, callee, k) then said.other = true
+            _ -> ()))
+
+    if said.other then OtherWord else if said.lasting then ModuleWord else NoWord
+end word_of

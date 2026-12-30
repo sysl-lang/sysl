@@ -1033,7 +1033,10 @@ inert_leaf(x: TExpr) -> bool = *x.kind match
 //
 // **Each call must release nothing** (`inert_callees`), **or reach no storage a value of the element's
 // type, or of any type the sequence is made of, could be in** (`untouched_by`) -- the second is what
-// clears the printing helpers, which end in a foreign call, and a library's compiled functions.
+// clears the printing helpers, which end in a foreign call, and a library's compiled functions. **Where
+// the sequence is a `Buf`'s own storage** (`walks_buffer`), **a call may also write no element's slot**
+// (`edge_writes`, `leaves_elements`): the third is what clears a callee that makes and lets go of values
+// of the element's type, or pushes onto a buffer of them, and leaves the walked ones where they are.
 //
 // **Keeping the variable is no reason to refuse.** A variable that holds no count is what a borrowed
 // parameter is, and everything that keeps one -- a store, a `push`, a `return`, a `break` with it, a
@@ -1094,14 +1097,86 @@ lent_element(e: *Emit, name: string, elem_ty: Type, seq: TExpr, body: Buf[TStmt]
 
     if !v.ok then return None
 
-    for callee in calls.names
-        if e.inert.has(callee) then continue
+    // The summary is asked only where the coarser question fails, so a loop that one clears needs none.
+    val stored = walks_buffer(seq)
 
-        for t in types.types
-            if !untouched_by(&e.untouched, t).has(callee) then return None
+    for callee in calls.names
+        if e.inert.has(callee) || untouched_by_all(e, callee, types.types) then continue
+        if !stored || !leaves_elements(edge_writes(&e.untouched, callee), elem_ty) then return None
 
     Some(parts)
 end lent_element
+
+// Whether `callee` can reach no storage a value of any of `types` could be in.
+private untouched_by_all(e: *Emit, callee: string, types: Buf[Type]) -> bool
+    for t in types
+        if !untouched_by(&e.untouched, t).has(callee) then return false
+
+    true
+end untouched_by_all
+
+// **Whether a loop walks a `Buf`'s own storage through a view that counts it**: `for x in b`, or one
+// over `b.view()` or `b.view_mut()`. The call answers a view the statement holds to the end of the walk,
+// so the storage outlives the loop whatever becomes of the buffer, and with it every element still in a
+// slot: a growth meanwhile finds a second holder and copies the elements out, each with a count of its
+// own, and `truncate`, `clear` and `pop` leave the slots as they are. All that can let go of an element
+// is then a write of its slot, which the edge-write summary names (`leaves_elements`).
+//
+// Any other sequence keeps the coarser question: a view of an array inside an object, or one made of a
+// pointer, may count nothing, or be written as part of what the array is in. So does a buffer reached
+// through a `&sync`, whose storage another domain may write.
+private walks_buffer(seq: TExpr) -> bool
+    val own: &Verdict = Verdict(true)
+
+    walk_texpr(seq, expr_walk(true, x -> repr(texpr_type(x)) match
+        Ref(_, sync, _) -> if sync then own.refuse()
+        _ -> ()))
+
+    if !own.ok then return false
+
+    *seq.kind match
+        TCall(name, args, _, _) ->
+            val member = module_qualify("sysl.buf", "Buf")
+
+            args.len() == 1 && (name.starts_with(member + ".walk.") || name.starts_with(member + ".view.") ||
+                                name.starts_with(member + ".view_mut."))
+        _ -> false
+end walks_buffer
+
+// **Whether what a function writes leaves every element of type `elem` in a counted buffer's storage as
+// it was**, and reads no count an element's own copy would show in: it writes no slot of the type,
+// writes through no pointer a value an element may be part of or that may be part of an element, and
+// asks the count of nothing an element holds. A trait object says nothing of what it names, so a count
+// asked of any reference may be of what one in an element names, and the other way round.
+private leaves_elements(w: EdgeWrites, elem: Type) -> bool
+    if w.opaque != "" || w.named.has(slot_key(elem).text) then return false
+
+    var parts: Buf[Type] = buf()
+
+    by_value_parts(elem, &parts)
+
+    for item in w.within
+        if held_with(item, elem, parts) then return false
+
+    var erased = false
+    var refers = false
+
+    for item in parts
+        if w.has_count(item) then return false
+
+        if erased_trait(item).is_some() then erased = true
+
+        item match
+            Ref(_, _, _) -> refers = true
+            _ -> ()
+
+    for item in w.counts
+        item match
+            Ref(_, _, _) -> if erased || refers && erased_trait(item).is_some() then return false
+            _ -> ()
+
+    true
+end leaves_elements
 
 // Whether `x` reads a part of one of `roots` held in its own storage: the name itself, or a field of
 // one reached by fields of values, never through a reference or a pointer, whose target is storage
@@ -3938,7 +4013,11 @@ private note_climb(sink: &EdgeSink, aliases: Set[string], place: TExpr, counted:
 
         note_climb(sink, aliases, r, counted)
     TIndex(r, _, _) -> repr(texpr_type(r)) match
-        Array(_, _, _) -> note_climb(sink, aliases, r, counted)
+        // A view of the array reads the element as a slot of its own, and names no array.
+        Array(_, elem, _) ->
+            if counted then sink.key(slot_key(*elem))
+
+            note_climb(sink, aliases, r, counted)
         _ ->
             val elem = element(repr(texpr_type(r))).unwrap_or(place_type(place))
 
@@ -3950,7 +4029,8 @@ private note_climb(sink: &EdgeSink, aliases: Set[string], place: TExpr, counted:
         _ -> sink.pointer(place_type(place))
     _ -> sink.hide("a store to a place the summary cannot name")
 
-// Every counted edge of every struct, enum payload and results tuple a value of `t` lays out by value.
+// Every counted edge of every struct, enum payload and results tuple a value of `t` lays out by value,
+// and the slots of every array of counted values in it, which a view of the array reads by.
 private note_whole(sink: &EdgeSink, t: Type)
     var parts: Buf[Type] = buf()
 
@@ -3958,6 +4038,7 @@ private note_whole(sink: &EdgeSink, t: Type)
 
     for part in parts
         part match
+            Array(_, elem, _) -> if holds_count(*elem) then sink.key(slot_key(*elem))
             Struct(d) -> note_fields(sink, part, d.fields, "")
             Results(d) -> note_fields(sink, part, d.fields, "")
             Enum(d) ->

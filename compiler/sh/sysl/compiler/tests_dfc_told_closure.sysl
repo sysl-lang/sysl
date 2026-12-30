@@ -1,0 +1,427 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.cstring
+
+private extern "setenv" dfc_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" dfc_c_unsetenv(name: *u8) -> int
+
+// **A raw pointer into an array literal, stored through a pointer that a closure answered or left behind**
+// (`keeps_given.sysl`, `keeps_runs.sysl`). `reference/memory.md § A borrowed pointer cannot escape` is the
+// specification, and `tests_dfp_told_pointer.sysl` asks the same of a `*Fn`.
+//
+// The axes: **what the closure does** (answers module storage, puts it in what it captured) x **where it is held** (a
+// local, one given another, a choice, a field, a buffer, a capture of another closure, a callee's answer) x **what runs
+// it** (the body, a callee, a generic one, a scope's thread) x **what else happens there** (it is never run, is run
+// later, or something else has the last word). Each is refused where the closure plainly had the last word, and accepted
+// where it did not, or where the program does not say.
+
+private val dfc_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.raw.ptr_cast
+    import sysl.threads.scope
+
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    struct Desk
+        f: &Fn() -> *Head
+        n: int
+
+    struct Job
+        f: &Fn() -> unit
+        n: int
+
+    extern "malloc" c_malloc(n: usize) -> *u8
+    extern "free" c_free(p: *Head) -> unit
+
+    var pooled: Head = Head(null, 1)
+    var lasting: Head = Head(null, 5)
+    var by: []Head = []
+
+    node() -> *Head
+        val p = ptr_cast[*Head](c_malloc(16))
+
+        p.next = null
+        p.word = 7
+        p
+
+    cur() -> *Head = &pooled
+    cur2() -> *Head = &lasting
+    link(o: *Head, p: *Head) = o.next = p
+    hang(l: *Pair) = l.far = &pooled
+    hang_r(l: &Pair) = l.far = &pooled
+    aim(l: &Pair, h: *Head) = l.far = h
+    does(f: &Fn() -> unit) = f()
+    does_any[F: Fn() -> unit](f: F) = f()
+    hands_on[T](x: T) -> T = x
+
+    """
+
+private val dfc_home = "    var home: []Head = [Head(null, 5); 4]\n"
+private val dfc_pair = "    val l: &Pair = Pair(null, null)\n"
+private val dfc_hangs = "    val f: &Fn() -> unit = () -> hang_r(l)\n"
+private val dfc_store = "    l.far.next = &home[0]\n"
+
+struct DfcRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private dfc_run(text: string, level: string) -> DfcRun
+    val root = make_temp_dir("sysl-dfc").unwrap()
+
+    write_text(s"$root/main.sysl", dfc_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    dfc_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    dfc_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return DfcRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> DfcRun(false, "could not be started", hooks)
+        Ok(o) -> DfcRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end dfc_run
+
+// Prints `want` at both ends of the optimizer under AddressSanitizer, with the instrumentation in the binary.
+private dfc_sound(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization]
+        val got = dfc_run(text, level)
+
+        assert(got.ok, s"-O$level: $text${got.out}")
+        assert_eq(got.out, want, s"-O$level: $text")
+        assert(got.hooks > 0, s"-O$level: not instrumented")
+    end for
+end dfc_sound
+
+// Each body refused, in the words the same store is refused in where it is written to module storage's address.
+private dfc_refused(cells: []const (string, string))
+    if xvr_no_library() then return
+
+    for (body, place) in cells
+        val text = "run()\n" + dfc_home + body + "main() = run()\n"
+        val got = dfc_run(text, "0")
+        val want = s"'&home[0]' is the address of an array literal in 'run', and it is stored in '$place', which 'run' " +
+            "cannot show is its own storage — store the value itself, or storage that lasts"
+
+        assert(!got.ok && got.out.contains(want), text + got.out)
+    end for
+end dfc_refused
+
+// -- a closure that answers module storage --
+
+@test("module storage a &Fn answers is stored through no more than its address is")
+dfc_answer()
+    dfc_refused([("    val f: &Fn() -> *Head = () -> &pooled\n    f().next = &home[0]\n", "f().next"),
+                 ("    val f: &Fn() -> *Head = cur\n    val q = f()\n    q.next = &home[0]\n", "q.next"),
+                 ("    var f: &Fn() -> *Head = node\n    f = cur\n    f().next = &home[0]\n", "f().next"),
+                 ("    val f: &Fn() -> *Head = if home[0].word == 5 then cur else cur2\n    f().next = &home[0]\n", "f().next"),
+                 ("    val d = Desk(cur, 1)\n    d.f().next = &home[0]\n", "d.f().next"),
+                 ("    val f: &Fn() -> *Head = cur\n    val g: &Fn() -> *Head = () -> f()\n    g().next = &home[0]\n", "g().next"),
+                 ("    val f: &Fn() -> *Head = cur\n    hands_on(f)().next = &home[0]\n", "hands_on(f)().next")])
+
+    if xvr_no_library() then return
+
+    val handed = dfc_run("run()\n" + dfc_home + "    val f: &Fn() -> *Head = cur\n    link(f(), &home[0])\nmain() = run()\n", "0")
+
+    assert(!handed.ok && handed.out.contains("'link' keeps its parameter 'p' (it is stored in 'o.next'), and '&home[0]' " +
+                                             "is the address of an array literal in 'run'"), handed.out)
+end dfc_answer
+
+@test("and so is what each of the functions in a buffer answers")
+dfc_answer_buffer() =
+    dfc_refused([("    var fs: Buf[&Fn() -> *Head] = buf()\n    fs.push(cur)\n    fs.push(cur2)\n" +
+                  "    for f in fs\n        f().next = &home[0]\n", "f().next"),
+                 ("    var fs: Buf[&Fn() -> *Head] = buf()\n    fs.push(cur)\n    fs[0]().next = &home[0]\n", "fs[0]().next")])
+
+// -- a closure that puts module storage in what it captured --
+
+@test("what a closure the body ran left in what it captured is stored through no more than module storage is")
+dfc_left() =
+    dfc_refused([(dfc_pair + dfc_hangs + "    f()\n" + dfc_store, "l.far.next"),
+                 (dfc_pair + "    does(() -> hang_r(l))\n" + dfc_store, "l.far.next"),
+                 (dfc_pair + dfc_hangs + "    does(f)\n" + dfc_store, "l.far.next"),
+                 (dfc_pair + dfc_hangs + "    does_any(hands_on(f))\n" + dfc_store, "l.far.next"),
+                 // The closure's is the last word, whatever was there before it.
+                 (dfc_pair + "    var near = Head(null, 2)\n    l.far = &near\n" + dfc_hangs + "    f()\n" + dfc_store,
+                  "l.far.next"),
+                 // It is run on the turn before.
+                 (dfc_pair + dfc_hangs + "    for i in 0..<2\n        if i == 1 then l.far.next = &home[0]\n        f()\n",
+                  "l.far.next")])
+
+@test("and so where the closure was given anew, chosen, held in a field, or run by another that captured it")
+dfc_left_held() =
+    dfc_refused([(dfc_pair + "    var f: &Fn() -> unit = () -> ()\n    f = () -> hang_r(l)\n    f()\n" + dfc_store, "l.far.next"),
+                 (dfc_pair + "    val f: &Fn() -> unit = if home[0].word == 5 then () -> hang_r(l) else () -> l.far = &lasting\n" +
+                  "    f()\n" + dfc_store, "l.far.next"),
+                 (dfc_pair + "    val j = Job(() -> hang_r(l), 1)\n    j.f()\n" + dfc_store, "l.far.next"),
+                 (dfc_pair + dfc_hangs + "    val g: &Fn() -> unit = () -> f()\n    g()\n" + dfc_store, "l.far.next")])
+
+@test("and where it was kept in a buffer, and run from there")
+dfc_left_buffer() =
+    dfc_refused([(dfc_pair + "    var fs: Buf[&Fn() -> unit] = buf()\n    fs.push(() -> hang_r(l))\n" +
+                  "    for f in fs\n        f()\n" + dfc_store, "l.far.next"),
+                 (dfc_pair + "    var fs: Buf[&Fn() -> unit] = buf()\n    fs.push(() -> hang_r(l))\n    fs[0]()\n" + dfc_store,
+                  "l.far.next")])
+
+@test("and where a scope's thread ran it")
+dfc_left_scope() =
+    dfc_refused([("    var l = Pair(null, null)\n    val p = &l\n    scope((s) ->\n        s.spawn(() -> hang(p))\n        ())\n" +
+                  dfc_store, "l.far.next"),
+                 ("    var l = Pair(null, null)\n    val p = &l\n    val np = &home[1]\n    scope((s) ->\n" +
+                  "        s.spawn(() -> println(np.word))\n        s.spawn(() -> hang(p))\n        ())\n" + dfc_store,
+                  "l.far.next")])
+
+// -- the neighbours, each a correct program --
+
+@test("a &Fn that may answer a node, or was given one by a closure, is stored through")
+dfc_answer_neighbours() =
+    dfc_sound(raw"""
+    either(c: bool)
+        var home: []Head = [Head(null, 5); 4]
+        val f: &Fn() -> *Head = if c then node else cur
+        val n = f()
+
+        n.next = &home[0]
+        println(n.next.word)
+        c_free(n)
+
+    given_by_a_closure()
+        var home: []Head = [Head(null, 5); 4]
+        var f: &Fn() -> *Head = cur
+        var h: *Fn() -> *Head = cur
+        val g = () ->
+            f = node
+            h = node
+
+        g()
+
+        val n = f()
+        val m = h()
+
+        n.next = &home[0]
+        m.next = &home[1]
+        println(n.next.word, m.next.word)
+        c_free(n)
+        c_free(m)
+    end given_by_a_closure
+
+    one_of_a_buffer()
+        var home: []Head = [Head(null, 5); 4]
+        var fs: Buf[&Fn() -> *Head] = buf()
+
+        fs.push(cur)
+        fs.push(node)
+
+        for f in fs
+            val n = f()
+
+            if n.word == 7
+                n.next = &home[0]
+                println(n.next.word)
+                c_free(n)
+            end if
+        end for
+    end one_of_a_buffer
+
+    kept()
+        var home: []Head = [Head(null, 5); 4]
+        val f: &Fn() -> *Head = cur
+
+        by = home
+        f().next = &home[0]
+
+    lasts()
+        val f: &Fn() -> *Head = cur
+
+        f().next = &lasting
+
+    main()
+        either(true)
+        given_by_a_closure()
+        one_of_a_buffer()
+        kept()
+        println(pooled.next.word)
+        lasts()
+        println(pooled.next == &lasting)
+    """, "5\n5 5\n5\n5\ntrue\n")
+
+@test("a pointer that a closure did not have the last word on is the frame's own to store through")
+dfc_left_neighbours() =
+    dfc_sound(raw"""
+    never_run()
+        val l: &Pair = Pair(null, null)
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val f: &Fn() -> unit = () -> hang_r(l)
+
+        l.far = &near
+        l.far.next = &home[0]
+        println(near.next.word)
+        l.far = null
+
+    run_later()
+        val l: &Pair = Pair(null, null)
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val f: &Fn() -> unit = () -> hang_r(l)
+
+        l.far = &near
+        l.far.next = &home[0]
+        println(near.next.word)
+        l.far = null
+        f()
+    end run_later
+
+    replaced()
+        val l: &Pair = Pair(null, null)
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val f: &Fn() -> unit = () -> hang_r(l)
+
+        f()
+        l.far = &near
+        l.far.next = &home[0]
+        println(near.next.word)
+        l.far = null
+    end replaced
+
+    a_node_after()
+        val l: &Pair = Pair(null, null)
+        var home: []Head = [Head(null, 5); 4]
+        val f: &Fn() -> unit = () -> hang_r(l)
+
+        f()
+        aim(l, node())
+        l.far.next = &home[0]
+        println(l.far.next.word)
+        c_free(l.far)
+    end a_node_after
+
+    another_ran()
+        val l: &Pair = Pair(null, null)
+        val m: &Pair = Pair(null, null)
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val f: &Fn() -> unit = () -> hang_r(l)
+        val g: &Fn() -> unit = () -> println(l.far.word)
+        val h: &Fn() -> unit = () -> hang_r(m)
+
+        l.far = &near
+        g()
+        h()
+        l.far.next = &home[0]
+        println(near.next.word)
+        l.far = null
+    end another_ran
+
+    taken_back()
+        val l: &Pair = Pair(null, null)
+        var home: []Head = [Head(null, 5); 4]
+        val f: &Fn() -> unit = () -> hang_r(l)
+
+        f()
+        l.far.next = &home[0]
+        println(pooled.next.word)
+        l.far.next = null
+    end taken_back
+
+    kept()
+        val l: &Pair = Pair(null, null)
+        var home: []Head = [Head(null, 5); 4]
+
+        by = home
+        does(() -> hang_r(l))
+        l.far.next = &home[0]
+    end kept
+
+    main()
+        never_run()
+        run_later()
+        replaced()
+        a_node_after()
+        another_ran()
+        taken_back()
+        println(pooled.next == null)
+        kept()
+        println(pooled.next.word)
+    """, "5\n5\n5\n5\n2\n5\n5\ntrue\n5\n")
+
+@test("a scope whose tasks only read, or that is entered afterwards, takes nothing from the frame")
+dfc_scope_neighbours() =
+    dfc_sound(raw"""
+    only_read()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        var l = Pair(null, null)
+        val p = &l
+
+        l.far = &near
+        scope((s) ->
+            s.spawn(() -> println(p.far.word))
+            ())
+        l.far.next = &home[0]
+        println(near.next.word)
+    end only_read
+
+    afterwards()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        var l = Pair(null, null)
+        val p = &l
+
+        l.far = &near
+        l.far.next = &home[0]
+        println(near.next.word)
+        l.far = null
+        scope((s) ->
+            s.spawn(() -> hang(p))
+            ())
+        println(l.far.word)
+    end afterwards
+
+    kept()
+        var home: []Head = [Head(null, 5); 4]
+        var l = Pair(null, null)
+        val p = &l
+
+        by = home
+        scope((s) ->
+            s.spawn(() -> hang(p))
+            ())
+        l.far.next = &home[0]
+    end kept
+
+    main()
+        only_read()
+        afterwards()
+        kept()
+        println(pooled.next.word)
+    """, "2\n5\n5\n1\n5\n")
