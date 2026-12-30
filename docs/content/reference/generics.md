@@ -595,6 +595,35 @@ run() -> Result[int, string]
 cannot infer the type argument 'E' of 'both' here — annotate the expected type
 ```
 
+**A closure is read against what the unwrapped value goes to, and what it yields decides.** Its
+literal takes the width the position wants. One yielding a `&T` settles the success half at the `&T`,
+and one yielding a plain value leaves it the value, which a `&T` position boxes once it is unwrapped:
+
+```sysl
+struct Thing
+    n: int
+
+struct Held
+    thing: &Thing
+
+val spare: &Thing = Thing(1)
+val held: Option[&Held] = Some(Held(spare))
+val count: Option[int] = Some(3)
+
+val same: &Thing = held.map(h -> h.thing).unwrap_or(Thing(2))
+val made: &Thing = count.map(n -> Thing(n)).unwrap_or(Thing(2))
+val byte: u8 = count.map(n -> 250).unwrap_or(0)
+
+println(same === spare, made.n, byte + 5)
+```
+
+```output
+true 3 255
+```
+
+A closure yielding something the position cannot take settles the half at what it yields, and the
+position is what refuses it.
+
 **An argument is read against what its parameter already knows.** `Ok(1)` alone says nothing of its
 error type, but at a parameter written `Result[T, Fault]` the `Fault` is fixed by the declaration, so
 the variant takes it and its value settles `T`. The same holds for a closure's result where the

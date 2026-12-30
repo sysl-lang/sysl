@@ -824,10 +824,6 @@ end asks_debug
 generic_call_with(cx: &Analyzer, span: Span, written: string, key: string, f: Func, args: Buf[Expr],
                   expected: Option[Type], report: bool, listed: Buf[Binding],
                   nested: Option[&Nested] = None) -> TExpr
-    // Read, not spent: a candidate tried quietly and then read again for real sees it both times, and
-    // every argument is typed through `typed_at`, which hides it from them.
-    val payload = cx.payload_here
-
     val shown =if nested.is_some() then s"'$written'" else s"function '$written'"
     val bound = bind_params(cx, span, shown, f.decl.params, f.decl.variadic, args, report)
 
@@ -887,7 +883,7 @@ generic_call_with(cx: &Analyzer, span: Span, written: string, key: string, f: Fu
     val covered = enter_signature(cx.an, decl.needs)
     val solved = solve(cx.an, f.scope, cx.scope, span, key, decl.tparams, param_refs, screened.0,
                        decl.ret_type, prov.expected, prov.soft, decl.bounds, known, left_to_default(slots),
-                       payload, decl.tdefaults, decl.tvalues)
+                       prov.payload, decl.tdefaults, decl.tvalues)
     val targs = bind_families(cx.an, f.scope, decl.tparams, param_refs, decl.bounds, known, solved)
 
     leave_reaching(cx.an, covered)
@@ -1393,6 +1389,9 @@ end quoted_and
 // `expected` is what the solve is to read the call's position as: the one the call was given, or the
 // `&T` box a callable turned out to yield where the position asked for its `T` (`boxed_result`).
 //
+// `payload` is the same for the success half of the result, where a form unwraps it (`payload_fit`,
+// `payload_uncalled`): `None` where a callable says the half is something else.
+//
 // `unread` is the callables left unread because a written argument at a parameter still open was
 // refused: what they take is unsettled only because of that argument, which is what the call says.
 struct Provisional
@@ -1400,6 +1399,7 @@ struct Provisional
     soft: Buf[bool]
     kept: Buf[Option[TExpr]]
     expected: Option[Type]
+    payload: Option[Type]
     read_at: Buf[Option[Type]]
     unread: Buf[usize]
 end Provisional
@@ -1530,7 +1530,8 @@ provisional_of(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string], pa
 
             if box.is_some() then position = box
 
-        return Provisional(tys, soft, kept, position, read_at, buf())
+        return Provisional(tys, soft, kept, position, payload_uncalled(cx, span, scope, tparams, result, bounds),
+                           read_at, buf())
     end if
 
     // What the first pass settles, in the three tiers `solve` reads: what carries a type of its own
@@ -1565,6 +1566,24 @@ provisional_of(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string], pa
         if box.is_some() then position = box
 
         unify(cx.an, scope, result.unwrap(), position.unwrap(), tparams, &sub)
+
+    // **What the unwrapped value goes to is what the callables are read against**, as an expected type
+    // is, so long as they can be (`payload_fit`). The solve is handed what was concluded here, never the
+    // hint itself: read there alone, it would settle a parameter ahead of the callable already read.
+    var payload = cx.payload_here
+
+    if payload.is_some() && result.is_some()
+        val half = success_half(cx.an, scope, result.unwrap())
+
+        if half.is_some() && ref_mentions(half.unwrap(), unsolved_names(tparams, sub))
+            payload = payload_fit(HeldArgs(cx, span, scope, tparams, bounds, needs, param_refs, slots, written,
+                                           tys, soft, held),
+                                  result.unwrap(), payload.unwrap(), sub)
+
+            if payload.is_some() then
+                unify_payload(cx.an, scope, result.unwrap(), payload.unwrap(), tparams, &sub)
+        end if
+    end if
 
     // **A type a callable's parameter STATES outranks a literal's default**: in `xs.fold(0, (a: i64, n)
     // -> a + i64(n))` the annotation says `A = i64`, and the `0` takes it as it would take any type a
@@ -1673,7 +1692,7 @@ provisional_of(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string], pa
     // `voice_shape_clash`). It is not read at an unknown either: a closure lowered at one is a type
     // of its own, which a second reading of the call would settle the parameter at.
     if !pending.is_empty() && refused_at_open(cx, params, slots, held, tys, unsolved_names(tparams, sub))
-        return Provisional(tys, soft, kept, position, read_at, pending)
+        return Provisional(tys, soft, kept, position, payload, read_at, pending)
 
     for at in pending
         val reader = arg_reader(cx, span, scope, slots[at].is_none())
@@ -1684,7 +1703,7 @@ provisional_of(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string], pa
         unify(cx.an, scope, param_refs[at], texpr_type(t), tparams, &sub)
         solve_from_callables(cx.an, scope, tparams, bounds, &sub)
 
-    Provisional(tys, soft, kept, position, read_at, buf())
+    Provisional(tys, soft, kept, position, payload, read_at, buf())
 end provisional_of
 
 // Whether an argument the call wrote, standing at a parameter that names a type parameter still
@@ -1735,8 +1754,15 @@ private box_wanted(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string]
             if args.is_empty() && holds_string(unsolved_names(tparams, sub), n) then name = n
         _ -> ()
 
-    if name == "" then return None
+    if name == "" || !box_meets(cx, span, scope, tparams, name, bounds, box) then return None
 
+    Some(box)
+end box_wanted
+
+// Whether a parameter's own bounds take a box. A bound naming another of the parameters cannot be
+// asked yet, so it does not.
+private box_meets(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string], name: string,
+                  bounds: Buf[NamedBounds], box: Type) -> bool
     var own: Buf[NamedBounds] = buf()
     var others: Buf[string] = buf()
 
@@ -1746,7 +1772,7 @@ private box_wanted(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string]
     for nb in bounds
         if nb.name == name
             for b in nb.bounds
-                if any_ref_mentions(b.args, others) then return None
+                if any_ref_mentions(b.args, others) then return false
 
             own.push(nb)
 
@@ -1756,11 +1782,185 @@ private box_wanted(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string]
     only.push(name)
     at.push(box)
 
-    if !check_param_bounds(cx.an, scope, span, "", only, own, at, no_bindings(), "type parameter",
-                           scope, true) then return None
+    check_param_bounds(cx.an, scope, span, "", only, own, at, no_bindings(), "type parameter", scope, true)
+end box_meets
 
-    Some(box)
-end box_wanted
+// What the success half of a call is wanted as, where no callable is there to say what it is. **A bare
+// parameter standing in a `&T` is that `&T`**, as a bare result is (`box_wanted`): `none().unwrap_or(t)`
+// at a `&Thing` is an `Option[&Thing]`. Where its bounds refuse the box it is the `T`, and the position
+// boxes what is unwrapped.
+payload_uncalled(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string], result: Option[TypeRef],
+                 bounds: Buf[NamedBounds]) -> Option[Type]
+    val name = bare_half(cx, scope, tparams, result)
+
+    if cx.payload_here.is_none() || name == "" then return cx.payload_here
+
+    val wanted = cx.payload_here.unwrap()
+
+    wanted match
+        Ref(inner, _, _) ->
+            if box_meets(cx, span, scope, tparams, name, bounds, wanted) then Some(wanted)
+            else if is_trait(*inner) then None
+            else Some(*inner)
+        _ -> Some(wanted)
+end payload_uncalled
+
+// The parameter a result's success half is, where the declaration writes it as one alone, or "".
+private bare_half(cx: &Analyzer, scope: Scope, tparams: Buf[string], result: Option[TypeRef]) -> string
+    if result.is_none() then return ""
+
+    val half = success_half(cx.an, scope, result.unwrap())
+
+    if half.is_none() then return ""
+
+    *half.unwrap().kind match
+        NamedType(n, args) -> if args.is_empty() && holds_string(tparams, n) then n else ""
+        _ -> ""
+end bare_half
+
+// The callables a call holds back, with everything a trial reading of them needs.
+private struct HeldArgs
+    cx: &Analyzer
+    span: Span
+    scope: Scope
+    tparams: Buf[string]
+    bounds: Buf[NamedBounds]
+    needs: Buf[string]
+    refs: Buf[TypeRef]
+    slots: Buf[Option[Expr]]
+    written: Buf[Option[Expr]]
+    tys: Buf[Type]
+    soft: Buf[bool]
+    held: Buf[usize]
+end HeldArgs
+
+// What the success half of a call holding callables is wanted as, or `None` where they say it is
+// something else.
+//
+// **The position is a hint and a callable's body is evidence**, so the hint stands only where every
+// callable can be read against it: `oi.map(x -> 250).unwrap_or(0)` at a `u8` is an `Option[u8]`, its
+// literal taking the width, where a body yielding a `string` settles the half at `string` and the
+// position is what refuses it. Each reading is on trial.
+//
+// **A box is asked of the callable first**, as it is for a bare result (`boxed_result`): one handing
+// back the `&T` settles the half at the `&T`, and one yielding a value leaves the `T`, which is boxed
+// once unwrapped. An object is not chosen over a box the callable yields, which the position erases.
+private payload_fit(h: HeldArgs, result: TypeRef, wanted: Type, sub: Buf[Binding]) -> Option[Type]
+    val name = bare_half(h.cx, h.scope, h.tparams, Some(result))
+    var open: Option[Buf[Binding]] = None
+
+    if name != ""
+        wanted match
+            Ref(inner, _, _) ->
+                open = callables_fit(h, result, None, sub)
+
+                val yielded = if open.is_some() then bound_type(open.unwrap(), name) else None
+
+                if yielded.is_some()
+                    val y = yielded.unwrap()
+
+                    if type_eq(y, wanted) then return Some(wanted)
+                    if is_box(y) || is_trait(*inner) then return None
+
+                    return if callables_fit(h, result, Some(*inner), sub).is_some() then Some(*inner) else None
+                end if
+            _ -> ()
+    end if
+
+    if callables_fit(h, result, Some(wanted), sub).is_some() then return Some(wanted)
+    if open.is_none() then open = callables_fit(h, result, None, sub)
+
+    // A callable refused either way is refused for a reason of its own, and is told it in the terms the
+    // position gives.
+    if open.is_some() then None else Some(wanted)
+end payload_fit
+
+// What the held callables settle, each read on trial with the success half wanted as `hint`, or `None`
+// where one is refused or yields something else. In rounds, as the reading that is kept goes.
+private callables_fit(h: HeldArgs, result: TypeRef, hint: Option[Type], sub: Buf[Binding]) -> Option[Buf[Binding]]
+    val a = h.cx.an
+    var out = copied(sub)
+
+    if hint.is_some() then unify_payload(a, h.scope, result, hint.unwrap(), h.tparams, &out)
+
+    if !unsolved_names(h.tparams, out).is_empty()
+        var fixed: Buf[(usize, Type)] = buf()
+
+        out = copied(stated_by_callables(h.cx, h.span, h.scope, h.tparams, h.bounds, h.needs, h.refs, h.slots,
+                                         h.written, h.tys, h.soft, h.held, out, &fixed))
+    end if
+
+    // A literal the call wrote goes ahead of one it left to a default.
+    for defaulted in [false, true]
+        for i in 0..<h.refs.len()
+            if i < h.tys.len() && h.soft[i] && h.tys[i] != Unknown && h.slots[i].is_none() == defaulted then
+                unify(a, h.scope, h.refs[i], h.tys[i], h.tparams, &out)
+
+    var pending = h.held
+
+    while !pending.is_empty()
+        var later: Buf[usize] = buf()
+
+        for at in pending
+            val want = held_want(h.cx, h.scope, h.refs[at], h.tparams, h.bounds, out)
+
+            if want.is_none() then later.push(at)
+            else if !callable_fits(h, at, want, &out) then return None
+
+        if later.len() == pending.len()
+            for at in later
+                if !callable_fits(h, at, None, &out) then return None
+
+            break
+        end if
+
+        pending = later
+    end while
+
+    Some(out)
+end callables_fit
+
+// One held callable read on trial, what it yields joined to `out`. False where the reading was refused,
+// or where what it yields is not what its parameter then asks for.
+private callable_fits(h: HeldArgs, at: usize, want: Option[Type], out: *Buf[Binding]) -> bool
+    val e = h.written[at].unwrap()
+    val ptype = h.refs[at]
+    val reader = arg_reader(h.cx, h.span, h.scope, h.slots[at].is_none())
+    val outer_yield = reader.yield_seed
+
+    var asked = want
+
+    if want.is_some()
+        reader.yield_seed = yield_seed_of(h.cx, h.scope, ptype, h.tparams, h.bounds, *out, h.needs,
+                                          anchor_of(written_arg(e)))
+        asked = Some(settled_yield(reader, h.scope, e, want.unwrap(), ptype, h.tparams, h.bounds, *out))
+    end if
+
+    val tried = refusing_trial(reader, e, asked)
+
+    reader.yield_seed = outer_yield
+
+    if tried.1 then return false
+
+    unify(h.cx.an, h.scope, ptype, texpr_type(tried.0), h.tparams, out)
+    solve_from_callables(h.cx.an, h.scope, h.tparams, h.bounds, out)
+
+    val shape = call_shape(h.cx, h.scope, ptype, h.tparams, h.bounds)
+
+    if shape.is_none() || shape.unwrap().2.is_none() then return true
+
+    val ret = shape.unwrap().2.unwrap()
+
+    if ref_mentions(ret, unsolved_names(h.tparams, *out)) then return true
+
+    val sig = callable_signature(h.cx.an, texpr_type(tried.0))
+
+    if sig.is_none() || sig.unwrap().1.is_none() then return true
+
+    val yielded = sig.unwrap().1.unwrap()
+
+    yielded == Never || type_eq(yielded, resolve_type(h.cx.an, h.scope, ret, *out))
+end callable_fits
 
 // **Where a callable still to be read is what settles the result, it is asked first.** One that hands
 // back the `&T` itself settles the parameter at the box -- `make() -> &Foo = apply(() -> foo(1))`. One

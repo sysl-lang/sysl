@@ -1,0 +1,340 @@
+module sh.sysl.compiler
+@tests
+
+// What an unwrapped value goes to is a HINT for the call that made the `Option` or `Result`
+// (`reference/generics.md § Inference is bidirectional`), and a callable argument's body is evidence.
+//
+// The cells: every form that unwraps (`unwrap`, `expect`, `unwrap_or`, `unwrap_or_else`, `?`, a `match`
+// arm) over a callable yielding the reference the position wants; the call the hint reaches (`map`,
+// `and_then`, `map_err`, a member of a program's own type, a free function); the kind of reference
+// (`&T`, `&sync T`, `*T`, `weak T`, `&Trait`); the place the expectation comes from. Against them, what
+// the hint does decide -- a literal's width, a value's box, a result nothing else settles -- and the
+// callables that say something else, where the position is refused in the types the program wrote.
+
+private ohr_pre() -> string = raw"""
+    struct Thing
+        n: int
+
+    struct Held
+        thing: &Thing
+
+    trait Animal
+        legs(&self) -> int
+
+    struct Cat
+        k: int
+
+    impl Animal for Cat
+        legs(&self) -> int = self.k
+
+    none[T]() -> Option[T] = None
+
+    val t: &Thing = Thing(1)
+    val held: Option[&Held] = Some(Held(Thing(7)))
+    val nohold: Option[&Held] = None
+    val okay: Result[&Held, string] = Ok(Held(Thing(8)))
+    val bad: Result[&Held, string] = Err("four")
+    val oi: Option[int] = Some(3)
+    val ni: Option[int] = None
+
+    """
+
+private ohr_prints(body: string, want: string)
+    if !aza_ready() then return
+
+    twp_prints(ohr_pre() + body, want)
+
+private ohr_refuses(body: string, part: string)
+    if !aza_ready() then return
+
+    aza_refuses(ohr_pre() + body, part)
+
+// ---- the forms that unwrap, over a closure yielding the reference -----------------------------------
+
+@test("a closure yielding a '&T' settles 'map' at it where the unwrapped value goes to a '&T'")
+ohr_unwrap_or() = ohr_prints(raw"""
+    val k: &Thing = nohold.map(h -> h.thing).unwrap_or(t)
+    val j: &Thing = held.map(h -> h.thing).unwrap_or(t)
+
+    println(k.n, k === t, j.n)
+    """, "1 true 7\n")
+
+@test("the reference comes through 'unwrap', 'expect' and 'unwrap_or_else' uncopied")
+ohr_unwrap_forms() = ohr_prints(raw"""
+    val inner = held.unwrap().thing
+    val a: &Thing = held.map(h -> h.thing).unwrap()
+    val b: &Thing = held.map(h -> h.thing).expect("held")
+    val c: &Thing = nohold.map(h -> h.thing).unwrap_or_else(() -> t)
+
+    a.n += 1
+    println(inner.n, b === inner, c === t)
+    """, "8 true true\n")
+
+@test("'?' over a closure yielding a '&T' does the same")
+ohr_try() = ohr_prints(raw"""
+    first(h: Option[&Held]) -> Option[int]
+        val k: &Thing = h.map(x -> x.thing)?
+
+        Some(k.n)
+
+    second(h: Result[&Held, string]) -> Result[int, string]
+        val k: &Thing = h.map(x -> x.thing)?
+
+        Ok(k.n)
+
+    println(first(held).unwrap(), first(nohold).is_none(), second(okay).unwrap(), second(bad).is_err())
+    """, "7 true 8 true\n")
+
+@test("a plain value may still be the default of an unwrapped '&T'")
+ohr_value_default() = ohr_prints(raw"""
+    val k: &Thing = nohold.map(h -> h.thing).unwrap_or(Thing(2))
+    println(k.n)
+    """, "2\n")
+
+// ---- the calls the hint reaches --------------------------------------------------------------------
+
+@test("'and_then' yielding an 'Option[&T]' is settled at the '&T'")
+ohr_and_then() = ohr_prints(raw"""
+    val k: &Thing = held.and_then(h -> Some(h.thing)).unwrap_or(t)
+    val j: &Thing = held.and_then(h -> if h.thing.n > 100 then Some(h.thing) else None).unwrap_or(t)
+
+    println(k.n, j.n)
+    """, "7 1\n")
+
+@test("a Result's 'map', 'and_then' and 'map_err' chains are settled at the '&T'")
+ohr_result() = ohr_prints(raw"""
+    val a: &Thing = okay.map(h -> h.thing).unwrap_or(t)
+    val b: &Thing = bad.and_then(h -> Ok(h.thing)).unwrap_or(t)
+    val c: &Thing = okay.map(h -> h.thing).map_err(e -> e.len).unwrap_or(t)
+    val d: &Thing = bad.map_err(e -> e.len).map(h -> h.thing).unwrap_or_else(e -> Thing(int(e)))
+
+    println(a.n, b.n, c.n, d.n)
+    """, "8 1 8 4\n")
+
+@test("a longer chain is settled at the end of it")
+ohr_long_chain() = ohr_prints(raw"""
+    val k: &Thing = oi.map(x -> x + 1).filter(x -> x > 3).and_then(x -> held).map(h -> h.thing)
+        .filter(x -> x.n == 7).or_else(() -> Some(t)).unwrap_or(t)
+
+    println(k.n)
+    """, "7\n")
+
+@test("a member of a program's own generic type is settled by its closure too")
+ohr_own_type() = ohr_prints(raw"""
+    struct Slot[T]
+        value: T
+        full: bool
+
+        read[U](self, f: T -> U) -> Option[U] = if self.full then Some(f(self.value)) else None
+        turned[U](self, f: T -> U) -> Slot[U] = Slot(f(self.value), self.full)
+        unwrap_or(self, other: T) -> T = if self.full then self.value else other
+    end Slot
+
+    val s = Slot(held.unwrap(), true)
+    val a: &Thing = s.read(h -> h.thing).unwrap_or(t)
+    val b: &Thing = s.turned(h -> h.thing).unwrap_or(t)
+    val c: &Thing = s.turned(h -> h.thing).read(x -> x).unwrap()
+
+    println(a.n, b.n, c.n)
+    """, "7 7 7\n")
+
+@test("a generic function taking the callable is settled by it, and so is one taking a named function")
+ohr_free_function() = ohr_prints(raw"""
+    through[T, U](x: Option[T], f: T -> U) -> Option[U] = x.map(f)
+
+    thing_of(h: &Held) -> &Thing = h.thing
+
+    val a: &Thing = through(held, h -> h.thing).unwrap_or(t)
+    val b: &Thing = held.map(thing_of).unwrap_or(t)
+
+    println(a.n, b.n)
+    """, "7 7\n")
+
+@test("a callable whose parameter another callable settles is read after it")
+ohr_two_callables() = ohr_prints(raw"""
+    both[T, A, U](x: T, g: A -> U, f: T -> A) -> Option[U] = Some(g(f(x)))
+
+    val a: &Thing = both(held.unwrap(), x -> x, h -> h.thing).unwrap_or(t)
+    val b: u8 = both(5, x -> 200, x -> "s").unwrap_or(0)
+
+    println(a.n, b + 55)
+    """, "7 255\n")
+
+// ---- the kinds of reference ------------------------------------------------------------------------
+
+@test("a '&sync T', a '*T', a '*const T' and a 'weak T' are each handed on as they are")
+ohr_kinds() = ohr_prints(raw"""
+    struct Kinds
+        s: &sync Thing
+        p: *int
+        w: weak Thing
+
+    var v = 9
+    val shared: &sync Thing = Thing(6)
+    val ks: Option[&Kinds] = Some(Kinds(shared, &v, t))
+    val s: &sync Thing = ks.map(k -> k.s).unwrap_or(shared)
+    val p: *int = ks.map(k -> k.p).unwrap_or(&v)
+    val q: *const int = ks.map(k -> k.p).unwrap()
+    val w: weak Thing = ks.map(k -> k.w).unwrap()
+
+    println(s.n, *p, *q, w.get().unwrap().n)
+    """, "6 9 9 1\n")
+
+@test("a '&Trait' takes the object a closure yields, and a reference to an implementation of it")
+ohr_object() = ohr_prints(raw"""
+    val c: &Cat = Cat(4)
+    val o: &Animal = Cat(5)
+    val a: &Animal = oi.map(x -> c).unwrap_or(c)
+    val b: &Animal = oi.map(x -> o).unwrap_or(o)
+    val d: &Animal = ni.map(x -> o).unwrap_or(c)
+    val e: &Animal = oi.map(x -> c) match
+        Some(v) -> v
+        None -> o
+
+    println(a.legs(), b.legs(), d.legs(), e.legs())
+    """, "4 5 4 4\n")
+
+@test("a type with a 'Drop' is made and unwrapped as the reference it is, and dropped once")
+ohr_drop() = ohr_prints(raw"""
+    struct Res
+        n: int
+
+    impl Drop for Res
+        drop(*self) = println("drop", self.n)
+
+    run()
+        val r: &Res = oi.map(x -> Res(x)).unwrap_or_else(() -> Res(9))
+
+        println("holds", r.n)
+
+    run()
+    """, "holds 3\ndrop 3\n")
+
+// ---- the place the expectation comes from ----------------------------------------------------------
+
+@test("an argument, a constructor's field, a function's result and an assignment each say '&T'")
+ohr_places() = ohr_prints(raw"""
+    struct Kept
+        thing: &Thing
+        used: bool
+
+    take(x: &Thing) -> int = x.n
+
+    give(h: Option[&Held]) -> &Thing = h.map(x -> x.thing).unwrap_or(t)
+
+    val k = Kept(nohold.map(h -> h.thing).unwrap_or(t), false)
+    var v: &Thing = t
+
+    v = held.map(h -> h.thing).unwrap_or(t)
+    println(k.thing.n, take(held.map(h -> h.thing).unwrap_or(t)), give(held).n, v.n)
+    """, "1 7 7 7\n")
+
+@test("the arms of an 'if' and of a 'match' are each a place that says '&T'")
+ohr_arms() = ohr_prints(raw"""
+    pick(n: int) -> &Thing = n match
+        0 -> t
+        1 -> held.map(h -> h.thing).unwrap_or(t)
+        _ -> if n > 5 then nohold.map(h -> h.thing).unwrap_or(t) else Thing(n)
+
+    println(pick(0).n, pick(1).n, pick(3).n, pick(9).n)
+    """, "1 7 3 1\n")
+
+@test("a closure with a block for a body settles it by its last line")
+ohr_block_body() = ohr_prints(raw"""
+    val k: &Thing = held.map(h ->
+        val inner = h.thing
+
+        inner.n += 1
+        inner
+    ).unwrap_or(t)
+
+    println(k.n)
+    """, "8\n")
+
+// ---- what the hint does decide ---------------------------------------------------------------------
+
+@test("a closure's literal takes the width the unwrapped value goes to")
+ohr_literal_width() = ohr_prints(raw"""
+    val a: u8 = oi.map(x -> 250).unwrap_or(0)
+    val b: long = oi.map(x -> 5000000000).unwrap_or(0)
+    val c: u8 = oi.and_then(x -> Some(251)).unwrap_or(0)
+    val d: f32 = oi.map(x -> 1.5).unwrap_or(0.0)
+    val e: long = oi.map(x -> x + 1).unwrap_or(0)
+    val f: Option[u8] = oi.map(x -> 252)
+
+    println(a + 5, b, c + 4, d, e, f.unwrap())
+    """, "255 5000000000 255 1.5 4 252\n")
+
+@test("a plain construction is boxed for the '&T', from a default and from a closure")
+ohr_boxed_value() = ohr_prints(raw"""
+    val empty: Option[&Thing] = None
+    val a: &Thing = empty.unwrap_or(Thing(2))
+    val b: &Thing = oi.map(x -> Thing(x)).unwrap_or(Thing(9))
+    val c: &Thing = oi.map(x -> Thing(x)) match
+        Some(v) -> v
+        None -> t
+    val d: &u8 = oi.map(x -> 200).unwrap_or(0)
+
+    println(a.n, b.n, c.n, *d)
+    """, "2 3 3 200\n")
+
+@test("a closure handing back an 'Option[T]' it was given keeps the 'T', which is boxed once unwrapped")
+ohr_value_option() = ohr_prints(raw"""
+    val plain: Option[Thing] = Some(Thing(6))
+    val k: &Thing = oi.and_then(x -> plain).unwrap_or(Thing(9))
+
+    println(k.n)
+    """, "6\n")
+
+@test("with no callable to say, a bare success half is the '&T' unless its bounds refuse one")
+ohr_no_callable() = ohr_prints(raw"""
+    zeroed[T: Zero]() -> Option[T] = Some(T.zero())
+
+    val a: &Thing = none().unwrap_or(t)
+    val b: &Thing = none().unwrap_or(Thing(4))
+    val c: &int = zeroed().unwrap()
+
+    println(a === t, b.n, *c)
+    """, "true 4 0\n")
+
+@test("a success half written around its parameter is matched under the box")
+ohr_wrapped_half() = ohr_prints(raw"""
+    struct Box[T]
+        v: T
+
+    boxed[T: Zero]() -> Option[Box[T]] = Some(Box(T.zero()))
+    kept[T: Zero]() -> Option[&Box[T]] = Some(Box(T.zero()))
+
+    val a: &Box[u8] = boxed().unwrap()
+    val b: &Box[u8] = kept().unwrap()
+
+    println(a.v, b.v)
+    """, "0 0\n")
+
+// ---- what is wrong, told in the program's own types ------------------------------------------------
+
+@test("a closure yielding something else is what the unwrapped value is told as")
+ohr_wrong_yield() = ohr_refuses(raw"""
+    val k: &Thing = held.map(h -> "s").unwrap_or("u")
+    """, "cannot initialize 'k': declared &Thing but the value is string")
+
+@test("a default of another type is refused at the '&T' the closure settled")
+ohr_wrong_default() = ohr_refuses(raw"""
+    val k: &Thing = held.map(h -> h.thing).unwrap_or("u")
+    """, "is &Thing, but string was given")
+
+@test("a '&sync T' is not taken where a '&T' is wanted, and both are named")
+ohr_wrong_kind() = ohr_refuses(raw"""
+    val s: &sync Thing = Thing(6)
+    val k: &Thing = oi.map(x -> s).unwrap()
+    """, "declared &Thing but the value is &sync Thing")
+
+@test("a mistake in the closure's body is told once, as itself")
+ohr_wrong_body()
+    if !aza_ready() then return
+
+    val said = aza_err(ohr_pre() + "val k: &Thing = held.map(h -> h.thong).unwrap_or(t)\n")
+
+    assert(said.index_of("has no field or property 'thong'").is_some(), said)
+    assert(said.index_of("callable").is_none(), said)
+end ohr_wrong_body

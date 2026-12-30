@@ -729,22 +729,46 @@ end fill_tparam_defaults
 
 // The success half of a declared `Option[T]` or `Result[T, E]` result, unified with what the value
 // unwrapped from it is wanted as. Any other result shape says nothing, and is left alone.
+//
+// **A half written as anything but a bare parameter is matched without the box**: `Option[Box[T]]`
+// unwrapped in a `&Box[int]` position is boxed there, so what the position says of `T` is under the
+// `&`. A half written `&K T` keeps it, the `K` being read off the reference.
 unify_payload(a: &Analysis, scope: Scope, result_ref: TypeRef, payload: Type,
               tparams: Buf[string], sub: *Buf[Binding])
+    val half = success_half(a, scope, result_ref)
+
+    if half.is_none() then return
+
+    val whole = *half.unwrap().kind match
+        NamedType(n, args) -> args.is_empty() && holds_string(tparams, n)
+        RefType(_, _, kind) -> kind != ""
+        _ -> false
+
+    val wanted = payload match
+        Ref(inner, _, _) -> if whole then payload else *inner
+        _ -> payload
+
+    unify(a, scope, half.unwrap(), wanted, tparams, sub)
+end unify_payload
+
+// What a declared `Option[T]` or `Result[T, E]` result carries on success, as it is written.
+success_half(a: &Analysis, scope: Scope, result_ref: TypeRef) -> Option[TypeRef]
     *result_ref.kind match
         NamedType(n, arg_refs) ->
-            if arg_refs.is_empty() then return
+            if arg_refs.is_empty() then return None
 
             val key = lookup_type_key(a, scope, n)
 
-            if key.is_none() then return
+            if key.is_none() then return None
 
             val k = key.unwrap()
 
-            if k == module_qualify("sysl", "Option") || k == module_qualify("sysl", "Result")
-                unify(a, scope, arg_refs[0], payload, tparams, sub)
+            if k == module_qualify("sysl", "Option") || k == module_qualify("sysl", "Result") then
+                return Some(arg_refs[0])
         _ -> ()
-end unify_payload
+
+    None
+end success_half
 
 solve_from_callables(a: &Analysis, scope: Scope, tparams: Buf[string],
                              bounds: Buf[NamedBounds], sub: *Buf[Binding])
