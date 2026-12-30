@@ -1,0 +1,697 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.replace_all
+
+// **A trait and a block that implements it are two authors, and a name one of them wrote never means
+// what the other calls by it** (`params_apart.sysl`). `impl Get[int, string] for B` of a `trait
+// Get[A, B]` is for the type `B`: its `self` is a `B` and not the `string` the block handed the
+// trait's parameter, and in a default the trait wrote `B` is still that parameter.
+//
+// Each program is run twice, `%B` standing for `B` -- the spelling the trait or the block's
+// parameter also has -- and then for `ZedB`, which nothing else is called. The two print the same.
+//
+// The cells: the subject a struct, an enum, a generic struct, an alias, a composed type; every
+// receiver, a property, a setter, an operator; the body, the signature, a parameter's default; a
+// default, a derived member, a supertrait, an object, a blanket, an associated type; the name a
+// type's, a constant's, a function's, a variant's; one file and two.
+
+private sna_ran(text: string) -> string
+    val root = azd_temp("sysl-sna")
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val (code, said) = azd_cli(["sysl", "build", s"$root/main.sysl", "-o", s"$root/built"])
+
+    if code != 0
+        remove_dir_all(root).unwrap_or(())
+        return said
+    end if
+
+    val ran = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end sna_ran
+
+// The program prints `expected` whichever way its names are spelled.
+private sna_same(text: string, expected: string)
+    if !azd_ready() then return
+
+    assert_eq(sna_ran(replace_all(text, "%", "Zed")), expected)
+    assert_eq(sna_ran(replace_all(text, "%", "")), expected)
+end sna_same
+
+@test("a struct implementing a trait whose parameter shares its name")
+sna_struct()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+        struct %B
+            n: int
+        impl Get[int, string] for %B
+            get(self, k: int) -> string = s"s${self.n + k}"
+        struct %A
+            n: int
+        impl Get[int, string] for %A
+            get(self, k: int) -> string
+                val z = %A(self.n + k)
+                s"a${z.n}"
+        println(%B(40).get(3), %A(1).get(2))
+        """, "s43 a3\n")
+
+@test("an enum as the subject")
+sna_enum()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+        enum %B
+            Lo
+            Hi(n: int)
+        impl Get[int, string] for %B
+            get(self, k: int) -> string = self match
+                Lo -> "lo"
+                Hi(n) -> s"hi${n + k}"
+        println(Hi(4).get(3))
+        """, "hi7\n")
+
+@test("a generic struct as the subject")
+sna_generic()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+        struct %B[T]
+            v: T
+            n: int
+        impl[T] Get[int, T] for %B[T]
+            get(self, k: int) -> T
+                val again: %B[T] = %B(self.v, k)
+                again.v
+        println(%B("x", 1).get(3), %B(2.5, 1).get(3))
+        """, "x 2.5\n")
+
+@test("an alias as the subject, and in the body")
+sna_alias()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+        struct Real
+            n: int
+        type %B = Real
+        impl Get[int, string] for %B
+            get(self, k: int) -> string
+                val o: %B = self
+                s"s${o.n + k}"
+        println(%B(40).get(3))
+        """, "s43\n")
+
+@test("a Buf, a slice and a tuple over the type")
+sna_composed()
+    sna_same(raw"""
+        import sysl.buf.{Buf, buf}
+        trait Get[A, B]
+            get(self, k: A) -> B
+        struct %B
+            n: int
+        struct %A
+            n: int
+        impl Get[usize, string] for Buf[%B]
+            get(self, k: usize) -> string = s"b${self[k].n}"
+        impl Get[usize, string] for []const %B
+            get(self, k: usize) -> string = s"l${self[k].n}"
+        impl Get[usize, string] for (%A, %B)
+            get(self, k: usize) -> string = s"t${self.0.n}${self.1.n}"
+        var b: Buf[%B] = buf()
+        b.push(%B(7))
+        b.push(%B(8))
+        val l = [%B(3), %B(4)]
+        val sl: []const %B = l
+        println(b.get(1).unwrap().n, sl.get(0), (%A(1), %B(2)).get(0))
+        """, "8 l3 t12\n")
+
+@test("every receiver, an associated function, a property and its setter")
+sna_recv()
+    sna_same(raw"""
+        trait Rw[A, B]
+            rd(&self, k: A) -> B
+            wr(*self, k: A) -> B
+            make(k: A) -> Self
+            name -> B
+            set name(v)
+        struct %B
+            n: int
+            s: string
+        impl Rw[int, string] for %B
+            rd(&self, k: int) -> string = s"r${self.n + k}"
+            wr(*self, k: int) -> string
+                self.n += k
+                s"w${self.n}"
+            make(k: int) -> %B = %B(k, "m")
+            name -> string = self.s
+            set name(v)
+                self.s = v + "!"
+        val r: &%B = %B(5, "q")
+        var v = %B.make(9)
+        println(r.rd(1), v.wr(2), v.name)
+        v.name = "t"
+        println(v.name, v.n)
+        """, "r6 w11 m\nt! 11\n")
+
+@test("the library's own traits: a subscript, its write and an operator")
+sna_ops()
+    sna_same(raw"""
+        struct %E
+            n: int
+        impl Index[int, string] for %E
+            index(self, k: int) -> string = s"i${self.n + k}"
+        struct %I
+            n: int
+            s: string
+        impl Index[int, string] for %I
+            index(self, k: int) -> string = s"${self.s}${self.n + k}"
+        impl IndexSet[int, string] for %I
+            index_set(*self, k: int, v: string)
+                self.n = k
+                self.s = v
+        struct %Out
+            n: int
+        impl Add[int, string] for %Out
+            add(self, o: int) -> string = s"+${self.n + o}"
+        var i = %I(1, "a")
+        i[5] = "z"
+        println(%E(4)[2], i[1], %Out(4) + 2)
+        """, "i6 z6 +6\n")
+
+@test("in a default the parameter is still the trait's")
+sna_default()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+            twice(self, k: A) -> (B, B)
+                val x: B = self.get(k)
+                (x, self.get(k))
+            size(self) -> usize = sizeof(B)
+        struct %B
+            n: int
+            m: int
+            o: int
+        impl Get[int, i8] for %B
+            get(self, k: int) -> i8 = i8(self.n + k)
+        struct Box[T]
+            v: T
+        impl[T] Get[int, %B] for Box[T]
+            get(self, k: int) -> %B = %B(k, k, k)
+        val t = %B(1, 2, 3).twice(4)
+        println(t.0, t.1, %B(1, 2, 3).size())
+        println(Box("s").twice(6).1.o, Box("s").size())
+        """, "5 5 1\n6 12\n")
+
+@test("a generic subject's default and its Self")
+sna_genericdefault()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+            twice(self, k: A) -> (B, B)
+                val x: B = self.get(k)
+                (x, self.get(k))
+            me(self) -> Self = self
+        struct %B[T]
+            v: T
+            n: int
+        impl[T] Get[int, i8] for %B[T]
+            get(self, k: int) -> i8 = i8(self.n + k)
+        val t = %B("x", 1).twice(4)
+        println(t.0, t.1, %B("y", 1).me().v)
+        """, "5 5 y\n")
+
+@test("a type the trait's file names, spelled as the block's parameter")
+sna_traitside()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+            side(self, x: %T) -> %T
+            made(self) -> int
+                val x = %T(7)
+                x.n
+        struct %T
+            n: int
+        struct Box[E]
+            v: E
+        impl[T] Get[int, T] for Box[T]
+            get(self, k: int) -> T = self.v
+            side(self, x) = x
+        println(Box("s").side(%T(3)).n, Box("s").made(), Box(2).get(1))
+        """, "3 7 2\n")
+
+@test("a member's own type parameter spelled as the trait's")
+sna_membertparam()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+            pick[U](self, k: A, u: U) -> U
+        struct S
+            n: int
+        impl Get[int, string] for S
+            get(self, k: int) -> string = "g"
+            pick[%A](self, k: int, u: %A) -> %A
+                val z: %A = u
+                z
+        println(S(1).pick(1, 2.5), S(1).pick(1, true))
+        """, "2.5 true\n")
+
+@test("another type of the name in a signature and a body")
+sna_othertype()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+            other(self, z: Pt) -> Pt
+        struct Pt
+            x: int
+        struct %A
+            n: int
+        type %B = Pt
+        struct S
+            n: int
+        impl Get[%A, string] for S
+            get(self, k: %A) -> string
+                val z: %A = k
+                s"${z.n}"
+            other(self, z: %B) -> %B = %B(z.x + 1)
+        struct S2
+            n: int
+        impl Get[int, %A] for S2
+            get(self, k: int) -> %A = %A(k + 1)
+            other(self, z: Pt) -> Pt = z
+        println(S(1).get(%A(5)), S(1).other(Pt(3)).x, S2(1).get(5).n)
+        """, "5 4 6\n")
+
+@test("a supertrait, a trait object and a bound")
+sna_super()
+    sna_same(raw"""
+        trait Base[A]
+            base(self, k: A) -> A
+        trait Get[A, B]: Base[string]
+            get(self, k: A) -> B
+            both(self, k: A) -> string = self.base("q")
+        struct %B
+            n: int
+        struct %A
+            n: int
+        impl Base[string] for %B
+            base(self, k: string) -> string = s"<$k${self.n}>"
+        impl Get[int, string] for %B
+            get(self, k: int) -> string = s"g${self.n + k}"
+        impl Base[string] for %A
+            base(self, k: string) -> string = s"[$k${self.n}]"
+        impl Get[int, string] for %A
+            get(self, k: int) -> string = s"g${self.n + k}"
+        use(o: &Get[int, string]) -> string = o.both(1)
+        gen[X: Get[int, string]](x: X) -> string = x.both(2)
+        println(use(%B(4)), gen(%B(4)), use(%A(4)), gen(%A(4)))
+        """, "<q4> <q4> [q4] [q4]\n")
+
+@test("a blanket block whose body names the type")
+sna_blanket()
+    sna_same(raw"""
+        trait Tag
+            tag(self) -> string
+        trait Get[A, B]
+            get(self, k: A) -> B
+            more(self, k: A) -> B = self.get(k)
+        struct %B
+            n: int
+        impl Tag for %B
+            tag(self) -> string = s"t${self.n}"
+        impl[T: Integer] Get[int, string] for T
+            get(self, k: int) -> string
+                val z = %B(k)
+                s"${self}${z.n}"
+        println(4.get(5), 4.more(6))
+        """, "45 46\n")
+
+@test("an associated type of the name")
+sna_assoc()
+    sna_same(raw"""
+        trait Get[A]
+            type B
+            get(self, k: A) -> Self::B
+            again(self, k: A) -> Self::B = self.get(k)
+        struct %B
+            n: int
+        struct %A
+            n: int
+        impl Get[int] for %B
+            type B = string
+            get(self, k: int) -> string = s"s${self.n + k}"
+        impl Get[int] for %A
+            type B = %B
+            get(self, k: int) -> %B = %B(self.n + k)
+        println(%B(4).get(5), %B(4).again(6), %A(4).again(6).n)
+        """, "s9 s10 10\n")
+
+@test("a value parameter and a constant of its name")
+sna_values()
+    sna_same(raw"""
+        const %N: int = 100
+        trait Rep[const N: int]
+            rep(self) -> int
+            dflt(self) -> int = N
+        struct S
+            n: int
+        impl Rep[3] for S
+            rep(self) -> int = %N + self.n
+        struct Q
+            n: int
+        impl Rep[4] for Q
+            rep(self) -> int
+                val %N = 9
+                %N + self.n
+        println(S(1).rep(), S(1).dflt(), Q(1).rep(), Q(1).dflt())
+        """, "101 3 10 4\n")
+
+@test("a member that leaves its types to the trait")
+sna_leftout()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+            pick[U](self, k: A, u: U, w: (A, U)) -> B
+        struct %A
+            n: int
+        struct %B
+            n: int
+        impl Get[int, string] for %B
+            get(self, k) = s"s${self.n + k}"
+            pick(self, k, u, w) = s"p${%A(self.n + k + w.0).n}"
+        println(%B(4).get(5), %B(4).pick(1, 2.5, (3, 4.5)))
+        """, "s9 p8\n")
+
+@test("a function of the name")
+sna_funcname()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+        struct S
+            n: int
+        %A(k: int) -> int = k * 2
+        impl Get[u8, string] for S
+            get(self, k: u8) -> string = s"${%A(300)}"
+        println(S(1).get(5))
+        """, "600\n")
+
+@test("the trait's parameter where the block's file has nothing of the name")
+sna_unshadowed()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+        struct S
+            n: int
+        impl Get[int, string] for S
+            get(self, k: A) -> B
+                val z: B = s"${self.n + k}"
+                z
+        println(S(1).get(5))
+        """, "6\n")
+
+@test("the block's bound names the type")
+sna_bounds()
+    sna_same(raw"""
+        trait Mk[X]
+            mk(self) -> X
+        trait Get[A, B]
+            get(self, k: A) -> B
+            more(self, k: A) -> B = self.get(k)
+        struct %B
+            n: int
+        struct M
+            n: int
+        impl Mk[%B] for M
+            mk(self) -> %B = %B(self.n)
+        struct Box[T]
+            v: T
+        impl[T: Mk[%B]] Get[int, string] for Box[T]
+            get(self, k: int) -> string = s"${self.v.mk().n + k}"
+        println(Box(M(4)).get(5), Box(M(4)).more(6))
+        """, "9 10\n")
+
+@test("an enum variant of the name")
+sna_variant()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+        enum Grade
+            %A
+            %B
+            Other
+        struct S
+            g: Grade
+        impl Get[int, string] for S
+            get(self, k: int) -> string
+                val best = %A
+                self.g match
+                    %A -> s"a${best == self.g}"
+                    %B -> s"b${best == self.g}"
+                    _ -> "o"
+        println(S(%A).get(1), S(%B).get(1), S(Other).get(1))
+        """, "atrue bfalse o\n")
+
+@test("a value parameter in a length")
+sna_sizes()
+    sna_same(raw"""
+        trait Rep[const N: usize, T]
+            rep(self, a: [N]T) -> T
+            first(self, a: [N]T) -> T = a[N - 1]
+            size(self) -> usize = N
+        struct %T
+            n: int
+        struct %N
+            n: int
+        struct Ring[const M: usize]
+            n: int
+        impl Rep[3, int] for %T
+            rep(self, a) = a[0] + self.n
+        impl Rep[2, %T] for %N
+            rep(self, a: [2]%T) -> %T = %T(a[1].n + self.n)
+        impl[const M: usize] Rep[M, %T] for Ring[M]
+            rep(self, a: [M]%T) -> %T = a[M - 1]
+        println(%T(1).rep([4, 5, 6]), %T(1).first([4, 5, 6]), %T(1).size())
+        println(%N(1).rep([%T(1), %T(8)]).n, %N(1).first([%T(1), %T(8)]).n, %N(1).size())
+        val r: Ring[2] = Ring(1)
+        val q: Ring[4] = Ring(1)
+        println(r.first([%T(1), %T(8)]).n, r.size(), q.size())
+        """, "5 6 3\n9 8 2\n8 2 4\n")
+
+@test("a type named as a parameter the member takes from the trait's")
+sna_tparamtaken()
+    sna_same(raw"""
+        trait Get[A]
+            pick[U](self, k: A, u: U) -> U
+            wrap[V: Display](self, v: V, k: A) -> string = s"$v"
+        struct %U
+            n: int
+        struct %A
+            n: int
+        struct %V
+            n: int
+        impl Get[int] for %U
+            pick(self, k, u) = if %U(self.n + k).n == 5 then u else u
+            override wrap(self, v, k) = s"${%V(k).n}$v"
+        println(%U(4).pick(1, "x"), %U(4).wrap(true, 9))
+        """, "x 9true\n")
+
+@test("a bounded block's default, by a call, a bound and an object")
+sna_boundeddef()
+    sna_same(raw"""
+        trait Mk[X]
+            mk(self) -> X
+        trait Get[A, B]
+            get(self, k: A) -> B
+            more(self, k: A) -> (B, Self) = (self.get(k), self)
+        struct %B
+            n: int
+        struct M
+            n: int
+        impl Mk[%B] for M
+            mk(self) -> %B = %B(self.n)
+        struct %A[T]
+            v: T
+        impl[T: Mk[%B]] Get[int, string] for %A[T]
+            get(self, k: int) -> string = s"${self.v.mk().n + k}"
+        gen[X: Get[int, string]](x: X) -> string = x.more(1).0
+        val o: &Get[int, string] = %A(M(9))
+        println(%A(M(4)).get(5), %A(M(4)).more(6).0, %A(M(4)).more(6).1.v.n, gen(%A(M(7))), o.get(2))
+        """, "9 10 4 8 11\n")
+
+@test("a layout query, a closure and an associated call")
+sna_defaultarg()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A, more: int = 3) -> B
+            fld(self) -> usize = 1
+        struct %B
+            n: int
+        impl Get[int, string] for %B
+            get(self, k: int, more: int) -> string = s"${self.n + k + more}"
+            override fld(self) -> usize = sizeof(%B) + sizeof([2]%B)
+        struct %A
+            n: int
+            twin(k: int) -> int = k + 1
+        impl Get[int, int] for %A
+            get(self, k: int, more: int) -> int
+                val f = (z: %A) -> z.n + %A.twin(k)
+                f(self)
+        println(%B(1).get(1), %B(1).fld(), %A(5).get(1))
+        """, "5 12 7\n")
+
+@test("a derived member")
+sna_derive()
+    sna_same(raw"""
+        trait Enc
+            enc(self, k: int) -> string
+            derive[T] enc(self: T, k: int) -> string = s"${sizeof(T)}:$k"
+        struct %T derives Enc
+            n: int
+            m: int
+        struct Two[%T] derives Enc
+            n: %T
+        val w: Two[%T] = Two(%T(1, 2))
+        println(%T(1, 2).enc(3), w.enc(4))
+        """, "8:3 8:4\n")
+
+@test("the block's own parameter spelled as a type of its file")
+sna_impltparam()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+            both(self, k: A) -> (B, B) = (self.get(k), self.get(k))
+        struct Box[T]
+            v: T
+        impl[%Q] Get[int, %Q] for Box[%Q]
+            get(self, k: int) -> %Q = self.v
+        struct Q
+            n: int
+        struct ZedQ
+            n: int
+        println(Box("s").get(1), Box(2).both(1).1, Q(1).n)
+        """, "s 2 1\n")
+
+@test("a constant and a type of the trait's file, spelled as the block's parameters")
+sna_traitfile()
+    sna_same(raw"""
+        const %N: usize = 9
+        struct %T
+            n: int
+        trait Get[A]
+            get(self, k: A) -> int
+            top(self) -> usize = %N
+            mk(self) -> %T = %T(5)
+        struct Box[E, const K: usize]
+            v: E
+        impl[T, const N: usize] Get[int] for Box[T, N]
+            get(self, k: int) -> int = int(N) + k
+        val b: Box[string, 4] = Box("x")
+        println(b.get(1), b.top(), b.mk().n)
+        """, "5 9 5\n")
+
+@test("the type inside a generic block that is not for it")
+sna_notself()
+    sna_same(raw"""
+        trait Get[A, B]
+            get(self, k: A) -> B
+        struct %B
+            n: int
+        struct S[T]
+            v: T
+        impl[T] Get[int, string] for S[T]
+            get(self, k: int) -> string
+                twice(z: %B) -> %B = %B(z.n * 2)
+                var h = %B(k)
+                val p: *%B = &h
+                val q: Option[%B] = Some(%B(3))
+                s"${twice(*p).n}${q.unwrap().n}"
+        println(S("x").get(5))
+        """, "103\n")
+
+@test("a parameter's default the trait wrote")
+sna_paramdefault()
+    sna_same(raw"""
+        trait Pad[T: Zero]
+            pad(self, x: int, step: T = T.zero()) -> T
+            lead(self, step: T = T.zero()) -> T = step
+        struct %T
+            n: int
+        impl Pad[f64] for %T
+            pad(self, x: int, step: f64) -> f64 = step + 1.5
+        struct Box[E]
+            v: E
+        impl[E] Pad[i8] for Box[E]
+            pad(self, x, step) = step + 2
+        gen[P: Pad[f64]](p: P) -> f64 = p.pad(1)
+        println(%T(1).pad(3), %T(1).pad(3, 2.0), %T(1).lead(), gen(%T(2)), Box("x").pad(1), Box("x").lead())
+        """, "1.5 3.5 0 1.5 2 0\n")
+
+// The trait in a module of its own, whose file declares a `T` and a `Base` the block's file also has.
+@test("a trait in another module, whose names the block's file has too")
+sna_two_files()
+    if !azd_ready() then return
+
+    val lib = azd_temp("sysl-sna-lib")
+    val prog = azd_temp("sysl-sna-prog")
+
+    make_dir_all(s"$lib/pk").unwrap()
+    write_text(s"$lib/pk/pk.sysl", raw"""
+        module pk
+        const Base: int = 7
+        struct T
+            n: int
+        enum Kind
+            Plain
+            Rich
+        trait Pad[A]
+            pad(self, x: A, step: int = Base, k: Kind = Plain) -> int
+            mk(self) -> T = T(5)
+            tee(self, t: T) -> T
+            cell -> T
+            set cell(v)
+        """).unwrap()
+    write_text(s"$prog/main.sysl", raw"""
+        import pk.{Pad, Kind}
+        const Base: int = 100
+        struct A
+            n: int
+        struct Box[E]
+            v: E
+            t: pk.T
+        impl[T] Pad[int] for Box[T]
+            pad(self, x: int, step: int, k: Kind) -> int = x + step + (if k == Kind.Plain then 0 else 1000)
+            tee(self, t: pk.T) -> pk.T = pk.T(t.n + 1)
+            cell -> pk.T = self.t
+            set cell(v)
+                self.t = v
+        impl Pad[int] for A
+            pad(self, x: int, step: int, k: Kind) -> int = self.n + x + step
+            tee(self, t: pk.T) -> pk.T = t
+            cell -> pk.T = pk.T(self.n)
+            set cell(v)
+                self.n = v.n
+        var b = Box("s", pk.T(1))
+        var a = A(1)
+        b.cell = pk.T(8)
+        a.cell = pk.T(9)
+        println(b.pad(1), a.pad(1), a.pad(1, 2), b.tee(pk.T(3)).n, b.mk().n, b.cell.n, a.cell.n, b.t.n)
+        """).unwrap()
+
+    val (code, said) = azd_cli(["sysl", "build", s"$prog/main.sysl", "--lib", lib, "-o", s"$prog/built"])
+
+    assert(code == 0, said)
+
+    val ran = capture(s"$prog/built", [], "", [], true).unwrap().text
+
+    remove_dir_all(lib).unwrap_or(())
+    remove_dir_all(prog).unwrap_or(())
+    assert_eq(ran, "8 17 12 4 5 8 9 8\n")
+end sna_two_files
