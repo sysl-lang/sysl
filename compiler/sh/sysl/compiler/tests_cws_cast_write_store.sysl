@@ -1,0 +1,401 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{Search, cstring}
+
+// **A store of a type that holds no count changes a reference where its pointer was cast from the
+// reference's storage** (`borrowing.sysl`'s `StoreCasts`). A `*u64` made of a `*&Item` swaps two
+// references as a `*&Item` does: the object a walk is reading, uncounted, moves into a cell that is then
+// let go of, and is freed under the reader.
+//
+// The axes: where the cast is and where the store is (the reader, a callee, one each side), where the
+// pointer waits between them (a local, a field, a module variable), what it was cast to (an integer, a
+// byte, an array, a struct, another reference), how (one step, two, through a read-only pointer, in a
+// generic, of the address of a `ref`), what stores (an assignment, an atomic, C, the library), what the
+// storage was of (the reference, the object holding it), and which check leaves the count off (a local,
+// an argument). Every program runs optimized and under AddressSanitizer. The count checks at the end are
+// the other half: a store through a pointer never cast from such storage costs a walk nothing.
+
+private extern "setenv" cws_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" cws_c_unsetenv(name: *u8) -> int
+
+private cws_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end cws_ready
+
+private struct CwsRun
+    ok: bool
+    out: string
+    err: string
+    hooks: usize
+
+private cws_run(text: string, level: string, asan: bool) -> CwsRun
+    val root = make_temp_dir("sysl-cws").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    if asan then cws_c_setenv(name.ptr, flags.ptr, 1) else force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    if asan then cws_c_unsetenv(name.ptr) else force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return CwsRun(false, failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> CwsRun(false, "could not be started", "", 0)
+        Ok(o) -> CwsRun(o.status.ok(), o.text, o.err.unwrap_or(""), hooks)
+end cws_run
+
+// Printed exactly `expected` optimized, giving back all it allocated, and under AddressSanitizer with
+// the instrumentation in the binary.
+private cws_prints(text: string, expected: string)
+    if !cws_ready() then return
+
+    val asan = cws_run(text, "0", true)
+
+    assert(asan.ok, s"asan: ${asan.out}${asan.err}\n$text")
+    assert(asan.hooks > 0, "the AddressSanitizer build carries no instrumentation")
+    assert_eq(asan.out, expected, text)
+
+    val run = cws_run(text, "2", false)
+
+    assert(run.ok, s"${run.out}${run.err}")
+    assert_eq(run.out, expected, text)
+    assert(alloc_count_reported(run.err) == 0, run.err)
+end cws_prints
+
+// -- the programs ---------------------------------------------------------------------------------
+
+private cws_head() -> string = """
+    import sysl.raw.ptr_cast
+
+    struct Item
+        v: int
+        w: int
+
+    struct Cell
+        item: &Item
+        name: string
+
+    struct Hold
+        c: &Cell
+
+    @noinline
+    item(v: int) -> &Item = Item(v, v)
+
+    @noinline
+    cell(v: int) -> &Cell = Cell(item(v), s"a name long enough to be on the heap: $v")
+
+    // Lets go of the cell the store swapped into, and fills what that freed.
+    @noinline
+    let_go(h: &Hold) -> int
+        h.c = cell(99)
+        val x = item(55)
+        val y = item(56)
+        val z = cell(57)
+        x.v + y.v + z.item.v - 57
+
+    @noinline
+    exchange(p: *u64, q: *u64)
+        val t = *p
+        *p = *q
+        *q = t
+
+    @noinline
+    bytewise(p: *u8, q: *u8, n: usize)
+        for i in 0..<n
+            val t = p[i]
+            p[i] = q[i]
+            q[i] = t
+
+    """
+
+private cws_main() -> string = """
+    run()
+        val a: &Cell = cell(1)
+        val h: &Hold = Hold(cell(2))
+        println(walk(a, h), a.item.v)
+
+    run()
+    """
+
+// A walk that reads `a.item` into a local, runs `body`, lets go of what `h` holds, and reads the local.
+private cws_local(body: string, before: string = "") -> string =
+    cws_head() + before + "\n@noinline\nwalk(a: &Cell, h: &Hold) -> int\n    val cur = a.item\n" + body +
+        "    val z = let_go(h)\n    cur.v * 1000 + z\n\n" + cws_main()
+
+// The same of an argument: `read` is lent `a.item`.
+private cws_lent(body: string, before: string = "") -> string =
+    cws_head() + before + "\n@noinline\nread(x: &Item, a: &Cell, h: &Hold) -> int\n" + body +
+        "    val z = let_go(h)\n    x.v * 1000 + z\n\n" +
+        "@noinline\nwalk(a: &Cell, h: &Hold) -> int = read(a.item, a, h)\n\n" + cws_main()
+
+private cws_both(body: string, before: string = "")
+    cws_prints(cws_local(body, before), "1111 2\n")
+    cws_prints(cws_lent(body, before), "1111 2\n")
+
+// `ex`, which swaps what two `*ty` point at.
+private cws_ex(ty: string) -> string =
+    s"\n@noinline\nex(p: *$ty, q: *$ty)\n    val t = *p\n    *p = *q\n    *q = t\n"
+
+// The two cells' references cast to `p` and `q`.
+private cws_cast(ty: string) -> string =
+    s"    val p: *$ty = ptr_cast(&a.item)\n    val q: *$ty = ptr_cast(&h.c.item)\n"
+
+private cws_call(f: string) -> string = s"    $f(ptr_cast(&a.item), ptr_cast(&h.c.item))\n"
+
+private cws_two() -> string = "\nstruct Two\n    lo: u32\n    hi: u32\n"
+
+// -- where the cast and the store are -------------------------------------------------------------
+
+@test("the cast in the reader and the store in a function it calls")
+cws_store_in_callee() = cws_both(cws_call("exchange"))
+
+@test("the cast and the store in the reader")
+cws_store_inline() = cws_both(cws_cast("u64") + "    val t = *p\n    *p = *q\n    *q = t\n")
+
+@test("the cast in a function the reader calls, the store in one that calls")
+cws_cast_in_callee() =
+    cws_both("    swap_items(&a.item, &h.c.item)\n",
+             "\n@noinline\nswap_items(x: *&Item, y: *&Item) = exchange(ptr_cast(x), ptr_cast(y))\n")
+
+@test("the cast in a generic, of a pointer to its parameter")
+cws_cast_in_generic() =
+    cws_both("    swap_any(&a.item, &h.c.item)\n",
+             "\n@noinline\nswap_any[T](x: *T, y: *T) = bytewise(ptr_cast(x), ptr_cast(y), sizeof(T))\n")
+
+@test("the pointer kept in a module variable, and in a field from before the read")
+cws_pointer_kept()
+    cws_both("    keep(a, h)\n    exchange(gp, gq)\n",
+             "\nvar gp: *u64 = null\nvar gq: *u64 = null\n\n@noinline\nkeep(a: &Cell, h: &Hold)\n" +
+             "    gp = ptr_cast(&a.item)\n    gq = ptr_cast(&h.c.item)\n")
+
+    cws_prints(cws_head() + """
+        struct Kept
+            p: *u64
+            q: *u64
+
+        @noinline
+        read(a: &Cell, h: &Hold, k: &Kept) -> int
+            val cur = a.item
+            exchange(k.p, k.q)
+            val z = let_go(h)
+            cur.v * 1000 + z
+
+        walk(a: &Cell, h: &Hold) -> int = read(a, h, Kept(ptr_cast(&a.item), ptr_cast(&h.c.item)))
+
+        """ + cws_main(), "1111 2\n")
+end cws_pointer_kept
+
+// -- what the pointer was cast to -----------------------------------------------------------------
+
+@test("a cast to a usize, to bytes, to an array of bytes and to a struct of integers")
+cws_cast_to()
+    cws_both(cws_call("ex"), cws_ex("usize"))
+    cws_both("    bytewise(ptr_cast(&a.item), ptr_cast(&h.c.item), 8)\n")
+    cws_both(cws_call("ex"), cws_ex("[8]u8"))
+    cws_both(cws_call("ex"), cws_two() + cws_ex("Two"))
+
+@test("a store to a part of what the pointer was cast to")
+cws_cast_to_part()
+    cws_both(cws_cast("[8]u8") + "    bytewise(&(*p)[0], &(*q)[0], 8)\n")
+    cws_both(cws_cast("Two") + "    ex(&p.lo, &q.lo)\n    ex(&p.hi, &q.hi)\n", cws_two() + cws_ex("u32"))
+
+@test("a cast to a pointer to a reference of another type")
+cws_cast_to_other_reference() =
+    cws_both(cws_call("ex"), "\nstruct Other\n    k: int\n" + cws_ex("&Other"))
+
+// -- how it was cast, and of what -----------------------------------------------------------------
+
+@test("a cast in two steps, and one through a read-only pointer")
+cws_cast_in_steps()
+    for step in ["u8", "const u8"]
+        cws_both(cws_cast(step) + "    exchange(ptr_cast(p), ptr_cast(q))\n")
+
+@test("a cast of the address of the whole object holding the reference")
+cws_cast_of_object() = cws_both("    exchange(ptr_cast(&*a), ptr_cast(&*h.c))\n")
+
+@test("a cast of the address of a 'ref' standing on the reference")
+cws_cast_of_ref() =
+    cws_both("    if true\n        ref r = a.item\n        ref s = h.c.item\n        exchange(ptr_cast(&r), ptr_cast(&s))\n")
+
+// -- what stores ----------------------------------------------------------------------------------
+
+@test("a store through a view made over the storage, and by the library's copy")
+cws_view()
+    cws_both(cws_cast("u64") + "    ex(p[0..<1], q[0..<1])\n",
+             "\n@noinline\nex(xs: []u64, ys: []u64)\n    val t = xs[0]\n    xs[0] = ys[0]\n    ys[0] = t\n")
+    cws_both(cws_cast("u8") + "    var t: [8]u8 = [0; 8]\n    copy(t[..], p[0..<8])\n" +
+             "    copy(p[0..<8], q[0..<8])\n    copy(q[0..<8], t[..])\n", "\nimport sysl.slices.copy\n")
+
+@test("a store C makes")
+cws_foreign()
+    for f in ["memcpy", "memmove"]
+        cws_both(cws_cast("u8") + "    var t = 0u64\n    val tp: *u8 = ptr_cast(&t)\n" +
+                 s"    $f(tp, p, 8)\n    $f(p, q, 8)\n    $f(q, tp, 8)\n",
+                 s"\nextern $f(to: *u8, from: *const u8, n: usize) -> *u8\n")
+
+@test("an atomic exchange")
+cws_atomic() = cws_both(cws_cast("u64") + "    *q = atomic_swap(p, *q, Relaxed)\n", "\nimport sysl.sync.*\n")
+
+// -- what is counted ------------------------------------------------------------------------------
+
+@test("a string lent out of a field whose bytes are swapped")
+cws_string() =
+    cws_prints(cws_head() + """
+        @noinline
+        read(cur: string, a: &Cell, h: &Hold) -> string
+            bytewise(ptr_cast(&a.name), ptr_cast(&h.c.name), sizeof(string))
+            val z = let_go(h)
+            s"$cur|$z"
+
+        @noinline
+        walk(a: &Cell, h: &Hold) -> string = read(a.name, a, h)
+
+        """ + cws_main(), "a name long enough to be on the heap: 1|111 1\n")
+
+// -- what costs nothing ---------------------------------------------------------------------------
+
+private cws_ir(text: string) -> string
+    val root = make_temp_dir("sysl-cws").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None, "0") match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end cws_ir
+
+// How many times `name`'s body takes a count.
+private cws_retains(text: string, name: string) -> usize
+    var inside = false
+    var found = false
+    var n: usize = 0
+    val out = cws_ir(text)
+
+    for line in lines_of(out)
+        if line.starts_with("define ") && line.contains(s"@$name$$$$sysl")
+            inside = true
+            found = true
+        elif line == "}"
+            inside = false
+        elif inside && line.contains("call void @arc.retain")
+            n += 1
+        end if
+
+    assert(found, s"no definition of '$name' in:\n$out")
+    n
+end cws_retains
+
+// A walk's counts, reading a local and lending an argument, with `body` in it and `before` ahead.
+private cws_costs(body: string, before: string = "") -> (usize, usize) =
+    (cws_retains(cws_local(body, before), "walk"), cws_retains(cws_lent(body, before), "walk"))
+
+private cws_plain() -> string = "    var m = 1u64\n    var n = 2u64\n    exchange(&m, &n)\n"
+
+private cws_plain_bytes() -> string =
+    "    var m: [8]u8 = [1; 8]\n    var n: [8]u8 = [2; 8]\n    bytewise(&m[0], &n[0], 8)\n"
+
+@test("a store through a pointer never cast from counted storage takes no count")
+cws_ordinary_is_free()
+    if !cws_ready() then return
+
+    val none = cws_costs("")
+
+    assert_eq(cws_costs(cws_plain()), none, "a u64")
+    assert_eq(cws_costs(cws_plain_bytes()), none, "bytes")
+
+    // The check can see a count: this is the walk the fix is for.
+    assert_eq(cws_costs(cws_call("exchange")), (none.0 + 1, none.1 + 1), "a cast one")
+end cws_ordinary_is_free
+
+@test("nor one through a pointer cast from storage of integers, or of nothing")
+cws_plain_casts_are_free()
+    if !cws_ready() then return
+
+    val none = cws_costs("")
+
+    assert_eq(cws_costs("    var m = 1u64\n    var n = 2u64\n    bytewise(ptr_cast(&m), ptr_cast(&n), 8)\n"), none,
+              "a local's")
+    assert_eq(cws_costs("    bytewise(ptr_cast(&a.item.v), ptr_cast(&h.c.item.v), 4)\n"), none, "a field's")
+end cws_plain_casts_are_free
+
+// A program pays for the cast it makes: at the type it was made to, for the references it was made from.
+@test("a cast elsewhere costs a walk nothing at another type, of other storage, or only to read")
+cws_cast_elsewhere()
+    if !cws_ready() then return
+
+    val none = cws_costs("")
+
+    // To a `*u16`, where the walk's callee writes a `u64`.
+    assert_eq(cws_costs(cws_plain() + "    val seen = other(&a.item)\n",
+                        "\n@noinline\nother(p: *&Item) -> bool\n    val q: *u16 = ptr_cast(p)\n    *q == 7\n"), none,
+              "another type")
+
+    // Of a reference to something else.
+    assert_eq(cws_costs(cws_plain(), "\nstruct Far\n    n: int\n\nstruct Holds\n    f: &Far\n\n" +
+                        "@noinline\nfar(x: &Holds, y: &Holds) = exchange(ptr_cast(&x.f), ptr_cast(&y.f))\n\n" +
+                        "far(Holds(Far(1)), Holds(Far(2)))\n"), none, "other storage")
+
+    // To a `*const u8`, which nothing can write through, beside writes of bytes.
+    assert_eq(cws_costs(cws_plain_bytes() + "    val seen = peek(ptr_cast(&a.item))\n",
+                        "\n@noinline\npeek(p: *const u8) -> bool = p[0] == 7\n"), none, "read only")
+end cws_cast_elsewhere
+
+// `is_null` and a reference's own `hash` read the reference as an address and make no pointer of it. A
+// `Buf` and a `Map` ask `is_null` of their storage at nearly every call.
+@test("asking whether a reference is null, or for its hash, beside writes of bytes costs a walk nothing")
+cws_address_reads_are_free()
+    if !cws_ready() then return
+
+    val none = cws_costs("")
+    val asks = [
+        ("is_null", "    if is_null(h.c) then return 0\n"),
+        ("hash", "    if h.c.hash() == 0 then return 0\n"),
+        ("a buffer", "    var b: Buf[&Cell] = buf()\n    if b.len() != 0 then return 0\n"),
+    ]
+
+    for ask in asks
+        assert_eq(cws_costs(ask.1 + cws_plain_bytes(), "\nimport sysl.buf.*\n"), none, ask.0)
+end cws_address_reads_are_free
+
+// The program's own casts count as before where such a question is asked of the same reference, and where
+// what the question answers is only the way to the cast.
+@test("a cast of an object whose reference is also asked whether it is null, and for its hash")
+cws_cast_beside_address_reads()
+    val swap = "bytewise(ptr_cast(&*a), ptr_cast(&*h.c), sizeof(usize))\n"
+
+    cws_both("    if is_null(a) || is_null(h.c) then return 0\n    " + swap)
+    cws_both("    if a.hash() == 0 && h.c.hash() == 0 then return 0\n    " + swap)
+    cws_both("    if !is_null(h.c)\n        val p: *const u8 = ptr_cast(&*a)\n" +
+             "        val q: *const u8 = ptr_cast(&*h.c)\n        bytewise(ptr_cast(p), ptr_cast(q), sizeof(usize))\n")
+end cws_cast_beside_address_reads
