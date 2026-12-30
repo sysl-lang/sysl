@@ -1543,8 +1543,12 @@ main()
 
 One implementation that can hold the address — a `*int` field, a closure, an object of a trait that
 can — makes every object of the trait able to; a generic trait is asked at its own arguments. A closure
-behind a `&Fn` may hold anything, and so may every object in a build that does not see every table —
-`build-lib`, and `build-c`, whose C half can be handed an object made where the build cannot look:
+behind a `&Fn` may hold anything, and so may every object in a build that does not see every table:
+`build-lib`, and `build-c` where an object can come in from C. Nothing C can write is an object, and an
+`opaque struct` is a handle only the archive can make, so one comes in only through a signature C shares
+— an `@export`, an exported or foreign variable, an `extern` the archive calls — over a struct that holds
+an object and is not opaque. An archive with no such signature sees every table, and is checked as the
+same source is by `build`. What refuses here is one implementation that holds an address:
 
 ```sysl
 trait Shape
@@ -6847,7 +6851,8 @@ What a compiler maintainer needs and a program rarely meets:
   in the frame holding the ref or view as much as of one deep in a callee (a `Display` rendered
   through `*Writer` under `map_err`). A call through a closure names no body even there, since nothing
   in its type says what it captured. **A library's
-  build** (`build-lib`, `build-c`) may be handed an object whose table it never saw, so there such a
+  build** (`build-lib`) may be handed an object whose table it never saw, and so may an archive
+  (`build-c`) whose signatures let an object in from C, so there such a
   call could run anything, as a call through a pointer. A foreign function may call back into whatever
   C can enter — an `@export`, a `@section` function, one whose address is taken, one with a foreign
   convention — so it reaches those and all module storage. The standard library's own `extern`s are
