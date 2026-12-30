@@ -1,9 +1,9 @@
 module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.{make_temp_dir, remove_file, walk, write_text}
+import sysl.fs.{is_link, make_temp_dir, metadata, read_link, remove_dir_all, walk, write_text}
 import sysl.process.capture
-import sysl.text.{split, str_builder, to_lower, Search}
+import sysl.text.{join, split, str_builder, to_lower, Search}
 
 // The content hash a fetched package is held to.
 //
@@ -48,16 +48,127 @@ private val DigestBatch: usize = 256
 // remote names that differ between two clones of the very same commit, so including it would make the
 // hash of an honest fetch depend on how it was fetched. `.sysl/` is what building the package leaves
 // beside it, so a package that has been built would otherwise hash differently from the same one fresh.
+//
+// **A symbolic link to a file is listed as the file**, by the digest of the contents it leads to. Any
+// other link -- to a directory, to nothing, round to itself -- is never followed: its line opens with
+// `link:` and the digest of the target as the link writes it (`listed_link`).
 tree_hash(root: string) -> Result[string, string]
     val paths = hashed_files(root)?
-    val digests = digests_of(paths)?
+    var read: Buf[string] = buf()
+    var links: Buf[Option[string]] = buf()
+
+    for file in paths
+        val link = listed_link(root, file)?
+
+        if link.is_none() then read.push(file)
+
+        links.push(link)
+
+    val digests = digests_of(read)?
     var listing = str_builder()
+    var next: usize = 0
 
     for i in 0..<paths.len()
-        listing.push(s"${digests[i]}  ${relative_to(root, paths[i])}\n")
+        val first = links[i] match
+            Some(target) -> LinkPrefix + digest_of_text(target)?
+            None ->
+                next += 1
+                digests[next - 1]
+
+        listing.push(s"$first  ${relative_to(root, paths[i])}\n")
 
     Ok(DigestPrefix + digest_of_text(listing.finish())?)
 end tree_hash
+
+// What the line of a link that is not read through opens with. No digest holds a `:`, so the line is
+// none a regular file could have, whatever the file holds.
+private val LinkPrefix: string = "link:"
+
+// The target of an entry the listing gives by its target, or `None` for one it gives by its contents.
+//
+// **Such a link is refused where it leads out of the package.** What it leads to is no part of what was
+// published, so no hash could cover it, and it differs from machine to machine; the walk for sources and
+// `embed_dir` follow a link to a directory, and would compile it into the program. Where a link leads is
+// worked out from the package's own links (`leads_out`), so the answer is one answer on every machine.
+private listed_link(root: string, file: string) -> Result[Option[string], string]
+    if !is_link(file) then return Ok(None)
+
+    metadata(file) match
+        Ok(m) -> if !m.is_dir() then return Ok(None)
+        Err(_) -> ()
+
+    val name = relative_to(root, file)
+
+    val target = read_link(file) match
+        Ok(t) -> t
+        Err(why) -> return Err(s"cannot hash the link '$name': ${why.message()}")
+
+    if file == root || leads_out(root, name, target)
+        return Err(s"cannot hash '$name' — it is a link to '$target', which leads out of the package, " +
+                   "and what a package is built from has to be inside it")
+
+    Ok(Some(target))
+end listed_link
+
+// How many links are followed on the way to one target before it is taken to lead round in a circle.
+private val LinkHops: usize = 40
+
+// Whether a link at `name`, a path below `root`, leads out of the tree by way of `target`. Every link
+// met on the way is followed in its turn, as the system follows it, so one that leaves by way of another
+// is seen; a name that is not there is stepped over, and a circle leads nowhere.
+private leads_out(root: string, name: string, target: string) -> bool
+    if target.starts_with("/") then return true
+
+    var at: Buf[string] = buf()
+    var left: Buf[string] = buf()
+    var hops: usize = 0
+
+    for part in split(parent_of(name).unwrap_or(""), "/")
+        if part != "" then at.push(part)
+
+    push_reversed(&left, target)
+
+    while !left.is_empty()
+        val part = left.pop().unwrap()
+
+        if part == "" || part == "." then continue
+
+        if part == ".."
+            if at.is_empty() then return true
+
+            at.truncate(at.len() - 1)
+            continue
+        end if
+
+        val full = join_path(join_path(root, join(at.view(), "/")), part)
+
+        if !is_link(full)
+            at.push(part)
+            continue
+        end if
+
+        hops += 1
+
+        if hops > LinkHops then return false
+
+        read_link(full) match
+            Ok(on) ->
+                if on.starts_with("/") then return true
+
+                push_reversed(&left, on)
+            Err(_) -> at.push(part)
+    end while
+
+    false
+end leads_out
+
+// The parts of a path onto a stack, so that the first is the next one off.
+private push_reversed(stack: *Buf[string], written: string)
+    val parts = split(written, "/")
+
+    for i in 0..<parts.len
+        stack.push(parts[parts.len - 1 - i])
+end push_reversed
 
 // Every file under `root` that the hash covers, in the order the listing wants -- which is the order
 // of their *relative* paths, since that is what the definition sorts by and the two orders are not
@@ -222,12 +333,16 @@ end hex_digest
 
 // The digest of a string, by way of a file, since the utilities read files.
 private digest_of_text(text: string) -> Result[string, string]
-    val file = make_temp_dir("sysl-sum") match
+    val dir = make_temp_dir("sysl-sum") match
         Err(_) -> return Err("cannot hash: there is nowhere to write a listing")
-        Ok(dir) -> s"$dir/listing"
+        Ok(made) -> made
+
+    val file = s"$dir/listing"
 
     write_text(file, text) match
-        Err(_) -> return Err("cannot hash: a listing could not be written")
+        Err(_) ->
+            remove_dir_all(dir).unwrap_or(())
+            return Err("cannot hash: a listing could not be written")
         Ok(_) -> ()
 
     var one: Buf[string] = buf()
@@ -236,7 +351,7 @@ private digest_of_text(text: string) -> Result[string, string]
 
     val answered = digests_of(one)
 
-    remove_file(file).unwrap_or(())
+    remove_dir_all(dir).unwrap_or(())
     answered.map(got -> got[0])
 end digest_of_text
 
