@@ -272,8 +272,7 @@ bfv_trait_arguments()
                       "is not borrowed: a reference made here, at 21:45")
 end bfv_trait_arguments
 
-// An archive may be handed an object whose table it never saw, so the same bodies a program follows
-// are not followed there -- by the header's analysis and by the archive's.
+// The same bodies built as an archive, whose one export takes and answers numbers.
 private bfv_archive() -> string = bfv_head() + """
     via(p: &Pair, f: &Fn(&Pair) -> &Leaf) -> &Leaf = f(p)
     dyn_get(x: &Get) -> &Leaf = x.get()
@@ -282,10 +281,32 @@ private bfv_archive() -> string = bfv_head() + """
     use_both(n: int) -> int = via(Pair(Leaf(n), Leaf(2)), (q) -> q.a).v + dyn_get(A(Leaf(3))).v
     """
 
-@test("in an archive a call through a closure or a trait object is not borrowed")
-bfv_archive_opaque()
+// An export through which C hands over an object, whose table the archive never saw.
+private bfv_door() -> string = """
+
+    struct Held
+        x: &Get
+
+    @export("use_held")
+    use_held(h: *Held) -> int = dyn_get(h.x).v
+    """
+
+// No object enters from C, so the archive follows the calls as a program does -- in the header's
+// analysis and in the archive's.
+@test("in an archive no object enters, a call through a closure or a trait object is followed")
+bfv_archive_closed()
     for command in ["emit-header", "emit-llvm"]
         bfv_run(command, bfv_archive()) match
+            None -> ()
+            Some((_, notes, file)) ->
+                assert_eq(bfv_line(notes, file, "17:1"), "'via' answers a place of 'p': p.a" + bfv_unshared())
+                assert_eq(bfv_line(notes, file, "18:1"), "'dyn_get' answers a place of 'x': x.leaf" + bfv_unshared())
+end bfv_archive_closed
+
+@test("in an archive an object can enter, a call through a closure or a trait object is not borrowed")
+bfv_archive_opaque()
+    for command in ["emit-header", "emit-llvm"]
+        bfv_run(command, bfv_archive() + bfv_door()) match
             None -> ()
             Some((_, notes, file)) ->
                 if command == "emit-header"
