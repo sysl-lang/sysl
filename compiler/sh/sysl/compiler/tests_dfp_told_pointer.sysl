@@ -1,0 +1,484 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.cstring
+
+private extern "setenv" dfp_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" dfp_c_unsetenv(name: *u8) -> int
+
+// **A raw pointer into an array literal, stored through a pointer the body does not plainly say is module storage's**
+// (`keeps_given.sysl`): one a function pointer or a `*Fn` answered, and one a callee left in a local it was lent.
+// `reference/memory.md § A borrowed pointer cannot escape` is the specification.
+//
+// The axes: **what holds the function** (a local, one given another in a branch or a loop, a choice, a field, a
+// parameter) x **how it is held** (`*Fn`, a function pointer, a closure that captures nothing); and **what the callee
+// does** (swaps, sets, resets, through another callee, a generic, one assignment of two) x **how often** x **what it is
+// lent** (locals, fields). Each shape is refused where what is stored through is certain to be module storage, and
+// accepted where it is, or may be, the frame's own or a node the program allocated.
+
+private val dfp_prelude = raw"""
+    import sysl.raw.ptr_cast
+
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    struct Desk
+        f: *Fn() -> *Head
+        n: int
+
+    struct Maker
+        f: *extern() -> *Head
+
+    extern "malloc" c_malloc(n: usize) -> *u8
+    extern "free" c_free(p: *Head) -> unit
+
+    var pooled: Head = Head(null, 1)
+    var lasting: Head = Head(null, 5)
+    var by: []Head = []
+
+    node() -> *Head
+        val p = ptr_cast[*Head](c_malloc(16))
+
+        p.next = null
+        p.word = 7
+        p
+
+    cur() -> *Head = &pooled
+    cur2() -> *Head = &lasting
+    same(h: *Head) -> *Head = h
+    link(o: *Head, p: *Head) = o.next = p
+
+    swaps(a: **Head, b: **Head)
+        val t = *a
+
+        *a = *b
+        *b = t
+
+    swaps_by_another(a: **Head, b: **Head) = swaps(b, a)
+
+    swaps_at_once(a: **Head, b: **Head)
+        *a, *b = *b, *a
+
+    swap_any[T](a: *T, b: *T)
+        val t = *a
+
+        *a = *b
+        *b = t
+
+    set(a: **Head, h: *Head) = *a = h
+    reset(a: **Head) = *a = &pooled
+
+    maybe(c: bool, a: **Head, b: **Head)
+        if c then swaps(a, b)
+
+    """
+
+private val dfp_home = "    var home: []Head = [Head(null, 5); 4]\n"
+
+private val dfp_two = dfp_home + "    var near = Head(null, 2)\n    var q: *Head = &near\n    var r: *Head = &pooled\n"
+
+struct DfpRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private dfp_run(text: string, level: string) -> DfpRun
+    val root = make_temp_dir("sysl-dfp").unwrap()
+
+    write_text(s"$root/main.sysl", dfp_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    dfp_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    dfp_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return DfpRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> DfpRun(false, "could not be started", hooks)
+        Ok(o) -> DfpRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end dfp_run
+
+// Prints `want` at both ends of the optimizer under AddressSanitizer, with the instrumentation in the binary.
+private dfp_sound(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization]
+        val got = dfp_run(text, level)
+
+        assert(got.ok, s"-O$level: $text${got.out}")
+        assert_eq(got.out, want, s"-O$level: $text")
+        assert(got.hooks > 0, s"-O$level: not instrumented")
+    end for
+end dfp_sound
+
+// Each program refused, in the words the same store is refused in where it is written to module storage's address.
+private dfp_refused(cells: []const (string, string))
+    if xvr_no_library() then return
+
+    for (text, place) in cells
+        val got = dfp_run(text, "0")
+        val want = s"'&home[0]' is the address of an array literal in 'run', and it is stored in '$place', which 'run' " +
+            "cannot show is its own storage — store the value itself, or storage that lasts"
+
+        assert(!got.ok && got.out.contains(want), text + got.out)
+    end for
+end dfp_refused
+
+private dfp_body(body: string) -> string = "run()\n" + dfp_home + body + "\nmain() = run()\n"
+private dfp_pair(body: string) -> string = "run()\n" + dfp_two + body + "\nmain() = run()\n"
+
+// -- a function a variable holds --
+
+@test("module storage a *Fn answers is stored through no more than its address is")
+dfp_fn_answer()
+    dfp_refused([(dfp_body("    val q = cur()\n    q.next = &home[0]\n"), "q.next"),
+                 (dfp_body("    val f: *Fn() -> *Head = cur\n    val q = f()\n    q.next = &home[0]\n"), "q.next"),
+                 (dfp_body("    val f: *Fn() -> *Head = cur\n    f().next = &home[0]\n"), "f().next"),
+                 (dfp_body("    val f: *Fn() -> *Head = () -> &pooled\n    f().next = &home[0]\n"), "f().next"),
+                 (dfp_body("    val f = &cur\n    val q = f()\n    q.next = &home[0]\n"), "q.next"),
+                 // Taken back on some ways out only, or given another pointer into the same array.
+                 (dfp_body("    val f: *Fn() -> *Head = cur\n    val q = f()\n    q.next = &home[0]\n" +
+                           "    if home[0].word == 5 then return ()\n    q.next = null\n"), "q.next"),
+                 (dfp_body("    val f: *Fn() -> *Head = cur\n    val q = f()\n    q.next = &home[0]\n" +
+                           "    q.next = &home[1]\n"), "q.next")])
+
+    if xvr_no_library() then return
+
+    val handed = dfp_run(dfp_body("    val f: *Fn() -> *Head = cur\n    link(f(), &home[0])\n"), "0")
+
+    assert(!handed.ok && handed.out.contains("'link' keeps its parameter 'p' (it is stored in 'o.next'), and '&home[0]' " +
+                                             "is the address of an array literal in 'run'"), handed.out)
+end dfp_fn_answer
+
+@test("and so is what a variable that holds one of several answers, where each answers module storage")
+dfp_fn_of_several() =
+    dfp_refused([(dfp_body("    var f: *Fn() -> *Head = cur\n    if home[0].word == 5 then f = cur2\n" +
+                           "    f().next = &home[0]\n"), "f().next"),
+                 (dfp_body("    var f = &cur\n    if home[0].word == 5 then f = &cur2\n    f().next = &home[0]\n"), "f().next"),
+                 (dfp_body("    val f: *Fn() -> *Head = if home[0].word == 5 then cur else cur2\n" +
+                           "    f().next = &home[0]\n"), "f().next"),
+                 (dfp_body("    val f = home[0].word match\n        5 -> &cur\n        _ -> &cur2\n" +
+                           "    f().next = &home[0]\n"), "f().next"),
+                 (dfp_body("    var f = &cur\n    for i in 0..<2\n        f().next = &home[0]\n        f = &cur2\n"), "f().next"),
+                 (dfp_body("    var f: *Fn() -> *Head = node\n    f = cur\n    f().next = &home[0]\n"), "f().next")])
+
+@test("and what one in a field, or handed in as a parameter, answers")
+dfp_fn_elsewhere() =
+    dfp_refused([(dfp_body("    val d = Desk(cur, 1)\n    d.f().next = &home[0]\n"), "d.f().next"),
+                 (dfp_body("    var d = Desk(node, 1)\n    d.f = cur\n    val q = d.f()\n    q.next = &home[0]\n"), "q.next"),
+                 (dfp_body("    val d = Maker(&cur)\n    val f = d.f\n    f().next = &home[0]\n"), "f().next"),
+                 ("run(f: *Fn() -> *Head)\n" + dfp_home + "    f().next = &home[0]\nmain() = run(cur)\n", "f().next"),
+                 ("run(f: *extern() -> *Head)\n" + dfp_home + "    f().next = &home[0]\nmain() = run(&cur)\n", "f().next"),
+                 ("run(f: *extern() -> *Head)\n" + dfp_home + "    f().next = &home[0]\n" +
+                  "via(g: *extern() -> *Head) = run(g)\nmain()\n    via(&cur)\n    run(&cur2)\n", "f().next")])
+
+@test("a function that may answer the frame's own or a node is accepted, however the variable came by it")
+dfp_fn_neighbours()
+    dfp_sound(raw"""
+    own()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val f: *Fn(*Head) -> *Head = same
+
+        f(&near).next = &home[0]
+        println(near.next.word)
+
+    a_node()
+        var home: []Head = [Head(null, 5); 4]
+        val f: *Fn() -> *Head = node
+        val n = f()
+
+        n.next = &home[0]
+        println(n.next.word)
+        c_free(n)
+
+    either(c: bool)
+        var home: []Head = [Head(null, 5); 4]
+        var f: *Fn() -> *Head = cur
+
+        if c then f = node
+
+        val n = f()
+
+        n.next = &home[0]
+        println(n.next.word)
+        c_free(n)
+
+    replaced()
+        var home: []Head = [Head(null, 5); 4]
+        var f: *Fn() -> *Head = cur
+        var d = Desk(cur, 1)
+
+        f = node
+        d.f = node
+
+        val n = f()
+        val m = d.f()
+
+        n.next = &home[0]
+        m.next = &home[1]
+        println(n.next.word, m.next.word)
+        c_free(n)
+        c_free(m)
+    end replaced
+
+    round()
+        var home: []Head = [Head(null, 5); 4]
+        var f = &cur
+
+        for i in 0..<2
+            val n = f()
+
+            if n.word == 7
+                n.next = &home[0]
+                println(n.next.word)
+                c_free(n)
+            end if
+
+            f = &node
+        end for
+    end round
+
+    handed(f: *extern() -> *Head)
+        var home: []Head = [Head(null, 5); 4]
+        val n = f()
+
+        if n.word == 7
+            n.next = &home[0]
+            println(n.next.word)
+            c_free(n)
+    end handed
+
+    kept()
+        var home: []Head = [Head(null, 5); 4]
+        val f: *Fn() -> *Head = cur
+        val q = f()
+
+        by = home
+        q.next = &home[0]
+
+    lasts()
+        var home: []Head = [Head(null, 5); 4]
+        val f: *Fn() -> *Head = cur
+
+        f().next = &lasting
+        home[0].next = f()
+        println(home[0].next.word)
+
+    taken_back()
+        var home: []Head = [Head(null, 5); 4]
+        val f: *Fn() -> *Head = cur
+        val q = f()
+        val was = q.next
+
+        q.next = &home[0]
+        println(q.next == &home[0])
+        q.next = null
+        q.next = &home[1]
+        q.next = was
+    end taken_back
+
+    main()
+        own()
+        a_node()
+        either(true)
+        replaced()
+        round()
+        handed(&node)
+        handed(&cur)
+        kept()
+        println(pooled.next.word)
+        lasts()
+        taken_back()
+        println(pooled.next == &lasting)
+    """, "5\n5\n5\n5 5\n5\n5\n5\n1\ntrue\ntrue\n")
+end dfp_fn_neighbours
+
+// -- a pointer a callee leaves in a local it is lent --
+
+@test("a pointer to module storage that a callee swapped into a local is stored through no more than its address is")
+dfp_swapped()
+    dfp_refused([(dfp_pair("    swaps(&q, &r)\n    q.next = &home[0]\n"), "q.next"),
+                 (dfp_pair("    swaps_by_another(&q, &r)\n    q.next = &home[0]\n"), "q.next"),
+                 (dfp_pair("    swaps_at_once(&q, &r)\n    q.next = &home[0]\n"), "q.next"),
+                 (dfp_pair("    swap_any(&q, &r)\n    q.next = &home[0]\n"), "q.next"),
+                 (dfp_pair("    q, r = r, q\n    q.next = &home[0]\n"), "q.next"),
+                 (dfp_pair("    set(&q, &pooled)\n    q.next = &home[0]\n"), "q.next"),
+                 (dfp_pair("    reset(&q)\n    q.next = &home[0]\n"), "q.next")])
+
+    if xvr_no_library() then return
+
+    val handed = dfp_run(dfp_pair("    swaps(&q, &r)\n    link(q, &home[0])\n"), "0")
+
+    assert(!handed.ok && handed.out.contains("'link' keeps its parameter 'p' (it is stored in 'o.next'), and '&home[0]' " +
+                                             "is the address of an array literal in 'run'"), handed.out)
+end dfp_swapped
+
+@test("and so where it was swapped more than once, in a field, before a loop, or came of a function pointer")
+dfp_swapped_more() =
+    dfp_refused([(dfp_pair("    swaps(&q, &r)\n    swaps(&q, &r)\n    r.next = &home[0]\n"), "r.next"),
+                 (dfp_pair("    swaps(&q, &r)\n    swaps(&q, &r)\n    swaps(&r, &q)\n    q.next = &home[0]\n"), "q.next"),
+                 (dfp_pair("    var p = Pair(&near, &pooled)\n    swaps(&p.near, &p.far)\n    p.near.next = &home[0]\n"),
+                  "p.near.next"),
+                 (dfp_pair("    var p = Pair(&near, &pooled)\n    p.near = null\n    p.far.next = &home[0]\n"), "p.far.next"),
+                 (dfp_pair("    swaps(&q, &r)\n    for i in 0..<2\n        q.next = &home[0]\n"), "q.next"),
+                 (dfp_pair("    val f: *Fn() -> *Head = cur\n    r = f()\n    swaps(&q, &r)\n    q.next = &home[0]\n"),
+                  "q.next")])
+
+@test("the other of the two, one swapped back, and one that may be a node are accepted")
+dfp_swap_neighbours()
+    dfp_sound(raw"""
+    frame_only()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        var far = Head(null, 3)
+        var q: *Head = &near
+        var r: *Head = &far
+
+        swaps(&q, &r)
+        q.next = &home[0]
+        println(far.next.word, near.next == null)
+    end frame_only
+
+    other()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        var q: *Head = &near
+        var r: *Head = &pooled
+
+        swaps(&q, &r)
+        r.next = &home[0]
+        swaps_by_another(&q, &r)
+        q.next = &home[1]
+        swaps_at_once(&q, &r)
+        r.next = &home[2]
+        swap_any(&q, &r)
+        q.next = &home[3]
+        println(near.next == &home[3], q.word, r.word)
+    end other
+
+    back()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        var q: *Head = &near
+        var r: *Head = &pooled
+
+        swaps(&q, &r)
+        swaps(&q, &r)
+        q.next = &home[0]
+
+        for i in 0..<2
+            swaps(&q, &r)
+
+        q.next = &home[1]
+        swaps(&q, &q)
+        q.next = &home[2]
+        maybe(false, &q, &r)
+        q.next = &home[3]
+        swaps(&q, &r)
+        q = &near
+        q.next = &home[0]
+        println(near.next == &home[0])
+    end back
+
+    taken_back()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        var q: *Head = &near
+        var r: *Head = &pooled
+
+        swaps(&q, &r)
+        q.next = &home[0]
+        println(q.next.word)
+        q.next = null
+    end taken_back
+
+    fields()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        var p = Pair(&near, &pooled)
+
+        swaps(&p.near, &p.far)
+        p.far.next = &home[0]
+        println(near.next.word)
+
+    a_node()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val n = node()
+        var q: *Head = &near
+        var r: *Head = n
+
+        swaps(&q, &r)
+        q.next = &home[0]
+        println(n.next.word)
+        c_free(n)
+    end a_node
+
+    set_own()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        var q: *Head = null
+
+        set(&q, &near)
+        q.next = &home[0]
+        println(near.next.word)
+
+    lasts()
+        var near = Head(null, 2)
+        var q: *Head = &near
+        var r: *Head = &pooled
+
+        swaps(&q, &r)
+        q.next = &lasting
+
+    kept()
+        var home: []Head = [Head(null, 6); 4]
+        var near = Head(null, 2)
+        var q: *Head = &near
+        var r: *Head = &pooled
+
+        by = home
+        swaps(&q, &r)
+        q.next = &home[0]
+    end kept
+
+    main()
+        frame_only()
+        other()
+        back()
+        fields()
+        a_node()
+        set_own()
+        taken_back()
+        println(pooled.next == null)
+        lasts()
+        println(pooled.next.word)
+        kept()
+        println(pooled.next.word)
+    """, "5 true\ntrue 2 1\ntrue\n5\n5\n5\n5\ntrue\n5\n6\n")
+end dfp_swap_neighbours
