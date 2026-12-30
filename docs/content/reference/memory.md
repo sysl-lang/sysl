@@ -6395,15 +6395,17 @@ free one**: the loop already holds the sequence's storage, so `x` reads the elem
 as a borrowed parameter does, and an iteration costs no retain and no release. The body qualifies when
 everything in it could sit in a function that releases nothing — reads, arithmetic, a `match`, nested
 loops, and calls to functions that release nothing and write only their own locals, or that cannot
-reach storage of the element's type or of the sequence's — and its writes land only in `var`s of the
+reach storage of the element's type or of the sequence's, or, where the sequence is a `Buf`, that
+overwrite no element of a buffer or an array of the same type, even if they push onto the buffer or
+replace it — and its writes land only in `var`s of the
 function's own. The parts a pattern in the header binds, and a `val` copying a field of `x` held by
 value, are lent with it.
 
 Keeping `x` is not a reason to count it: a `break x`, a `return x` or a copy into a `var` takes the
 count where it keeps the value. A count per element stays where the body could free an element under
 the name — storing `x` in module storage or another value's field, a `push`, a closure built in the
-body, an assignment to `x` or to a part, a write to the array being walked, or a call that may write
-the buffer or anything holding an element.
+body, an assignment to `x` or to a part, a write to the array being walked, or a call that may
+overwrite or take out an element of the buffer, or that runs code the compiler cannot see.
 
 ```sysl
 import sysl.buf.{Buf, buf}

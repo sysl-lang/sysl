@@ -81,7 +81,17 @@ The building blocks are already there; none covers these shapes.
   refuses a body that releases an `Element` it holds even though that release frees nothing anyone
   else holds.
 - **`lent_element`** lends a `for` variable and the bindings that copy a part of it, where the body
-  is inert. Its emitter path (`e.lent_decls`, `own_slot` skipped, keeps materialised by
+  is inert and each call in it passes one of three questions, cheapest first: it is inert; it is
+  `untouched_by` every type the sequence is made of; or, **where the sequence is a `Buf`'s own storage**
+  (`walks_buffer`: `for x in b`, `b.view()`, `b.view_mut()`, none reached through a `&sync`), its
+  edge-write summary (§4.2) leaves the elements where they are (`leaves_elements`). The third is sound
+  because the loop's view holds a count of the storage itself, so no chain to it has to stay intact: the
+  callee may push onto the buffer (a growth finds a second holder and copies the elements out) or
+  replace it. What would free an element is a write of its slot, so the summary must not be opaque, must
+  not hold *(slot of `E`)*, must not write through a pointer to a type that lays out an `E` or that an
+  `E` lays out, and must not read the count of a part of an `E` (nor, a trait object being on either
+  side, of any reference). Any other sequence — a view of an array in an object, or of a pointer — may
+  count nothing, and keeps the first two questions. Its emitter path (`e.lent_decls`, `own_slot` skipped, keeps materialised by
   `retain_moving`) is the one R1 reuses.
 - **`arc_elide` / `arc_cover`** cancel pairs inside a window with no release, no count read and no
   suspension, on the IR. A loop-carried `var` (`x_tail`) has no window: its retain is in one trip,
@@ -159,6 +169,8 @@ own body holds it (`opaque_in`) — the words `--explain-borrows` will quote. A 
     object, which nothing holds by value), or storage reached through a **pointer, a view or a `ref`**,
     whose container cannot be named: that adds the written type to `within`;
   - it also writes every counted edge of the value it overwrites (`by_value_parts`);
+  - **a store to an element of a fixed array, or of a value holding one, also writes *(slot of `E`)***:
+    a view of the array reads its elements by that key and names no field the array is in;
 - **`within`**: a type written through a pointer, view or `ref`. It meets an edge whose held value
   lays that type out by value (`*p = None` with `p: *Option[&Node]` meets `(Node, next)` and
   `(Holder, inner)` where `inner: Inner` holds one). Every pointer write is noted counted or not, and
