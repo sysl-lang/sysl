@@ -1,0 +1,563 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **What a local was last given**, for the questions a refusal is held to (`plainly_module`, `module_address`), where
+// what gives it is not written there:
+//
+// - a callee that is lent its address (`swaps(&q, &r)`) leaves in it a value of its own finding, one it was handed, or
+//   one that was in another local it is lent (`left_by`);
+// - a variable that holds a function may hold any it is given, here or by a caller (`functions_held`).
+//
+// Each answer is one that holds however the body runs, or none.
+
+// -- a local, or a field of one --
+
+// A value a local was last given, and where. Asked of a field, `whole` says it is the local's and not the field's.
+struct Given
+    value: TExpr
+    steps: Buf[BodyStep]
+    whole: bool
+end Given
+
+// Whether a place is the local `name` itself, or its field `field` where that is not -1.
+private is_place(place: TExpr, name: string, field: int) -> bool = *place.kind match
+    TLoad(n, _) -> field < 0 && n == name
+    TField(r, i, _) -> field >= 0 && i == field && pointee(texpr_type(r)).is_none() && is_place(r, name, -1)
+    _ -> false
+
+// Whether a place is in what the local holds in place, and may be in its field `field` where that is not -1.
+private overlaps(place: TExpr, name: string, field: int) -> bool = *place.kind match
+    TLoad(n, _) -> n == name
+    TField(r, i, _) ->
+        if pointee(texpr_type(r)).is_some() then false
+        else if field >= 0 && *r.kind is TLoad(n, _) then n == name && i == field
+        else overlaps(r, name, field)
+    TIndex(r, _, _) -> is_array_type(texpr_type(r)) && overlaps(r, name, field)
+    _ -> false
+
+// Whether a statement may change it: it writes it, or lends its address.
+private changes(s: TStmt, name: string, field: int) -> bool
+    val found: &Counted = Counted(0)
+    val meets = (place: TExpr) -> if overlaps(place, name, field) then found.n = found.n + 1
+
+    walk_stmt(s, TWalk(false, x -> *x.kind match
+        TStore(place, _, _, _) -> meets(place)
+        TUpdate(place, _, _, _, _, _, _) -> meets(place)
+        TAddrOf(place, _) -> meets(place)
+        _ -> (), w -> meets(w.place), t -> t match
+            TRefDecl(_, _, place) -> meets(place)
+            _ -> ()))
+
+    found.n > 0
+end changes
+
+// The value a statement that is one plain store, or several at once, puts in the one place `is_it` picks out.
+private put_in(s: TStmt, is_it: &Fn(TExpr) -> bool) -> Option[TExpr]
+    if as_store(s) is Some(st) then return if is_it(st.0) then Some(st.1) else None
+
+    s match
+        TMultiAssign(writes) ->
+            for w in writes
+                if is_it(w.place) then return if w.dispatch.is_none() && w.op == "=" then Some(w.value) else None
+        _ -> ()
+
+    None
+end put_in
+
+// What a local, or its field `field`, was last given before a place in a body, and where, with nothing between that may
+// have given it another.
+last_given(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], name: string, field: int = -1) -> Option[Given]
+    // A closure that captured it may give it another wherever it is run.
+    if closure_assigns(cx, f, name) then return None
+
+    var level = steps.len()
+
+    while level > 0
+        level -= 1
+
+        val s = steps[level]
+        var i = s.at
+
+        while i > 0
+            i -= 1
+
+            val item = s.items[i]
+
+            if item is TVarDecl(n, _, init, _) && n == name then return Some(Given(init, up_to(steps, level, i), true))
+
+            if put_in(item, place -> is_place(place, name, field)) is Some(v)
+                return Some(Given(v, up_to(steps, level, i), field < 0))
+
+            if field >= 0 && put_in(item, place -> is_place(place, name, -1)) is Some(v)
+                return Some(Given(v, up_to(steps, level, i), true))
+
+            if !changes(item, name, field) then continue
+
+            return left_by_call(cx, f, item, name, field) match
+                Some(v) -> Some(Given(v, up_to(steps, level, i), field < 0))
+                None -> None
+        end while
+
+        if s.looped
+            for item in s.items
+                if changes(item, name, field) then return None
+    end while
+
+    None
+end last_given
+
+up_to(steps: Buf[BodyStep], level: usize, at: usize) -> Buf[BodyStep]
+    var out: Buf[BodyStep] = buf()
+
+    for i in 0..<level
+        out.push(steps[i])
+
+    out.push(BodyStep(steps[level].items, at, steps[level].looped))
+    out
+end up_to
+
+// -- what a callee leaves in a local it is lent --
+
+// What is left, in terms of the caller's: an address of module storage, the argument `j`, or what was in the storage
+// the argument `j` points at.
+private enum Left
+    LeftModule(e: TExpr)
+    LeftHanded(j: usize)
+    LeftHeld(j: usize)
+end Left
+
+// The call a statement is, or gives a local the answer of.
+private call_in(s: TStmt) -> Option[(string, Buf[TExpr])]
+    val e = s match
+        TExprStmt(x) -> x
+        TVarDecl(_, _, init, _) -> init
+        _ -> return None
+
+    *e.kind match
+        TCall(name, args, _, _) -> Some((name, args))
+        _ -> None
+end call_in
+
+// What a statement that calls a function with the local's address leaves in it, as an expression read before the call.
+// Nothing else may hold the address: every callee lent it does no more with it than read and write there.
+private left_by_call(cx: &KeepsCx, f: TFunc, s: TStmt, name: string, field: int) -> Option[TExpr]
+    val call = call_in(s)
+
+    if call.is_none() then return None
+
+    val args = call.unwrap().1
+    var at = args.len()
+
+    for i in 0..<args.len()
+        if *args[i].kind is TAddrOf(place, _) && is_place(place, name, field) then at = i
+
+    if at == args.len() || !lent_to_calls(cx, f, s, name, field) then return None
+
+    left_in_deref(cx, call.unwrap().0, at, 0) match
+        Some(LeftModule(e)) -> Some(e)
+        Some(LeftHanded(j)) -> Some(args[j])
+        Some(LeftHeld(j)) -> *args[j].kind match
+            TAddrOf(place, _) -> Some(place)
+            _ -> None
+        None -> None
+end left_by_call
+
+// Whether the address of a local is taken only to be handed to callees that keep to what it points at, and once in the
+// statement `s`.
+private lent_to_calls(cx: &KeepsCx, f: TFunc, s: TStmt, name: string, field: int) -> bool
+    val taken: &Counted = Counted(0)
+    val lent: &Counted = Counted(0)
+    val here: &Counted = Counted(0)
+
+    walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
+        TAddrOf(place, _) -> if overlaps(place, name, field) then taken.n = taken.n + 1
+        TCall(callee, args, _, _) ->
+            for i in 0..<args.len()
+                if *args[i].kind is TAddrOf(place, _) && overlaps(place, name, field) && keeps_to(cx, callee, i, 0)
+                    lent.n = lent.n + 1
+        _ -> (), w -> (), t -> t match
+            TRefDecl(_, _, place) -> if overlaps(place, name, field) then taken.n = taken.n + 1
+            _ -> ()))
+
+    if taken.n != lent.n then return false
+
+    walk_stmt(s, expr_walk(false, x ->
+        if *x.kind is TAddrOf(place, _) && overlaps(place, name, field) then here.n = here.n + 1))
+    here.n == 1
+end lent_to_calls
+
+// Whether a place is what the local `name`, a pointer, points at, or is held in place there.
+private at_deref(place: TExpr, name: string) -> bool = *place.kind match
+    TDeref(op, _) -> loads(op, name)
+    TField(r, _, _) -> pointee(texpr_type(r)).is_none() && at_deref(r, name)
+    TIndex(r, _, _) -> is_array_type(texpr_type(r)) && at_deref(r, name)
+    _ -> false
+
+private is_deref(e: TExpr, name: string) -> bool = *e.kind match
+    TDeref(op, _) -> loads(op, name)
+    _ -> false
+
+private loads(e: TExpr, name: string) -> bool = *e.kind match
+    TLoad(n, _) -> n == name
+    _ -> false
+
+// Whether a callee reads and writes what its parameter `i` points at and does nothing else with it, nor any it hands
+// it to.
+private keeps_to(cx: &KeepsCx, name: string, i: usize, depth: int) -> bool
+    val found = cx.find(name)
+
+    if found.is_none() || depth > 3 then return false
+
+    val f = found.unwrap()
+
+    if f.marks.is_async() || i >= f.params.len() then return false
+
+    val p = f.params[i].0
+    val all: &Counted = Counted(0)
+    val fine: &Counted = Counted(0)
+
+    walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
+        TLoad(n, _) -> if n == p then all.n = all.n + 1
+        TDeref(_, _) -> if is_deref(x, p) then fine.n = fine.n + 1
+        TAddrOf(place, _) -> if at_deref(place, p) || overlaps(place, p, -1) then all.n = all.n + 1
+        TCall(callee, args, _, _) ->
+            for k in 0..<args.len()
+                if loads(args[k], p) && keeps_to(cx, callee, k, depth + 1) then fine.n = fine.n + 1
+        _ -> (), w -> (), t -> t match
+            TRefDecl(_, _, place) -> if at_deref(place, p) then all.n = all.n + 1
+            _ -> ()))
+
+    all.n == fine.n && !written_in(f, p)
+end keeps_to
+
+// What a callee leaves where its parameter `i` points, once it has run to its end. Every parameter it is lent a local by
+// is taken to point at a local of its own, which the caller sees to.
+private left_in_deref(cx: &KeepsCx, name: string, i: usize, depth: int) -> Option[Left]
+    val found = cx.find(name)
+
+    if found.is_none() || depth > 3 then return None
+
+    val f = found.unwrap()
+
+    if f.marks.is_async() || i >= f.params.len() then return None
+
+    val items = with_result(f.body.stmts, f.body.result)
+
+    for s in items
+        if may_leave(s) then return None
+
+    var steps: Buf[BodyStep] = buf()
+
+    steps.push(BodyStep(items, items.len(), false))
+    deref_given(cx, f, steps, i, depth)
+end left_in_deref
+
+// What is where a parameter points, before a place in the callee's body.
+private deref_given(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], i: usize, depth: int) -> Option[Left]
+    val p = f.params[i].0
+    var level = steps.len()
+
+    while level > 0
+        level -= 1
+
+        val s = steps[level]
+        var k = s.at
+
+        while k > 0
+            k -= 1
+
+            if put_in(s.items[k], place -> is_deref(place, p)) is Some(v)
+                return value_left(cx, f, up_to(steps, level, k), v, depth)
+
+            if changes_deref(s.items[k], p)
+                return handed_on(cx, f, up_to(steps, level, k), s.items[k], p, depth)
+        end while
+
+        if s.looped
+            for item in s.items
+                if changes_deref(item, p) then return None
+    end while
+
+    Some(LeftHeld(i))
+end deref_given
+
+// Whether a statement may write where a pointer points: it does anything with it but read there.
+private changes_deref(s: TStmt, p: string) -> bool
+    val all: &Counted = Counted(0)
+    val read: &Counted = Counted(0)
+    val writes = (place: TExpr) -> if at_deref(place, p) then all.n = all.n + 1
+
+    walk_stmt(s, TWalk(false, x -> *x.kind match
+        TLoad(n, _) -> if n == p then all.n = all.n + 1
+        TDeref(_, _) -> if is_deref(x, p) then read.n = read.n + 1
+        TStore(place, _, _, _) -> writes(place)
+        TUpdate(place, _, _, _, _, _, _) -> writes(place)
+        TAddrOf(place, _) -> writes(place)
+        _ -> (), w -> writes(w.place), t -> t match
+            TRefDecl(_, _, place) -> writes(place)
+            _ -> ()))
+
+    all.n > read.n
+end changes_deref
+
+// The same where the statement hands the pointer on to another callee, once.
+private handed_on(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], s: TStmt, p: string, depth: int) -> Option[Left]
+    val call = call_in(s)
+    val uses: &Counted = Counted(0)
+
+    if call.is_none() then return None
+
+    walk_stmt(s, expr_walk(false, x -> if loads(x, p) then uses.n = uses.n + 1))
+
+    if uses.n != 1 then return None
+
+    val args = call.unwrap().1
+
+    for j in 0..<args.len()
+        if !loads(args[j], p) then continue
+
+        return left_in_deref(cx, call.unwrap().0, j, depth + 1) match
+            Some(LeftModule(e)) -> Some(LeftModule(e))
+            Some(LeftHanded(m)) -> value_left(cx, f, steps, args[m], depth + 1)
+            Some(LeftHeld(m)) -> *args[m].kind match
+                TAddrOf(place, _) -> value_left(cx, f, steps, place, depth + 1)
+                TLoad(n, _) -> param_index(f, n) match
+                    Some(q) -> deref_given(cx, f, steps, q, depth + 1)
+                    None -> None
+                _ -> None
+            None -> None
+    end for
+
+    None
+end handed_on
+
+// The place of a parameter that is never given another value.
+private param_index(f: TFunc, name: string) -> Option[usize]
+    for i in 0..<f.params.len()
+        if f.params[i].0 == name then return if written_in(f, name) then None else Some(i)
+
+    None
+end param_index
+
+private value_left(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], v: TExpr, depth: int) -> Option[Left]
+    if depth > 8 then return None
+
+    *v.kind match
+        TLoad(name, _) -> last_given(cx, f, steps, name) match
+            Some(g) -> value_left(cx, f, g.steps, g.value, depth + 1)
+            None -> param_index(f, name) match
+                Some(j) -> Some(LeftHanded(j))
+                None -> None
+        TDeref(op, _) -> *op.kind match
+            TLoad(name, _) -> param_index(f, name) match
+                Some(j) -> deref_given(cx, f, steps, j, depth + 1)
+                None -> None
+            _ -> None
+        // Either is an address of module storage wherever it is read, by a name every body knows it by.
+        TAddrOf(_, _) -> if module_address(cx, f, v, 0) then Some(LeftModule(v)) else None
+        TCall(_, _, _, _) -> if module_address(cx, f, v, 0) then Some(LeftModule(v)) else None
+        _ -> None
+end value_left
+
+// -- the functions a variable may hold --
+
+// **Whether a call through a function pointer, a `*Fn` or a `&Fn` answers an address of module storage whichever of the
+// functions it may hold it calls.**
+pointer_answers_module(cx: &KeepsCx, f: TFunc, call: TExpr, callee: TExpr, depth: int) -> bool
+    functions_held(cx, f, steps_to(f, node_id(call)), callee, depth) match
+        Some(names) ->
+            for n in names
+                if !answers_module(cx, n, depth + 1) then return false
+
+            !names.is_empty()
+        None -> false
+end pointer_answers_module
+
+// Every function a value may be, where the program says so: what it was last given, or everything it is ever given. The
+// body a closure is run by stands for the closure.
+functions_held(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: int) -> Option[Buf[string]]
+    if depth > 8 then return None
+
+    *e.kind match
+        TFuncAddr(name, _, _) -> Some(one_name(name))
+        TErase(v, _, _) ->
+            literal_base(texpr_type(v)) match
+                Some(base) -> Some(one_name(closure_body_name(base)))
+                None -> functions_held(cx, f, steps, v, depth + 1)
+        TIf(_, yes, no, _) ->
+            if yes.result.is_none() || no.is_none() || no.unwrap().result.is_none() then return None
+
+            // What a branch does first may give a local another value, so each is asked of all it is ever given.
+            var ways: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
+
+            ways.push((f, buf(), yes.result.unwrap()))
+            ways.push((f, buf(), no.unwrap().result.unwrap()))
+            held_by_all(cx, ways, depth)
+        TMatch(_, arms, _) ->
+            var ways: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
+
+            for a in arms
+                if a.body.result.is_none() then return None
+
+                ways.push((f, buf(), a.body.result.unwrap()))
+            end for
+
+            held_by_all(cx, ways, depth)
+        TLoad(name, _) -> last_given(cx, f, steps, name) match
+            Some(g) -> functions_held(cx, f, g.steps, g.value, depth + 1)
+            None -> held_by_all(cx, ever_given(cx, f, name), depth)
+        TField(_, k, _) ->
+            if captured_field(f, e) then return held_by_all(cx, captured_values(cx, f, usize(k)), depth)
+
+            told_value(cx, f, steps, e, 0) match
+                Some(v) -> functions_held(cx, f, buf(), v, depth + 1)
+                None -> None
+        // What a callee answers is what each way it answers is, a parameter being what it was handed.
+        TCall(name, args, _, _) ->
+            val callee = cx.find(name)
+
+            if callee.is_none() || callee.unwrap().marks.is_async() then return None
+
+            val g = callee.unwrap()
+            var ways: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
+
+            for w in ways_answered(g)
+                if w.failure.is_some() then return None
+
+                val handed = *w.value.kind match
+                    TLoad(p, _) -> param_index(g, p)
+                    _ -> None
+
+                handed match
+                    Some(j) if j < args.len() -> ways.push((f, steps, args[j]))
+                    _ -> ways.push((g, buf(), w.value))
+            end for
+
+            held_by_all(cx, ways, depth)
+        TDeref(op, _) -> *op.kind match
+            TCall(name, args, _, _) if is_buf_slot(name) && args.len() == 2 -> held_by_all(cx, all_pushed(cx, f, args[0]), depth)
+            _ -> None
+        _ -> None
+end functions_held
+
+held_by_all(cx: &KeepsCx, ways: Buf[(TFunc, Buf[BodyStep], TExpr)], depth: int) -> Option[Buf[string]]
+    var out: Buf[string] = buf()
+
+    for w in ways
+        functions_held(cx, w.0, w.1, w.2, depth + 1) match
+            Some(names) ->
+                for n in names
+                    if !holds_string(out, n) then out.push(n)
+            None -> return None
+    end for
+
+    if out.is_empty() then None else Some(out)
+end held_by_all
+
+private struct Seqs
+    items: Buf[TExpr]
+
+private struct EverGiven
+    items: Buf[TExpr]
+    declared: bool
+    lost: bool
+end EverGiven
+
+// Every value a local is given anywhere in the body, or by a caller where it is a parameter, with where each is read; none
+// where it may be given one that is not written so.
+private ever_given(cx: &KeepsCx, f: TFunc, name: string) -> Buf[(TFunc, Buf[BodyStep], TExpr)]
+    val seen: &EverGiven = EverGiven(buf(), false, false)
+    val lose = (place: TExpr) -> if overlaps(place, name, -1) then seen.lost = true
+
+    val given = (w: TWrite) ->
+        if is_place(w.place, name, -1) && w.dispatch.is_none() && w.op == "=" then seen.items.push(w.value)
+        else lose(w.place)
+
+    if closure_assigns(cx, f, name) then return buf()
+
+    // What a loop over a buffer binds is an element of it.
+    val over: &Seqs = Seqs(buf())
+
+    walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
+        TForEach(n, _, seq, _, _, _) -> if n == name then over.items.push(seq)
+        _ -> ()))
+
+    if over.items.len() == 1 then return all_pushed(cx, f, over.items[0])
+
+    walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
+        TStore(place, v, _, _) -> if is_place(place, name, -1) then seen.items.push(v) else lose(place)
+        TUpdate(place, _, _, _, _, _, _) -> lose(place)
+        TAddrOf(place, _) -> lose(place)
+        _ -> (), given, t -> t match
+            TVarDecl(n, _, init, _) ->
+                if n == name
+                    seen.items.push(init)
+                    seen.declared = true
+            TRefDecl(_, _, place) -> lose(place)
+            _ -> ()))
+
+    var out: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
+
+    if seen.lost then return out
+
+    if !seen.declared
+        out = handed_by_callers(cx, f, name)
+
+        // A name that is bound some other way, by a pattern or a loop, is given what is not asked about here.
+        if out.is_empty() then return out
+    end if
+
+    // Read where it is written, a value is asked of all that each local in it is ever given.
+    for v in seen.items
+        out.push((f, buf(), v))
+
+    out
+end ever_given
+
+// What each call of a function in the program hands it as the parameter `name`; a call of itself that hands on its own
+// says nothing new.
+private handed_by_callers(cx: &KeepsCx, f: TFunc, name: string) -> Buf[(TFunc, Buf[BodyStep], TExpr)]
+    var out: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
+    var at = f.params.len()
+
+    for i in 0..<f.params.len()
+        if f.params[i].0 == name then at = i
+
+    if at == f.params.len() then return out
+
+    for c in callers_of(cx, f.name)
+        *c.1.kind match
+            TCall(_, args, _, _) ->
+                if at >= args.len() then continue
+
+                if c.0.name == f.name && loads(args[at], name) then continue
+
+                out.push((c.0, steps_to(c.0, node_id(c.1)), args[at]))
+            _ -> ()
+
+    out
+end handed_by_callers
+
+// The calls of a function by its name, each with the body it is in, all found the first time any is asked for.
+private callers_of(cx: &KeepsCx, name: string) -> Buf[(TFunc, TExpr)]
+    if cx.callers.is_none()
+        val found: Map[string, Buf[(TFunc, TExpr)]] = map()
+
+        for f in cx.funcs
+            walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
+                TCall(callee, _, _, _) -> found.get(callee) match
+                    Some(known) -> known.push((f, x))
+                    None ->
+                        var first: Buf[(TFunc, TExpr)] = buf()
+
+                        first.push((f, x))
+                        found.put(callee, first)
+                _ -> ()))
+
+        cx.callers = Some(found)
+    end if
+
+    cx.callers.unwrap().get(name).unwrap_or(buf())
+end callers_of

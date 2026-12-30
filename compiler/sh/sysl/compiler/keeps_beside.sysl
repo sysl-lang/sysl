@@ -112,7 +112,7 @@ private add_opt_block(out: &Blocks, b: Option[TBlock]) =
     if b is Some(x) then add_block(out, x)
 
 // The place and the value of a statement that is one plain store and nothing else.
-private as_store(s: TStmt) -> Option[(TExpr, TExpr)] = s match
+as_store(s: TStmt) -> Option[(TExpr, TExpr)] = s match
     TWriteStmt(w) -> if w.dispatch.is_none() && w.op == "=" then Some((w.place, w.value)) else None
     TExprStmt(x) -> *x.kind match
         TStore(place, v, _, _) -> Some((place, v))
@@ -126,7 +126,7 @@ private as_call(s: TStmt) -> Option[TExpr] = s match
     _ -> None
 
 // Whether running a statement may leave the block it is in before its end.
-private may_leave(s: TStmt) -> bool
+may_leave(s: TStmt) -> bool
     val out: &Counted = Counted(0)
 
     walk_stmt(s, TWalk(false, x -> *x.kind match
@@ -140,7 +140,7 @@ end may_leave
 
 // The pointer a place is reached through, where it is reached through one and by fields alone after that, or by
 // elements too (`elements`).
-private base_pointer(place: TExpr, elements: bool) -> Option[TExpr] = *place.kind match
+base_pointer(place: TExpr, elements: bool) -> Option[TExpr] = *place.kind match
     TDeref(op, _) -> Some(op)
     TField(r, _, _) -> if pointee(texpr_type(r)).is_some() then Some(r) else base_pointer(r, elements)
     TIndex(r, _, _) -> if elements && is_array_type(texpr_type(r)) then base_pointer(r, elements) else None
@@ -152,7 +152,7 @@ private base_pointer(place: TExpr, elements: bool) -> Option[TExpr] = *place.kin
 // is certain to be kept wherever the pointer is.** Each must be what a literal of the body's own made, held in a local
 // that is never given another.
 view_beside(cx: &KeepsCx, fx: &Fpa, f: TFunc, at: TExpr, roots: Buf[string]) -> bool
-    val vals = settled_vals(f)
+    val vals = settled_vals(cx, f)
     val steps = steps_to(f, node_id(at))
 
     if roots.is_empty() || steps.is_empty() then return false
@@ -184,7 +184,7 @@ private kept_beside(cx: &KeepsCx, fx: &Fpa, f: TFunc, vals: Map[string, TExpr], 
         val here = steps[level]
 
         for i in 0..<here.items.len()
-            val kept = keeps_view(cx, vals, here.items[i], home)
+            val kept = keeps_view(cx, f, vals, here.items[i], home)
 
             if kept.is_none() then continue
 
@@ -240,18 +240,18 @@ private struct KeptView
     callee: Option[string]
 end KeptView
 
-private keeps_view(cx: &KeepsCx, vals: Map[string, TExpr], s: TStmt, home: string) -> Option[KeptView]
+private keeps_view(cx: &KeepsCx, f: TFunc, vals: Map[string, TExpr], s: TStmt, home: string) -> Option[KeptView]
     if as_store(s) is Some(st)
         if !holds_view(vals, st.1, home, 0) || !outward(st.0) then return None
 
-        return Some(KeptView(st.0, certain_place(cx, vals, st.0), None))
+        return Some(KeptView(st.0, certain_place(cx, f, st.0), None))
     end if
 
     if as_call(s) is Some(c)
         *c.kind match
             TCall(name, args, _, _) ->
                 for i in 0..<args.len()
-                    if holds_view(vals, args[i], home, 0) && callee_keeps(cx, vals, name, args, i) is Some(place)
+                    if holds_view(vals, args[i], home, 0) && callee_keeps(cx, f, name, args, i) is Some(place)
                         return Some(KeptView(place, true, Some(name)))
             _ -> ()
     end if
@@ -260,6 +260,41 @@ private keeps_view(cx: &KeepsCx, vals: Map[string, TExpr], s: TStmt, home: strin
 end keeps_view
 
 // Whether a value is a counted view of the array a local holds, or holds one in place.
+// Whether the store that lets a pointer out is undone before the body leaves: the same place, through the same pointer, is
+// given what leads to none of the storage, or what it held before, in a statement certain to be come to.
+taken_back(cx: &KeepsCx, ft: &FrameTrack, f: TFunc, l: ViewLink) -> bool
+    val at = l.by.unwrap()
+    val steps = steps_to(f, node_id(at))
+    val base = base_pointer(at, false)
+    var level = steps.len()
+
+    if base.is_none() then return false
+
+    while level > 0
+        level -= 1
+
+        val s = steps[level]
+
+        for i in s.at + 1..<s.items.len()
+            val item = s.items[i]
+
+            if as_store(item) is Some(st) && same_pointer(st.0, at) >= 0
+                val before = *st.1.kind match
+                    TLoad(name, _) -> settled_vals(cx, f).get(name) match
+                        Some(init) -> same_pointer(init, at) >= 0
+                        None -> false
+                    _ -> false
+
+                return before || !leads_to_any(ft, st.1, l.reaches)
+            end if
+
+            if may_leave(item) || writes_local(item, root_local(base.unwrap())) then return false
+        end for
+    end while
+
+    false
+end taken_back
+
 private holds_view(vals: Map[string, TExpr], e: TExpr, home: string, depth: int) -> bool
     if depth > 8 then return false
 
@@ -286,12 +321,12 @@ private outward(place: TExpr) -> bool = *place.kind match
     TDeref(_, _) -> true
     _ -> false
 
-private certain_place(cx: &KeepsCx, vals: Map[string, TExpr], place: TExpr) -> bool
+private certain_place(cx: &KeepsCx, f: TFunc, place: TExpr) -> bool
     if in_module(place) then return true
 
     val base = base_pointer(place, false)
 
-    base.is_some() && module_address(cx, vals, base.unwrap(), 0)
+    base.is_some() && module_address(cx, f, base.unwrap(), 0)
 end certain_place
 
 // Whether a view and a pointer are put in one object: through one pointer, held in a local that is never given
@@ -357,7 +392,7 @@ end writes_local
 
 // Where a callee puts the view it is handed as argument `i`, where that is module storage however it runs: a store of
 // it in a statement of its own that nothing leaves before.
-private callee_keeps(cx: &KeepsCx, vals: Map[string, TExpr], name: string, args: Buf[TExpr], i: usize) -> Option[TExpr]
+private callee_keeps(cx: &KeepsCx, by: TFunc, name: string, args: Buf[TExpr], i: usize) -> Option[TExpr]
     val found = cx.find(name)
 
     if found.is_none() then return None
@@ -365,8 +400,6 @@ private callee_keeps(cx: &KeepsCx, vals: Map[string, TExpr], name: string, args:
     val f = found.unwrap()
 
     if f.marks.is_async() || i >= f.params.len() then return None
-
-    val inner = settled_vals(f)
 
     for s in with_result(f.body.stmts, f.body.result)
         if may_leave(s) then return None
@@ -378,11 +411,11 @@ private callee_keeps(cx: &KeepsCx, vals: Map[string, TExpr], name: string, args:
 
             if !taken then continue
 
-            if certain_place(cx, inner, st.0) then return Some(st.0)
+            if certain_place(cx, f, st.0) then return Some(st.0)
 
             if base_pointer(st.0, false) is Some(b) && *b.kind is TLoad(n, _) && !written_in(f, n)
                 for d in 0..<args.len()
-                    if d < f.params.len() && f.params[d].0 == n && module_address(cx, vals, args[d], 0) then return Some(st.0)
+                    if d < f.params.len() && f.params[d].0 == n && module_address(cx, by, args[d], 0) then return Some(st.0)
             end if
         end if
     end for
@@ -390,7 +423,7 @@ private callee_keeps(cx: &KeepsCx, vals: Map[string, TExpr], name: string, args:
     None
 end callee_keeps
 
-private written_in(f: TFunc, name: string) -> bool
+written_in(f: TFunc, name: string) -> bool
     for s in with_result(f.body.stmts, f.body.result)
         if writes_local(s, name) then return true
 
@@ -534,8 +567,8 @@ plainly_module(cx: &KeepsCx, fx: &Fpa, f: TFunc, at: TExpr, value: TExpr) -> boo
             None -> false
 end plainly_module
 
-private told_module(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr) -> bool = told(f, steps, e, 0) match
-    Some(v) -> module_address(cx, settled_vals(f), branch_answered(cx, v).unwrap_or(v), 0)
+private told_module(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr) -> bool = told_value(cx, f, steps, e, 0) match
+    Some(v) -> module_address(cx, f, branch_answered(cx, v).unwrap_or(v), 0)
     None -> false
 
 // What a call answers whose body is one choice by whether a parameter is a number, handed a number.
@@ -585,85 +618,63 @@ private number_met(f: TFunc, args: Buf[TExpr], c: TExpr) -> Option[bool]
 end number_met
 
 // The expression a value is given by, as far as the body says so plainly.
-private told(f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: int) -> Option[TExpr]
+told_value(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: int) -> Option[TExpr]
     if depth > 8 then return None
 
     *e.kind match
-        TLoad(name, _) -> last_given(f, steps, name) match
-            Some(given) -> told(f, given.1, given.0, depth + 1)
+        TLoad(name, _) -> last_given(cx, f, steps, name) match
+            Some(given) -> told_value(cx, f, given.steps, given.value, depth + 1)
             None -> None
         TField(r, i, _) ->
             if pointee(texpr_type(r)).is_some() then return None
 
-            told(f, steps, r, depth + 1) match
-                Some(v) -> *v.kind match
-                    TStructNew(_, args) -> if usize(i) < args.len() then told(f, steps, args[usize(i)], depth + 1) else None
-                    _ -> None
+            // What the field itself was last given, where the local it is in was given nothing since.
+            if *r.kind is TLoad(name, _)
+                val given = last_given(cx, f, steps, name, i)
+
+                if given.is_none() then return None
+
+                val g = given.unwrap()
+
+                if !g.whole then return told_value(cx, f, g.steps, g.value, depth + 1)
+
+                return told_value(cx, f, g.steps, g.value, depth + 1) match
+                    Some(v) -> field_told(cx, f, g.steps, v, i, depth)
+                    None -> None
+            end if
+
+            told_value(cx, f, steps, r, depth + 1) match
+                Some(v) -> field_told(cx, f, steps, v, i, depth)
                 None -> None
         TIndex(r, index, _) -> *r.kind match
-            TLoad(name, _) -> element_given(f, steps, name, index, depth)
+            TLoad(name, _) -> element_given(cx, f, steps, name, index, depth)
             _ -> None
         TDeref(op, _) -> *op.kind match
             TCall(name, args, _, _) ->
                 if !is_buf_slot(name) || args.len() != 2 then return None
 
                 *args[0].kind match
-                    TLoad(b, _) -> pushed(f, steps, b, args[1], depth)
+                    TLoad(b, _) -> pushed(cx, f, steps, b, args[1], depth)
                     _ -> None
             _ -> None
         _ -> Some(e)
-end told
+end told_value
 
-private is_buf_slot(name: string) -> bool = name.starts_with(module_qualify("sysl.buf", "Buf") + ".index_place.")
-private is_buf_push(name: string) -> bool = name.starts_with(module_qualify("sysl.buf", "Buf") + ".push.")
-private is_buf_new(name: string) -> bool = name.starts_with(module_qualify("sysl.buf", "buf") + ".")
+private field_told(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], v: TExpr, i: int, depth: int) -> Option[TExpr] = *v.kind match
+    TStructNew(_, args) -> if usize(i) < args.len() then told_value(cx, f, steps, args[usize(i)], depth + 1) else None
+    _ -> None
+
+is_buf_slot(name: string) -> bool = name.starts_with(module_qualify("sysl.buf", "Buf") + ".index_place.")
+is_buf_push(name: string) -> bool = name.starts_with(module_qualify("sysl.buf", "Buf") + ".push.")
+is_buf_new(name: string) -> bool = name.starts_with(module_qualify("sysl.buf", "buf") + ".")
 
 private number(e: TExpr) -> i64 = *e.kind match
     TIntLit(n, _) -> n.to_long().unwrap_or(-1)
     TCast(from, _) -> number(from)
     _ -> -1
 
-// What a local was last given before a place in a body, and where, with nothing between that may have given it another.
-private last_given(f: TFunc, steps: Buf[BodyStep], name: string) -> Option[(TExpr, Buf[BodyStep])]
-    var level = steps.len()
-
-    while level > 0
-        level -= 1
-
-        val s = steps[level]
-        var i = s.at
-
-        while i > 0
-            i -= 1
-
-            if s.items[i] is TVarDecl(n, _, init, _) && n == name then return Some((init, up_to(steps, level, i)))
-
-            if as_store(s.items[i]) is Some(st) && *st.0.kind is TLoad(n, _) && n == name
-                return Some((st.1, up_to(steps, level, i)))
-
-            if writes_local(s.items[i], name) then return None
-        end while
-
-        if s.looped
-            for item in s.items
-                if writes_local(item, name) then return None
-    end while
-
-    None
-end last_given
-
-private up_to(steps: Buf[BodyStep], level: usize, at: usize) -> Buf[BodyStep]
-    var out: Buf[BodyStep] = buf()
-
-    for i in 0..<level
-        out.push(steps[i])
-
-    out.push(BodyStep(steps[level].items, at, steps[level].looped))
-    out
-end up_to
-
 // An element by number of an array or a literal held in a local that is written nowhere but by element here.
-private element_given(f: TFunc, steps: Buf[BodyStep], name: string, index: TExpr, depth: int) -> Option[TExpr]
+private element_given(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], name: string, index: TExpr, depth: int) -> Option[TExpr]
     val n = number(index)
 
     if n < 0 then return None
@@ -685,13 +696,13 @@ private element_given(f: TFunc, steps: Buf[BodyStep], name: string, index: TExpr
                     TBufLit(es, _) -> es
                     _ -> buf()
 
-                return if usize(n) < elems.len() then told(f, up_to(steps, level, i), elems[usize(n)], depth + 1) else None
+                return if usize(n) < elems.len() then told_value(cx, f, up_to(steps, level, i), elems[usize(n)], depth + 1) else None
             end if
 
             if as_store(s.items[i]) is Some(st) && *st.0.kind is TIndex(r, at, _) && *r.kind is TLoad(d, _) && d == name
                 val m = number(at)
 
-                if m == n then return told(f, up_to(steps, level, i), st.1, depth + 1)
+                if m == n then return told_value(cx, f, up_to(steps, level, i), st.1, depth + 1)
 
                 if m >= 0 then continue
             end if
@@ -706,7 +717,7 @@ private element_given(f: TFunc, steps: Buf[BodyStep], name: string, index: TExpr
 end element_given
 
 // The element by number of a buffer made here, of those pushed one after another.
-private pushed(f: TFunc, steps: Buf[BodyStep], name: string, index: TExpr, depth: int) -> Option[TExpr]
+private pushed(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], name: string, index: TExpr, depth: int) -> Option[TExpr]
     val n = number(index)
     var puts: Buf[(TExpr, Buf[BodyStep])] = buf()
 
@@ -732,7 +743,7 @@ private pushed(f: TFunc, steps: Buf[BodyStep], name: string, index: TExpr, depth
 
                 val put = puts[puts.len() - 1 - usize(n)]
 
-                return told(f, put.1, put.0, depth + 1)
+                return told_value(cx, f, put.1, put.0, depth + 1)
             end if
 
             if as_call(s.items[i]) is Some(c) && *c.kind is TCall(called, args, _, _) && is_buf_push(called) &&
