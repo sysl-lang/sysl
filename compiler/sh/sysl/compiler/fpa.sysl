@@ -157,7 +157,8 @@ struct Fpa
     module_types: Map[string, Type] = map()
     leads: Map[string, Buf[string]] = map()
 
-    // The calls through a function pointer, by node, that are known to answer an address of module storage.
+    // The calls through a function pointer or a `*Fn`, by node, that are known to answer an address of module storage;
+    // and the stores and calls that are known to store through one, though what they store through may be read as either.
     module_calls: Map[usize, bool] = map()
 
     // **Whether an address the program was given by something with no body here is followed as well** (`Foreign`), so
@@ -460,7 +461,7 @@ private note_fpa_named(c: &FCallees, name: string)
         None -> ()
 end note_fpa_named
 
-private closure_body_name(base: string) -> string = s"$base.call"
+closure_body_name(base: string) -> string = s"$base.call"
 
 // **The functions that call each other in a circle, a component at a time, each component after every
 // component it calls** (Tarjan's strongly connected components, depth first on a stack of its own).
@@ -3280,7 +3281,7 @@ end store
 private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom], through: Buf[FStep] = buf())
     if v.is_empty() then return
 
-    val untold = fb.watch.is_some() && untold_in_box(at)
+    val untold = fb.watch.is_some() && untold_in_box(at) && !fb.fx().module_calls.has(fb.watch.unwrap().at)
 
     // An address that may be of storage the program allocated lets nothing out for certain, whatever else it may be.
     val foreign = fb.fx().foreign && any_foreign(at)
@@ -3893,7 +3894,10 @@ private vcall(fb: &FBody, e: TExpr, recv: TExpr, slot: int, args: Buf[TExpr], ar
 
         join_into(&out, anywhere_in(fb, answered_arg(fb.fx(), ty, args, k, argv[k])))
 
-    out
+    // One known to answer module storage's address answers nothing else.
+    if fb.fx().module_calls.has(node_id(e)) && pointee_of(ty) is Some(to) then
+        single(atom(fb, buf(), module_root(fb.fx(), to), buf()))
+    else out
 end vcall
 
 // -- answers --------------------------------------------------------------------------------------
@@ -4090,7 +4094,8 @@ end fpa_written
 
 // **The analysis asked again of a few bodies and all they call, with what is let out by the way followed besides**
 // (`Fpa.links`), for `fpa_let_out_at`. So little asks that, that nothing of it is worked out until something does.
-// `module_calls` are the calls through a function pointer that are known to answer module storage's address.
+// `module_calls` are the calls through a function pointer or a `*Fn` that are known to answer module storage's address,
+// and the stores and calls known to store through one.
 //
 // `allocated`, where it is given, follows what the program was given by something with no body here (`Fpa.foreign`).
 //
