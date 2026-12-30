@@ -1,0 +1,433 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, is_link, make_dir_all, make_temp_dir, read_link, read_text, remove_dir_all, remove_file, symlink,
+                write_text}
+import sysl.process.capture
+import sysl.text.{join, Search}
+
+// Symbolic links in a package and in a project (`reference/packages.md § sysl.sum`): what a link's line
+// in the hashed listing is, which links are refused, and that every walk of a tree ends whatever its
+// links say.
+
+private lnk_link(root: string, target: string, at: string) = symlink(target, s"$root/$at").unwrap()
+
+private lnk_drop(dirs: []const string)
+    for d in dirs
+        remove_dir_all(d).unwrap_or(())
+
+private lnk_refusal(root: string) -> string = tree_hash(root) match
+    Err(why) -> why
+    Ok(h) -> s"hashed: $h"
+
+// -- a link to a file is the file ------------------------------------------------------------------
+
+private val LnkPin: string = "module pin\n\nseven() -> int = 7\n"
+
+// The tree sysl 0.25.2 fetched and recorded as `lnk_recorded`, its links to files and all.
+private lnk_recorded_tree() -> string
+    val root = pkc_tree("sysl-lnk-pin", ["a.txt", "text\n",
+                                         "docs/one.md", "one\n",
+                                         "pin/pin.sysl", LnkPin,
+                                         "site/.keep", "",
+                                         "sysl.hocon", "package { name = \"pin\", version = \"1.0.0\" }\n"])
+
+    remove_file(s"$root/site/.keep").unwrap()
+    lnk_link(root, "a.txt", "b.txt")
+    lnk_link(root, "../docs/one.md", "site/one.md")
+    root
+end lnk_recorded_tree
+
+private val lnk_recorded: string = "sha256:5a03092c130f1251618d79fd064adc71ec74b64cfced7e093603770ac4846216"
+
+@test("lnk: a tree with links to files keeps the hash sysl.sum files already record")
+lnk_links_to_files_keep_their_hash()
+    val root = lnk_recorded_tree()
+
+    assert_eq(tree_hash(root).unwrap(), lnk_recorded)
+
+    // As if the file stood there: a copy in the link's place is the same package.
+    remove_file(s"$root/b.txt").unwrap()
+    write_text(s"$root/b.txt", "text\n").unwrap()
+    assert_eq(tree_hash(root).unwrap(), lnk_recorded)
+
+    // By way of a second link, and through a linked directory.
+    remove_file(s"$root/site/one.md").unwrap()
+    lnk_link(root, "docs", "pages")
+    lnk_link(root, "../pages/one.md", "site/one.md")
+    remove_file(s"$root/b.txt").unwrap()
+    lnk_link(root, "a.txt", "b.txt")
+
+    val whole = tree_hash(root).unwrap()
+
+    remove_file(s"$root/site/one.md").unwrap()
+    write_text(s"$root/site/one.md", "one\n").unwrap()
+    assert_eq(tree_hash(root).unwrap(), whole)
+    lnk_drop([root])
+end lnk_links_to_files_keep_their_hash
+
+// -- a link to a directory -------------------------------------------------------------------------
+
+private lnk_site() -> string
+    val root = pkc_tree("sysl-lnk-site", ["a.sysl", "one\n", "docs/b.md", "two\n"])
+
+    make_dir_all(s"$root/site").unwrap()
+    root
+end lnk_site
+
+// Computed by hand from the listing the page describes:
+//
+//     <sha256 of "one\n">  a.sysl
+//     <sha256 of "two\n">  docs/b.md
+//     link:<sha256 of "../docs">  site/content
+private val lnk_known: string = "sha256:79e4901a301b2edc48131d15ebf13fa5dda153cdddad958881d9da081e23157b"
+
+@test("lnk: a link to a directory is listed by its target, and not followed")
+lnk_directory_listed_by_target()
+    val root = lnk_site()
+
+    lnk_link(root, "../docs", "site/content")
+    assert_eq(tree_hash(root).unwrap(), lnk_known)
+
+    // Named with a trailing slash, the root is the same one.
+    assert_eq(tree_hash(root + "/").unwrap(), lnk_known)
+    lnk_drop([root])
+
+@test("lnk: retargeting a link to a directory, or putting a file in its place, changes the hash")
+lnk_directory_retargeted()
+    val root = lnk_site()
+
+    make_dir_all(s"$root/other").unwrap()
+    write_text(s"$root/other/b.md", "two\n").unwrap()
+    lnk_link(root, "../docs", "site/content")
+
+    val before = tree_hash(root).unwrap()
+
+    remove_file(s"$root/site/content").unwrap()
+
+    val without = tree_hash(root).unwrap()
+
+    lnk_link(root, "../other", "site/content")
+
+    val moved = tree_hash(root).unwrap()
+
+    // The target as it is written: another spelling of one directory is another link.
+    remove_file(s"$root/site/content").unwrap()
+    lnk_link(root, "../docs/", "site/content")
+
+    val spelled = tree_hash(root).unwrap()
+
+    remove_file(s"$root/site/content").unwrap()
+    write_text(s"$root/site/content", "../docs").unwrap()
+
+    val file = tree_hash(root).unwrap()
+
+    assert(before != without && before != moved && before != spelled && before != file)
+    lnk_drop([root])
+end lnk_directory_retargeted
+
+// -- a link to nothing, and a circle ---------------------------------------------------------------
+
+@test("lnk: a link to nothing and a circle of links are listed by their targets")
+lnk_dangling_and_circles()
+    val root = lnk_site()
+    val again = lnk_site()
+
+    for at in [root, again]
+        lnk_link(at, "../gone", "site/content")
+        lnk_link(at, "self", "self")
+        lnk_link(at, "pong", "ping")
+        lnk_link(at, "ping", "pong")
+        lnk_link(at, ".", "site/here")
+        lnk_link(at, "..", "site/up")
+
+    val whole = tree_hash(root).unwrap()
+
+    assert_eq(tree_hash(again).unwrap(), whole, "wherever the tree sits")
+
+    remove_file(s"$root/site/content").unwrap()
+    lnk_link(root, "../lost", "site/content")
+    assert(tree_hash(root).unwrap() != whole)
+
+    // A target that comes to be a directory leaves the line as it was.
+    remove_file(s"$root/site/content").unwrap()
+    lnk_link(root, "../gone", "site/content")
+    make_dir_all(s"$root/gone").unwrap()
+    assert_eq(tree_hash(root).unwrap(), whole)
+    lnk_drop([root, again])
+end lnk_dangling_and_circles
+
+// -- a link out of the package ---------------------------------------------------------------------
+
+private lnk_out(name: string, target: string) -> string =
+    s"cannot hash '$name' — it is a link to '$target', which leads out of the package, " +
+        "and what a package is built from has to be inside it"
+
+@test("lnk: a link that leads out of the package to a directory or to nothing is refused, with the exact error")
+lnk_out_of_the_package()
+    val base = make_temp_dir("sysl-lnk-out").unwrap()
+
+    make_dir_all(s"$base/beside").unwrap()
+
+    for target in ["../../beside", "../../nothing", "/", "/no/such/place", "../site/../../beside", "../..", s"$base/pkg/docs"]
+        make_dir_all(s"$base/pkg/docs").unwrap()
+        make_dir_all(s"$base/pkg/site").unwrap()
+        lnk_link(s"$base/pkg", target, "site/content")
+        assert_eq(lnk_refusal(s"$base/pkg"), lnk_out("site/content", target))
+        remove_dir_all(s"$base/pkg").unwrap()
+
+    // By way of a link that is itself inside: `deep/in` is the root, so one step up from it is outside.
+    make_dir_all(s"$base/pkg/deep").unwrap()
+    lnk_link(s"$base/pkg", "..", "deep/in")
+    lnk_link(s"$base/pkg", "deep/in/../beside", "a")
+    assert_eq(lnk_refusal(s"$base/pkg"), lnk_out("a", "deep/in/../beside"))
+    lnk_drop([base])
+end lnk_out_of_the_package
+
+@test("lnk: a link that climbs and stays in the package is not refused")
+lnk_climbs_and_stays()
+    val root = lnk_site()
+
+    make_dir_all(s"$root/x/y").unwrap()
+    lnk_link(root, "../../docs", "x/y/docs")
+
+    // `far` is two directories down, so two steps up from it are still the package.
+    lnk_link(root, "x/y", "far")
+    lnk_link(root, "far/../../docs", "back")
+    assert(!lnk_refusal(root).starts_with("cannot"), lnk_refusal(root))
+    lnk_drop([root])
+
+// Hashed by its contents, as every sysl.sum line so far has it.
+@test("lnk: a link out of the package to a file is still hashed as the file")
+lnk_out_to_a_file()
+    val base = make_temp_dir("sysl-lnk-outfile").unwrap()
+    val root = s"$base/pkg"
+
+    make_dir_all(root).unwrap()
+    write_text(s"$base/beside.txt", "one\n").unwrap()
+    lnk_link(root, "../beside.txt", "a.txt")
+    lnk_link(root, "/dev/null", "none")
+
+    val linked = tree_hash(root).unwrap()
+
+    remove_file(s"$root/a.txt").unwrap()
+    write_text(s"$root/a.txt", "one\n").unwrap()
+    remove_file(s"$root/none").unwrap()
+    write_text(s"$root/none", "").unwrap()
+    assert_eq(tree_hash(root).unwrap(), linked)
+    lnk_drop([base])
+end lnk_out_to_a_file
+
+@test("lnk: a link under `.git` or the root's `.sysl/` is no part of the hash, wherever it leads")
+lnk_left_out_places()
+    val root = lnk_site()
+    val bare = tree_hash(root).unwrap()
+
+    make_dir_all(s"$root/.git").unwrap()
+    make_dir_all(s"$root/.sysl").unwrap()
+    lnk_link(root, "/", ".git/out")
+    lnk_link(root, "/", ".sysl/out")
+    assert_eq(tree_hash(root).unwrap(), bare)
+    lnk_drop([root])
+
+// -- fetched, cached, vendored and built -----------------------------------------------------------
+
+private lnk_git(dir: string, args: []const string)
+    var all: Buf[string] = buf()
+
+    for a in ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t"]
+        all.push(a)
+
+    for a in args
+        all.push(a)
+
+    val o = capture("git", all.view(), "", [], true).unwrap()
+
+    assert(o.status.ok(), s"git ${args[0]} failed: ${o.err.unwrap_or("")}")
+end lnk_git
+
+// A package at `github.com/e/pages`, tag `v1.0.0`: a real repository on this machine that git is
+// pointed at in place of the network. It tracks the link `site/content -> ../docs`, which its own code
+// embeds through, and two links back to the directory they are in. `more` is one link beside those.
+private lnk_published(more: string) -> string
+    val base = absolute_path(make_temp_dir("sysl-lnk-git").unwrap())
+    val dir = s"$base/e/pages.git"
+
+    make_dir_all(s"$dir/pages").unwrap()
+    make_dir_all(s"$dir/docs").unwrap()
+    make_dir_all(s"$dir/site").unwrap()
+    lnk_git(dir, ["init", "--quiet"])
+    write_text(s"$dir/sysl.hocon", "package { name = \"pages\", version = \"1.0.0\" }\n").unwrap()
+    write_text(s"$dir/pages/pages.sysl",
+               "module pages\n\nval all = embed_dir(\"../site/content\")\n\n" +
+               "said() -> string = s\"${all.len} ${all[0].path} ${all[0].bytes.len}\"\n").unwrap()
+    write_text(s"$dir/docs/one.md", "one\n").unwrap()
+    lnk_link(dir, "../docs", "site/content")
+    lnk_link(dir, ".", "site/a")
+    lnk_link(dir, ".", "site/b")
+
+    if more != "" then lnk_link(dir, more, "site/more")
+
+    lnk_git(dir, ["add", "-A"])
+    lnk_git(dir, ["commit", "--quiet", "-m", "one"])
+    lnk_git(dir, ["tag", "v1.0.0"])
+    pkc_set_env("GIT_CONFIG_COUNT", "1")
+    pkc_set_env("GIT_CONFIG_KEY_0", s"url.file://$base/.insteadOf")
+    pkc_set_env("GIT_CONFIG_VALUE_0", "https://github.com/")
+    base
+end lnk_published
+
+private val LnkApp: string = "package { name = \"app\", version = \"0.1.0\" }\n" +
+    "dependencies { pages { git = \"github.com/e/pages\", version = \"1.0.0\" } }\n"
+
+@test("lnk: a package tracking links to directories is fetched, recorded, built, and built again")
+lnk_fetched_and_built()
+    if !pkc_ready() then return
+
+    val base = lnk_published("")
+    val app = pkc_tree("sysl-lnk-app", ["sysl.hocon", LnkApp, "main.sysl", "println(pages.said())\n",
+                                        "vendor/.keep", ""])
+    val there = s"$app/vendor/github.com/e/pages/@v1.0.0"
+
+    assert_eq(pkc_ran(app), "1 one.md 4\n")
+    assert_eq(read_link(s"$there/site/content").unwrap(), "../docs")
+
+    val recorded = read_text(s"$app/sysl.sum").unwrap()
+
+    assert_eq(recorded, s"github.com/e/pages v1.0.0 ${tree_hash(there).unwrap()}\n")
+
+    // From what is there, and fetched afresh against the line.
+    assert_eq(pkc_ran(app), "1 one.md 4\n")
+    remove_dir_all(there).unwrap()
+    remove_file(there + ".hash").unwrap()
+    assert_eq(pkc_ran(app), "1 one.md 4\n")
+    assert_eq(read_text(s"$app/sysl.sum").unwrap(), recorded)
+    lnk_drop([base, app])
+end lnk_fetched_and_built
+
+private lnk_dependency() -> Dependency =
+    plain_dependency("pages", Git("github.com/e/pages", Release(1, 0, 0, "")), None)
+
+@test("lnk: a tag moved to point a link at another directory is refused as any other change is")
+lnk_moved_link_is_a_mismatch()
+    val base = lnk_published("")
+    val cache = make_temp_dir("sysl-lnk-cache").unwrap()
+    val hash = fetch_ensure(lnk_dependency(), empty_sums(), cache).unwrap().hash.unwrap()
+    val sums = sums_recording(empty_sums(), "github.com/e/pages", Release(1, 0, 0, ""), hash)
+    val dir = s"$base/e/pages.git"
+
+    remove_file(s"$dir/site/content").unwrap()
+    lnk_link(dir, "../pages", "site/content")
+    lnk_git(dir, ["add", "-A"])
+    lnk_git(dir, ["commit", "--quiet", "-m", "two"])
+    lnk_git(dir, ["tag", "-f", "v1.0.0"])
+
+    val fresh = make_temp_dir("sysl-lnk-cache").unwrap()
+    val said = fetch_ensure(lnk_dependency(), sums, fresh).unwrap_err()
+
+    assert(said.starts_with("'pages' does not hash to what sysl.sum records for github.com/e/pages v1.0.0"), said)
+    lnk_drop([base, cache, fresh])
+end lnk_moved_link_is_a_mismatch
+
+@test("lnk: a package linking to a directory outside itself is not fetched, and leaves nothing behind")
+lnk_fetch_refused()
+    val base = lnk_published("../..")
+    val cache = make_temp_dir("sysl-lnk-cache").unwrap()
+
+    assert_eq(fetch_ensure(lnk_dependency(), empty_sums(), cache).unwrap_err(), lnk_out("site/more", "../.."))
+    assert(!exists(fetch_directory(cache, "github.com/e/pages", Release(1, 0, 0, ""))))
+    lnk_drop([base, cache])
+end lnk_fetch_refused
+
+@test("lnk: sysl vendor copies a link as the link it is")
+lnk_vendored()
+    val base = lnk_published("")
+    val machine = make_temp_dir("sysl-lnk-machine").unwrap()
+    val app = pkc_tree("sysl-lnk-vendor", ["sysl.hocon", LnkApp, "main.sysl", "println(pages.said())\n"])
+    var lines: Buf[string] = buf()
+    val sink = &lines
+
+    reset_feature_request()
+    assert_eq(vendor_project(app, machine, (line) -> sink.push(line)), Fine, join(lines.view(), "\n"))
+
+    val there = s"$app/vendor/github.com/e/pages/@v1.0.0"
+
+    assert(is_link(s"$there/site/content"))
+    assert_eq(read_text(s"$app/sysl.sum").unwrap(), s"github.com/e/pages v1.0.0 ${tree_hash(there).unwrap()}\n")
+
+    if pkc_ready() then assert_eq(pkc_ran(app), "1 one.md 4\n")
+
+    lnk_drop([base, machine, app])
+end lnk_vendored
+
+// -- the walks of a tree ---------------------------------------------------------------------------
+
+private lnk_found(root: string) -> string
+    var out: Buf[string] = buf()
+
+    collect(root, Some(host_target().os)) match
+        Err(e) -> return s"refused: ${e.message}"
+        Ok(found) ->
+            for item in found
+                out.push(s"${join(item.dir.view(), ".")}:${basename(item.src.name)}")
+
+    join(sort_names(out).view(), " ")
+end lnk_found
+
+// Two links back beside each other double the walk at every step down, so a walk that follows them
+// does not end in any time a test has.
+@test("lnk: a project whose links lead back to a directory holding them is walked once")
+lnk_walk_ends()
+    if !pkc_ready() then return
+
+    val root = pkc_tree("sysl-lnk-loops", ["sysl.hocon", "package { name = \"app\", version = \"0.1.0\" }\n",
+                                           "main.sysl", "println(geo.area.four())\n",
+                                           "geo/area/area.sysl", "module geo.area\n\nfour() -> int = 4\n",
+                                           "data/x/note.txt", "x\n", "data/y/note.txt", "y\n"])
+
+    // To the directory it is in, to one further up, and round by way of each other.
+    lnk_link(root, ".", "data/a")
+    lnk_link(root, ".", "data/b")
+    lnk_link(root, "..", "geo/area/up")
+    lnk_link(root, ".", "geo/area/here")
+    lnk_link(root, "../y", "data/x/over")
+    lnk_link(root, "../x", "data/y/over")
+    lnk_link(root, "..", "data/x/out")
+    lnk_link(root, "..", "data/y/out")
+
+    assert_eq(lnk_found(root), ":main.sysl geo.area:area.sysl")
+    assert_eq(c_sources(root, None).unwrap_or(buf()).len(), 0)
+    assert_eq(pkc_ran(root), "4\n")
+    lnk_drop([root])
+end lnk_walk_ends
+
+@test("lnk: a link to a directory that does not hold it is walked under its own name")
+lnk_walk_follows()
+    val root = pkc_tree("sysl-lnk-follow", ["sysl.hocon", "package { name = \"app\", version = \"0.1.0\" }\n",
+                                            "main.sysl", "println(1)\n",
+                                            "geo/area.sysl", "module geo\n"])
+    val beside = pkc_tree("sysl-lnk-beside", ["shared/shared.sysl", "module shared\n"])
+
+    lnk_link(root, s"$beside/shared", "shared")
+    lnk_link(root, "geo", "alias")
+    assert_eq(lnk_found(root), ":main.sysl alias:area.sysl geo:area.sysl shared:shared.sysl")
+    lnk_drop([root, beside])
+end lnk_walk_follows
+
+@test("lnk: a C library's pattern takes each file once where a link leads back")
+lnk_c_library_files_once()
+    val config = "package { name = \"z\", version = \"0.1.0\" }\n" +
+        "c { z { root = \"c\", sources = [\"src/**/*.c\"] } }\n"
+    val root = pkc_tree("sysl-lnk-c", ["sysl.hocon", config, "c/src/z.c", "int z(void) { return 1; }\n",
+                                       "c/src/in/y.c", "int y(void) { return 1; }\n"])
+
+    lnk_link(root, ".", "c/src/a")
+    lnk_link(root, "..", "c/src/in/b")
+
+    val m = read_manifest(config).unwrap()
+    val files = library_files(root, m.c_libraries[0]).unwrap()
+
+    assert_eq(join(files.view(), " "), "c/src/in/y.c c/src/z.c")
+    lnk_drop([root])
+end lnk_c_library_files_once

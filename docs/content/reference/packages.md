@@ -3580,6 +3580,28 @@ The hash covers every file of the package except a `.git` anywhere in it and the
 which is what building the package leaves beside it: a package that has been built hashes the same as
 one that has not. A `.sysl` further down is an ordinary directory and is covered.
 
+It is the SHA-256 of a listing with one line per file, sorted by path: the file's own SHA-256, two
+spaces, and its path from the package root. **A symbolic link has a line of its own**, and which line
+depends on where it leads:
+
+| the link leads to | its line opens with |
+|---|---|
+| a file | the SHA-256 of that file's contents, as if the file stood there |
+| a directory | `link:` and the SHA-256 of the target as the link writes it (`../docs`) |
+| nothing, or round to itself | the same: `link:` and the SHA-256 of the target |
+
+A link to a directory is not followed, since the directory's own files are listed where they are.
+Pointing it somewhere else changes the hash, and so does replacing it with a file holding the same
+text. **A link that leads out of the package is refused unless it leads to a file**: a package is
+fetched whole, and what is outside it was never published.
+
+```text
+cannot hash 'site/shared' — it is a link to '../../shared', which leads out of the package, and what a package is built from has to be inside it
+```
+
+A walk of a package or a project for its modules does follow a link to a directory, and reads the
+directory under the link's own name. A link back to a directory that holds it is passed over.
+
 It is **not a lockfile**: version selection is already a function of the manifests, so there is
 nothing to record about which versions were chosen. The first time a package is seen it is trusted
 and recorded; reviewing the line that appears is the part a person does. A `path` dependency gets no
