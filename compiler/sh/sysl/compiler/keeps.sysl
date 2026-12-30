@@ -220,6 +220,10 @@ struct KeepsCx
     // The locals of a body that a closure it writes may give another value, by the body (`closure_assigns`).
     reassigned_in: Map[string, Map[string, bool]] = map()
 
+    // The fields the program gives another value after an object is made, or lends the address of, by the struct and the
+    // field's number, and the structs it writes a whole value over (`stays_as_made`), once asked for.
+    rewritten: Option[Map[string, bool]] = None
+
     // `pointerish` again, found without spelling a type's name: a generic struct's or enum's answer by where its
     // description is, which the type beside the answer keeps from being freed and its address used again, and a
     // plain trait's by its key (`may_hold_pointer`).
@@ -7624,6 +7628,9 @@ struct FrameTrack
     // would be, rather than as a buffer of its own: what a raw pointer into one is held to (`note_view_links`).
     viewed: bool = false
 
+    // The body being walked, which `led_away` reads for the closures it runs.
+    body: Option[TFunc] = None
+
     // What a local holds. **A probe joins everything it was bound to**, since each closure a local
     // may hold is decided on its own; the rule's own walk names the first thing, as its refusal does.
     core_of(&self, held_in: string) -> Option[string]
@@ -7745,6 +7752,7 @@ walk_frame(ft: &FrameTrack, f: TFunc) -> Buf[KeptAt]
     val probe = ft.probe
     val org = ft.org
 
+    ft.body = Some(f)
     ft.changed = true
 
     while ft.changed
@@ -8796,12 +8804,14 @@ private frame_stored(ft: &FrameTrack, evs: &EvBuf, place: TExpr, v: TExpr)
         // The rule asks the place's shape, not its location: a location names a call's answer by the
         // argument it may be made of (`pick(&s).p` is `l:s.p`), which says nothing of what else it may
         // answer.
-        if rule_own_place(ft, place)
+        val away = led_away(ft, base_pointer(place, true))
+
+        if !away && rule_own_place(ft, place)
             own_box_holds(ft, evs, place, v, loc, core.unwrap())
             return
         end if
 
-        if own_points(ft, place) && !named_plainly(ft, v) then return
+        if !away && own_points(ft, place) && !named_plainly(ft, v) then return
 
         ft.faults.items.push((ft.scope, v.span, s"${argument_said(ft, v, core.unwrap())}, and it is stored in " +
             s"'${place_written(ft.scope, place)}', which '${ft.owner}' cannot show is its own storage — store " +
@@ -8863,6 +8873,18 @@ private probe_own_place(ft: &FrameTrack, place: TExpr) -> bool
             false
         _ -> false
 end probe_own_place
+
+// Whether a pointer is read out of a local that a closure the body ran before it pointed at module storage
+// (`led_by_run`): what the body itself gave the local says nothing of where a store through it lands then.
+private led_away(ft: &FrameTrack, p: Option[TExpr]) -> bool
+    if p.is_none() || ft.body.is_none() || ft.cx.an.field_paths.is_none() then return false
+
+    val f = ft.body.unwrap()
+
+    read_root(p.unwrap()) match
+        Some(n) -> closure_assigns(ft.cx, f, n) && led_by_run(ft.cx, ft.cx.an.field_paths.unwrap(), f, p.unwrap())
+        None -> false
+end led_away
 
 // **For the rule, a place is also the frame's own when it is reached through a pointer the frame
 // took to its own storage**: a local, a field or element of one in place, or what a local bound once
@@ -8948,6 +8970,8 @@ private lands_inside(ft: &FrameTrack, args: Buf[TExpr], callee_loc: string, arg:
     // What is put in a buffer's slots goes wherever the buffer does.
     if i < 0 || usize(i) >= args.len() || callee_loc.index_of(SlotsMark).is_some() || named_plainly(ft, arg) then
         return false
+
+    if led_away(ft, Some(args[usize(i)])) then return false
 
     var level: Buf[(string, string)] = buf()
 
@@ -9254,6 +9278,10 @@ private call_at(ft: &FrameTrack, evs: &EvBuf, e: TExpr)
                     if !read && !ft.probe && env_judged_at_literal(ft.cx, name, j, item.loc, item.how) then continue
 
                     var loc = if item.loc == "j" then task_loc(ft.hs, false) else translate_loc(ft.org, args, item.loc)
+                    val by = param_of_loc(item.loc)
+
+                    // What the body gave the pointer names the frame's own storage, and it is pointed elsewhere since.
+                    if loc.starts_with("l:") && by >= 0 && usize(by) < args.len() && led_away(ft, Some(args[usize(by)])) then loc = ""
 
                     if loc.starts_with("l:") || (!read && kept_inside(ft, args, item.loc, arg)) then continue
 

@@ -151,7 +151,17 @@ all_pushed(cx: &KeepsCx, f: TFunc, seq: TExpr) -> Buf[(TFunc, Buf[BodyStep], TEx
 
     val b = name.unwrap()
 
+    // An element that is given another value by number, or lent, may hold what was never pushed.
+    val replaced = (place: TExpr) -> *place.kind match
+        TDeref(op, _) -> *op.kind match
+            TCall(callee, args, _, _) -> if is_buf_slot(callee) && !args.is_empty() && names_local(args[0], b) then out.made = false
+            _ -> ()
+        _ -> ()
+
     walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
+        TStore(place, _, _, _) -> replaced(place)
+        TUpdate(place, _, _, _, _, _, _) -> replaced(place)
+        TAddrOf(place, _) -> replaced(place)
         TLoad(n, _) -> if n == b then out.all = out.all + 1
         TForEach(_, _, s, _, _, _) -> if names_local(s, b) then out.known = out.known + 1
         TCall(callee, args, _, _) ->
@@ -161,7 +171,8 @@ all_pushed(cx: &KeepsCx, f: TFunc, seq: TExpr) -> Buf[(TFunc, Buf[BodyStep], TEx
                     out.known = out.known + 1
                 else if is_buf_slot(callee) || is_buf_reader(callee) then out.known = out.known + 1
             end if
-        _ -> (), w -> (), s -> s match
+        _ -> (), w -> replaced(w.place), s -> s match
+            TRefDecl(_, _, place) -> replaced(place)
             TVarDecl(n, _, init, _) ->
                 if n == b then out.made = *init.kind match
                     TCall(callee, args, _, _) -> args.is_empty() && is_buf_new(callee)
@@ -207,7 +218,14 @@ private run_at(cx: &KeepsCx, f: TFunc, x: TExpr) -> Buf[string]
                 out.push(callee)
 
             for k in 0..<args.len()
-                if !calls_closure(args[k]) || !runs_param(cx, callee, k, 0) then continue
+                val written = literal_base(texpr_type(args[k]))
+
+                if (written.is_none() && !calls_closure(args[k])) || !runs_param(cx, callee, k, 0) then continue
+
+                if written.is_some()
+                    out.push(closure_body_name(written.unwrap()))
+                    continue
+                end if
 
                 for n in functions_held(cx, f, steps_to(f, node_id(x)), args[k], 0).unwrap_or(buf())
                     out.push(n)
@@ -238,6 +256,10 @@ private runs_param(cx: &KeepsCx, name: string, k: usize, depth: int) -> bool
     walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
         TVCall(recv, _, _, _, _) -> if names_local(recv, p) then runs.n = runs.n + 1
         TCall(callee, args, _, _) ->
+            // One whose type is not erased is called by its body's name.
+            if !args.is_empty() && read_root(args[0]) == Some(p) && literal_base(texpr_type(args[0])) is Some(b) &&
+               callee == closure_body_name(b) then runs.n = runs.n + 1
+
             for j in 0..<args.len()
                 if names_local(args[j], p) && runs_param(cx, callee, j, depth + 1) then runs.n = runs.n + 1
         _ -> ()))
@@ -255,14 +277,34 @@ closures_ran(cx: &KeepsCx, whole: &Fpa) -> Map[string, bool]
     // Of each closure asked about, the bodies it may be run in.
     val asked: Map[string, bool] = map()
 
-    for f in cx.funcs
-        if !is_closure_body(f) || !fpa_points_at_module(whole, f.name, 0) then continue
+    // The bodies of the closures that point what they capture at module storage, themselves or by one they write.
+    val leads: Map[string, bool] = map()
 
-        for m in makers_of(cx, base_of_body(f))
-            note_ran(cx, whole, m.0, asked, out)
+    for f in cx.funcs
+        if is_closure_body(f) && points_out(cx, whole, f) then leads.put(f.name, true)
+
+        // One that writes such a closure may run it, and what that leaves in a capture of both is then its own to leave.
+        var name = f.name
+
+        while leads.has(name)
+            var outer = ""
+
+            for m in makers_of(cx, name[0..<name.bytes.len - ".call".bytes.len])
+                if is_closure_body(m.0) && !leads.has(m.0.name) then outer = m.0.name
+
+            if outer == "" then break
+
+            leads.put(outer, true)
+            name = outer
+        end while
+    end for
+
+    for (name, _) in leads
+        for m in makers_of(cx, name[0..<name.bytes.len - ".call".bytes.len])
+            note_ran(cx, leads, m.0, asked, out)
 
             for inner in closures_written(m.0)
-                if cx.find(closure_body_name(inner)) is Some(body) then note_ran(cx, whole, body, asked, out)
+                if cx.find(closure_body_name(inner)) is Some(body) then note_ran(cx, leads, body, asked, out)
         end for
     end for
 
@@ -270,15 +312,28 @@ closures_ran(cx: &KeepsCx, whole: &Fpa) -> Map[string, bool]
     out
 end closures_ran
 
-private note_ran(cx: &KeepsCx, whole: &Fpa, f: TFunc, asked: Map[string, bool], out: Map[string, bool])
+// Whether a closure's body points something it captured at module storage: by the analysis `fx`, which says nothing of what
+// a call answers where it follows no links, or by a store of what plainly is an address of it.
+private points_out(cx: &KeepsCx, fx: &Fpa, f: TFunc) -> bool
+    if fpa_points_at_module(fx, f.name, 0) then return true
+
+    val found: &Found = Found(0)
+
+    walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
+        TStore(place, v, _, _) -> if read_root(place) == Some("self") && module_address(cx, f, v, 0) then found.n = found.n + 1
+        _ -> ()))
+
+    found.n > 0
+end points_out
+
+private note_ran(cx: &KeepsCx, leads: Map[string, bool], f: TFunc, asked: Map[string, bool], out: Map[string, bool])
     if asked.has(f.name) then return
 
     asked.put(f.name, true)
 
     walk_block_stmts(f.body, expr_walk(false, x ->
         for n in run_at(cx, f, x)
-            if fpa_points_at_module(whole, n, 0) && n.ends_with(".call") then
-                out.put(n[0..<n.bytes.len - ".call".bytes.len], true)))
+            if leads.has(n) then out.put(n[0..<n.bytes.len - ".call".bytes.len], true)))
 end note_ran
 
 private struct Names
@@ -350,6 +405,9 @@ came_last(cx: &KeepsCx, fx: &Fpa, f: TFunc, at: TExpr, value: TExpr) -> bool
             Some(p) -> last_word(cx, fx, f, steps_to(f, node_id(at)), p, 0)
             None -> false
 end came_last
+
+// The same of a pointer the body reads there.
+led_by_run(cx: &KeepsCx, fx: &Fpa, f: TFunc, p: TExpr) -> bool = last_word(cx, fx, f, steps_to(f, node_id(p)), p, 0)
 
 private last_word(cx: &KeepsCx, fx: &Fpa, f: TFunc, steps: Buf[BodyStep], p: TExpr, depth: int) -> bool
     if depth > 8 then return false
@@ -430,7 +488,7 @@ private same_read(a: TExpr, b: TExpr) -> bool = *a.kind match
     _ -> false
 
 // The local a place is read out of, through whatever pointers.
-private read_root(e: TExpr) -> Option[string] = *e.kind match
+read_root(e: TExpr) -> Option[string] = *e.kind match
     TLoad(n, _) -> Some(n)
     TField(r, _, _) -> read_root(r)
     TIndex(r, _, _) -> read_root(r)
@@ -454,16 +512,39 @@ end Said
 
 // What a closure that is run leaves in what it captured, itself or by one it captured and runs in turn.
 private said_by(cx: &KeepsCx, fx: &Fpa, name: string, said: &Said, depth: int)
-    if fpa_points_at_module(fx, name, 0) then said.lasting = true
+    val body = cx.find(name)
+    val led = if body.is_some() && is_closure_body(body.unwrap()) then points_out(cx, fx, body.unwrap()) else fpa_points_at_module(fx, name, 0)
+
+    if led then said.lasting = true
     else if fpa_stores_handed(fx, name, 0) then said.other = true
 
     if depth > 3 then return
 
-    if cx.find(name) is Some(body)
-        walk_block_stmts(body.body, expr_walk(false, x ->
-            for n in run_at(cx, body, x)
+    if body is Some(b)
+        walk_block_stmts(b.body, expr_walk(false, x ->
+            for n in run_at(cx, b, x)
                 said_by(cx, fx, n, said, depth + 1)))
 end said_by
+
+// Whether a closure's body may give the local of the body `f` that it captured another value.
+private assigns_local(cx: &KeepsCx, name: string, f: TFunc, root: string) -> bool
+    if !name.ends_with(".call") then return false
+
+    val base = name[0..<name.bytes.len - ".call".bytes.len]
+
+    for m in makers_of(cx, base)
+        if m.0.name != f.name then continue
+
+        *m.1.kind match
+            TStructNew(_, args) ->
+                for k in 0..<args.len()
+                    if place_root(args[k]) == Some(root) && holds_by_ref(cx, base, k) && base_writes(cx, base, k, 0) then
+                        return true
+            _ -> ()
+    end for
+
+    false
+end assigns_local
 
 // What the calls in a statement leave in what the local leads to. Where some leave module storage and some leave what
 // they were handed, which came last is not asked.
@@ -472,7 +553,15 @@ private word_of(cx: &KeepsCx, fx: &Fpa, f: TFunc, s: TStmt, root: string) -> Wor
 
     walk_stmt(s, expr_walk(false, x ->
         for n in run_at(cx, f, x)
-            said_by(cx, fx, n, said, 0)
+            val one: &Said = Said(false, false)
+
+            said_by(cx, fx, n, one, 0)
+
+            if one.lasting then said.lasting = true
+
+            // One that gives the local a value of its own finding, and none of module storage, had a word of its own.
+            if one.other || (!one.lasting && assigns_local(cx, n, f, root)) then said.other = true
+        end for
 
         *x.kind match
             TCall(callee, args, _, _) ->

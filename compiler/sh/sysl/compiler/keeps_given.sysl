@@ -386,34 +386,39 @@ functions_held(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: in
             literal_base(texpr_type(v)) match
                 Some(base) -> Some(one_name(closure_body_name(base)))
                 None -> functions_held(cx, f, steps, v, depth + 1)
+        _ -> ways_given(cx, f, steps, e, depth) match
+            Some(ways) -> held_by_all(cx, ways, depth)
+            None -> None
+end functions_held
+
+// Every value one that is read out of something, chosen or answered may be, with the body each is in and where it is read
+// there; none where the program does not say.
+private ways_given(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: int) -> Option[Buf[(TFunc, Buf[BodyStep], TExpr)]]
+    var ways: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
+
+    *e.kind match
         TIf(_, yes, no, _) ->
             if yes.result.is_none() || no.is_none() || no.unwrap().result.is_none() then return None
 
             // What a branch does first may give a local another value, so each is asked of all it is ever given.
-            var ways: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
-
             ways.push((f, buf(), yes.result.unwrap()))
             ways.push((f, buf(), no.unwrap().result.unwrap()))
-            held_by_all(cx, ways, depth)
         TMatch(_, arms, _) ->
-            var ways: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
-
             for a in arms
                 if a.body.result.is_none() then return None
 
                 ways.push((f, buf(), a.body.result.unwrap()))
             end for
-
-            held_by_all(cx, ways, depth)
         TLoad(name, _) -> last_given(cx, f, steps, name) match
-            Some(g) -> functions_held(cx, f, g.steps, g.value, depth + 1)
-            None -> held_by_all(cx, ever_given(cx, f, name), depth)
-        TField(_, k, _) ->
-            if captured_field(f, e) then return held_by_all(cx, captured_values(cx, f, usize(k)), depth)
-
-            told_value(cx, f, steps, e, 0) match
-                Some(v) -> functions_held(cx, f, buf(), v, depth + 1)
-                None -> None
+            Some(g) -> ways.push((f, g.steps, g.value))
+            None -> ways = ever_given(cx, f, name)
+        TField(r, k, _) ->
+            if captured_field(f, e) then ways = captured_values(cx, f, usize(k))
+            else
+                told_value(cx, f, steps, e, 0) match
+                    Some(v) -> ways.push((f, buf(), v))
+                    None -> ways = field_given(cx, f, steps, r, k, depth)
+            end if
         // What a callee answers is what each way it answers is, a parameter being what it was handed.
         TCall(name, args, _, _) ->
             val callee = cx.find(name)
@@ -421,7 +426,6 @@ functions_held(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: in
             if callee.is_none() || callee.unwrap().marks.is_async() then return None
 
             val g = callee.unwrap()
-            var ways: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
 
             for w in ways_answered(g)
                 if w.failure.is_some() then return None
@@ -434,13 +438,122 @@ functions_held(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: in
                     Some(j) if j < args.len() -> ways.push((f, steps, args[j]))
                     _ -> ways.push((g, buf(), w.value))
             end for
-
-            held_by_all(cx, ways, depth)
         TDeref(op, _) -> *op.kind match
-            TCall(name, args, _, _) if is_buf_slot(name) && args.len() == 2 -> held_by_all(cx, all_pushed(cx, f, args[0]), depth)
-            _ -> None
-        _ -> None
-end functions_held
+            TCall(name, args, _, _) if is_buf_slot(name) && args.len() == 2 -> ways = all_pushed(cx, f, args[0])
+            _ -> ()
+        _ -> ()
+
+    if ways.is_empty() then None else Some(ways)
+end ways_given
+
+// -- a field of an object behind a reference --
+
+// **What a field of an object holds, whoever else holds the object**: what each object it may be was made with, where
+// nothing in the program gives that field of such an object another value (`stays_as_made`). None where one does, since
+// any holder of the object may have, and where the object may be one that is not seen made.
+private field_given(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], r: TExpr, k: int, depth: int) -> Buf[(TFunc, Buf[BodyStep], TExpr)]
+    var out: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
+
+    if !stays_as_made(cx, texpr_type(r), k) then return out
+
+    for o in objects_made(cx, f, steps, r, depth + 1).unwrap_or(buf())
+        *o.1.kind match
+            TStructNew(_, args) -> if usize(k) < args.len() then out.push((o.0, steps_to(o.0, node_id(o.1)), args[usize(k)]))
+            _ -> ()
+
+    out
+end field_given
+
+// Where each object a value may be, or may point at, is made, with the body it is made in; none where the program does
+// not say of every one.
+private objects_made(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: int) -> Option[Buf[(TFunc, TExpr)]]
+    if depth > 8 then return None
+
+    var out: Buf[(TFunc, TExpr)] = buf()
+
+    *e.kind match
+        TStructNew(_, _) ->
+            out.push((f, e))
+            return Some(out)
+        TBox(v, _) -> return objects_made(cx, f, steps, v, depth + 1)
+        TAddrOf(place, _) -> return objects_made(cx, f, steps, place, depth + 1)
+        TDeref(op, _) -> *op.kind match
+            TCall(name, _, _, _) if is_buf_slot(name) -> ()
+            _ -> return objects_made(cx, f, steps, op, depth + 1)
+        // Nothing in the program writes over a whole object of the type, so the variable holds the one it was declared as,
+        // whoever is lent its address.
+        TLoad(name, ty) ->
+            if stays_whole(cx, ty) && declared_as(f, name) is Some(init) then return objects_made(cx, f, buf(), init, depth + 1)
+        _ -> ()
+
+    val ways = ways_given(cx, f, steps, e, depth)
+
+    if ways.is_none() then return None
+
+    for w in ways.unwrap()
+        objects_made(cx, w.0, w.1, w.2, depth + 1) match
+            Some(found) ->
+                for o in found
+                    out.push(o)
+            None -> return None
+    end for
+
+    Some(out)
+end objects_made
+
+private struct Declared
+    items: Buf[TExpr]
+
+// What a name a body declares once is declared as.
+private declared_as(f: TFunc, name: string) -> Option[TExpr]
+    val found: &Declared = Declared(buf())
+
+    walk_block_stmts(f.body, stmt_walk(false, s -> s match
+        TVarDecl(n, _, init, _) -> if n == name then found.items.push(init)
+        _ -> ()))
+
+    if found.items.len() == 1 then Some(found.items[0]) else None
+end declared_as
+
+// Whether a type is a struct that no value of is written over another in the program.
+private stays_whole(cx: &KeepsCx, t: Type) -> bool = t match
+    Struct(_) -> !rewritten(cx).has(type_show(t))
+    _ -> false
+
+// Whether field `k` of a struct, or of the one a pointer or a reference is to, holds for as long as an object lives what
+// the object was made with.
+private stays_as_made(cx: &KeepsCx, t: Type, k: int) -> bool
+    val of = pointee(t).unwrap_or(t)
+
+    stays_whole(cx, of) && !rewritten(cx).has(field_key(of, k))
+end stays_as_made
+
+private field_key(t: Type, k: int) -> string = s"${type_show(t)}.$k"
+
+private rewritten(cx: &KeepsCx) -> Map[string, bool]
+    if cx.rewritten is Some(known) then return known
+
+    val found: Map[string, bool] = map()
+    val field = (place: TExpr) -> *place.kind match
+        TField(r, k, _) -> found.put(field_key(pointee(texpr_type(r)).unwrap_or(texpr_type(r)), k), true)
+        _ -> ()
+    val meets = (place: TExpr) ->
+        field(place)
+
+        if texpr_type(place) is Struct(_) then found.put(type_show(texpr_type(place)), true)
+
+    for f in cx.funcs
+        walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
+            TStore(place, _, _, _) -> meets(place)
+            TUpdate(place, _, _, _, _, _, _) -> meets(place)
+            TAddrOf(place, _) -> field(place)
+            _ -> (), w -> meets(w.place), t -> t match
+                TRefDecl(_, _, place) -> field(place)
+                _ -> ()))
+
+    cx.rewritten = Some(found)
+    found
+end rewritten
 
 held_by_all(cx: &KeepsCx, ways: Buf[(TFunc, Buf[BodyStep], TExpr)], depth: int) -> Option[Buf[string]]
     var out: Buf[string] = buf()

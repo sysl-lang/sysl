@@ -2513,7 +2513,10 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
         if !fpa_holds(fb.fx(), ty) then buf()
         else if fb.fx().links then module_value(fb, ty)
         else single(atom(fb, buf(), "g", buf()))
-    TAddrOf(place, _) -> addr(fb, place)
+    TAddrOf(place, _) ->
+        // What a callee leaves in a captured variable it is lent is the variable's (`closure_lets_out`).
+        lends_capture(fb, place)
+        addr(fb, place)
     TTempAddr(value, _) ->
         val name = s"l:$$t${node_id(e)}"
 
@@ -2879,14 +2882,40 @@ end read_through
 // names its body reads the captures by value, so it cannot see the variable (`Fpa.assigned`). Everything else the
 // body does with a capture is the call's to answer for, as any function's is, wherever the call names it, and
 // `erased_lets_out`'s where none does.
+//
+// Module storage it points one at is no capture's to hold, and is stored there where the closure is known to be run
+// (`Fpa.ran`). What it gives one that nothing here has a body for is stored there whether it is run or not, since that
+// only makes less certain where the variable points.
 private closure_lets_out(fb: &FBody, e: TExpr, st: &StructType, args: Buf[TExpr], held: Buf[FAtom])
-    if held.is_empty() || !is_closure_literal(Struct(st)) then return
+    if !is_closure_literal(Struct(st)) then return
 
     val found = fb.fx().index.get(closure_body_name(st.base))
 
     if found.is_none() then return
 
     val sum = fb.fx().sums[found.unwrap()]
+    val ran = fb.fx().ran.has(st.base)
+
+    for w in sum.outer_at
+        val led = single(atom(fb, buf(), w.2, buf()))
+
+        if w.0 != 0 || w.1.is_empty() || (!ran && !any_foreign(led)) then continue
+
+        val slot = fpa_path_field(tail(w.1), args.len())
+
+        if slot.is_none() then continue
+
+        val key = captured_key(st.base, slot.unwrap())
+
+        if !fb.fx().assigned.has(key) && !fb.fx().assigned.has("&" + key) then continue
+
+        in_variable(fb, args[slot.unwrap()], tail(tail(w.1))) match
+            Some(at) -> store_at(fb, at, led)
+            None -> ()
+    end for
+
+    if held.is_empty() then return
+
     val name = heap_site(e)
 
     for w in sum.writes
@@ -2906,6 +2935,31 @@ private closure_lets_out(fb: &FBody, e: TExpr, st: &StructType, args: Buf[TExpr]
         store_at(fb, stored_at(fb, args[slot.unwrap()]), anywhere_in(fb, summary_along(fb, env, w.2, &from)))
     end for
 end closure_lets_out
+
+// The address of the part of a captured variable that a path from it leads to, where it leads through no pointer.
+private in_variable(fb: &FBody, place: TExpr, path: Buf[FStep]) -> Option[Buf[FAtom]]
+    var at = stored_at(fb, place)
+    var ty = texpr_type(place)
+
+    for st in path
+        if st.s == "[]" && is_array_t(ty) then ty = element(ty).unwrap_or(ty)
+        else
+            val k = ty match
+                Struct(d) -> fpa_path_field(one_step(st), d.fields.len())
+                _ -> None
+
+            if k.is_none() then return None
+
+            ty match
+                Struct(d) -> ty = d.fields[k.unwrap()].1
+                _ -> ()
+        end if
+
+        at = addr_step(fb, at, st)
+    end for
+
+    Some(at)
+end in_variable
 
 // What `Fpa.assigned` calls capture `k` of the closure of this base.
 private captured_key(base: string, k: usize) -> string = s"$base:$k"
@@ -3267,27 +3321,36 @@ end addr
 // **The capture a store in a closure's body lands in, where the closure may hold it by reference**: the
 // field of the environment the place is, or is a part of. The field will hold the variable's address, so
 // what is stored there is stored in a variable of the body that wrote the closure (`closure_lets_out`).
-private captured_variable(fb: &FBody, place: TExpr) -> Option[TExpr]
+private captured_variable(fb: &FBody, place: TExpr) -> Option[TExpr] = capture_reached(fb, place) match
+    Some((field, key)) ->
+        if !fb.fx().assigned.has(key) then fb.fx().assigned.put(key, true)
+
+        Some(field)
+    None -> None
+
+// That field, with what `Fpa.assigned` calls the capture.
+private capture_reached(fb: &FBody, place: TExpr) -> Option[(TExpr, string)]
     if !is_closure_body(fb.f) then return None
 
     *place.kind match
         TField(recv, index, _) ->
             if !reads_environment(recv)
-                return if pointee_of(texpr_type(recv)).is_some() then None else captured_variable(fb, recv)
+                return if pointee_of(texpr_type(recv)).is_some() then None else capture_reached(fb, recv)
 
             val name = fb.f.name
             val base = name[0..<name.bytes.len - ".call".bytes.len]
             val refs = fb.fx().an().closure_refs.get(base).unwrap_or(buf())
             val k = usize(index)
 
-            if k >= refs.len() || !refs[k] then return None
-
-            if !fb.fx().assigned.has(captured_key(base, k)) then fb.fx().assigned.put(captured_key(base, k), true)
-
-            Some(place)
-        TIndex(recv, _, _) -> if is_array_t(texpr_type(recv)) then captured_variable(fb, recv) else None
+            if k >= refs.len() || !refs[k] then None else Some((place, captured_key(base, k)))
+        TIndex(recv, _, _) -> if is_array_t(texpr_type(recv)) then capture_reached(fb, recv) else None
         _ -> None
-end captured_variable
+end capture_reached
+
+// Notes that a closure's body lends the address of a variable it captured, or of a part of one, by a mark of its own:
+// only what a callee points it at is asked for by that (`closure_lets_out`).
+private lends_capture(fb: &FBody, place: TExpr)
+    if capture_reached(fb, place) is Some((_, key)) && !fb.fx().assigned.has("&" + key) then fb.fx().assigned.put("&" + key, true)
 
 // Whether a field is read out of the closure's own environment, `(*self).f`.
 private reads_environment(recv: TExpr) -> bool = *recv.kind match
