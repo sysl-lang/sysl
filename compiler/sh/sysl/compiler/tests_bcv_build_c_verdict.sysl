@@ -17,7 +17,8 @@ import sysl.process.capture
 // answered again), how it is reached (a direct call, an object behind an object, a generic `impl`), how the
 // export is handed it (nothing, an opaque handle through `into_raw`/`from_raw`), and the way in (an
 // export's parameter and answer, an enum's payload, an `extern`'s answer, a callback's parameter,
-// exported and foreign storage). Skipped: an export taking `&Trait` or `*Trait`, which `check_exports`
+// exported and foreign storage, a `@section` function; the struct nested, in an array, at a generic argument).
+// Skipped: an export taking `&Trait` or `*Trait`, which `check_exports`
 // refuses.
 
 // -- the harness ----------------------------------------------------------------------------------
@@ -409,6 +410,70 @@ bcv_extern_variable()
     bcv_door_refused(BcvHeld + "extern var held_now: *Held\n\n" +
                      "@export(\"give\")\ngive() -> i32 = i32(held_now.dir.open(1).size())\n")
 end bcv_extern_variable
+
+@test("bcv: so does a variable the archive exports")
+bcv_exported_variable()
+    bcv_door_refused(BcvHeld + "@export(\"held_now\")\nvar held_now: *Held = null\n\n" +
+                     "@export(\"give\")\ngive() -> i32 = i32(held_now.dir.open(1).size())\n")
+end bcv_exported_variable
+
+@test("bcv: so does the answer of an export, whose fields C may write")
+bcv_export_answer()
+    bcv_door_refused(BcvHeld + "@export(\"give\")\ngive() -> *Held = null\n")
+end bcv_export_answer
+
+@test("bcv: so does the answer of a callback")
+bcv_callback_answer()
+    bcv_door_refused(BcvHeld + "@export(\"give\")\n" +
+                     "give(f: *extern(i32) -> *Held) -> i32 = i32(f(1).dir.open(1).size())\n")
+end bcv_callback_answer
+
+@test("bcv: so does a callback in a field of a struct C fills")
+bcv_callback_field()
+    bcv_door_refused(BcvHeld + "struct Table\n    make: *extern() -> *Held\n\n" +
+                     "@export(\"give\")\ngive(t: *Table) -> i32 = i32(t.make().dir.open(1).size())\n")
+end bcv_callback_field
+
+@test("bcv: so does a struct in an array in a struct")
+bcv_nested_array()
+    bcv_door_refused(BcvHeld + "struct Row\n    held: [2]Held\n\nstruct Rows\n    rows: [3]Row\n\n" +
+                     "@export(\"give\")\ngive(r: *Rows) -> i32 = i32(r.rows[1].held[0].dir.open(1).size())\n")
+end bcv_nested_array
+
+@test("bcv: so does a generic struct at an argument that holds one, and at none it does not")
+bcv_generic_struct()
+    val cell = "struct Cell[T]\n    v: T\n\n"
+
+    bcv_door_refused(BcvHeld + cell + "@export(\"give\")\n" +
+                     "give(c: *Cell[Held]) -> i32 = i32(c.v.dir.open(1).size())\n")
+    bcv_door_refused(cell + "@export(\"give\")\ngive(c: *Cell[&Dir]) -> i32 = i32(c.v.open(1).size())\n")
+    bcv_both_print(BcvBase + BcvMemDir + BcvRun + cell + "@export(\"give\")\ngive(c: *Cell[i32]) -> i32 = c.v\n",
+                   "14\n")
+end bcv_generic_struct
+
+@test("bcv: so does a readable struct holding an opaque one's neighbour, and not one holding only the handle")
+bcv_opaque_beside()
+    val handle = "opaque struct DirH\n    dir: &Dir\n\n"
+
+    bcv_door_refused(BcvHeld + handle + "struct Both\n    h: *DirH\n    other: *Held\n\n" +
+                     "@export(\"give\")\ngive(b: *Both) -> i32 = i32(b.h.dir.open(1).size())\n")
+    bcv_both_print(BcvBase + BcvMemDir + BcvRun + handle + "struct Only\n    h: *DirH\n\n" +
+                   "@export(\"give\")\ngive(b: *Only) -> i32 = i32(b.h.dir.open(1).size())\n", "14\n")
+end bcv_opaque_beside
+
+@test("bcv: so does a foreign function answering an object itself, or handing one to a callback")
+bcv_extern_object()
+    bcv_door_refused("extern dir_make() -> &Dir\n\n" +
+                     "@export(\"give\")\ngive() -> i32 = i32(dir_make().open(1).size())\n")
+    bcv_door_refused("@export(\"give\")\ngive(f: *extern(*Dir) -> unit) -> i32 = 1\n")
+end bcv_extern_object
+
+@test("bcv: so does a function laid in a section, which is entered from outside")
+bcv_section()
+    bcv_door_refused(BcvHeld + "@section(\"__TEXT,__bcv\")\n" +
+                     "enter(h: *Held) -> i32 = i32(h.dir.open(1).size())\n\n" +
+                     "@export(\"give\")\ngive() -> i32 = enter(null)\n")
+end bcv_section
 
 @test("bcv: a library's build still refuses, since its consumer may implement the trait")
 bcv_library()

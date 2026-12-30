@@ -1546,9 +1546,10 @@ can — makes every object of the trait able to; a generic trait is asked at its
 behind a `&Fn` may hold anything, and so may every object in a build that does not see every table:
 `build-lib`, and `build-c` where an object can come in from C. Nothing C can write is an object, and an
 `opaque struct` is a handle only the archive can make, so one comes in only through a signature C shares
-— an `@export`, an exported or foreign variable, an `extern` the archive calls — over a struct that holds
-an object and is not opaque. An archive with no such signature sees every table, and is checked as the
-same source is by `build`. What refuses here is one implementation that holds an address:
+— an `@export`, a `@section` function, an exported or foreign variable, an `extern` the archive calls —
+over a struct that holds an object and is not opaque. An archive with no such signature sees every table,
+and is checked as the same source is by `build`. What refuses here is one implementation that holds an
+address:
 
 ```sysl
 trait Shape
