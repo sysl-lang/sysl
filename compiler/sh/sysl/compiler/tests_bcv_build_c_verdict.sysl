@@ -1,0 +1,494 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **`build-c` answers as `build` does over one source** (`c_objects.sysl`): an archive no object can come
+// into from C sees every table a trait object in it can carry, so what an object may hold and what a
+// call through one may run are read off those tables. `reference/memory.md § Only a type that can hold an
+// address carries a loan` is the specification.
+//
+// Each accepted program is built both ways and run both ways, the archive from a C `main`, and prints
+// the same. Each refused one is refused both ways where an implementation in it holds an address, and by
+// `build-c` alone where a signature lets an object in.
+//
+// Axes: what the method lets out of `self` (an object opened and kept, through a mutex, a stored error
+// answered again), how it is reached (a direct call, an object behind an object, a generic `impl`), how the
+// export is handed it (nothing, an opaque handle through `into_raw`/`from_raw`), and the way in (an
+// export's parameter and answer, an enum's payload, an `extern`'s answer, a callback's parameter,
+// exported and foreign storage, a `@section` function; the struct nested, in an array, at a generic argument).
+// Skipped: an export taking `&Trait` or `*Trait`, which `check_exports`
+// refuses.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+// What `build` said of a program, or what the program printed.
+private bcv_built(text: string) -> string
+    val root = make_temp_dir("sysl-bcv").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val out = build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) -> failure_text(why)
+        Ok(_) -> capture(exe, [], "", [], true) match
+            Err(_) -> "the program that was built could not be run"
+            Ok(ran) -> ran.text + ran.err.unwrap_or("")
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end bcv_built
+
+// What `build-c` said of the same text, or what a C program calling its `run` printed.
+private bcv_archived(text: string) -> string
+    val root = make_temp_dir("sysl-bcv").unwrap()
+
+    make_dir_all(s"$root/lib").unwrap()
+    write_text(s"$root/lib/main.sysl", text).unwrap()
+    write_text(s"$root/main.c", "#include <stdio.h>\nint run(int);\n" +
+               "int main(void) { printf(\"%d\\n\", run(4)); return 0; }\n").unwrap()
+
+    val archive = s"$root/lib.a"
+    val out = build_c_archive(s"$root/lib", None, None, DefaultOptimization, Some(archive), None, (m) -> ()) match
+        Err(why) -> failure_text(why)
+        Ok(_) ->
+            val linked = capture("clang", [s"$root/main.c", archive, "-lm", "-o", s"$root/app"], "", [], true).unwrap()
+
+            if linked.status.ok()
+                capture(s"$root/app", [], "", [], true) match
+                    Err(_) -> "the program that was linked could not be run"
+                    Ok(ran) -> ran.text + ran.err.unwrap_or("")
+            else
+                linked.text + linked.err.unwrap_or("")
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end bcv_archived
+
+private bcv_both_print(text: string, want: string)
+    if !enm_ready() then return
+
+    assert_eq(bcv_built(text), want)
+    assert_eq(bcv_archived(text), want)
+end bcv_both_print
+
+private bcv_both_refuse(text: string, part: string)
+    if !enm_ready() then return
+
+    val b = bcv_built(text)
+    val c = bcv_archived(text)
+
+    assert(b.contains(part), s"build: $b")
+    assert(c.contains(part), s"build-c: $c")
+end bcv_both_refuse
+
+// `text` with nothing that lets an object in prints the same both ways, and with `door` under it is
+// refused by `build-c`: the door is what refuses it, and nothing else in the program.
+private bcv_door_refused(door: string)
+    if !enm_ready() then return
+
+    val text = BcvBase + BcvMemDir + BcvRun + door
+    val c = bcv_archived(text)
+
+    assert(c.contains(BcvLetsOut), c)
+end bcv_door_refused
+
+private val BcvLetsOut = "'wait' lets what it reads through its parameter 'self' outlive the call"
+
+// A sink over a log that opens a file through an object it holds and keeps the file.
+private val BcvBase = raw"""
+    import sysl.raw.from_raw
+
+    trait File
+        size(*self) -> int
+
+    trait Dir
+        open(*self, n: int) -> &File
+
+    struct Log
+        dir: &Dir
+        file: Option[&File]
+
+        wait(*self, n: int) -> int
+            self.file = Some(self.dir.open(n))
+            self.file.unwrap().size()
+    end Log
+
+    trait Sink
+        wait(*self, n: int) -> int
+
+    struct LogSink
+        log: &Log
+
+    impl Sink for LogSink
+        wait(*self, n: int) -> int = self.log.wait(n)
+
+    through(s: &Sink, n: int) -> int = s.wait(n)
+
+    """
+
+private val BcvMemDir = raw"""
+    struct MemFile
+        n: int
+
+    impl File for MemFile
+        size(*self) -> int = self.n
+
+    struct MemDir
+        base: int
+
+    impl Dir for MemDir
+        open(*self, n: int) -> &File = MemFile(self.base + n)
+
+    """
+
+private val BcvRun = raw"""
+    @export("run")
+    run(n: i32) -> i32
+        val s: &Sink = LogSink(Log(MemDir(10), None))
+        i32(through(s, int(n)))
+
+    main() = println(run(4))
+
+    """
+
+// -- accepted by both ------------------------------------------------------------------------------
+
+@test("bcv: a method keeping a file its directory object opened is accepted by build and build-c")
+bcv_opened_and_kept()
+    bcv_both_print(BcvBase + BcvMemDir + BcvRun, "14\n")
+end bcv_opened_and_kept
+
+@test("bcv: so is one keeping it behind a mutex")
+bcv_behind_a_mutex()
+    bcv_both_print("import sysl.threads.Mutex\n" + BcvBase + BcvMemDir + raw"""
+        struct Io
+            dir: &Dir
+            file: Option[&File]
+
+        struct Wal
+            io: Mutex[Io]
+
+            wait(*self, n: int) -> int
+                val io = self.io.lock_raw()
+                io.file = Some(io.dir.open(n))
+                val k = io.file.unwrap().size()
+                self.io.unlock_raw()
+                k
+        end Wal
+
+        struct WalSink
+            wal: &Wal
+
+        impl Sink for WalSink
+            wait(*self, n: int) -> int = self.wal.wait(n)
+
+        @export("run")
+        run(n: i32) -> i32
+            val s: &Sink = WalSink(Wal(Mutex.new(Io(MemDir(10), None))))
+            i32(through(s, int(n)))
+
+        main() = println(run(4))
+        """, "14\n")
+end bcv_behind_a_mutex
+
+@test("bcv: so is one storing the error it was answered in a field and answering it again")
+bcv_error_kept_and_answered()
+    bcv_both_print(BcvBase + BcvMemDir + raw"""
+        struct Fault
+            seen: &File
+
+        trait Waiter
+            settle(*self, n: int) -> Result[unit, Fault]
+
+        struct Store
+            dir: &Dir
+            failed: Option[Fault]
+
+            settle(*self, n: int) -> Result[unit, Fault]
+                if n < 2 then return Ok(())
+                self.failed = Some(Fault(self.dir.open(n)))
+                Err(self.failed.unwrap())
+        end Store
+
+        struct Keeper
+            store: &Store
+            failed: Option[Fault]
+
+        impl Waiter for Keeper
+            settle(*self, n: int) -> Result[unit, Fault]
+                if self.failed.is_some() then return Err(self.failed.unwrap())
+
+                self.store.settle(n) match
+                    Ok(_) -> Ok(())
+                    Err(e) ->
+                        self.failed = Some(e)
+                        Err(e)
+
+        told(w: &Waiter, n: int) -> int = w.settle(n) match
+            Ok(_) -> 0
+            Err(e) -> e.seen.size()
+
+        @export("run")
+        run(n: i32) -> i32
+            val w: &Waiter = Keeper(Store(MemDir(10), None), None)
+            i32(told(w, 1) + told(w, int(n)) + told(w, 1))
+
+        main() = println(run(4))
+        """, "28\n")
+end bcv_error_kept_and_answered
+
+@test("bcv: so is a sink calling a sink through an object, and a generic implementation of one")
+bcv_nested_and_generic()
+    bcv_both_print(BcvBase + BcvMemDir + raw"""
+        struct Tee
+            inner: &Sink
+
+        impl Sink for Tee
+            wait(*self, n: int) -> int = self.inner.wait(n) + 1
+
+        struct Tagged[T]
+            tag: T
+            log: &Log
+
+        impl[T] Sink for Tagged[T]
+            wait(*self, n: int) -> int = self.log.wait(n)
+
+        @export("run")
+        run(n: i32) -> i32
+            val g: &Sink = Tagged(u8(1), Log(MemDir(10), None))
+            val s: &Sink = Tee(Tee(g))
+            i32(through(s, int(n)))
+
+        main() = println(run(4))
+        """, "16\n")
+end bcv_nested_and_generic
+
+@test("bcv: so is an archive whose exports take the object's owner back as an opaque handle")
+bcv_opaque_handle()
+    bcv_both_print(BcvBase + BcvMemDir + raw"""
+        opaque struct SinkH
+            sink: &Sink
+
+        @export("sink_open")
+        sink_open(base: i32) -> *SinkH
+            val h: &SinkH = SinkH(LogSink(Log(MemDir(int(base)), None)))
+            h.into_raw()
+
+        @export("sink_wait")
+        sink_wait(h: *SinkH, n: i32) -> i32 = i32(h.sink.wait(int(n)))
+
+        @export("sink_close")
+        sink_close(h: *SinkH)
+            val back: &SinkH = from_raw(h)
+            _ = back
+
+        @export("run")
+        run(n: i32) -> i32
+            val h = sink_open(10)
+            val k = sink_wait(h, n) + sink_wait(h, 1)
+            sink_close(h)
+            k
+
+        main() = println(run(4))
+        """, "25\n")
+end bcv_opaque_handle
+
+@test("bcv: an object of numbers a closure made of a local's address is returned by both")
+bcv_answered_object()
+    bcv_both_print(BcvBase + BcvMemDir + raw"""
+        made(f: &Fn(*int) -> &File) -> &File
+            var x = 3
+            f(&x)
+
+        @export("run")
+        run(n: i32) -> i32 = i32(made((p) -> MemFile(*p)).size()) + n
+
+        main() = println(run(4))
+        """, "7\n")
+end bcv_answered_object
+
+@test("bcv: a call through an object made while a view is held is cleared by both where every method reads")
+bcv_view_held()
+    bcv_both_print("import sysl.buf.{Buf, buf}\n" + BcvBase + BcvMemDir + raw"""
+        fill(b: *Buf[int], f: *File) -> int
+            var v = b.view_mut()
+            v[0] = f.size()
+            v[0]
+
+        @export("run")
+        run(n: i32) -> i32
+            var b = buf[int]()
+            b.push(0)
+            var m = MemFile(int(n))
+            i32(fill(&b, &m))
+
+        main() = println(run(4))
+        """, "4\n")
+end bcv_view_held
+
+// -- refused by both: an implementation holds an address --------------------------------------------
+
+private val BcvPtrDir = raw"""
+    struct PtrFile
+        p: *int
+
+    impl File for PtrFile
+        size(*self) -> int = *self.p
+
+    struct PtrDir
+        p: *int
+
+    impl Dir for PtrDir
+        open(*self, n: int) -> &File = PtrFile(self.p)
+
+    """
+
+@test("bcv: one implementation holding a '*int' is refused by both")
+bcv_pointer_implementation()
+    bcv_both_refuse(BcvBase + BcvMemDir + BcvPtrDir + raw"""
+        held(l: &Log) -> int
+            var x = 9
+            val s: &Sink = LogSink(l)
+            l.dir = PtrDir(&x)
+            through(s, 1)
+        """ + BcvRun, BcvLetsOut)
+end bcv_pointer_implementation
+
+@test("bcv: so is a generic implementation holding one only at the arguments it is made at")
+bcv_generic_pointer_implementation()
+    bcv_both_refuse(BcvBase + BcvMemDir + raw"""
+        struct AnyFile[T]
+            v: T
+
+        impl[T] File for AnyFile[T]
+            size(*self) -> int = 1
+
+        struct AnyDir[T]
+            v: T
+
+        impl[T] Dir for AnyDir[T]
+            open(*self, n: int) -> &File = AnyFile(self.v)
+
+        held() -> int
+            var x = 9
+            val s: &Sink = LogSink(Log(AnyDir(&x), None))
+            through(s, 1)
+        """ + BcvRun, BcvLetsOut)
+end bcv_generic_pointer_implementation
+
+// -- refused by build-c: a signature lets an object in ------------------------------------------------
+
+private val BcvHeld = "struct Held\n    dir: &Dir\n\n"
+
+@test("bcv: an export taking a pointer to a struct that holds an object lets one in")
+bcv_export_parameter()
+    bcv_door_refused(BcvHeld + "@export(\"give\")\ngive(h: *Held) -> i32 = i32(h.dir.open(1).size())\n")
+end bcv_export_parameter
+
+@test("bcv: so does one reached through an enum's payload")
+bcv_export_enum()
+    bcv_door_refused(BcvHeld + "enum Way\n    NoWay\n    Held2(h: *Held)\n\nstruct Outer\n    w: Way\n\n" +
+                     "@export(\"give\")\ngive(h: **Outer) -> i32 = 1\n")
+end bcv_export_enum
+
+@test("bcv: so does a foreign function answering one")
+bcv_extern_answer()
+    bcv_door_refused(BcvHeld + "extern held_make() -> *Held\n\n" +
+                     "@export(\"give\")\ngive() -> i32 = i32(held_make().dir.open(1).size())\n")
+end bcv_extern_answer
+
+@test("bcv: so does a callback a foreign function is given")
+bcv_callback()
+    bcv_door_refused(BcvHeld + "extern held_each(f: *extern(*Held) -> unit)\n\n" +
+                     "@export(\"each\")\neach(f: *extern(*Held) -> unit) = held_each(f)\n")
+end bcv_callback
+
+@test("bcv: so does a foreign variable")
+bcv_extern_variable()
+    bcv_door_refused(BcvHeld + "extern var held_now: *Held\n\n" +
+                     "@export(\"give\")\ngive() -> i32 = i32(held_now.dir.open(1).size())\n")
+end bcv_extern_variable
+
+@test("bcv: so does a variable the archive exports")
+bcv_exported_variable()
+    bcv_door_refused(BcvHeld + "@export(\"held_now\")\nvar held_now: *Held = null\n\n" +
+                     "@export(\"give\")\ngive() -> i32 = i32(held_now.dir.open(1).size())\n")
+end bcv_exported_variable
+
+@test("bcv: so does the answer of an export, whose fields C may write")
+bcv_export_answer()
+    bcv_door_refused(BcvHeld + "@export(\"give\")\ngive() -> *Held = null\n")
+end bcv_export_answer
+
+@test("bcv: so does the answer of a callback")
+bcv_callback_answer()
+    bcv_door_refused(BcvHeld + "@export(\"give\")\n" +
+                     "give(f: *extern(i32) -> *Held) -> i32 = i32(f(1).dir.open(1).size())\n")
+end bcv_callback_answer
+
+@test("bcv: so does a callback in a field of a struct C fills")
+bcv_callback_field()
+    bcv_door_refused(BcvHeld + "struct Table\n    make: *extern() -> *Held\n\n" +
+                     "@export(\"give\")\ngive(t: *Table) -> i32 = i32(t.make().dir.open(1).size())\n")
+end bcv_callback_field
+
+@test("bcv: so does a struct in an array in a struct")
+bcv_nested_array()
+    bcv_door_refused(BcvHeld + "struct Row\n    held: [2]Held\n\nstruct Rows\n    rows: [3]Row\n\n" +
+                     "@export(\"give\")\ngive(r: *Rows) -> i32 = i32(r.rows[1].held[0].dir.open(1).size())\n")
+end bcv_nested_array
+
+@test("bcv: so does a generic struct at an argument that holds one, and at none it does not")
+bcv_generic_struct()
+    val cell = "struct Cell[T]\n    v: T\n\n"
+
+    bcv_door_refused(BcvHeld + cell + "@export(\"give\")\n" +
+                     "give(c: *Cell[Held]) -> i32 = i32(c.v.dir.open(1).size())\n")
+    bcv_door_refused(cell + "@export(\"give\")\ngive(c: *Cell[&Dir]) -> i32 = i32(c.v.open(1).size())\n")
+    bcv_both_print(BcvBase + BcvMemDir + BcvRun + cell + "@export(\"give\")\ngive(c: *Cell[i32]) -> i32 = c.v\n",
+                   "14\n")
+end bcv_generic_struct
+
+@test("bcv: so does a readable struct holding an opaque one's neighbour, and not one holding only the handle")
+bcv_opaque_beside()
+    val handle = "opaque struct DirH\n    dir: &Dir\n\n"
+
+    bcv_door_refused(BcvHeld + handle + "struct Both\n    h: *DirH\n    other: *Held\n\n" +
+                     "@export(\"give\")\ngive(b: *Both) -> i32 = i32(b.h.dir.open(1).size())\n")
+    bcv_both_print(BcvBase + BcvMemDir + BcvRun + handle + "struct Only\n    h: *DirH\n\n" +
+                   "@export(\"give\")\ngive(b: *Only) -> i32 = i32(b.h.dir.open(1).size())\n", "14\n")
+end bcv_opaque_beside
+
+@test("bcv: so does a foreign function answering an object itself, or handing one to a callback")
+bcv_extern_object()
+    bcv_door_refused("extern dir_make() -> &Dir\n\n" +
+                     "@export(\"give\")\ngive() -> i32 = i32(dir_make().open(1).size())\n")
+    bcv_door_refused("@export(\"give\")\ngive(f: *extern(*Dir) -> unit) -> i32 = 1\n")
+end bcv_extern_object
+
+@test("bcv: so does a function laid in a section, which is entered from outside")
+bcv_section()
+    bcv_door_refused(BcvHeld + "@section(\"__TEXT,__bcv\")\n" +
+                     "enter(h: *Held) -> i32 = i32(h.dir.open(1).size())\n\n" +
+                     "@export(\"give\")\ngive() -> i32 = enter(null)\n")
+end bcv_section
+
+@test("bcv: a library's build still refuses, since its consumer may implement the trait")
+bcv_library()
+    if !enm_ready() then return
+
+    val root = make_temp_dir("sysl-bcv").unwrap()
+
+    make_dir_all(s"$root/m").unwrap()
+    write_text(s"$root/m/a.sysl", "module m\n" + BcvBase + BcvMemDir +
+               "run(n: int) -> int = through(LogSink(Log(MemDir(10), None)), n)\n").unwrap()
+
+    val out = build_library_of(root, None) match
+        Err(why) -> failure_text(why)
+        Ok(_) -> "built"
+
+    remove_dir_all(root).unwrap_or(())
+    assert(out.contains(BcvLetsOut), out)
+end bcv_library

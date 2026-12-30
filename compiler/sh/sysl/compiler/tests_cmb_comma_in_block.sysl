@@ -1,0 +1,280 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A comma at the level of a block opened by `->` or `match` inside brackets ends the block, unless it
+// belongs to the line it is on (`reference/lexical.md § Except where a block opens inside them`). A
+// line the block goes on after keeps its commas: `clobbers "x9", "x10"` used to end the closure and
+// fail with `')' expected` on the line under it, and so did every other statement holding a comma.
+
+private cmb_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end cmb_ready
+
+private cmb_ran(text: string) -> string
+    val root = make_temp_dir("sysl-cmb").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end cmb_ran
+
+private cmb_run() -> string = "run(f: () -> int, n: int) -> int = f() * 10 + n\n"
+
+@test("an asm block's 'clobbers' and 'preserves' lists inside a closure argument")
+cmb_asm_lists()
+    if !cmb_ready() then return
+
+    assert_eq(cmb_ran(cmb_run() + raw"""
+        println(run(() ->
+            asm
+                [aarch64]
+                    "nop"
+                    clobbers "x9", "x10", "x11"
+                [x86_64]
+                    "nop"
+                    clobbers "rax", "rdx"
+                [riscv64]
+                    "nop"
+                    clobbers "t0", "t1"
+                [riscv32, thumb, craft, wasm32] unavailable "a probe"
+            3, 4))
+        println(run(() ->
+            asm
+                [aarch64, x86_64, riscv64, riscv32, thumb, craft, wasm32]
+                    "nop"
+                    preserves memory, flags
+            5, 6))
+        """), "34\n56\n")
+
+@test("a list followed by an operand, by a one-line arm, and by an assignment through a pointer")
+cmb_asm_neighbours()
+    if !cmb_ready() then return
+
+    assert_eq(cmb_ran(cmb_run() + raw"""
+        var seen = 0
+        val p = &seen
+        println(run(() ->
+            var a = 7
+            asm
+                [riscv32, thumb, craft, wasm32] unavailable "a probe"
+                [x86_64, aarch64, riscv64]
+                    "nop"
+                    preserves flags, memory // both of them
+                    inout a : reg
+            a, 4))
+        println(run(() ->
+            asm
+                [x86_64, aarch64, riscv64]
+                    "nop"
+                    preserves memory, flags
+
+                // the rest have none
+                [riscv32, thumb, craft, wasm32] unavailable "a probe"
+            *p = 8
+            2, 4))
+        println(run(() ->
+            asm
+                [x86_64, aarch64, riscv64, riscv32, thumb, craft, wasm32]
+                    "nop"
+                    preserves memory, flags
+            *p += 1
+            *p, 4))
+        println(seen)
+        """), "74\n24\n94\n9\n")
+
+@test("a 'val' and a 'var' binding several names, wherever they stand")
+cmb_multi_bindings()
+    if !cmb_ready() then return
+
+    assert_eq(cmb_ran(cmb_run() + raw"""
+        pair(n: int) -> (int, int) = (n, n + 1)
+        both(f: () -> (int, int), n: int) -> int = f().0 * 10 + f().1 + n
+        call(f: () -> unit) = f()
+        println(run(() ->
+            val a, b = 1, 2
+            a + b, 4))
+        println(run(() ->
+            var a, b, c = 1, 2, 3
+            a, b = b, a
+            a * 2 - b + c, 4))
+        println(run(() ->
+            val a, b = pair(3)
+            -a + b, 4))
+        println(both(() ->
+            val a, b = 5, 6
+            (b, a), 100))
+        println(run(() ->
+            1 match
+                1 ->
+                    val a, b = 2, 3
+                    a + b
+                _ -> 0, 4))
+        call(() ->
+            val a, b = 1, 2)
+        println("done")
+        """), "34\n64\n14\n165\n54\ndone\n")
+
+@test("a clause's message, a list of bounds and a three-clause loop's commas")
+cmb_clauses_and_loops()
+    if !cmb_ready() then return
+
+    assert_eq(cmb_ran(cmb_run() + raw"""
+        println(run(() ->
+            var i = 0
+            while i < 3
+                invariant i <= 3, "past the end"
+                i += 1
+            i, 4))
+        println(run(() ->
+            up(q: int) -> int
+                require q > 0, "none"
+                ensure result > q, "no higher"
+                q + 1
+            up(4), 4))
+        println(run(() ->
+            same[A, B](x: A, y: A, z: B, w: B) -> bool where A: Eq, B: Eq
+                x == y && z == w
+            if same(1, 1, 'a', 'a') then 6 else 7, 4))
+        println(run(() ->
+            var s = 0
+            for var i, j = 0, 3; i < j; i, j = i + 1, j
+                s += 2
+            s, 4))
+        """), "34\n54\n64\n64\n")
+
+@test("a multi-assignment that is the branch of a one-line statement")
+cmb_one_line_branches()
+    if !cmb_ready() then return
+
+    assert_eq(cmb_ran(cmb_run() + raw"""
+        println(run(() ->
+            var a = 1
+            var b = 2
+            if a < b then a, b = b, a
+            a * 3 + b, 4))
+        println(run(() ->
+            var a = 1
+            var b = 2
+            for i in 0..<3 do a, b = b, a
+            a * 3 + b, 4))
+        println(run(() ->
+            var a = 1
+            var b = 2
+            a match
+                1 -> a, b = b, a
+                _ -> ()
+            a * 3 + b, 4))
+        """), "74\n74\n74\n")
+
+@test("the comma that ends the block, with the block first, in the middle and last")
+cmb_the_comma_that_ends_it()
+    if !cmb_ready() then return
+
+    assert_eq(cmb_ran(raw"""
+        three(a: () -> int, b: () -> int, c: () -> int) -> int = a() * 100 + b() * 10 + c()
+        val k = 9
+        println(three(() ->
+            val a, b = 1, 2
+            a + b, () -> 4, () -> 5))
+        println(three(() -> 4, () ->
+            val a, b = 1, 2
+            a + b,
+            () -> 5))
+        println(three(() -> 4, () -> 5, () ->
+            val a, b = 1, 2
+            a + b))
+        println(three(() ->
+            val a, b = 1, 2
+            a + b
+        , () ->
+            val a, b = 2, 3
+            a + b, () ->
+            val a, b = 3, 4
+            a + b))
+        """), "345\n435\n453\n357\n")
+
+@test("a closure inside a closure, each with a comma of its own and one that ends it")
+cmb_nested_closures()
+    if !cmb_ready() then return
+
+    assert_eq(cmb_ran(cmb_run() + raw"""
+        println(run(() ->
+            val a, b = 1, 2
+            val inner = run(() ->
+                var i = 0
+                while i < 2
+                    invariant i <= 2, "inner"
+                    i += 1
+                i + a, b)
+            val c, d = inner, 1
+            c + d, 4))
+        """), "334\n")
+
+@test("a list on the block's last line is still the call's next argument")
+cmb_the_last_line_is_the_calls()
+    if !cmb_ready() then return
+
+    // Each of these compiled before the block's own commas were read, and means what it meant.
+    assert_eq(cmb_ran(raw"""
+        say(f: () -> unit, s: string) -> unit
+            f()
+            println(s)
+        first(f: () -> int, g: int -> int) -> int = g(f())
+        val flags = "an argument"
+        say(() ->
+            asm
+                [riscv32, thumb, craft, wasm32] unavailable "a probe"
+                [aarch64, x86_64, riscv64]
+                    "nop"
+                    preserves memory, flags)
+        say(() ->
+            asm
+                [x86_64, riscv64, riscv32, thumb, craft, wasm32] "nop"
+                [aarch64]
+                    "nop"
+                    clobbers "x9", "one"
+        )
+        say(() ->
+            println(1), "a" +
+            "b")
+        say(() ->
+            println(2), if flags == ""
+            then "c"
+            else "d")
+        println(first(() ->
+            val x = 3
+            x, y ->
+                val z = y * 2
+                z + 1))
+        println(first(() ->
+            val x = 3
+            x, y -> y match
+                3 -> 8
+                _ -> 9))
+        """), "an argument\none\n1\nab\n2\nd\n7\n8\n")
