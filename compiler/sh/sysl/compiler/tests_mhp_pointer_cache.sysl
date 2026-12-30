@@ -1,0 +1,289 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **Whether a type may hold a pointer is worked out once and found again** (`keeps.sysl`'s
+// `may_hold_pointer`), so a program that asks about one type must not change what it is told of
+// another. Each cell hands a closure a local's address and returns what the closure answered:
+// accepted where the type can hold no address, refused where it can.
+//
+// Axes: a type that reaches itself, two that reach each other (asked about in either order, since an
+// answer read on the way round is unfinished), instances of one generic type that differ only in an
+// argument (in either order, nested, a struct and an enum), one instance asked about in many bodies,
+// and a trait's slots, whose bodies are found once for each slot (`keeps_moved.sysl`'s `landing`).
+//
+// Skipped cells, and why: a trait at one argument or another, and an object in a build that does not
+// see every table, are `tests_tok_trait_object_keeps.sysl`'s.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private mhp_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-mhp").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end mhp_outcome
+
+private mhp_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = mhp_outcome(text)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end mhp_prints
+
+// Refused, naming the function that lets the address out.
+private mhp_refused(text: string, returned: string)
+    if xvr_no_library() then return
+
+    val out = mhp_outcome(text)
+
+    assert_eq(out.1, -1, out.0)
+    assert(out.0.index_of(returned).is_some(), out.0)
+end mhp_refused
+
+private val MhpReturned = "'f' is returned, but it holds the address of a local of"
+
+// A function that hands its closure a local's address and returns the answer, of type `ty`.
+private mhp_through(name: string, ty: string) -> string =
+    s"$name(f: &Fn(*int) -> $ty) -> $ty\n    var x = 3\n    f(&x)\n\n"
+
+// -- a type that reaches itself -------------------------------------------------------------------
+
+private val MhpNode = "struct Node\n    n: int\n    next: Option[&Node]\n\n"
+
+private val MhpPtrNode = "struct Node\n    next: Option[&Node]\n    p: *int\n\n"
+
+@test("mhp: a struct that reaches itself and holds only numbers is returned, from more than one body")
+mhp_recursive_plain()
+    mhp_prints(MhpNode + mhp_through("one", "Node") + mhp_through("two", "&Node") + raw"""
+        main()
+            val a = one((p) -> Node(*p, None))
+            val b = two((p) -> Node(*p + 1, Some(Node(5, None))))
+            println(a.n + b.n + b.next.unwrap().n)
+        """, "12\n")
+end mhp_recursive_plain
+
+@test("mhp: a struct that reaches itself before its pointer field is refused")
+mhp_recursive_pointer()
+    mhp_refused(MhpPtrNode + mhp_through("one", "Node") +
+                "main()\n    val a = one((p) -> Node(None, p))\n    println(*a.p)\n", MhpReturned)
+end mhp_recursive_pointer
+
+// -- two types that reach each other --------------------------------------------------------------
+
+// `Left` holds the pointer after the field that leads to `Right`, so following `Left` reads `Right`
+// while `Left` is unfinished.
+private val MhpPair =
+    "struct Left\n    other: Option[&Right]\n    p: *int\n\nstruct Right\n    back: Option[&Left]\n    n: int\n\n"
+
+private val MhpPlainPair =
+    "struct Left\n    other: Option[&Right]\n    m: int\n\nstruct Right\n    back: Option[&Left]\n    n: int\n\n"
+
+// A body that asks about a type and is accepted whatever the answer.
+private mhp_asks(name: string, ty: string) -> string = s"$name(v: $ty) -> $ty = v\n\n"
+
+@test("mhp: of two structs that reach each other, the one with no pointer of its own is refused, asked second")
+mhp_mutual_asked_second()
+    mhp_refused(MhpPair + mhp_asks("first", "Left") + mhp_through("second", "Right") + raw"""
+        main()
+            var y = 1
+            val l = first(Left(None, &y))
+            val r = second((p) -> Right(Some(Left(None, p)), 2))
+            println(*l.p + r.n)
+        """, MhpReturned)
+end mhp_mutual_asked_second
+
+@test("mhp: of two structs that reach each other, the one with no pointer of its own is refused, asked first")
+mhp_mutual_asked_first()
+    mhp_refused(MhpPair + mhp_through("second", "Right") + mhp_asks("first", "Left") + raw"""
+        main()
+            var y = 1
+            val r = second((p) -> Right(Some(Left(None, p)), 2))
+            val l = first(Left(None, &y))
+            println(*l.p + r.n)
+        """, MhpReturned)
+end mhp_mutual_asked_first
+
+@test("mhp: two structs that reach each other and hold only numbers are both returned")
+mhp_mutual_plain()
+    mhp_prints(MhpPlainPair + mhp_through("one", "Left") + mhp_through("two", "Right") + raw"""
+        main()
+            val l = one((p) -> Left(None, *p))
+            val r = two((p) -> Right(Some(Left(None, *p)), 4))
+            println(l.m + r.n + r.back.unwrap().m)
+        """, "10\n")
+end mhp_mutual_plain
+
+@test("mhp: two generic structs that reach each other are refused at a pointer, asked second")
+mhp_mutual_generic()
+    mhp_refused(raw"""
+        struct Left[T]
+            other: Option[&Right[T]]
+            v: T
+
+        struct Right[T]
+            back: Option[&Left[T]]
+            n: int
+
+        """ + mhp_asks("first", "Left[*int]") + mhp_asks("plain", "Right[int]") +
+                mhp_through("second", "Right[*int]") + raw"""
+        main()
+            var y = 1
+            val l = first(Left(None, &y))
+            val q = plain(Right[int](None, 7))
+            val r = second((p) -> Right(Some(Left(None, p)), 2))
+            println(*l.v + q.n + r.n)
+        """, MhpReturned)
+end mhp_mutual_generic
+
+// -- instances of one generic type ----------------------------------------------------------------
+
+private val MhpCell = "struct Cell[T]\n    v: T\n    n: int\n\n"
+
+private val MhpEither = "enum Either[A, B]\n    First(a: A)\n    Second(b: B)\n\n"
+
+@test("mhp: an instance at a number is returned beside one at a pointer")
+mhp_instance_plain_beside_pointer()
+    mhp_prints(MhpCell + mhp_asks("held", "Cell[*int]") + mhp_through("one", "Cell[int]") +
+               mhp_asks("again", "Cell[*int]") + mhp_through("two", "Cell[Cell[int]]") + raw"""
+        main()
+            var y = 1
+            val h = again(held(Cell(&y, 2)))
+            val a = one((p) -> Cell(*p, 4))
+            val b = two((p) -> Cell(Cell(*p, 5), 6))
+            println(*h.v, a.v + a.n, b.v.v + b.v.n + b.n)
+        """, "1 7 14\n")
+end mhp_instance_plain_beside_pointer
+
+@test("mhp: an instance at a pointer is refused after one at a number")
+mhp_instance_pointer_after_plain()
+    mhp_refused(MhpCell + mhp_through("one", "Cell[int]") + mhp_through("two", "Cell[*int]") + raw"""
+        main()
+            val a = one((p) -> Cell(*p, 4))
+            val b = two((p) -> Cell(p, 4))
+            println(a.v + *b.v)
+        """, MhpReturned)
+end mhp_instance_pointer_after_plain
+
+@test("mhp: instances that differ only in an argument's argument are told apart")
+mhp_nested_instance()
+    mhp_refused(MhpCell + mhp_through("one", "Cell[Cell[int]]") + mhp_through("two", "Cell[Cell[*int]]") + raw"""
+        main()
+            val a = one((p) -> Cell(Cell(*p, 1), 4))
+            val b = two((p) -> Cell(Cell(p, 1), 4))
+            println(a.v.v + *b.v.v)
+        """, MhpReturned)
+end mhp_nested_instance
+
+@test("mhp: an enum's instances that differ in the second argument are told apart")
+mhp_enum_instance()
+    mhp_prints(MhpEither + mhp_asks("held", "Either[int, *int]") + mhp_through("one", "Either[int, bool]") + raw"""
+        main()
+            var y = 1
+            val h = held(Second(&y))
+            val a = one((p) -> First(*p))
+
+            h match
+                First(n) -> println(n)
+                Second(p) -> println(*p)
+
+            a match
+                First(n) -> println(n)
+                Second(b) -> println(b)
+        """, "1\n3\n")
+    mhp_refused(MhpEither + mhp_through("one", "Either[int, bool]") + mhp_through("two", "Either[int, *int]") + raw"""
+        main()
+            val a = one((p) -> First(*p))
+            val b = two((p) -> Second(p))
+
+            a match
+                First(n) -> println(n)
+                Second(b) -> println(b)
+
+            b match
+                First(n) -> println(n)
+                Second(p) -> println(*p)
+        """, MhpReturned)
+end mhp_enum_instance
+
+// -- a trait's slots ------------------------------------------------------------------------------
+
+// `held` answers a buffer of the address its object holds, and `spared` one of module storage's; `first`
+// drains one before `keep`, handed a local's address, drains the other. Each object comes out of a branch, so
+// that its own type is not known and the call lands in the trait's bodies (`landing_as`).
+private mhp_slots(first: string, second: string) -> string = raw"""
+    import sysl.buf.*
+
+    var spare = 5
+    var stash: Buf[*int] = buf()
+
+    one(p: *int) -> Buf[*int]
+        var b: Buf[*int] = buf()
+
+        b.push(p)
+        b
+    end one
+
+    trait Source
+        held(&self) -> Buf[*int]
+        spared(&self) -> Buf[*int]
+
+    struct Has
+        p: *int
+
+    impl Source for Has
+        held(&self) -> Buf[*int] = one(self.p)
+        spared(&self) -> Buf[*int] = one(&spare)
+
+    drain_held(s: &Source)
+        val v = s.held().view()
+
+        stash.push(v[0])
+    end drain_held
+
+    drain_spared(s: &Source)
+        val v = s.spared().view()
+
+        stash.push(v[0])
+    end drain_spared
+
+    """ + s"first()\n    val h: &Source = if spare > 0 then Has(&spare) else Has(&spare)\n\n    $first(h)\n\n" +
+    s"keep(p: *int)\n    val h: &Source = if spare > 0 then Has(p) else Has(p)\n\n    $second(h)\n\n" + raw"""
+    f()
+        var x = 41
+
+        keep(&x)
+    end f
+
+    main()
+        first()
+        f()
+        println(stash.len())
+    end main
+    """
+
+@test("mhp: a call through one slot of an object is not answered by the bodies of another")
+mhp_trait_slots()
+    mhp_prints(mhp_slots("drain_held", "drain_spared"), "2\n")
+    mhp_refused(mhp_slots("drain_spared", "drain_held"), "'keep' keeps its parameter 'p'")
+end mhp_trait_slots
