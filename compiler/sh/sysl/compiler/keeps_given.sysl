@@ -69,6 +69,9 @@ end put_in
 // What a local, or its field `field`, was last given before a place in a body, and where, with nothing between that may
 // have given it another.
 last_given(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], name: string, field: int = -1) -> Option[Given]
+    // A closure that captured it may give it another wherever it is run.
+    if closure_assigns(cx, f, name) then return None
+
     var level = steps.len()
 
     while level > 0
@@ -360,7 +363,7 @@ end value_left
 
 // -- the functions a variable may hold --
 
-// **Whether a call through a function pointer or a `*Fn` answers an address of module storage whichever of the functions
+// **Whether a call through a function pointer, a `*Fn` or a `&Fn` answers an address of module storage whichever of the functions
 // it may hold it calls.**
 pointer_answers_module(cx: &KeepsCx, f: TFunc, call: TExpr, callee: TExpr, depth: int) -> bool
     functions_held(cx, f, steps_to(f, node_id(call)), callee, depth) match
@@ -374,14 +377,13 @@ end pointer_answers_module
 
 // Every function a value may be, where the program says so: what it was last given, or everything it is ever given. The
 // body a closure is run by stands for the closure.
-private functions_held(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: int) -> Option[Buf[string]]
+functions_held(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: int) -> Option[Buf[string]]
     if depth > 8 then return None
 
     *e.kind match
         TFuncAddr(name, _, _) -> Some(one_name(name))
-        TErase(v, _, ty) ->
-            if !is_plain_pointer(ty) then None
-            else literal_base(texpr_type(v)) match
+        TErase(v, _, _) ->
+            literal_base(texpr_type(v)) match
                 Some(base) -> Some(one_name(closure_body_name(base)))
                 None -> functions_held(cx, f, steps, v, depth + 1)
         TIf(_, yes, no, _) ->
@@ -406,13 +408,41 @@ private functions_held(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, d
         TLoad(name, _) -> last_given(cx, f, steps, name) match
             Some(g) -> functions_held(cx, f, g.steps, g.value, depth + 1)
             None -> held_by_all(cx, ever_given(cx, f, name), depth)
-        TField(_, _, _) -> told_value(cx, f, steps, e, 0) match
-            Some(v) -> functions_held(cx, f, buf(), v, depth + 1)
-            None -> None
+        TField(_, k, _) ->
+            if captured_field(f, e) then return held_by_all(cx, captured_values(cx, f, usize(k)), depth)
+
+            told_value(cx, f, steps, e, 0) match
+                Some(v) -> functions_held(cx, f, buf(), v, depth + 1)
+                None -> None
+        // What a callee answers is what each way it answers is, a parameter being what it was handed.
+        TCall(name, args, _, _) ->
+            val callee = cx.find(name)
+
+            if callee.is_none() || callee.unwrap().marks.is_async() then return None
+
+            val g = callee.unwrap()
+            var ways: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
+
+            for w in ways_answered(g)
+                if w.failure.is_some() then return None
+
+                val handed = *w.value.kind match
+                    TLoad(p, _) -> param_index(g, p)
+                    _ -> None
+
+                handed match
+                    Some(j) if j < args.len() -> ways.push((f, steps, args[j]))
+                    _ -> ways.push((g, buf(), w.value))
+            end for
+
+            held_by_all(cx, ways, depth)
+        TDeref(op, _) -> *op.kind match
+            TCall(name, args, _, _) if is_buf_slot(name) && args.len() == 2 -> held_by_all(cx, all_pushed(cx, f, args[0]), depth)
+            _ -> None
         _ -> None
 end functions_held
 
-private held_by_all(cx: &KeepsCx, ways: Buf[(TFunc, Buf[BodyStep], TExpr)], depth: int) -> Option[Buf[string]]
+held_by_all(cx: &KeepsCx, ways: Buf[(TFunc, Buf[BodyStep], TExpr)], depth: int) -> Option[Buf[string]]
     var out: Buf[string] = buf()
 
     for w in ways
@@ -425,6 +455,9 @@ private held_by_all(cx: &KeepsCx, ways: Buf[(TFunc, Buf[BodyStep], TExpr)], dept
 
     if out.is_empty() then None else Some(out)
 end held_by_all
+
+private struct Seqs
+    items: Buf[TExpr]
 
 private struct EverGiven
     items: Buf[TExpr]
@@ -441,6 +474,17 @@ private ever_given(cx: &KeepsCx, f: TFunc, name: string) -> Buf[(TFunc, Buf[Body
     val given = (w: TWrite) ->
         if is_place(w.place, name, -1) && w.dispatch.is_none() && w.op == "=" then seen.items.push(w.value)
         else lose(w.place)
+
+    if closure_assigns(cx, f, name) then return buf()
+
+    // What a loop over a buffer binds is an element of it.
+    val over: &Seqs = Seqs(buf())
+
+    walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
+        TForEach(n, _, seq, _, _, _) -> if n == name then over.items.push(seq)
+        _ -> ()))
+
+    if over.items.len() == 1 then return all_pushed(cx, f, over.items[0])
 
     walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
         TStore(place, v, _, _) -> if is_place(place, name, -1) then seen.items.push(v) else lose(place)
@@ -497,7 +541,7 @@ private handed_by_callers(cx: &KeepsCx, f: TFunc, name: string) -> Buf[(TFunc, B
 end handed_by_callers
 
 // The calls of a function by its name, each with the body it is in, all found the first time any is asked for.
-private callers_of(cx: &KeepsCx, name: string) -> Buf[(TFunc, TExpr)]
+callers_of(cx: &KeepsCx, name: string) -> Buf[(TFunc, TExpr)]
     if cx.callers.is_none()
         val found: Map[string, Buf[(TFunc, TExpr)]] = map()
 
