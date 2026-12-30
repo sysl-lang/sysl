@@ -1,0 +1,427 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{cstring, str_builder}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// `for x in b` over a `Buf`'s own storage lends each element across a call that writes no element's
+// slot (`borrowing.sysl`'s `walks_buffer` and `leaves_elements`): the loop's view counts the storage,
+// so the edge-write summary (`edge_writes`) says whether a call could let go of an element.
+//
+// What lends, where the coarser question (`untouched_by`) kept the count: a call that makes and lets go
+// of a value of the element's type; one that pushes onto the very buffer, moving its elements to new
+// storage; one that replaces the buffer; and both in turn. Each frees something of the element's type,
+// or the storage the element was in before, and never the element.
+//
+// What keeps the count, each freeing the element under the variable, or asking its count: a store to the
+// slot, by index, through `view_mut()`, through a pointer to the element or to a part of it, to a field
+// of it, as part of an array, and through a cast pointer; one of those made by a closure, by a trait
+// object's method and by a destructor; an element taken out; and `is_unique`. So does a sequence that is no
+// `Buf`: a view of an array in an object.
+//
+// **A view of an array reads an element as a slot of its own**, so a store into an array writes the slots of
+// its element type as well as the field the array is in; without that a held argument read through such a
+// view was freed under the callee.
+//
+// Cells not written: a buffer behind a `&sync`, refused by its type; a library's build, where a closure
+// or table call has no summary and refuses; a suspension, which is no inert node (`tests_fle_for_lend.sysl`).
+
+private extern "setenv" hte_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" hte_c_unsetenv(name: *u8) -> int
+
+private struct HteRun
+    ok: bool
+    out: string
+    err: string
+    hooks: usize
+
+private hte_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end hte_ready
+
+private hte_ir(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-hte").unwrap()
+    val src = s"$root/main.sysl"
+
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None, level) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end hte_ir
+
+// One function's emitted text, from its `define` to the brace that closes it.
+private hte_body(out: string, name: string) -> string
+    var b = str_builder()
+    var inside = false
+
+    for line in lines_of(out)
+        if !inside && line.starts_with("define ") && line.contains("@" + name + "$$sysl") then inside = true
+
+        if inside
+            if line == "}" then return b.finish()
+
+            b.push(line)
+            b.push_char('\n')
+
+    s"no definition of '$name' in:\n$out"
+end hte_body
+
+private hte_run(text: string, level: string, asan: bool) -> HteRun
+    val root = make_temp_dir("sysl-hte").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val n = cstring("SYSL_EXTRA_CFLAGS")
+    val v = cstring("-fsanitize=address -g")
+
+    if asan then hte_c_setenv(n.ptr, v.ptr, 1)
+    else force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    if asan then hte_c_unsetenv(n.ptr)
+    else force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return HteRun(false, failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> HteRun(false, "could not be started", "", 0)
+        Ok(o) -> HteRun(o.status.ok(), o.text, o.err.unwrap_or(""), hooks)
+end hte_run
+
+// Printed exactly `expected` under AddressSanitizer with the instrumentation in the binary, and at both
+// ends of the optimizer on the counted heap, giving everything back.
+private hte_prints(text: string, expected: string)
+    if !hte_ready() then return
+
+    val asan = hte_run(text, "0", true)
+
+    assert(asan.ok, s"asan: ${asan.out}${asan.err}")
+    assert(asan.hooks > 0, "the AddressSanitizer build carries no instrumentation")
+    assert_eq(asan.out, expected)
+
+    for level in ["0", "2"]
+        val run = hte_run(text, level, false)
+
+        assert(run.ok, s"-O$level: ${run.out}${run.err}")
+        assert_eq(run.out, expected)
+        assert(alloc_count_reported(run.err) == 0, s"-O$level: ${run.err}")
+end hte_prints
+
+private hte_head() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.raw.ptr_cast
+
+    struct Item
+        v: int
+
+    struct E
+        item: &Item
+        k: int
+
+    struct H
+        items: Buf[E]
+
+    struct Cell
+        item: &Item
+
+    made(v: int) -> E = E(Item(v), v)
+
+    filled() -> Buf[E]
+        var b: Buf[E] = buf()
+        b.push(made(1))
+        b.push(made(2))
+        b
+
+    """
+
+// `walk_<name>` walks a buffer of 1 and 2, calling `<name>` before it reads each element.
+private hte_walk(name: string, step: string) -> string =
+    s"@noinline\n$name(h: &H)\n    $step\n\n" +
+        s"walk_$name(h: &H) -> int\n    var t = 0\n\n    for x in h.items\n        $name(h)\n" +
+        "        t = t * 10 + x.item.v\n\n    t\n\n"
+
+private hte_main(names: []const string) -> string
+    var b = str_builder()
+
+    b.push("main()\n")
+
+    for name in names
+        b.push(s"    val h_$name: &H = H(filled())\n    println(\"$name\", walk_$name(h_$name))\n")
+
+    b.finish()
+end hte_main
+
+private hte_copies(name: string, text: string, ty: string) -> bool
+    val f = hte_body(hte_ir(text, "0"), name)
+
+    assert(f.starts_with("define"), f)
+    f.contains(s"@arc.copy.$ty(")
+end hte_copies
+
+// -- what is lent -----------------------------------------------------------------------------------
+
+private hte_lent_names() -> []const string = ["makes", "grows", "replaces", "regrows"]
+
+private hte_lent_shapes() -> string =
+    hte_head() + hte_walk("makes", "val y = made(5)\n    h.items[0].k + y.item.v") +
+        hte_walk("grows", "for i in 0..<9 do h.items.push(made(i))") +
+        hte_walk("replaces", "h.items = buf()") +
+        hte_walk("regrows", "for i in 0..<9 do h.items.push(made(i))\n    h.items = filled()") +
+        hte_main(hte_lent_names())
+
+@test("a buffer's element is lent across a call that lets go of values of its type and writes no slot")
+hte_lent()
+    if !hte_ready() then return
+
+    val ir = hte_ir(hte_lent_shapes(), "0")
+
+    for name in hte_lent_names()
+        val f = hte_body(ir, "walk_" + name)
+
+        assert(f.starts_with("define"), f)
+        assert(!f.contains("@arc.copy.E(") && !f.contains("@arc.dispose.E("), f)
+
+@test("and each reads the elements the walk began with, after the buffer has moved or gone")
+hte_lent_runs() = hte_prints(hte_lent_shapes(), "makes 12\ngrows 12\nreplaces 12\nregrows 12\n")
+
+// The destructors run where they did when each element was counted: the walk's view is what holds the
+// elements of a replaced buffer, and gives them back when the loop's statement ends.
+@test("a destructor runs when the walk ends, not at the call that let go of the buffer")
+hte_drop_order() = hte_prints(raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Noisy
+        v: int
+
+    impl Drop for Noisy
+        drop(*self) = println("drop", self.v)
+
+    struct H
+        items: Buf[&Noisy]
+
+    @noinline
+    replaces(h: &H) = h.items = buf()
+
+    walk(h: &H)
+        for x in h.items
+            replaces(h)
+            println("read", x.v)
+
+        println("walked")
+
+    main()
+        val h: &H = H(buf())
+
+        h.items.push(Noisy(1))
+        h.items.push(Noisy(2))
+        walk(h)
+    """, "read 1\nread 2\ndrop 1\ndrop 2\nwalked\n")
+
+// -- what keeps the count ---------------------------------------------------------------------------
+
+private hte_kept_names() -> []const string =
+    ["stores", "views", "points", "parts", "fields", "arrays", "casts", "closes", "acts", "drops", "asks"]
+
+private hte_kept_shapes() -> string =
+    hte_head() + raw"""
+    all_new(h: &H)
+        h.items[0] = made(7)
+        h.items[1] = made(7)
+
+    put(p: *E) = *p = made(7)
+
+    put_item(p: *&Item) = *p = Item(7)
+
+    exchange(p: *usize, q: *usize)
+        val t = *p
+        *p = *q
+        *q = t
+
+    var hook: &Fn(&H) -> unit = h -> all_new(h)
+
+    trait Act
+        act(self, h: &H)
+
+    struct Real
+        n: int
+
+    impl Act for Real
+        act(self, h: &H) = all_new(h)
+
+    var actor: &Act = Real(1)
+
+    struct Undo
+        h: &H
+
+    impl Drop for Undo
+        drop(*self) = all_new(self.h)
+
+    """ + hte_walk("stores", "all_new(h)") +
+        hte_walk("views", "val v = h.items.view_mut()\n    v[0] = made(7)\n    v[1] = made(7)") +
+        hte_walk("points", "put(&h.items[0])\n    put(&h.items[1])") +
+        hte_walk("parts", "put_item(&h.items[0].item)\n    put_item(&h.items[1].item)") +
+        hte_walk("fields", "h.items[0].item = Item(7)\n    h.items[1].item = Item(7)") +
+        hte_walk("arrays", "val p: *[2]E = ptr_cast(&h.items[0])\n    *p = [made(7), made(7)]") +
+        hte_walk("casts", "for i in 0..<2\n        val c: &Cell = Cell(Item(7))\n" +
+                          "        exchange(ptr_cast(&h.items[i].item), ptr_cast(&c.item))") +
+        hte_walk("closes", "hook(h)") + hte_walk("acts", "actor.act(h)") +
+        hte_walk("drops", "val u: &Undo = Undo(h)") +
+        hte_walk("asks", "if h.items[0].item.is_unique() then h.items[0].item.v = 9") +
+        hte_main(hte_kept_names())
+
+@test("an element a call may free or ask the count of keeps its count, however the call gets to it")
+hte_kept()
+    if !hte_ready() then return
+
+    val ir = hte_ir(hte_kept_shapes(), "0")
+
+    for name in hte_kept_names()
+        val f = hte_body(ir, "walk_" + name)
+
+        assert(f.starts_with("define"), f)
+        assert(f.contains("@arc.copy.E("), f)
+
+@test("and each reads the element it was given after the call has replaced it")
+hte_kept_runs() =
+    hte_prints(hte_kept_shapes(), "stores 17\nviews 17\npoints 17\nparts 17\nfields 17\narrays 17\n" +
+                                  "casts 17\ncloses 17\nacts 17\ndrops 17\nasks 12\n")
+
+// `remove` moves the element out of its slot and the slots after it down, whoever holds the storage.
+private hte_taken() -> string = hte_head() + raw"""
+    @noinline
+    takes(h: &H)
+        h.items.remove(0)
+
+    first(h: &H) -> int
+        for x in h.items
+            takes(h)
+            return x.item.v
+
+        0
+
+    main()
+        val h: &H = H(filled())
+        println(first(h), h.items.len())
+    """
+
+@test("an element a call takes out of the buffer keeps its count")
+hte_a_taken_element()
+    if !hte_ready() then return
+
+    assert(hte_copies("first", hte_taken(), "E"))
+    hte_prints(hte_taken(), "1 1\n")
+
+// A view of an array in an object is not a buffer's storage.
+private hte_arrays() -> string = hte_head() + raw"""
+    struct Row
+        cells: [2]E
+
+    seen(r: &Row) -> []const E = r.cells[..]
+
+    @noinline
+    rewrites(r: &Row) = r.cells = [made(7), made(7)]
+
+    through(r: &Row) -> int
+        var t = 0
+
+        for x in seen(r)
+            rewrites(r)
+            t = t * 10 + x.item.v
+
+        t
+
+    inline(r: &Row) -> int
+        var t = 0
+
+        for x in r.cells[..]
+            rewrites(r)
+            t = t * 10 + x.item.v
+
+        t
+
+    main()
+        val a: &Row = Row([made(1), made(2)])
+        val b: &Row = Row([made(1), made(2)])
+
+        println(through(a), inline(b))
+    """
+
+@test("an element of an array in an object, walked through a view, keeps its count")
+hte_an_array_in_an_object()
+    if !hte_ready() then return
+
+    assert(hte_copies("through", hte_arrays(), "E"))
+    assert(hte_copies("inline", hte_arrays(), "E"))
+    hte_prints(hte_arrays(), "17 17\n")
+
+// -- an argument read through a view of an array ----------------------------------------------------
+
+@test("an argument read through a view of an array keeps its count where the call writes the array")
+hte_an_argument_from_an_array_view() = hte_prints(raw"""
+    struct Item
+        v: int
+
+    struct Row
+        cells: [2]&Item
+
+    struct Table
+        rows: [2]Row
+
+    seen(r: &Row) -> []const &Item = r.cells[..]
+
+    rows(t: &Table) -> []const Row = t.rows[..]
+
+    @noinline
+    one(r: &Row, x: &Item) -> int
+        r.cells[0] = Item(9)
+        x.v
+
+    @noinline
+    all(r: &Row, x: &Item) -> int
+        r.cells = [Item(9), Item(9)]
+        x.v
+
+    @noinline
+    whole(t: &Table, x: &Item) -> int
+        t.rows[0] = Row([Item(9), Item(9)])
+        x.v
+
+    set(p: *[2]&Item) = p[0] = Item(9)
+
+    @noinline
+    pointed(r: &Row, x: &Item) -> int
+        set(&r.cells)
+        x.v
+
+    main()
+        val r: &Row = Row([Item(1), Item(2)])
+        val t: &Table = Table([Row([Item(5), Item(6)]), Row([Item(7), Item(8)])])
+
+        println(one(r, seen(r)[0]), all(r, seen(r)[1]), pointed(r, seen(r)[0]))
+        println(whole(t, rows(t)[0].cells[1]))
+    """, "1 2 9\n6\n")
