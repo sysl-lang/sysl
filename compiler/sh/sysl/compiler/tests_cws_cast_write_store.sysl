@@ -370,3 +370,32 @@ cws_cast_elsewhere()
     assert_eq(cws_costs(cws_plain_bytes() + "    val seen = peek(ptr_cast(&a.item))\n",
                         "\n@noinline\npeek(p: *const u8) -> bool = p[0] == 7\n"), none, "read only")
 end cws_cast_elsewhere
+
+// `is_null` and a reference's own `hash` read the reference as an address and make no pointer of it. A
+// `Buf` and a `Map` ask `is_null` of their storage at nearly every call.
+@test("asking whether a reference is null, or for its hash, beside writes of bytes costs a walk nothing")
+cws_address_reads_are_free()
+    if !cws_ready() then return
+
+    val none = cws_costs("")
+    val asks = [
+        ("is_null", "    if is_null(h.c) then return 0\n"),
+        ("hash", "    if h.c.hash() == 0 then return 0\n"),
+        ("a buffer", "    var b: Buf[&Cell] = buf()\n    if b.len() != 0 then return 0\n"),
+    ]
+
+    for ask in asks
+        assert_eq(cws_costs(ask.1 + cws_plain_bytes(), "\nimport sysl.buf.*\n"), none, ask.0)
+end cws_address_reads_are_free
+
+// The program's own casts count as before where such a question is asked of the same reference, and where
+// what the question answers is only the way to the cast.
+@test("a cast of an object whose reference is also asked whether it is null, and for its hash")
+cws_cast_beside_address_reads()
+    val swap = "bytewise(ptr_cast(&*a), ptr_cast(&*h.c), sizeof(usize))\n"
+
+    cws_both("    if is_null(a) || is_null(h.c) then return 0\n    " + swap)
+    cws_both("    if a.hash() == 0 && h.c.hash() == 0 then return 0\n    " + swap)
+    cws_both("    if !is_null(h.c)\n        val p: *const u8 = ptr_cast(&*a)\n" +
+             "        val q: *const u8 = ptr_cast(&*h.c)\n        bytewise(ptr_cast(p), ptr_cast(q), sizeof(usize))\n")
+end cws_cast_beside_address_reads

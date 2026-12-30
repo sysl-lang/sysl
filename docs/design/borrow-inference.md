@@ -168,7 +168,9 @@ own body holds it (`opaque_in`) — the words `--explain-borrows` will quote. A 
   value lays one out; one made from a local's own address writes only the edges inside the object. A
   cast to a type leads to its parts (`&p.x` of a cast `*Pair`). A cast that ends at a read-only
   pointer adds nothing, since nothing can store through it, and neither does one made of an integer,
-  whose address is the author's to answer for;
+  whose address is the author's to answer for, nor the read-only address `is_null(r)` and a
+  reference's `hash` take of a reference, which is compared or hashed and never a pointer the program
+  holds;
 - **the slot forms**: `slot_place`, `slot_place_run`, `slot_take` and `slot_vacate` write
   `(slot of E)` and the counted edges inside an `E`; `slot_put` (fills an empty slot) and
   `slot_storage` write nothing a reader could have read, and neither does relocation;
