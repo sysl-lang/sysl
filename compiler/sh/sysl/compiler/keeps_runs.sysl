@@ -381,13 +381,13 @@ private last_word(cx: &KeepsCx, fx: &Fpa, f: TFunc, steps: Buf[BodyStep], p: TEx
             val item = s.items[i]
 
             if item is TVarDecl(n, _, init, _) && n == root.unwrap()
-                return word_of(cx, fx, f, item, n) match
+                return word_of(cx, fx, f, item, n, p) match
                     ModuleWord -> true
                     _ -> last_word(cx, fx, f, up_to(steps, level, i), init, depth + 1)
 
             if gives(item, p) then return false
 
-            word_of(cx, fx, f, item, root.unwrap()) match
+            word_of(cx, fx, f, item, root.unwrap(), p) match
                 ModuleWord -> return true
                 OtherWord -> return false
                 NoWord -> ()
@@ -430,7 +430,7 @@ private same_read(a: TExpr, b: TExpr) -> bool = *a.kind match
     _ -> false
 
 // The local a place is read out of, through whatever pointers.
-private read_root(e: TExpr) -> Option[string] = *e.kind match
+read_root(e: TExpr) -> Option[string] = *e.kind match
     TLoad(n, _) -> Some(n)
     TField(r, _, _) -> read_root(r)
     TIndex(r, _, _) -> read_root(r)
@@ -447,7 +447,7 @@ private place_root(e: TExpr) -> Option[string] = *e.kind match
     TAddrOf(place, _) -> place_root(place)
     _ -> None
 
-private struct Said
+struct Said
     lasting: bool
     other: bool
 end Said
@@ -466,9 +466,11 @@ private said_by(cx: &KeepsCx, fx: &Fpa, name: string, said: &Said, depth: int)
 end said_by
 
 // What the calls in a statement leave in what the local leads to. Where some leave module storage and some leave what
-// they were handed, which came last is not asked.
-private word_of(cx: &KeepsCx, fx: &Fpa, f: TFunc, s: TStmt, root: string) -> Word
+// they were handed, which came last is not asked. `p` is the pointer that is asked about: what is plainly left in another
+// field of what holds it says nothing (`fpa_points_there`).
+private word_of(cx: &KeepsCx, fx: &Fpa, f: TFunc, s: TStmt, root: string, p: TExpr) -> Word
     val said: &Said = Said(false, false)
+    val place = field_of_place(p)
 
     walk_stmt(s, expr_walk(false, x ->
         for n in run_at(cx, f, x)
@@ -477,8 +479,11 @@ private word_of(cx: &KeepsCx, fx: &Fpa, f: TFunc, s: TStmt, root: string) -> Wor
         *x.kind match
             TCall(callee, args, _, _) ->
                 for k in 0..<args.len()
-                    if fpa_points_at_module(fx, callee, k) then said.lasting = true
+                    if fpa_points_there(fx, callee, k, place) then said.lasting = true
                     else if read_root(args[k]) == Some(root) && fpa_stores_handed(fx, callee, k) then said.other = true
+            TVCall(recv, _, args, _, _) ->
+                if fx.landed.get(node_id(x)) is Some(names) then
+                    object_said(cx, fx, f, x, names, with_receiver(recv, args), root, place, said)
             _ -> ()))
 
     if said.other then OtherWord else if said.lasting then ModuleWord else NoWord
