@@ -19,13 +19,17 @@ check_conformance(a: &Analysis, scope: Scope, span: Span, tr: TraitDecl, block: 
     var inherited: Buf[MethodDecl] = buf()
     val before = a.complaints()
     val shown = trait_shown(a, block)
-    val sig = signatures_under(a, home)
+    // The trait's side is read under what the trait's names mean, and the block's own parameters are
+    // none of them.
+    val trait_sig = signatures_under(a, home, false)
+    val known = known_there(a, home.scope, binding_names(home.outer))
 
     for tm in tr.methods
         val im = written_method(block, tm.name)
 
         if im.is_some()
-            check_signature(a, span, home.label, shown, tm, im.unwrap(), sig,
+            check_signature(a, span, home.label, shown, tm, im.unwrap(), trait_sig,
+                            signatures_under(a, written_home_apart(home, known, im.unwrap()), true),
                             trait_scope_of(a, block.trait_name), home.scope,
                             member_key_of(home.key, im.unwrap().name))
             if !total_order_le(a, block.trait_name, tm) then
@@ -83,8 +87,14 @@ end check_conformance
 // renamed by an import there means what it meant there, and a name of the same spelling in the
 // block's file is not the one it reaches. The member's own parameters, the trait's and `Self` are the
 // names left as written: the reading binds them.
-taken_from_trait(a: &Analysis, home: string, tr: TraitDecl, members: Buf[MethodDecl]) -> Buf[MethodDecl]
+//
+// **A parameter whose name means something in the block's file goes by another there**
+// (`params_apart.sysl`): the block's member names its own declaration by it, so what is taken names
+// the parameter by a spelling only the binding has.
+taken_from_trait(a: &Analysis, scope: Scope, home: string, tr: TraitDecl,
+                 members: Buf[MethodDecl]) -> Buf[MethodDecl]
     val trait_scope = trait_scope_of(a, home)
+    val known = known_there(a, scope, tr.tparams)
     var out: Buf[MethodDecl] = buf()
 
     for m in members
@@ -96,7 +106,7 @@ taken_from_trait(a: &Analysis, home: string, tr: TraitDecl, members: Buf[MethodD
         end if
 
         val tm = found.unwrap()
-        val at = TakenFrom(home, trait_scope, trait_own_names(tr, tm))
+        var from = known
         var taken = m
 
         if tm.receiver.is_some()
@@ -104,11 +114,25 @@ taken_from_trait(a: &Analysis, home: string, tr: TraitDecl, members: Buf[MethodD
             else if is_by_value(m.receiver) && is_by_ref(tm.receiver) then taken.receiver = tm.receiver
         end if
 
-        if m.tparams.is_empty() && !tm.tparams.is_empty()
-            taken.tparams = tm.tparams
+        val takes_params = m.tparams.is_empty() && !tm.tparams.is_empty()
+
+        if takes_params
+            from = buf()
+
+            for n in known
+                from.push(n)
+
+            for n in known_there(a, scope, tm.tparams)
+                from.push(n)
+        end if
+
+        val at = TakenFrom(home, trait_scope, trait_own_names(tr, tm), from, taken_spellings(from))
+
+        if takes_params
+            taken.tparams = apart_names(tm.tparams, at.from, at.to)
             taken.bounds = keyed_named_bounds(a, at, tm.bounds)
             taken.tvalues = keyed_bindings(a, at, tm.tvalues)
-            taken.tpacks = tm.tpacks
+            taken.tpacks = apart_names(tm.tpacks, at.from, at.to)
             taken.tdefaults = keyed_defaults(a, at, tm.tdefaults, tm.tvalues)
         end if
 
@@ -117,7 +141,7 @@ taken_from_trait(a: &Analysis, home: string, tr: TraitDecl, members: Buf[MethodD
         // `map(x, f)` against `map[U](self, x: U, f: &Fn(U) -> U)` is called `a.map(3, (y: int) -> y)`.
         // The parameters it names are the ones the block's member now has, every other type is named by
         // its key, and `check_signature` still compares it with the trait's.
-        if same_names(taken.tparams, tm.tparams) && taken.params.len() == tm.params.len()
+        if (takes_params || same_names(taken.tparams, tm.tparams)) && taken.params.len() == tm.params.len()
             var ps: Buf[Param] = buf()
 
             for i in 0..<taken.params.len()
@@ -137,6 +161,22 @@ taken_from_trait(a: &Analysis, home: string, tr: TraitDecl, members: Buf[MethodD
     out
 end taken_from_trait
 
+// The trait's properties, each result spelled as a block's member takes it: a block supplying a setter
+// reads the value's type off the trait's property, whose names mean what they mean in the trait's file.
+taken_properties(a: &Analysis, scope: Scope, home: string, tr: TraitDecl) -> Buf[MethodDecl]
+    val known = known_there(a, scope, tr.tparams)
+    var out: Buf[MethodDecl] = buf()
+
+    for tm in tr.methods
+        if !tm.is_property then continue
+
+        val at = TakenFrom(home, trait_scope_of(a, home), trait_own_names(tr, tm), known, taken_spellings(known))
+
+        out.push(tm with { ret_type = tm.ret_type.map(t -> trait_keyed(a, at, t)) })
+
+    out
+end taken_properties
+
 // The names a trait's member reads as parameters rather than types: its own, the trait's, and `Self`.
 private trait_own_names(tr: TraitDecl, tm: MethodDecl) -> Buf[string]
     var out: Buf[string] = buf()
@@ -155,12 +195,16 @@ private trait_own_names(tr: TraitDecl, tm: MethodDecl) -> Buf[string]
     out
 end trait_own_names
 
-// Where a taken signature is read: the trait's key, the terms its file reads names in, and the names
-// its member reads as parameters rather than as anything the file declares.
-private struct TakenFrom
+// Where a taken signature is read: the trait's key, the terms its file reads names in, the names its
+// member reads as parameters rather than as anything the file declares, and those of them that go by
+// another spelling where the signature is taken to (`from` and `to`, by position). A key of `""` is a
+// block's own text, whose values are left as written.
+struct TakenFrom
     home: string
     scope: Scope
     own: Buf[string]
+    from: Buf[string]
+    to: Buf[string]
 
 // **A type taken from a trait's member, with every type it names spelled by its key** as the trait's
 // file resolves the name. A key is its own answer wherever it is resolved (`type_key_of`), so the
@@ -169,10 +213,11 @@ private struct TakenFrom
 private trait_keyed(a: &Analysis, at: TakenFrom, t: TypeRef) -> TypeRef = *t.kind match
     NamedType(n, args) -> type_ref(t.span, NamedType(keyed_name(a, at, n), keyed_args(a, at, n, args)))
     ValueArgType(value) -> type_ref(t.span, ValueArgType(keyed_value(at, value)))
-    PackType(_) | InferredResult(_) -> t
+    PackType(n) -> type_ref(t.span, PackType(apart_name(n, at.from, at.to)))
+    InferredResult(_) -> t
     PtrType(inner, read_only, non_null, sync) ->
         type_ref(t.span, PtrType(trait_keyed(a, at, inner), read_only, non_null, sync))
-    RefType(inner, sync, kind) -> type_ref(t.span, RefType(trait_keyed(a, at, inner), sync, kind))
+    RefType(inner, sync, kind) -> type_ref(t.span, RefType(trait_keyed(a, at, inner), sync, apart_name(kind, at.from, at.to)))
     WeakType(inner) -> type_ref(t.span, WeakType(trait_keyed(a, at, inner)))
     ArrayType(length, elem, read_only) ->
         val n = if length.is_some() then Some(keyed_value(at, length.unwrap())) else None
@@ -193,7 +238,7 @@ private trait_keyed(a: &Analysis, at: TakenFrom, t: TypeRef) -> TypeRef = *t.kin
     SomeType(bounds) -> type_ref(t.span, SomeType(keyed_bounds(a, at, bounds)))
 
 private keyed_name(a: &Analysis, at: TakenFrom, name: string) -> string
-    if at.own.contains(name) then return name
+    if at.own.contains(name) then return apart_name(name, at.from, at.to)
 
     lookup_type_key(a, at.scope, name).map(k -> spelled_as_key(k)).unwrap_or(name)
 
@@ -205,8 +250,9 @@ private keyed_name(a: &Analysis, at: TakenFrom, name: string) -> string
 // (`open_value_param`).
 private keyed_value(at: TakenFrom, e: Expr) -> Expr = *e.kind match
     IntLit(_, _, _) | BoolLit(_) | CharLit(_) | StrLit(_) -> e
-    Ident(n) -> if at.own.contains(n) then e else expr(e.span, ReadAt(at.home, e))
-    _ -> expr(e.span, ReadAt(at.home, e))
+    _ if at.home == "" -> e
+    Ident(n) -> if at.own.contains(n) then apart_expr(e, at.from, at.to) else expr(e.span, ReadAt(at.home, e))
+    _ -> expr(e.span, ReadAt(at.home, apart_expr(e, at.from, at.to)))
 
 // The arguments of the type the trait's member wrote as `generic`, taken. **An argument where the
 // declaration wrote `const` is a value**, whatever the parser made of it: `Ring[T, N]` and
@@ -257,20 +303,20 @@ private keyed_bounds(a: &Analysis, at: TakenFrom, bounds: Buf[BoundRef]) -> Buf[
     out
 end keyed_bounds
 
-private keyed_named_bounds(a: &Analysis, at: TakenFrom, named: Buf[NamedBounds]) -> Buf[NamedBounds]
+keyed_named_bounds(a: &Analysis, at: TakenFrom, named: Buf[NamedBounds]) -> Buf[NamedBounds]
     var out: Buf[NamedBounds] = buf()
 
     for nb in named
-        out.push(NamedBounds(nb.name, keyed_bounds(a, at, nb.bounds)))
+        out.push(NamedBounds(apart_name(nb.name, at.from, at.to), keyed_bounds(a, at, nb.bounds)))
 
     out
 end keyed_named_bounds
 
-private keyed_bindings(a: &Analysis, at: TakenFrom, bs: Buf[TypeBinding]) -> Buf[TypeBinding]
+keyed_bindings(a: &Analysis, at: TakenFrom, bs: Buf[TypeBinding]) -> Buf[TypeBinding]
     var out: Buf[TypeBinding] = buf()
 
     for b in bs
-        out.push(TypeBinding(b.name, trait_keyed(a, at, b.typ)))
+        out.push(TypeBinding(apart_name(b.name, at.from, at.to), trait_keyed(a, at, b.typ)))
 
     out
 end keyed_bindings
@@ -287,7 +333,7 @@ private keyed_defaults(a: &Analysis, at: TakenFrom, defaults: Buf[TypeBinding],
                 type_ref(b.typ.span, ValueArgType(keyed_value(at, name_expr_of(b.typ.span, n))))
             _ -> trait_keyed(a, at, b.typ)
 
-        out.push(TypeBinding(b.name, taken))
+        out.push(TypeBinding(apart_name(b.name, at.from, at.to), taken))
 
     out
 end keyed_defaults
@@ -330,12 +376,15 @@ end written_method
 // parameters to themselves and `Self` to the type applied to them, so `-> Self` and `-> Box[T]` are
 // the one signature conformance compares, exactly as `-> Self` and `-> Point` are on a concrete
 // implementation. The trait's own parameters are bound either way, since the block fixed them.
-signatures_under(a: &Analysis, home: MemberHome) -> Buf[Binding]
+//
+// `block_side` says the signature is one the block wrote, which is what may name the block's
+// parameters; the trait's names only its own and `Self`.
+signatures_under(a: &Analysis, home: MemberHome, block_side: bool) -> Buf[Binding]
     if home.tparams.is_empty() then return joined_bindings(home.outer, home.self_is)
 
     val abstracts = abstract_subst(a, home.scope, home.tparams, home.bounds, home.tvalues,
                                    home.tpacks, buf())
-    var out = joined_bindings(home.outer, abstracts)
+    var out = joined_bindings(home.outer, if block_side then abstracts else buf())
 
     out.push(Binding("Self", resolve_type(a, home.scope, home.self_ref, abstracts)))
     out
@@ -455,7 +504,8 @@ end check_place_marking
 // anchors them: what fails is the block's promise to be the trait, and the member is named in the
 // message. Only the `override` marking is the member's own.
 check_signature(a: &Analysis, at: Span, for_type: string, trait_name: string, tm: MethodDecl,
-                im: MethodDecl, outer: Buf[Binding], trait_scope: Scope, impl_scope: Scope,
+                im: MethodDecl, outer: Buf[Binding], block_outer: Buf[Binding],
+                trait_scope: Scope, impl_scope: Scope,
                 held_key: string)
     // A message names the member the way it was **written**: a setter is filed under a name holding a
     // marker, which is not sysl and must never reach a reader.
@@ -515,7 +565,7 @@ check_signature(a: &Analysis, at: Span, for_type: string, trait_name: string, tm
 
     val stand = abstract_subst(a, trait_scope, tm.tparams, tm.bounds, tm.tvalues, tm.tpacks, outer)
     var trait_own = stand
-    var impl_own = joined_bindings(outer, renamed_stand_ins(tm.tparams, im.tparams, stand))
+    var impl_own = joined_bindings(block_outer, renamed_stand_ins(tm.tparams, im.tparams, stand))
     // The trait's own type parameters under the names the block's member gave them, which is what a
     // type taken from the trait is held in: each reading of the member binds those names.
     val to_impl_names = impl_spelled(tm.tparams, im.tparams, stand)
