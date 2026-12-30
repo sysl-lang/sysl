@@ -28,14 +28,15 @@ struct LinkGroups
     // The locals whose address is taken by name, or that name another place: one is storage whatever it holds.
     placed: Map[string, bool]
 
-    // What is asked about: the places of the refusals, with whether each was found, and nodes.
+    // What is asked about: the places of the refusals and the nodes of closures, and whether each was found, the
+    // places first.
     faults: Buf[Span]
     found: Buf[bool]
     made: Buf[usize]
 end LinkGroups
 
 // The calls by name in a body, by node, that have no say in the refusals at `faults` nor in what the closures `made`
-// let out. None where a refusal is at nothing the body holds.
+// let out. None where a refusal, or a closure, is at nothing the body holds.
 unasked_calls(fx: &Fpa, f: TFunc, faults: Buf[Span], made: Buf[TExpr]) -> Map[usize, bool]
     val g: &LinkGroups = LinkGroups(fx, buf(), buf(), map(), map(), buf(), map(), faults, buf(), buf())
 
@@ -44,6 +45,8 @@ unasked_calls(fx: &Fpa, f: TFunc, faults: Buf[Span], made: Buf[TExpr]) -> Map[us
 
     for m in made
         g.made.push(node_id(m))
+        g.found.push(false)
+    end for
 
     walk_block_stmts(f.body, TWalk(true, e -> *e.kind match
         TAddrOf(place, _) -> note_placed(g, place)
@@ -232,8 +235,11 @@ private group_node(g: &LinkGroups, at: usize, e: TExpr)
 
     val id = node_id(e)
 
-    for m in g.made
-        if m == id then g.asked.push(at)
+    for i in 0..<g.made.len()
+        if g.made[i] == id
+            g.found[g.faults.len() + i] = true
+            g.asked.push(at)
+        end if
 
     // A node met twice is one value, or one object, in both places.
     val shared = *e.kind match
