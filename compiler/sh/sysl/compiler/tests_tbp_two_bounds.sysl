@@ -233,11 +233,11 @@ tbp_own_parameters_and_defaults() = tbp_prints(raw"""
 
     impl Mix[int] for P
         mix[B](self, a: int, b: B) -> string = "int"
-        pad(self, a: int, n: int = 7) -> string = s"int $n"
+        pad(self, a: int, n: int) -> string = s"int $n"
 
     impl Mix[string] for P
         mix[B](self, a: string, b: B) -> string = "string"
-        pad(self, a: string, n: int = 7) -> string = s"string $n"
+        pad(self, a: string, n: int) -> string = s"string $n"
 
     f[T: Mix[int] + Mix[string]](t: T) -> string =
         t.mix("a", true) + " " + t.mix(1, true) + " " + t.mix[real]("a", 1.0) + " " + t.pad("a") + " " +
@@ -248,19 +248,19 @@ tbp_own_parameters_and_defaults() = tbp_prints(raw"""
 
 @test("an operator and a subscript through two bounds of their trait are chosen by the operand")
 tbp_operators() = tbp_prints(raw"""
-    struct E
+    struct Q
         v: int
 
-    impl Mul[long, string] for E
+    impl Mul[long, string] for Q
         mul(self, k: long) -> string = s"long $k"
 
-    impl Mul[real, string] for E
+    impl Mul[real, string] for Q
         mul(self, k: real) -> string = s"real $k"
 
-    impl Index[int, string] for E
+    impl Index[int, string] for Q
         index(self, k: int) -> string = s"int $k"
 
-    impl Index[string, string] for E
+    impl Index[string, string] for Q
         index(self, k: string) -> string = s"string $k"
 
     f[T: Mul[long, string] + Mul[real, string]](t: T, n: long, x: real) -> string =
@@ -268,9 +268,249 @@ tbp_operators() = tbp_prints(raw"""
 
     g[T: Index[int, string] + Index[string, string]](t: T) -> string = t["k"] + ", " + t[3]
 
-    println(f(E(0), 3, 0.5))
-    println(g(E(0)))
+    println(f(Q(0), 3, 0.5))
+    println(g(Q(0)))
     """, "long 3, real 0.5, real 2.5, long 4567890123\nstring k, int 3\n")
+
+// TODO: un-ignore when an implementing type's `self` is no longer read as the trait's parameter of
+// that name: `self` is a `string` here, and the call passes a `B`.
+@test("a type named as its trait's own parameter is that type", ignore: "self is typed as the trait's argument")
+tbp_subject_named_as_a_trait_parameter() = tbp_prints(raw"""
+    trait Get[A, B]
+        get(self, k: A) -> B
+
+    struct B
+        v: int
+
+    impl Get[int, string] for B
+        get(self, k: int) -> string = s"int $k"
+
+    println(B(0).get(3))
+    """, "int 3\n")
+
+@test("a literal beside two bounds of one operator has the result of the bound it chose")
+tbp_operator_results() = tbp_prints(raw"""
+    struct E
+        v: int
+
+    impl Mul[long, int] for E
+        mul(self, k: long) -> int = int(k) + 1
+
+    impl Mul[real, string] for E
+        mul(self, k: real) -> string = s"real $k"
+
+    f[T: Mul[real, string] + Mul[long, int]](t: T) -> (int, string) = (t * 3, t * 2.5)
+    g[T: Mul[long, int] + Mul[real, string]](t: T) -> (int, string) = (t * 3, t * 2.5)
+
+    println(f(E(0)), g(E(0)))
+    """, "(4, real 2.5) (4, real 2.5)\n")
+
+@test("a compound operator through two bounds is chosen by its operand, in either order")
+tbp_compound_operators() = tbp_prints(raw"""
+    struct E
+        v: real
+
+    impl Mul[long, E] for E
+        mul(self, k: long) -> E = E(self.v * real(k) + 1000.0)
+
+    impl Mul[real, E] for E
+        mul(self, k: real) -> E = E(self.v * k)
+
+    struct D
+        v: real
+
+    impl Mul for D
+        mul(self, k: D) -> D = D(self.v * k.v)
+
+    impl Mul[real, D] for D
+        mul(self, k: real) -> D = D(self.v * k)
+
+    f[T: Mul[real, T] + Mul[long, T]](t: T, n: long, r: real) -> T
+        var x = t
+        x *= 2.5
+        x *= n
+        x *= 3
+        x *= r
+        x
+    end f
+
+    g[T: Mul[long, T] + Mul[real, T]](t: T, n: long, r: real) -> T
+        var x = t
+        x *= 2.5
+        x *= n
+        x *= 3
+        x *= r
+        x
+    end g
+
+    h[T: Mul + Mul[real, T]](t: T) -> T
+        var x = t * 2.5
+        x *= 2.5
+        x *= x
+        x
+    end h
+
+    println(f(E(1.0), 2, 0.5).v)
+    println(g(E(1.0), 2, 0.5).v)
+    println(h(D(1.0)).v)
+    """, "2007.5\n2007.5\n39.0625\n")
+
+private tbp_hold() -> string = raw"""
+    trait Hold[A]
+        level -> A
+        set level(a)
+
+    struct P
+        s: string
+
+    impl Hold[int] for P
+        level -> int = 7
+        set level(a)
+            self.s = s"int $a"
+
+    impl Hold[string] for P
+        level -> string = "seven"
+        set level(a)
+            self.s = s"string $a"
+
+    """
+
+@test("a setter is chosen by the value written, and one neither bound takes is refused")
+tbp_setters()
+    tbp_prints(tbp_hold() + raw"""
+    f[T: Hold[int] + Hold[string]](t: *T, first: bool)
+        if first then t.level = "x" else t.level = 3
+    end f
+
+    var p = P("")
+
+    f(&p, true)
+    println(p.s)
+    f(&p, false)
+    println(p.s)
+    """, "string x\nint 3\n")
+
+    tbp_refused(tbp_hold() + raw"""
+    f[T: Hold[int] + Hold[string]](t: *T, b: bool)
+        t.level = b
+    end f
+
+    println(1)
+    """, ["'level' on T comes from the bounds 'Hold[int]' and 'Hold[string]', and none of them takes (bool)"], [])
+end tbp_setters
+
+@test("reading a property two bounds declare is refused where it is written")
+tbp_property_read() = tbp_refused(tbp_hold() + raw"""
+    f[T: Hold[int] + Hold[string]](t: T)
+        println(t.level)
+    end f
+
+    println(1)
+    """, ["'level' on T comes from the bounds 'Hold[int]' and 'Hold[string]', and nothing in the call says " +
+          "which was meant"], [])
+
+@test("a closure as the only argument chooses no bound, as it chooses no implementation of a type")
+tbp_only_a_closure() = tbp_refused(raw"""
+    trait On[A]
+        on(self, f: &Fn(A) -> string) -> string
+
+    struct P
+        n: int
+
+    impl On[int] for P
+        on(self, f: &Fn(int) -> string) -> string = "int " + f(1)
+
+    impl On[string] for P
+        on(self, f: &Fn(string) -> string) -> string = "string " + f("s")
+
+    f[T: On[int] + On[string]](t: T) -> string = t.on((a: string) -> a + "!")
+
+    println(f(P(0)))
+    """, ["'on' on T comes from the bounds 'On[int]' and 'On[string]', and nothing in the call says which was meant"],
+    ["implementations of one trait"])
+
+@test("T.f as a function value is the bound's member the callable's parameters choose")
+tbp_function_value() = tbp_prints(raw"""
+    trait Conv[A, B]
+        conv(self, a: A) -> B
+
+    trait Make[A]
+        make(a: A) -> Self
+
+    struct P
+        s: string
+
+    impl Conv[int, string] for P
+        conv(self, a: int) -> string = s"<$a>"
+
+    impl Conv[string, int] for P
+        conv(self, a: string) -> int = int(a.len)
+
+    impl Make[int] for P
+        make(a: int) -> P = P(s"int $a")
+
+    impl Make[string] for P
+        make(a: string) -> P = P(s"string $a")
+
+    f[T: Conv[int, string] + Conv[string, int]](t: T) -> string
+        val a: &Fn(T, int) -> string = T.conv
+        val b: &Fn(T, string) -> int = T.conv
+
+        a(t, 4) + s" ${b(t, "abc")}"
+    end f
+
+    g[T: Make[int] + Make[string]]() -> (T, T)
+        val a: &Fn(int) -> T = T.make
+        val b: &Fn(string) -> T = T.make
+
+        (a(1), b("x"))
+    end g
+
+    println(f(P("")))
+
+    val made: (P, P) = g[P]()
+
+    println(made.0.s + ", " + made.1.s)
+    """, "<4> 3\nint 1, string x\n")
+
+@test("a method and an associated function of one name are told apart by a callable's first parameter")
+tbp_function_value_kinds() = tbp_prints(raw"""
+    trait M
+        name(self) -> string
+
+    trait S
+        name(n: int) -> string
+
+    struct P
+        s: string
+
+    impl M for P
+        name(self) -> string = "method " + self.s
+
+    impl S for P
+        name(n: int) -> string = s"assoc $n"
+
+    f[T: M + S](t: T) -> string
+        val a: &Fn(T) -> string = T.name
+        val b: &Fn(int) -> string = T.name
+
+        a(t) + " " + b(4)
+    end f
+
+    g[T: S + M](t: T) -> string
+        val a: &Fn(T) -> string = T.name
+        val b: &Fn(int) -> string = T.name
+
+        a(t) + " " + b(4)
+    end g
+
+    val c: &Fn(P) -> string = P.name
+    val d: &Fn(int) -> string = P.name
+
+    println(f(P("p")))
+    println(g(P("p")))
+    println(c(P("q")) + " " + d(5))
+    """, "method p assoc 4\nmethod p assoc 4\nmethod q assoc 5\n")
 
 @test("a scalar and a generic instance meet the pair as a struct does")
 tbp_other_subjects() = tbp_prints(raw"""
@@ -312,7 +552,7 @@ private tbp_into() -> string = raw"""
         into(self) -> R
 
     trait Size[R]
-        size: int
+        size -> R
 
     """
 
