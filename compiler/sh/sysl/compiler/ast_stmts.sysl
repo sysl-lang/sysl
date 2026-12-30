@@ -211,27 +211,49 @@ end AsmBody
 // What an arm says of its effect on the code around it, beyond its operands: the registers it
 // destroys (`clobbers`), and its claims about the two things a block is otherwise assumed to
 // destroy -- memory (`preserves memory`, `avoids memory`) and the condition flags
-// (`preserves flags`).
+// (`preserves flags`) -- and the operands it says all its writes go through (`writes p`).
 struct AsmEffects
     clobbers: Buf[string]
     memory: AsmMemory
     keeps_flags: bool
+    writes: Buf[AsmWritten]
 end AsmEffects
 
+// A name on a `writes` line, and where it was written.
+struct AsmWritten
+    name: string
+    at: Span
+
 // What a block does to memory. `MemoryWritten` is what a block that says nothing is taken to do;
-// `MemoryPreserved` may read it and writes none; `MemoryAvoided` neither reads nor writes any.
+// `MemoryPreserved` may read it and writes none; `MemoryAvoided` neither reads nor writes any. A block
+// with a `writes` line is `MemoryWritten`, and `AsmEffects.writes` says where.
 enum AsmMemory
     MemoryWritten
     MemoryPreserved
     MemoryAvoided
 end AsmMemory
 
-// Whether a block making this claim may write memory. `clobbers "memory"` needs no question of its own:
-// it is what a block that says nothing is taken to do, and beside either claim it is refused
-// (`check_claims`).
-asm_may_write(m: AsmMemory) -> bool = m == MemoryWritten
+// **Whether a block may write memory nobody can name**: it may write, and has no `writes` line to say
+// where. `clobbers "memory"` needs no question of its own: it is what a block that says nothing is taken
+// to do, and beside any claim about memory it is refused (`check_claims`).
+asm_may_write_any(effects: AsmEffects) -> bool = effects.memory == MemoryWritten && effects.writes.is_empty()
 
-no_asm_effects() -> AsmEffects = AsmEffects(buf(), MemoryWritten, false)
+// **Whether a block may write memory through the operand `name`**: through every one where it makes no
+// claim, through those its `writes` line names where it has one, and through none where it says it
+// writes no memory. What an operand is written through is the storage it points at when the block
+// starts, as a store through it would be: never what a pointer found there leads to, which is what
+// the caller asks besides of a block that makes no claim.
+asm_may_write_through(effects: AsmEffects, name: string) -> bool
+    if effects.memory != MemoryWritten then return false
+    if effects.writes.is_empty() then return true
+
+    for item in effects.writes
+        if item.name == name then return true
+
+    false
+end asm_may_write_through
+
+no_asm_effects() -> AsmEffects = AsmEffects(buf(), MemoryWritten, false, buf())
 
 // Which way an operand travels. `InOut` is read and written through one register: it arrives holding
 // the variable it names and leaves holding what the instructions put there.

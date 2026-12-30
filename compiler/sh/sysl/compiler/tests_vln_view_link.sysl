@@ -1,6 +1,8 @@
 module sh.sysl.compiler
 @tests
 
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
 import sysl.text.cstring
 import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
 import sysl.process.capture
@@ -1078,7 +1080,12 @@ end vln_no_node_beside
 // -- what the check costs --
 
 // The bodies of a program whose links are followed through everything they call.
-private vln_asked(body: string) -> string
+private vln_asked(body: string) -> string = vln_names(vln_whole(body).linked)
+
+// And those that are walked to answer that, themselves among them.
+private vln_followed(body: string) -> string = vln_names(vln_whole(body).followed)
+
+private vln_whole(body: string) -> &Fpa
     val root = make_temp_dir("sysl-vln").unwrap()
 
     write_text(s"$root/main.sysl", vln_prelude + body + "\n\nrun()\n").unwrap()
@@ -1091,13 +1098,17 @@ private vln_asked(body: string) -> string
 
     assert(done.reported.is_empty(), body + analysis_report(done.reported))
 
+    done.an.field_paths.unwrap()
+end vln_whole
+
+private vln_names(names: Buf[string]) -> string
     var out = ""
 
-    for n in done.an.field_paths.unwrap().linked
+    for n in names
         if !n.starts_with("sysl.") then out = out + module_bare(n) + "\n"
 
     out
-end vln_asked
+end vln_names
 
 @test("a body is asked what it links, with all it calls, only where something it does could be refused")
 vln_asked_only_where_it_may_be_refused()
@@ -1142,3 +1153,119 @@ vln_many_ways_answered()
               "    f(1).next = &home[0]\n")
     assert((monotonic().us - began) / 1000 < 5000)
 end vln_many_ways_answered
+
+// A recursion nothing here hands an address to, and ways to come by module storage's.
+private val vln_growing = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Tree
+        left: Option[&Tree]
+        n: int
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    static var by: []Head = []
+
+    grow(n: int) -> &Tree = if n == 0 then Tree(None, 0) else Tree(Some(grow(n - 1)), n)
+    cur() -> *Head = &pooled
+    opt() -> Option[*Head] = Some(&pooled)
+    put(at: **Head) = *at = &pooled
+    hand(p: *Head) -> *Head = p
+    hang(l: *Pair) = l.far = &pooled
+    fill_far(l: *Pair) = l.far.next = l.near
+
+    """
+
+// The bodies walked for `run`, which keeps a view of its array besides, so that nothing it does is refused.
+private vln_followed_beside(body: string) -> string =
+    vln_followed(vln_growing + "run()\n    var home: []Head = [Head(null, 5); 4]\n    by = home\n" + body)
+
+@test("a call that has no part in what a body is asked is not followed, wherever it stands beside the one that has")
+vln_unasked_calls()
+    if xvr_no_library() then return
+
+    val grown = "    val t = grow(3)\n    println(t.n)\n"
+
+    assert_eq(vln_followed_beside(grown + "    link(&pooled, &home[0])\n"), "link\nrun\n")
+    assert_eq(vln_followed_beside("    link(&pooled, &home[0])\n" + grown), "link\nrun\n")
+    assert_eq(vln_followed_beside("    for i in 0..<2\n        println(grow(i).n)\n        link(&pooled, &home[i])\n"), "link\nrun\n")
+    assert_eq(vln_followed_beside("    if grow(1).n > 0 then link(&pooled, &home[0])\n"), "link\nrun\n")
+
+    // One that shares a value with what is asked is followed, and so is all it calls.
+    assert_eq(vln_followed_beside("    link(&pooled, &home[grow(1).n])\n"), "link\ngrow\nrun\n")
+end vln_unasked_calls
+
+@test("and one that says where the address goes is, however what it answers or writes comes there")
+vln_calls_asked_by_what_they_lead_to()
+    if xvr_no_library() then return
+
+    val grown = "    println(grow(3).n)\n"
+    val stored = "    q.next = &home[0]\n"
+
+    for (body, name) in [
+        ("    val q = cur()\n" + grown + stored, "cur"),
+        ("    var q: *Head = null\n    if home[0].word > 3\n        q = cur()\n" + grown + stored, "cur"),
+        ("    var q: *Head = null\n    for i in 0..<2\n        if q != null then q.next = &home[0]\n        q = cur()\n" + grown, "cur"),
+        ("    var q: *Head = null\n    put(&q)\n" + grown + stored, "put"),
+        ("    if opt() is Some(q)\n        q.next = &home[0]\n" + grown, "opt"),
+        ("    opt() match\n        Some(q) -> q.next = &home[0]\n        None -> ()\n" + grown, "opt"),
+        ("    var qs: Buf[*Head] = buf()\n    qs.push(cur())\n" + grown + "    for q in qs\n        q.next = &home[0]\n", "cur"),
+        ("    val q = loop\n        if home[0].word > 3 then break cur()\n" + grown + stored, "cur"),
+        ("    val p = &home[0]\n    val r = hand(p)\n" + grown + "    pooled.next = r\n    cur().next = r\n", "hand"),
+        ("    var l = Pair(null, null)\n    hang(&l)\n    l.near = &home[0]\n" + grown + "    fill_far(&l)\n", "hang")
+    ]
+        val got = "\n" + vln_followed_beside(body)
+
+        assert(got.contains(s"\n$name\n"), body + got)
+        assert(!got.contains("\ngrow\n"), body + got)
+    end for
+end vln_calls_asked_by_what_they_lead_to
+
+@test("where what is asked about is not met in the body, every call it makes is followed")
+vln_unmet_follows_all()
+    if xvr_no_library() then return
+
+    val fx = vln_whole(vln_growing + "run()\n    println(grow(3).n)\n    val q = cur()\n    println(q.word)\n")
+    val run = vln_func(fx, "run")
+    var elsewhere: Buf[TExpr] = buf()
+    var places: Buf[Span] = buf()
+
+    elsewhere.push(vln_func(fx, "cur").body.result.unwrap())
+    places.push(elsewhere[0].span)
+
+    assert(unasked_calls(fx, run, buf(), buf()).len() > 0)
+    assert_eq(unasked_calls(fx, run, buf(), elsewhere).len(), 0)
+    assert_eq(unasked_calls(fx, run, places, buf()).len(), 0)
+end vln_unmet_follows_all
+
+private vln_func(fx: &Fpa, name: string) -> TFunc
+    for f in fx.funcs
+        if module_bare(f.name) == name then return f
+
+    panic(s"no $name")
+end vln_func
+
+@test("a pointer let out by way of what an earlier statement came by is refused, whatever else the body calls")
+vln_refused_beside_a_call()
+    var cells: []string = [
+        "    val q = cur()\n    println(grow(3).n)\n    q.next = &home[0]\n",
+        "    var q: *Head = null\n    put(&q)\n    println(grow(3).n)\n    q.next = &home[0]\n",
+        "    if opt() is Some(q)\n        println(grow(3).n)\n        q.next = &home[0]\n",
+        "    val q = loop\n        if grow(1).n == 1 then break cur()\n    q.next = &home[0]\n",
+        "    var q: *Head = null\n    var p: *Head = null\n    p, q = &home[0], cur()\n    println(grow(1).n)\n    q.next = p\n",
+        "    var l = Pair(null, null)\n    hang(&l)\n    l.near = &home[0]\n    println(grow(1).n)\n    fill_far(&l)\n"
+    ]
+
+    for i in 0..<cells.len
+        cells[i] = vln_home + cells[i] + vln_growing
+
+    vln_refused(cells, "an array literal in")
+end vln_refused_beside_a_call
+
+@test("and one put in the frame's own beside such a call is accepted")
+vln_own_beside_a_call()
+    vln_sound(vln_growing + "run()\n" + vln_home + "    var near = Head(null, 2)\n    println(grow(3).n)\n" +
+              "    link(&near, &home[0])\n    println(near.next.word)\n\nrun()\n", "3\n5\n")
+end vln_own_beside_a_call

@@ -20,7 +20,9 @@ type_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm]) -> TStmt
 
     for item in arms
         item.body match
-            AsmCode(_, _, effects) -> check_claims(cx, item.span, effects)
+            AsmCode(_, operands, effects) ->
+                check_claims(cx, item.span, effects)
+                check_written_names(cx, operands, effects)
             AsmUnavailable(_) -> ()
 
     if arm.is_none() then return TAsm(buf(), buf(), no_asm_effects(), span)
@@ -47,6 +49,7 @@ type_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm]) -> TStmt
 
                 if one.is_some() then bound.push(one.unwrap())
 
+            check_written_types(cx, bound, effects)
             check_no_double_binding(cx, operands)
             spliced_strings = buf()
 
@@ -59,8 +62,8 @@ end type_asm
 
 // **A claim is the programmer's promise, and the one part of it that can be checked is whether the
 // arm contradicts itself.** `preserves flags` beside a `clobbers` line naming the flags register,
-// and `preserves memory` or `avoids memory` beside `clobbers "memory"`, each say a thing and its
-// opposite; which was meant is not the compiler's to guess. What the instructions themselves do is
+// and any two of `clobbers "memory"`, a claim to write none and a `writes` line, each say a thing and
+// its opposite; which was meant is not the compiler's to guess. What the instructions themselves do is
 // not read, so a claim the template breaks is a wrong program nothing reports. Every arm is
 // checked, the mistake being the same whichever machine is being built for.
 private check_claims(cx: &Analyzer, span: Span, effects: AsmEffects)
@@ -76,7 +79,79 @@ private check_claims(cx: &Analyzer, span: Span, effects: AsmEffects)
             cx.fault(span, s"'$claim memory' says this arm writes no memory, and 'clobbers " +
                      "\"memory\"' says it may write any. Keep the one that is true of the " +
                      "instructions")
+
+        if !effects.writes.is_empty() && item == "memory"
+            cx.fault(span, s"'writes ${effects.writes[0].name}' says this arm writes memory only through " +
+                     "the operands it names, and 'clobbers \"memory\"' says it may write any. Keep the one " +
+                     "that is true of the instructions")
+    end for
+
+    if effects.memory != MemoryWritten && !effects.writes.is_empty()
+        val claim = if effects.memory == MemoryAvoided then "avoids" else "preserves"
+
+        cx.fault(span, s"'$claim memory' says this arm writes no memory, and 'writes " +
+                 s"${effects.writes[0].name}' says it writes through '${effects.writes[0].name}'. Keep the " +
+                 "one that is true of the instructions")
 end check_claims
+
+// **Each name on a `writes` line is an operand the arm reads, and is there once.** The line says where
+// the storage the block writes is, and only a pointer that goes in says that: an `out` holds nothing
+// when the block starts, and neither does the other name of an `inout a -> b`. Every arm is checked.
+private check_written_names(cx: &Analyzer, operands: Buf[AsmOperand], effects: AsmEffects)
+    for i in 0..<effects.writes.len()
+        val w = effects.writes[i]
+        var again = false
+
+        for j in 0..<i
+            if effects.writes[j].name == w.name then again = true
+
+        if again
+            cx.fault(w.at, s"'${w.name}' is already named as an operand this arm writes through. Name it once")
+            continue
+        end if
+
+        var read = false
+        var left: Option[AsmOperand] = None
+
+        for item in operands
+            if reads_name(item, w.name) then read = true
+            else if writes_name(item, w.name) then left = Some(item)
+
+        if read then continue
+
+        left match
+            None ->
+                cx.fault(w.at, s"'${w.name}' is not an operand of this arm, so 'writes' says nothing about it. " +
+                         "Name an 'in' or 'inout' operand the instructions store through")
+            Some(op) ->
+                val other = if op.dir == InOut then s". Name '${op.name}', the pointer that goes in"
+                            else ". Name the 'in' or 'inout' operand that holds the address"
+
+                cx.fault(w.at, s"'${w.name}' is only written by this arm: it points at nothing when the " +
+                         s"instructions start, so 'writes' cannot say where they store by it$other")
+    end for
+end check_written_names
+
+// **What is written through is a pointer the program may store through.** Asked of the arm being built,
+// as every question about an operand's type is.
+private check_written_types(cx: &Analyzer, bound: Buf[TAsmOperand], effects: AsmEffects)
+    for w in effects.writes
+        for op in bound
+            if op.dir == Out || op.name != w.name then continue
+
+            repr(op.ty) match
+                Ptr(inner, read_only, _) ->
+                    if read_only
+                        cx.fault(w.at, s"'${w.name}' is a '${type_show(op.ty)}', which is only read through, so " +
+                                 "this arm cannot say it writes through it. Hand the block a " +
+                                 s"'*${type_show(*inner)}' if the instructions store there")
+                _ ->
+                    cx.fault(w.at, s"'${w.name}' is a '${type_show(op.ty)}', which is not a pointer, so there is " +
+                             "no storage to write through it. Name the operand that holds the address, and " +
+                             "make it a pointer if it is a number")
+        end for
+    end for
+end check_written_types
 
 // The names a `clobbers` line may give the condition flags: LLVM's `cc`, and each
 // assembler's own name for the register that holds them.
@@ -307,8 +382,10 @@ private refuse_module_operands(cx: &Analyzer, span: Span, operands: Buf[AsmOpera
                  "it in the middle of a function. Delete the line; whatever calls into these " +
                  "instructions keeps its own registers by the calling convention")
 
-    if effects.keeps_flags || effects.memory != MemoryWritten
-        val word = if effects.memory == MemoryAvoided then "avoids" else "preserves"
+    if effects.keeps_flags || effects.memory != MemoryWritten || !effects.writes.is_empty()
+        val word = if effects.memory == MemoryAvoided then "avoids"
+                   else if effects.keeps_flags || effects.memory == MemoryPreserved then "preserves"
+                   else "writes"
 
         cx.fault(span, s"'$word' tells the code around an 'asm' block what it may keep across " +
                  "it, and a block at the top of a file has no code around it — nothing runs it in " +

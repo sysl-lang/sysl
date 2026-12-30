@@ -1,0 +1,103 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
+
+// **Whether C can hand an archive an object whose table the archive never saw.**
+//
+// An archive `build-c` writes compiles every file it is made of, so every table a trait object in it
+// can carry is one it lays down -- unless an object comes in from outside. C has no spelling for an
+// object, so none arrives as itself. **An `opaque struct` is a handle**: the header declares its name and
+// no layout, so nobody but the archive can make one, whatever it holds, and one that comes in went out
+// first. The one way left is a **signature** over a struct whose layout is there to be read: an
+// `@export` taking a pointer to one that holds an object, a variable C may write, a foreign function
+// answering one. The other half may be sysl too, with a type of its own behind the trait.
+//
+// So the signatures that cross are what is asked. Where a trait can be reached from none of them the
+// archive is as closed as a program (`Analysis.closed`), and the checks answer for the two alike.
+// Where one can, every object in it stays one that could be anything.
+//
+// An address C hands back as a `*unit` or an opaque handle and the archive turns into a type with
+// `ptr_cast` or `from_raw` says nothing here: those take the program's word for what is there
+// (`reference/ffi.md`).
+
+// Settles `Analysis.closed` for an archive C links, once everything it reaches has been typed.
+settle_c_half(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal])
+    if a.c_half then a.closed = !objects_cross(a, funcs, vals)
+end settle_c_half
+
+// Whether an object can be reached from any signature or storage the C half shares.
+private objects_cross(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal]) -> bool
+    var seen: Set[string] = set()
+
+    // What C can enter: an `@export`, a function with a convention of its own, one laid in a `@section`.
+    for f in funcs
+        if f.exported.is_none() && f.conv.is_none() && f.section.is_none() then continue
+
+        for item in f.params
+            if reaches_object(item.1, &seen) then return true
+
+        if reaches_object(f.ret_ty, &seen) then return true
+
+    for v in vals
+        if v.exported.is_some() && reaches_object(v.ty, &seen) then return true
+
+    // What C answers with, writes through a pointer it was handed, or hands a function it was given.
+    for x in reached_externs(a)
+        if any_reaches(x.params, &seen) || reaches_object(x.ret_ty, &seen) then return true
+
+    for v in reached_extern_vars(a)
+        if reaches_object(v.ty, &seen) then return true
+
+    false
+end objects_cross
+
+private any_reaches(ts: Buf[Type], seen: *Set[string]) -> bool
+    for t in ts
+        if reaches_object(t, seen) then return true
+
+    false
+end any_reaches
+
+// Whether a value of type `t` is an object, holds one, or leads to one through what it points at.
+// An opaque struct leads nowhere: what it holds, the archive put there. `seen` holds the structs and
+// enums already found to reach none, or being asked about.
+private reaches_object(t: Type, seen: *Set[string]) -> bool = t match
+    Trait(_, _, _) -> true
+    Ptr(inner, _, _) -> reaches_object(*inner, seen)
+    Ref(inner, _, _) -> reaches_object(*inner, seen)
+    Weak(inner) -> reaches_object(*inner, seen)
+    Volatile(inner) -> reaches_object(*inner, seen)
+    Array(_, elem, _) -> reaches_object(*elem, seen)
+    Vector(_, elem, _) -> reaches_object(*elem, seen)
+    Slice(elem, _) -> reaches_object(*elem, seen)
+    Pack(elems) -> any_reaches(elems, seen)
+    CFn(params, ret, _) -> any_reaches(params, seen) || reaches_object(*ret, seen)
+    Constrained(d) -> reaches_object(d.base, seen)
+    Struct(d) -> !d.opaque && first_seen(t, seen) && fields_reach(d.fields, seen)
+    Enum(d) -> first_seen(t, seen) && variants_reach(d.variants, seen)
+    Results(d) -> fields_reach(d.fields, seen)
+    _ -> false
+
+private fields_reach(fields: Buf[(string, Type)], seen: *Set[string]) -> bool
+    for item in fields
+        if reaches_object(item.1, seen) then return true
+
+    false
+end fields_reach
+
+private variants_reach(vs: Buf[EnumVariant], seen: *Set[string]) -> bool
+    for v in vs
+        if fields_reach(v.fields, seen) then return true
+
+    false
+end variants_reach
+
+private first_seen(t: Type, seen: *Set[string]) -> bool
+    val key = type_key(t)
+
+    if seen.has(key) then return false
+
+    seen.add(key)
+    true
+end first_seen

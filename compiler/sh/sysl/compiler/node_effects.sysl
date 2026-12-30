@@ -256,16 +256,17 @@ end run_stmt
 // - an output that is a pointer may be any pointer that went in, moved along or not, and, unless the
 //   block says it `avoids memory`, one read from where such a pointer points;
 // - a block that may write memory may store any pointer it is handed where any other points, if what
-//   is there can hold one, and may leave any address of its own there.
+//   is there can hold one, and may leave any address of its own there. A `writes` line leaves only the
+//   pointers it names to be stored through.
 //
 // **An integer output is a number** (`reference/memory.md § An address as an integer leaves the
 // analysis`), and so is an integer that goes in. An input is otherwise lent for the block, as a
 // pointer is lent to an `extern`: the block is not taken to have put it in module storage.
 asm_moves(s: TStmt) -> Buf[TWrite] = s match
-    TAsm(_, operands, effects, _) -> operand_moves(operands, effects.memory)
+    TAsm(_, operands, effects, _) -> operand_moves(operands, effects)
     _ -> buf()
 
-private operand_moves(operands: Buf[TAsmOperand], memory: AsmMemory) -> Buf[TWrite]
+private operand_moves(operands: Buf[TAsmOperand], effects: AsmEffects) -> Buf[TWrite]
     var out: Buf[TWrite] = buf()
 
     for a in operands
@@ -287,15 +288,13 @@ private operand_moves(operands: Buf[TAsmOperand], memory: AsmMemory) -> Buf[TWri
 
             if b.slot != a.into_slot then out.push(plain_write(into, TExpr(at, TCast(from, a.ty))))
 
-            if memory != MemoryAvoided && holds_raw_pointer(held.unwrap()) then
+            if effects.memory != MemoryAvoided && holds_raw_pointer(held.unwrap()) then
                 out.push(plain_write(into, TExpr(at, TCast(TExpr(at, TDeref(from, held.unwrap())), a.ty))))
         end for
     end for
 
-    if !asm_may_write(memory) then return out
-
     for a in operands
-        if a.dir == Out then continue
+        if a.dir == Out || !asm_may_write_through(effects, a.name) then continue
 
         val held = pointee_of_raw(a.ty)
 

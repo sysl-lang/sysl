@@ -3429,6 +3429,38 @@ println(Log(0).all([]))
     Log.all(xs: []const string)
 ```
 
+**A member that named its parameters beats one that was solved for them, where both fit at the same
+types**, as between functions. It makes no difference whether the type is generic, whether a trait gave
+it one of the two, or whether an argument waits for its parameter's type:
+
+```sysl
+struct Log
+    n: int
+
+    add[T](self, x: T, tags: []const int) -> string = "generic"
+    add(self, x: string, tags: []const int) -> string = "written"
+
+struct Shelf[U]
+    v: U
+
+    put[T](self, x: T) -> string = "generic"
+    put(self, x: string) -> string = "written"
+
+println(Log(0).add("start", []), Log(0).add(7, []), Log(0).add("start", [1]))
+println(Shelf(1).put("book"), Shelf(1).put(2.5))
+```
+
+```output
+written generic written
+written generic
+```
+
+The generic one is chosen where the written-out one does not fit, or where the generic one alone takes
+every argument at its own type. Where the two fit at different types and neither is exact, the call is
+ambiguous. An argument with no type of its own is exact at no parameter, so over
+`f[T](self, x: T, tags: []const int)` and `f(self, x: []const int, tags: []const int)` a `[]int` and a
+`[]` is such a call.
+
 **The arguments of an overloaded member are given by position.** A call that names one is refused,
 with the advice to write them in declared order.
 

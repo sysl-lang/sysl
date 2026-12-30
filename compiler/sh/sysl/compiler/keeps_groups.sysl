@@ -1,0 +1,319 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **Which calls of a body have a say in what a refusal of it asks** (`note_view_links`). Whether a store or a call
+// lets out storage of the body's own is a question about what that call is handed, what that was made of, and every
+// place either may be stored in. A call that shares no local and no value with any of it can change none of it, so
+// neither it nor anything it calls has to be followed: `parse(text)` beside `link(&pooled, &home[0])`.
+//
+// The locals and the values of a body are put in groups, two in one wherever something may pass between them. **All
+// that a statement mentions is one group**, however it is nested, except that a branch or a loop whose value nobody
+// takes is told apart into its statements. A name in two statements joins them, whichever comes first. What passes
+// by way of module storage needs no group: the field-path analysis reads nothing back out of it but module storage's
+// own addresses (`module_value`).
+struct LinkGroups
+    fx: &Fpa
+
+    // Each group's parent, or itself, and the groups of what is asked about.
+    over: Buf[usize]
+    asked: Buf[usize]
+
+    locals: Map[string, usize]
+    nodes: Map[usize, usize]
+    calls: Buf[(usize, usize)]
+
+    // The locals whose address is taken by name, or that name another place: one is storage whatever it holds.
+    placed: Map[string, bool]
+
+    // What is asked about: the places of the refusals and the nodes of closures, and whether each was found, the
+    // places first.
+    faults: Buf[Span]
+    found: Buf[bool]
+    made: Buf[usize]
+end LinkGroups
+
+// The calls by name in a body, by node, that have no say in the refusals at `faults` nor in what the closures `made`
+// let out. None where a refusal, or a closure, is at nothing the body holds.
+unasked_calls(fx: &Fpa, f: TFunc, faults: Buf[Span], made: Buf[TExpr]) -> Map[usize, bool]
+    val g: &LinkGroups = LinkGroups(fx, buf(), buf(), map(), map(), buf(), map(), faults, buf(), buf())
+
+    for _ in faults
+        g.found.push(false)
+
+    for m in made
+        g.made.push(node_id(m))
+        g.found.push(false)
+
+    walk_block_stmts(f.body, TWalk(true, e -> *e.kind match
+        TAddrOf(place, _) -> note_placed(g, place)
+        _ -> (), w -> (), s -> s match
+            TRefDecl(name, _, place) ->
+                g.placed.put(name, true)
+                note_placed(g, place)
+            _ -> ()))
+
+    group_stmts(g, f.body.stmts)
+
+    if f.body.result is Some(e)
+        if fpa_holds(fx, f.ret_ty) then join_local(g, group_value(g, e), AnswerGroup) else group_dropped(g, e)
+
+    var out: Map[usize, bool] = map()
+
+    for ok in g.found
+        if !ok then return out
+
+    var asked: Map[usize, bool] = map()
+
+    for at in g.asked
+        asked.put(group_root(g, at), true)
+
+    for c in g.calls
+        if !asked.has(group_root(g, c.1)) then out.put(c.0, true)
+
+    out
+end unasked_calls
+
+// What a body answers, and what its loops do, as locals no program can name.
+private val AnswerGroup = "$ret"
+private val BreakGroup = "$brk"
+
+private note_placed(g: &LinkGroups, place: TExpr) =
+    if *place.kind is TLoad(name, _) then g.placed.put(name, true)
+
+private new_group(g: &LinkGroups) -> usize
+    val at = g.over.len()
+
+    g.over.push(at)
+    at
+end new_group
+
+private group_root(g: &LinkGroups, at: usize) -> usize
+    var i = at
+
+    while g.over[i] != i
+        g.over[i] = g.over[g.over[i]]
+        i = g.over[i]
+    end while
+
+    i
+end group_root
+
+private join_groups(g: &LinkGroups, a: usize, b: usize)
+    g.over[group_root(g, a)] = group_root(g, b)
+
+private join_local(g: &LinkGroups, at: usize, name: string) = g.locals.get(name) match
+    Some(was) -> join_groups(g, at, was)
+    None -> g.locals.put(name, at)
+
+// A local is no way from one statement to another where it can hold no address and is not itself pointed at.
+private join_typed(g: &LinkGroups, at: usize, name: string, ty: Type) =
+    if fpa_holds(g.fx, ty) || !is_plain_scalar(ty) || g.placed.has(name) then join_local(g, at, name)
+
+private is_plain_scalar(t: Type) -> bool = t match
+    Integer(_, _, _, _) -> true
+    Bool -> true
+    Floating(_, _, _) -> true
+    _ -> false
+
+// -- statements, and what is dropped --
+
+private group_stmts(g: &LinkGroups, stmts: Buf[TStmt])
+    for s in stmts
+        s match
+            TExprStmt(e) -> group_dropped(g, e)
+            TDefer(held, when) ->
+                val at = new_group(g)
+
+                join_failure(g, at, when)
+                group_stmts(g, held)
+            _ -> walk_stmt(s, group_walk(g, new_group(g)))
+end group_stmts
+
+private group_block(g: &LinkGroups, b: TBlock)
+    group_stmts(g, b.stmts)
+
+    if b.result is Some(e) then group_dropped(g, e)
+end group_block
+
+private group_opt_block(g: &LinkGroups, b: Option[TBlock])
+    if b is Some(held) then group_block(g, held)
+end group_opt_block
+
+// An expression whose value nobody takes: a branch or a loop is what it runs, each statement for itself.
+private group_dropped(g: &LinkGroups, e: TExpr)
+    *e.kind match
+        TIf(cond, then_block, else_block, _) ->
+            group_terms(g, cond)
+            group_block(g, then_block)
+            group_opt_block(g, else_block)
+        TMatch(scrutinee, arms, _) ->
+            val at = group_value(g, scrutinee)
+
+            for arm in arms
+                for p in arm.patterns
+                    group_pattern(g, at, p)
+
+                if arm.guard is Some(guard) then group_value(g, guard)
+
+                group_block(g, arm.body)
+            end for
+        TBlockExpr(block) -> group_block(g, block)
+        TSeq(exprs) ->
+            for x in exprs
+                group_dropped(g, x)
+        TWhile(cond, body, else_block, _) ->
+            group_terms(g, cond)
+            group_stmts(g, body)
+            group_opt_block(g, else_block)
+        TDoWhile(body, cond, else_block, _) ->
+            group_stmts(g, body)
+            group_value(g, cond)
+            group_opt_block(g, else_block)
+        TLoop(body, _) -> group_stmts(g, body)
+        TFor(_, _, lo, hi, _, body, else_block, _) ->
+            group_value(g, lo)
+            group_value(g, hi)
+            group_stmts(g, body)
+            group_opt_block(g, else_block)
+        TCFor(init, cond, step, body, else_block, _) ->
+            group_stmts(g, init)
+
+            if cond is Some(c) then group_value(g, c)
+
+            group_stmts(g, step)
+            group_stmts(g, body)
+            group_opt_block(g, else_block)
+        TForEach(name, _, seq, body, else_block, _) ->
+            join_local(g, group_value(g, seq), name)
+            group_stmts(g, body)
+            group_opt_block(g, else_block)
+        TIterate(cursor, _, init, next, bind, body, else_block, _) ->
+            val at = group_value(g, init)
+
+            join_groups(g, group_value(g, next), at)
+            join_local(g, at, cursor)
+            group_pattern(g, at, bind)
+            group_stmts(g, body)
+            group_opt_block(g, else_block)
+        TCheckedLoop(_, _, loop_expr) -> group_dropped(g, loop_expr)
+        _ -> group_value(g, e)
+end group_dropped
+
+private group_terms(g: &LinkGroups, cond: Buf[TCondTerm])
+    for term in cond
+        term match
+            TCondTest(c) -> group_value(g, c)
+            TCondIs(subject, patterns, _) ->
+                val at = group_value(g, subject)
+
+                for p in patterns
+                    group_pattern(g, at, p)
+end group_terms
+
+// -- what is one group --
+
+private group_value(g: &LinkGroups, e: TExpr) -> usize
+    val at = new_group(g)
+
+    walk_texpr(e, group_walk(g, at))
+    at
+end group_value
+
+private group_walk(g: &LinkGroups, at: usize) -> &TWalk =
+    TWalk(true, e -> group_node(g, at, e), w -> (), s -> group_names(g, at, s))
+
+private group_node(g: &LinkGroups, at: usize, e: TExpr)
+    for i in 0..<g.faults.len()
+        if e.span == g.faults[i]
+            g.found[i] = true
+            g.asked.push(at)
+        end if
+
+    val id = node_id(e)
+
+    for i in 0..<g.made.len()
+        if g.made[i] == id
+            g.found[g.faults.len() + i] = true
+            g.asked.push(at)
+        end if
+
+    // A node met twice is one value, or one object, in both places.
+    val shared = *e.kind match
+        TLoad(name, ty) ->
+            join_typed(g, at, name, ty)
+            false
+        TCall(_, _, _, _) ->
+            g.calls.push((id, at))
+            true
+        TForEach(name, _, _, _, _, _) ->
+            join_local(g, at, name)
+            loop_yields(g, at, e)
+        TIterate(cursor, _, _, _, _, _, _, _) ->
+            join_local(g, at, cursor)
+            loop_yields(g, at, e)
+        TWhile(_, _, _, _) | TDoWhile(_, _, _, _) | TLoop(_, _) | TFor(_, _, _, _, _, _, _, _) | TCFor(_, _, _, _, _, _) ->
+            loop_yields(g, at, e)
+        TTry(_, _, _, _, _, _, _) ->
+            join_local(g, at, AnswerGroup)
+            true
+        TStrLit(_) | TNullLit(_) | TGlobal(_, _, _) | TFuncAddr(_, _, _) -> false
+        TTempAddr(_, _) -> true
+        _ -> fpa_holds(g.fx, texpr_type(e))
+
+    if !shared then return
+
+    g.nodes.get(id) match
+        Some(was) -> join_groups(g, at, was)
+        None -> g.nodes.put(id, at)
+end group_node
+
+// What a loop answers is what any `break` of the body hands over (`loop_result`).
+private loop_yields(g: &LinkGroups, at: usize, e: TExpr) -> bool
+    if fpa_holds(g.fx, texpr_type(e)) then join_local(g, at, BreakGroup)
+
+    false
+end loop_yields
+
+// The names a statement within a group gives or takes that no expression of it says.
+private group_names(g: &LinkGroups, at: usize, s: TStmt)
+    s match
+        TVarDecl(name, ty, _, _) -> join_typed(g, at, name, ty)
+        TRefDecl(name, _, _) -> join_local(g, at, name)
+        TReturn(Some(_)) -> join_local(g, at, AnswerGroup)
+        TBecome(_) -> join_local(g, at, AnswerGroup)
+        TBreak(Some(_), _) -> join_local(g, at, BreakGroup)
+        TDefer(_, when) -> join_failure(g, at, when)
+        TAsm(_, operands, _, _) ->
+            for op in operands
+                join_local(g, at, op.slot)
+                join_local(g, at, op.into_slot)
+        _ -> ()
+end group_names
+
+// The error an `errdefer` names is read out of what the body answers.
+private join_failure(g: &LinkGroups, at: usize, when: TDeferWhen)
+    when match
+        TFailureExit(Some(bound)) ->
+            join_local(g, at, AnswerGroup)
+            join_local(g, at, bound.0)
+        _ -> ()
+end join_failure
+
+private group_pattern(g: &LinkGroups, at: usize, p: TPattern)
+    p match
+        TBindPattern(name, ty) -> join_typed(g, at, name, ty)
+        TAtPattern(name, inner) ->
+            join_local(g, at, name)
+            group_pattern(g, at, *inner)
+        TVariantPattern(_, _, args) ->
+            for a in args
+                group_pattern(g, at, a)
+        TStructPattern(_, args) ->
+            for a in args
+                group_pattern(g, at, a)
+        TDerefPattern(_, inner) -> group_pattern(g, at, *inner)
+        _ -> walk_tpattern(p, group_walk(g, at))
+end group_pattern

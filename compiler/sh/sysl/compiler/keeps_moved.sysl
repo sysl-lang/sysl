@@ -954,7 +954,7 @@ answers_held(m: &HeldMoves, e: TExpr, p: KeptAt) -> bool = carried(m, e, p, 0)
 // moves what is there (`may_move`).
 private module_moves(m: &HeldMoves, name: string, p: KeptAt) -> Buf[KeptAt]
     if !module_loc(p.loc) || p.loc == m.left_alone then return buf()
-    if m.cx.find(name).is_none() || !names_module(m.cx, name, p.loc) then return buf()
+    if !m.cx.has_body(name) || !names_module(m.cx, name, p.loc) then return buf()
 
     val steps = steps_said(m, p)
 
@@ -1232,19 +1232,39 @@ private calls_closure(recv: TExpr) -> bool = erased_trait(texpr_type(recv)) matc
     Some(Trait(n, _, _)) -> fn_is_call(n)
     _ -> false
 
-// Every body a call through an object may land in, where the program sees every table.
+// Every body a call through an object may land in, where the program sees every table. A trait with no
+// arguments answers each slot once, for the program's tables do not change; the answer is one buffer
+// for every caller, which reads it and adds nothing.
 landing(cx: &KeepsCx, recv: TExpr, slot: int) -> Buf[string]
-    var out: Buf[string] = buf()
     val tr = erased_trait(texpr_type(recv))
 
-    if tr.is_none() || slot < 0 then return out
+    if tr.is_none() || slot < 0 then return buf()
 
-    for vt in trait_tables(cx.tables, tr.unwrap())
+    tr.unwrap() match
+        Trait(name, args, _) ->
+            if !args.is_empty() then return bodies_at(cx, tr.unwrap(), slot)
+
+            val key = s"$slot $name"
+
+            cx.landings.get(key) match
+                Some(known) -> known
+                None ->
+                    val out = bodies_at(cx, tr.unwrap(), slot)
+
+                    cx.landings.put(key, out)
+                    out
+        _ -> buf()
+end landing
+
+private bodies_at(cx: &KeepsCx, tr: Type, slot: int) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for vt in trait_tables(cx.tables, tr)
         if usize(slot) < vt.slots.len() && !holds_string(out, vt.slots[usize(slot)].target)
             out.push(vt.slots[usize(slot)].target)
 
     out
-end landing
+end bodies_at
 
 // **The bodies the same call may land in where the object's own type is known** (`made_from`): the tables of
 // that type alone. A name that is no table's type narrows nothing.

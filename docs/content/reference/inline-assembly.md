@@ -714,8 +714,9 @@ line of its own beside `clobbers`:
 | `preserves flags` | the condition flags leave as they arrived | keep a comparison's answer in the flags across the block |
 | `preserves memory` | it may read memory and writes none | keep a value it loaded before the block, instead of loading it again |
 | `avoids memory` | it neither reads nor writes memory | that, and treat the block as touching nothing a pointer reaches |
+| `writes p, q` | it writes memory only through the operands `p` and `q`, and may read any | leave uncounted a reference that no store through `p` or `q` could replace |
 
-`preserves memory, flags` says both on one line. `avoids memory` is the stronger of the two memory
+`preserves memory, flags` says both on one line. `avoids memory` is the stronger of the first two memory
 claims, and wins where both are written. The processor's own state is not memory: an instruction
 that writes a system register or masks interrupts still `avoids memory`. The instruction alone avoids memory, but a mask used to bound a critical section must keep the memory clobber, which is why `IrqLock` claims only `preserves flags`.
 
@@ -747,7 +748,8 @@ memory runs, here or in a function called: the block may overwrite what kept it 
 
 In a [scope that lends](/reference/memory/#a-scoped-thread-may-be-lent-a-reference) the claim decides
 what may run. `clobbers "memory"` is refused there; a block that says nothing is refused only where a
-writable pointer it is handed may lead to what is lent; one that makes either memory claim is accepted.
+writable pointer it is handed may lead to what is lent; one that says `preserves memory` or
+`avoids memory` is accepted; and one with a `writes` line is judged by the operands on it alone.
 
 **A claim never lets the block be dropped.** A block that claims everything is still run, where it
 is written and as many times as it is written: two `wfi` in a row that avoid memory and preserve
@@ -792,6 +794,101 @@ f()
 ```error
 'avoids memory' says this arm writes no memory, and 'clobbers "memory"' says it may write any. Keep the one that is true of the instructions
 ```
+
+### Naming what a block writes through
+
+A block that stores its result says which of its pointers it stores through, with `writes` and the
+names of the operands:
+
+```sysl
+struct Total
+    label: string
+    sum: int
+
+// `into[i] += n` for the two elements.
+bump(into: *int, n: int)
+    asm
+        [aarch64]
+            "ldp w9, w10, [{into}]"
+            "add w9, w9, {n}"
+            "add w10, w10, {n}"
+            "stp w9, w10, [{into}]"
+            in into : reg
+            in n : reg
+            writes into
+            clobbers "x9", "x10"
+        [x86_64]
+            "addl {n}, ({into})"
+            "addl {n}, 4({into})"
+            in into : reg
+            in n : reg
+            writes into
+        [riscv64, riscv32, thumb, craft, wasm32] unavailable "not shown here"
+
+describe(t: &Total) -> string
+    val label = t.label
+    var pair = [t.sum, t.sum]
+
+    bump(&pair[0], 2)
+    s"$label ${pair[0] + pair[1]}"
+
+println(describe(Total("both", 19)))
+```
+
+```output
+both 42
+```
+
+`bump` writes only `int`s, so `describe` reads `label` out of storage without counting it: no store
+through a `*int` could replace a string. Without the `writes` line it would be counted.
+
+**A block writes through an operand as a store through that pointer would.** It may write what the
+pointer points at when the block starts and, where that is an element of an array or a view, the other
+elements, each as a value of the type the pointer names. What a pointer stored *there* leads to is not
+included, and neither is the field beside the one it points at. An `inout` pointer the instructions move
+along is still the pointer that went in. Stores to the stack the block itself makes room for and gives
+back are its own, and need no name.
+
+**The type the operand's pointer names is part of the promise.** A pointer made by `ptr_cast` is one to
+the type it was cast to, so `writes p` on a `*u64` says the block stores numbers there. A block that
+stores a reference, a string or anything else that holds one through a `*u64` cannot truthfully say
+`writes p`: it takes a pointer to what it stores (a `*&T`, a `*string`), or it carries no `writes` line
+and is taken to write anything. The compiler cannot check this, and with a claim that is not true a
+value read before the block can be freed while it is still in use.
+
+What is written still counts as written. Where the operand is a `**T`, a `*&T` or a pointer to a struct
+that holds a string, everything of those types read out of storage is counted while the block runs, as
+it is around the same store written in sysl. Memory is still assumed clobbered, so a plain value loaded
+before the block is loaded again after it.
+
+The names are operands the arm reads. An `out` operand points at nothing when the instructions start,
+an integer has no storage to write, and a `*const` pointer is not written through, so each is refused:
+
+```sysl
+f(from: *const int)
+    asm
+        [aarch64]
+            "str wzr, [{from}]"
+            in from : reg
+            writes from
+        [x86_64]
+            "movl $0, ({from})"
+            in from : reg
+            writes from
+        [riscv64, riscv32, thumb, craft, wasm32] unavailable "not shown here"
+
+var n = 1
+f(&n)
+```
+
+```error
+'from' is a '*const int', which is only read through, so this arm cannot say it writes through it
+```
+
+A `writes` line beside `preserves memory`, `avoids memory` or `clobbers "memory"` is a contradiction,
+and is refused as one.
+
+### What the flags are
 
 **"The flags" are the processor's own.** On AArch64 and Thumb they are NZCV, the top of the status
 register. On x86-64 they are EFLAGS, and with it the direction flag and the x87 status word, which
@@ -899,7 +996,8 @@ which outlives 'remember'
 A pointer that goes in is lent for the block, as one handed to an `extern` is. **An arm that may write
 memory** — one that says neither `preserves memory` nor `avoids memory` — may also store it where
 another of its inputs points, if what is there can hold a pointer: `str {p}, [{slot}]` with a
-`slot: **int` puts `p` in the caller's storage, and a local's address may not go there. A store to
+`slot: **int` puts `p` in the caller's storage, and a local's address may not go there. A `writes` line
+leaves only the inputs it names to be stored through. A store to
 module storage that the instructions name by a symbol of their own is not seen.
 
 **An integer output is a number**, whatever the instructions made it from. An
@@ -910,7 +1008,7 @@ a block says that what it computes is not to be followed.
 ## The words this construct uses
 
 None of them is reserved. `asm`, `unavailable`, `out`, `inout`, `reg`, `vreg`, `clobbers`,
-`preserves`, `avoids`, `memory` and `flags` are contextual: each is recognized in exactly one position and is an ordinary identifier everywhere
+`preserves`, `avoids`, `writes`, `memory` and `flags` are contextual: each is recognized in exactly one position and is an ordinary identifier everywhere
 else, including in any other position inside an assembly block.
 
 ```sysl
@@ -925,13 +1023,14 @@ f() -> int
     var avoids = 8
     var memory = 9
     var flags = 10
-    out + reg + clobbers + asm + inout + vreg + preserves + avoids + memory + flags
+    var writes = 11
+    out + reg + clobbers + asm + inout + vreg + preserves + avoids + memory + flags + writes
 
 println(f())
 ```
 
 ```output
-55
+66
 ```
 
 `in` is already a reserved word, used in `for x in xs`, and is reused here.
@@ -1216,7 +1315,7 @@ asm
 'clobbers' tells the code around an 'asm' block which registers it destroys, and a block at the top of a file has no code around it
 ```
 
-A `preserves` or an `avoids` line tells the surrounding code what it may keep across the block, and
+A `preserves`, an `avoids` or a `writes` line tells the surrounding code what it may keep across the block, and
 is refused for the same reason:
 
 ```sysl target=aarch64-freestanding

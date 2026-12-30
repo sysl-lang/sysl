@@ -207,11 +207,24 @@ struct KeepsCx
     // Whether what a function answers is module storage's address, by how deep it was asked (`answers_module`).
     module_answers: Map[string, bool] = map()
 
+    // `pointerish` again, found without spelling a type's name: a generic struct's or enum's answer by where its
+    // description is, which the type beside the answer keeps from being freed and its address used again, and a
+    // plain trait's by its key (`may_hold_pointer`).
+    pointer_at: Map[usize, (Type, bool)] = map()
+    pointer_traits: Map[string, bool] = map()
+
+    // The bodies a call through slot `n` of a plain trait's object may land in, by the slot and the trait's key
+    // (`keeps_moved.sysl`'s `landing`).
+    landings: Map[string, Buf[string]] = map()
+
     find(&self, name: string) -> Option[TFunc] = self.index.get(name) match
         Some(i) -> Some(self.funcs[i])
         None -> self.named.aliased.get(name) match
             Some(a) -> Some(a.0)
             None -> None
+
+    // Whether there is such a body, without copying out what `find` would answer.
+    has_body(&self, name: string) -> bool = self.index.has(name) || self.named.aliased.has(name)
 end KeepsCx
 
 // The refusals the calls are held to, gathered so that each site is told once.
@@ -4314,7 +4327,7 @@ private captures_kept(t: &Track, evs: &EvBuf, st: &StructType, args: Buf[TExpr])
 
     val body = s"${st.base}.call"
 
-    if t.cx.find(body).is_none() then return
+    if !t.cx.has_body(body) then return
 
     for c in 0..<args.len()
         if c >= st.fields.len() then break
@@ -4382,7 +4395,7 @@ private env_answered(t: &Track, name: string, env: TExpr) -> bool
         Struct(s) -> s
         _ -> return through_answers_of(t.cx, name, 0)
 
-    if !is_closure_literal(Struct(st)) || t.cx.find(name).is_none() then return through_answers_of(t.cx, name, 0)
+    if !is_closure_literal(Struct(st)) || !t.cx.has_body(name) then return through_answers_of(t.cx, name, 0)
 
     for c in 0..<st.fields.len()
         if read_answers_path_of(t.cx, name, 0, 1, s".${st.fields[c].0}") then return true
@@ -4411,7 +4424,7 @@ private captures_answered(t: &Track, lit: TExpr, st: &StructType, args: Buf[TExp
 
         if !carries(t, arg) then continue
 
-        if t.cx.find(body).is_none() ||
+        if !t.cx.has_body(body) ||
            read_answers_path_of(t.cx, body, 0, capture_steps(arg), s".${st.fields[c].0}${capture_rest(t, arg)}")
             out = true
             break
@@ -5991,7 +6004,7 @@ private other_binders(t: &Track, e: TExpr, out: &Binders)
             out.names.push(cursor)
             pattern_names(pat, &out.names)
         TCall(name, args, _, _) ->
-            if t.cx.find(name).is_none() then return
+            if !t.cx.has_body(name) then return
 
             for j in 0..<args.len()
                 if !keeps_of(t.cx, name, j).kept then out.lent.push(node_id(args[j]))
@@ -7088,7 +7101,7 @@ is_array_type(ty: Type) -> bool = ty match
 // Whether what a call answers is made of what is tracked -- or, with `failing`, what a failure it
 // answers is (`fails_with`).
 private call_answer_carries(t: &Track, e: TExpr, name: string, args: Buf[TExpr], ty: Type, failing: bool) -> bool =
-    (may_hold_pointer(t.cx, ty) || (t.raw && is_integer_type(ty) && t.cx.find(name).is_some())) &&
+    (may_hold_pointer(t.cx, ty) || (t.raw && is_integer_type(ty) && t.cx.has_body(name))) &&
         (call_carries(t, name, args, ty, failing) || (t.steps > 0 && !ptr_steps(t, e).is_empty()) ||
          (may_hold_pointer(t.cx, ty) && (reads_vessel(t, args) || reads_held_buffer(t, name, args))) ||
          closure_answers(t, name, args))
@@ -7306,25 +7319,29 @@ end any_carries
 // (`Analysis.closed`), so every value an object can stand for is the type of one of them, and an
 // object whose every implementation holds only counted references and numbers is as plain as a `&T`
 // of one of them. A closure behind a `&Fn` may hold anything, its type saying nothing of what it
-// captured, and so may any object in a build that does not see every table -- a library, or C's
-// half of a program, which may be handed an object made where it cannot look.
+// captured, and so may any object in a build that does not see every table -- a library, or an archive
+// an object can come into from C (`c_objects.sysl`), either of which may be handed one made where it
+// cannot look.
 //
 // Asked of nearly every value a body passes around, so a struct's, an enum's or a trait's answer is
-// worked out once per compilation.
+// worked out once per compilation, and found again without spelling the type's name where it can be: a
+// type with arguments is found by where its description is (`instance_holds`), and a trait with none by
+// its key (`trait_holds`). Only a finished answer is ever kept. A question asked on the way to one, while
+// a type that reaches itself is still being followed, goes to `holds_pointer_within`, which keeps nothing.
 //
 // **A pointer to an `opaque struct` is a handle, never an address of anybody's frame**: a type with
 // no layout cannot be a local, a field or an element, so the storage it points at is C's. Making one
 // out of a local's address takes a `ptr_cast`, which is unchecked.
 may_hold_pointer(cx: &KeepsCx, t: Type) -> bool = t match
     Ptr(inner, _, _) -> !is_opaque_struct(*inner)
-    Trait(name, _, _) -> !cx.an.closed || fn_is_call(name) || aggregate_holds(cx, t, s"trait ${type_key(t)}")
+    Trait(name, args, assocs) -> !cx.an.closed || trait_holds(cx, t, name, args.is_empty() && assocs.is_empty())
     Ref(inner, _, _) -> may_hold_pointer(cx, *inner)
     Weak(inner) -> may_hold_pointer(cx, *inner)
     Volatile(inner) -> may_hold_pointer(cx, *inner)
     Array(_, elem, _) -> may_hold_pointer(cx, *elem)
     Slice(elem, _) -> may_hold_pointer(cx, *elem)
-    Struct(d) -> aggregate_holds(cx, t, if d.targs.is_empty() then d.base else type_key(t))
-    Enum(d) -> aggregate_holds(cx, t, if d.targs.is_empty() then d.base else type_key(t))
+    Struct(d) -> if d.targs.is_empty() then aggregate_holds(cx, t, d.base) else instance_holds(cx, t, usize(&*d))
+    Enum(d) -> if d.targs.is_empty() then aggregate_holds(cx, t, d.base) else instance_holds(cx, t, usize(&*d))
     Results(d) -> may_hold_pointer(cx, Struct(d))
     Constrained(d) -> may_hold_pointer(cx, d.base)
     Vector(_, elem, _) -> may_hold_pointer(cx, *elem)
@@ -7337,6 +7354,34 @@ private pointerless(t: Type) -> bool = t match
     Integer(_, _, _, _) | Floating(_, _, _) | Fixed(_, _, _) | Char | Bool | Unit | VaList | Never | Unknown | Str |
     CFn(_, _, _) | Abstract(_, _) | ConstArg(_, _, _, _) | Pack(_) | Descriptor(_, _, _) -> true
     _ -> false
+
+// What an instance of a generic struct or enum answers, by where its description is. One type can have
+// several descriptions, each of which asks by name the first time.
+private instance_holds(cx: &KeepsCx, t: Type, at: usize) -> bool
+    cx.pointer_at.get(at) match
+        Some(known) -> return known.1
+        None -> ()
+
+    val out = aggregate_holds(cx, t, type_key(t))
+
+    cx.pointer_at.put(at, (t, out))
+    out
+end instance_holds
+
+// What an object of a trait answers in a build that sees every table; `plain` is a trait with neither
+// arguments nor bindings, whose key alone says which it is.
+private trait_holds(cx: &KeepsCx, t: Type, name: string, plain: bool) -> bool
+    if plain
+        cx.pointer_traits.get(name) match
+            Some(known) -> return known
+            None -> ()
+
+    val out = fn_is_call(name) || aggregate_holds(cx, t, s"trait ${type_key(t)}")
+
+    if plain then cx.pointer_traits.put(name, out)
+
+    out
+end trait_holds
 
 private aggregate_holds(cx: &KeepsCx, t: Type, key: string) -> bool
     cx.pointerish.get(key) match
@@ -8446,7 +8491,7 @@ private captures_let_out(ft: &FrameTrack, evs: &EvBuf, st: &StructType, args: Bu
 
     val body = s"${st.base}.call"
 
-    if ft.cx.find(body).is_none() then return
+    if !ft.cx.has_body(body) then return
 
     val told = ft.faults.items.len() + evs.items.len()
 
@@ -9941,7 +9986,7 @@ private answer_core(ft: &FrameTrack, name: string, args: Buf[TExpr], ty: Type, f
         for p in viewed_answer(ft, name, args, i, ty)
             if own_point(p.0) && p.1 != "" then return Some(p.1)
 
-        if !asks_through(ft.cx, texpr_type(args[i])) || ft.cx.find(name).is_none() then continue
+        if !asks_through(ft.cx, texpr_type(args[i])) || !ft.cx.has_body(name) then continue
 
         val own = made_type(ft.org, args[i])
 
@@ -10903,7 +10948,7 @@ private answer_points(ft: &FrameTrack, e: TExpr, name: string, args: Buf[TExpr],
         for p in viewed_answer(ft, name, args, i, ty)
             push_point(out, p)
 
-        if !asks_through(ft.cx, texpr_type(arg)) || ft.cx.find(name).is_none() then continue
+        if !asks_through(ft.cx, texpr_type(arg)) || !ft.cx.has_body(name) then continue
 
         var seen: Buf[string] = buf()
         var k = 1

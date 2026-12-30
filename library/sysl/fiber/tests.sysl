@@ -8,7 +8,7 @@ import sysl.fs.{make_temp_dir, page_size, remove_dir_all, write_text}
 import sysl.hint.black_box
 import sysl.process.{Status, capture}
 import sysl.testing.compiler
-import sysl.threads.{ScopeSlot, current, scope_in}
+import sysl.threads.{ScopeSlot, current, scope_in, stack_bounds}
 import sysl.time.monotonic
 
 // The axes: a fresh context against a saved one; the thread a context is resumed on; what a switch
@@ -221,6 +221,35 @@ fbr_thread_locals_follow_the_carrier()
     assert_eq(carrier_tag, 11)
     assert_eq(r.direct, [1, 2, 3])
     assert_eq(r.inlined, [1, 2, 3])
+
+// -- the thread's stack bounds, asked on a fiber ------------------------------------------------------
+
+private struct Asked
+    home: Context
+    me: Context
+    answered: bool
+
+private ask_bounds(a: *Asked)
+    loop
+        a.answered = stack_bounds().is_some()
+        switch(&a.me, &a.home)
+
+@test("a fiber is answered no stack bounds, and the thread is answered its own again once back")
+@pinned(thread)
+fbr_no_stack_bounds()
+    val s = Stack.reserve(64 * 1024).unwrap()
+    val a: &Asked = Asked(Context.new(), Context.new(), true)
+    val before = stack_bounds().unwrap()
+
+    a.me = Context.start(s, &ask_bounds, &*a)
+    switch(&a.home, &a.me)
+    assert(!a.answered)
+
+    val after = stack_bounds().unwrap()
+
+    assert_eq(after.low, before.low)
+    assert_eq(after.size, before.size)
+end fbr_no_stack_bounds
 
 // -- a stack is committed as it is touched -----------------------------------------------------------
 

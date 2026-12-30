@@ -1,0 +1,676 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{Search, cstring}
+
+// **`writes p` says an `asm` block writes memory only through the operand `p`**
+// (`ast_stmts.sysl`'s `asm_may_write_through`; `reference/inline-assembly.md § Naming what a block writes
+// through`). What it is for is a count left off a value that no store through `p` could replace; what it
+// must never do is leave one off a value such a store does replace, which the block then frees under
+// the reader.
+//
+// The axes: what the operand points at (a reference, a string, a struct holding one, an array, an
+// enum's payload, a number), what the pointer was made from (a field, a view's element, a local, module
+// storage, a caller's argument), where the block is (in the reader, in a function it calls, in one two
+// calls down, in a loop), which check leaves the count off (a local read out of storage, an argument
+// lent out of it), and how the operand travels (`in`, `inout`, `inout a -> b`). A block that swaps
+// two references cuts what the reader stands on; each program swaps, lets go of what was swapped away,
+// reuses the storage and reads, at both ends of the optimizer and under AddressSanitizer.
+
+private extern "setenv" awc_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" awc_c_unsetenv(name: *u8) -> int
+
+private awc_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end awc_ready
+
+private struct AwcRun
+    ok: bool
+    out: string
+    err: string
+    hooks: usize
+
+private awc_run(text: string, level: string, asan: bool) -> AwcRun
+    val root = make_temp_dir("sysl-awc").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    if asan then awc_c_setenv(name.ptr, flags.ptr, 1) else force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    if asan then awc_c_unsetenv(name.ptr) else force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return AwcRun(false, failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> AwcRun(false, "could not be started", "", 0)
+        Ok(o) -> AwcRun(o.status.ok(), o.text, o.err.unwrap_or(""), hooks)
+end awc_run
+
+// Printed exactly `expected` at both ends of the optimizer, giving back all it allocated, and again
+// under AddressSanitizer with the instrumentation in the binary.
+private awc_prints(text: string, expected: string)
+    if !awc_ready() then return
+
+    for level in ["0", "2"]
+        val run = awc_run(text, level, false)
+
+        assert(run.ok, s"-O$level: ${run.out}${run.err}\n$text")
+        assert_eq(run.out, expected, s"-O$level\n$text")
+        assert(alloc_count_reported(run.err) == 0, s"-O$level: ${run.err}\n$text")
+
+    val asan = awc_run(text, "0", true)
+
+    assert(asan.hooks > 0, "the AddressSanitizer build carries no instrumentation")
+    assert(asan.ok, s"asan: ${asan.out}${asan.err}\n$text")
+    assert_eq(asan.out, expected, text)
+end awc_prints
+
+// The program's LLVM text, or the report it is refused with.
+private awc_ir(text: string) -> string
+    val root = make_temp_dir("sysl-awc").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None, "0") match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end awc_ir
+
+// How many times `name`'s body takes a count.
+private awc_retains(text: string, name: string) -> usize
+    var inside = false
+    var found = false
+    var n: usize = 0
+    val out = awc_ir(text)
+
+    for line in lines_of(out)
+        if line.starts_with("define ") && line.contains(s"@$name$$$$sysl")
+            inside = true
+            found = true
+        elif line == "}"
+            inside = false
+        elif inside && line.contains("call void @arc.retain")
+            n += 1
+        end if
+
+    assert(found, s"no definition of '$name' in:\n$out")
+    n
+end awc_retains
+
+// -- the programs ---------------------------------------------------------------------------------
+
+private awc_head() -> string = """
+    struct Item
+        v: int
+        w: int
+
+    struct Pair
+        left: &Item
+        right: &Item
+
+    enum Slot
+        Empty
+        Full(item: &Item, n: int)
+
+    struct Cell
+        item: &Item
+        name: string
+        pair: Pair
+        row: [3]&Item
+        slot: Slot
+        may: Option[&Item]
+        n: int
+
+    struct Hold
+        c: &Cell
+
+    @noinline
+    item(v: int) -> &Item = Item(v, v)
+
+    @noinline
+    cell(v: int) -> &Cell =
+        Cell(item(v), s"a name long enough to be on the heap: $v", Pair(item(v), item(v)),
+             [item(v), item(v), item(v)], Full(item(v), v), Some(item(v)), v)
+
+    // Lets go of the cell the block swapped into, and fills what that freed.
+    @noinline
+    let_go(h: &Hold) -> int
+        h.c = cell(99)
+        val x = item(55)
+        val y = item(56)
+        val z = cell(57)
+        x.v + y.v + z.item.v - 57
+
+    @noinline
+    held(s: Slot) -> int = s match
+        Full(i, _) -> i.v
+        Empty -> 0
+
+    """
+
+// A block that swaps the `n` bytes at `p` and `q`, eight at a time, and says it writes through both. The
+// three are its caller's variables, which it moves along.
+private awc_swap(claim: string = "writes p, q") -> string =
+    "    asm\n" +
+        "        [aarch64]\n" +
+        "            \"1:\"\n" +
+        "            \"ldr x9, [{p}]\"\n" +
+        "            \"ldr x10, [{q}]\"\n" +
+        "            \"str x10, [{p}], #8\"\n" +
+        "            \"str x9, [{q}], #8\"\n" +
+        "            \"sub {n}, {n}, #8\"\n" +
+        "            \"cbnz {n}, 1b\"\n" +
+        "            inout p : reg\n" +
+        "            inout q : reg\n" +
+        "            inout n : reg\n" +
+        s"            $claim\n" +
+        "            clobbers \"x9\", \"x10\"\n" +
+        "        [x86_64]\n" +
+        "            \"1:\"\n" +
+        "            \"movq ({p}), %rax\"\n" +
+        "            \"xchgq %rax, ({q})\"\n" +
+        "            \"movq %rax, ({p})\"\n" +
+        "            \"addq $8, {p}\"\n" +
+        "            \"addq $8, {q}\"\n" +
+        "            \"subq $8, {n}\"\n" +
+        "            \"jnz 1b\"\n" +
+        "            inout p : reg\n" +
+        "            inout q : reg\n" +
+        "            inout n : reg\n" +
+        s"            $claim\n" +
+        "            clobbers \"rax\"\n" +
+        "        [riscv64, riscv32, thumb, craft, wasm32] unavailable \"swapped on the hosts\"\n"
+
+// `place` of the cell a walk reads and of the one that is let go of, swapped where the walk stands.
+private awc_swapped(place: string, ty: string) -> string =
+    s"    var p = &a.$place\n    var q = &h.c.$place\n    var n: usize = sizeof($ty)\n" + awc_swap()
+
+private awc_exchange(ty: string) -> string =
+    s"@noinline\nexchange(x: *$ty, y: *$ty)\n    var p = x\n    var q = y\n" +
+        s"    var n: usize = sizeof($ty)\n" + awc_swap() + "\n" +
+        s"@noinline\nthrough(x: *$ty, y: *$ty)\n    exchange(x, y)\n\n"
+
+private awc_main() -> string = """
+    run()
+        val a: &Cell = cell(1)
+        val h: &Hold = Hold(cell(2))
+        println(walk(a, h))
+
+    run()
+    """
+
+// `read` out of the cell `a` into a local, `block`, and the local shown.
+private awc_local(read: string, shown: string, block: string, before: string = "") -> string =
+    awc_head() + before + s"@noinline\nwalk(a: &Cell, h: &Hold) -> int\n    val cur = $read\n" + block +
+        s"    val z = let_go(h)\n    $shown * 1000 + z\n\n" + awc_main()
+
+// The same value handed to `read`, whose own body holds the block.
+private awc_lent(read: string, ty: string, shown: string, block: string, before: string = "") -> string =
+    awc_head() + before + s"@noinline\nread(cur: $ty, a: &Cell, h: &Hold) -> int\n" + block +
+        s"    val z = let_go(h)\n    $shown * 1000 + z\n\n" +
+        s"@noinline\nwalk(a: &Cell, h: &Hold) -> int = read($read, a, h)\n\n" + awc_main()
+
+private struct AwcPlace
+    // What a walk reads out of the cell, its type, and how it is shown as a number.
+    read: string
+    ty: string
+    shown: string
+
+    // The place the block swaps, which holds what was read, and its type.
+    place: string
+    at: string
+end AwcPlace
+
+// **Every way a claimed operand can reach what was read**: at the reference itself, at a struct, an
+// array or an enum that holds it by value, and at the whole object it is in.
+private awc_places() -> [7]AwcPlace = [
+    AwcPlace("a.item", "&Item", "cur.v", "item", "&Item"),
+    AwcPlace("a.pair.right", "&Item", "cur.v", "pair.right", "&Item"),
+    AwcPlace("a.pair.right", "&Item", "cur.v", "pair", "Pair"),
+    AwcPlace("a.row[2]", "&Item", "cur.v", "row[2]", "&Item"),
+    AwcPlace("a.row[2]", "&Item", "cur.v", "row", "[3]&Item"),
+    AwcPlace("a.slot", "Slot", "held(cur)", "slot", "Slot"),
+    AwcPlace("a.may", "Option[&Item]", "cur.unwrap().v", "may", "Option[&Item]")]
+
+@test("a local read out of storage a named operand reaches is counted, inline and one and two calls down")
+awc_local_places()
+    for p in awc_places()
+        awc_prints(awc_local(p.read, p.shown, awc_swapped(p.place, p.at)), "1111\n")
+
+        for f in ["exchange", "through"]
+            awc_prints(awc_local(p.read, p.shown, s"    $f(&a.${p.place}, &h.c.${p.place})\n", awc_exchange(p.at)),
+                       "1111\n")
+
+@test("an argument lent out of storage a named operand reaches is counted, inline and in a callee")
+awc_lent_places()
+    for p in awc_places()
+        awc_prints(awc_lent(p.read, p.ty, p.shown, awc_swapped(p.place, p.at)), "1111\n")
+        awc_prints(awc_lent(p.read, p.ty, p.shown, s"    through(&a.${p.place}, &h.c.${p.place})\n",
+                            awc_exchange(p.at)), "1111\n")
+
+@test("a value read out of an object whose whole contents a named operand replaces is counted")
+awc_whole_object()
+    for p in awc_places()
+        awc_prints(awc_local(p.read, p.shown, "    exchange(&*a, &*h.c)\n", awc_exchange("Cell")), "1111\n")
+
+@test("a string a named operand replaces is counted")
+awc_strings()
+    // The digit the name ends in.
+    val shown = "int(cur.bytes[cur.len - 1] - 48)"
+
+    awc_prints(awc_local("a.name", shown, awc_swapped("name", "string")), "1111\n")
+    awc_prints(awc_local("a.name", shown, "    through(&a.name, &h.c.name)\n", awc_exchange("string")), "1111\n")
+
+@test("an element a block replaces through a view's data pointer is counted")
+awc_view_element()
+    val swap = "@noinline\nexchange(r: []&Item, s: []&Item)\n    var p = &r[0]\n    var q = &s[0]\n" +
+        "    var n: usize = r.len * sizeof(&Item)\n" + awc_swap() + "\n"
+
+    awc_prints(awc_local("a.row[2]", "cur.v", "    exchange(a.row[..], h.c.row[..])\n", swap), "1111\n")
+
+    val rows = "import sysl.buf.{Buf, buf}\n\n" + awc_head() + swap + """
+        struct Row
+            items: Buf[&Item]
+
+        @noinline
+        walk(r: &Row, h: &Hold) -> int
+            val cur = r.items[1]
+            exchange(r.items.view_mut()[0..<2], h.c.row[0..<2])
+            val z = let_go(h)
+            cur.v * 1000 + z
+
+        run()
+            val r: &Row = Row(buf())
+            r.items.push(item(7))
+            r.items.push(item(1))
+            println(walk(r, Hold(cell(2))))
+
+        run()
+        """
+
+    awc_prints(rows, "1111\n")
+end awc_view_element
+
+// The root itself is what the block replaces: a local, a parameter and module storage.
+@test("a value read through a local, a parameter or a global that a named operand replaces is counted")
+awc_roots()
+    val local = "@noinline\nwalk(first: &Cell, h: &Hold) -> int\n    var a = first\n    val cur = a.item\n" +
+        "    exchange(&a, &h.c)\n    val z = let_go(h)\n    cur.v * 1000 + z\n\n"
+
+    // The caller's own count of the first cell is given back before the walk reads.
+    val whole = """
+        run()
+            val h: &Hold = Hold(cell(2))
+            println(walk(cell(1), h))
+
+        run()
+        """
+
+    awc_prints(awc_head() + awc_exchange("&Cell") + local + whole, "1111\n")
+
+    val global = "var top: &Cell = cell(1)\n\n@noinline\nwalk(h: &Hold) -> int\n    val cur = top.item\n" +
+        "    exchange(&top, &h.c)\n    val z = let_go(h)\n    cur.v * 1000 + z\n\n" +
+        "println(walk(Hold(cell(2))))\ntop = cell(3)\nprintln(top.n)\n"
+    val run = awc_run(awc_head() + awc_exchange("&Cell") + global, "0", true)
+
+    if awc_ready() then assert(run.ok && run.out == "1111\n3\n", s"${run.out}${run.err}")
+end awc_roots
+
+@test("a value read again on each round of a loop whose block replaces it is counted")
+awc_loop()
+    val walk = "@noinline\nwalk(a: &Cell, h: &Hold) -> int\n    var sum = 0\n    for i in 0..<3\n" +
+        "        val cur = a.item\n        exchange(&a.item, &h.c.item)\n        let_go(h)\n        sum += cur.v\n" +
+        "    sum\n\n"
+
+    awc_prints(awc_head() + awc_exchange("&Item") + walk + awc_main(), "102\n")
+end awc_loop
+
+// A named object read as numbers: the cast says which object the numbers are laid over.
+@test("a reference replaced through a number's pointer made from a named object is counted")
+awc_cast_of_a_name()
+    val walk = "@noinline\nwalk(h: &Hold) -> int\n    var a = Pair(item(1), item(1))\n" +
+        "    val cur = a.right\n    exchange(ptr_cast(&a), ptr_cast(&h.c.pair))\n    val z = let_go(h)\n" +
+        "    cur.v * 1000 + z\n\nrun()\n    println(walk(Hold(cell(2))))\n\nrun()\n"
+    val swap = "@noinline\nexchange(x: *u64, y: *u64)\n    var p = x\n    var q = y\n    var n: usize = 16\n" +
+        awc_swap() + "\n"
+
+    awc_prints("import sysl.raw.ptr_cast\n\n" + awc_head() + swap + walk, "1111\n")
+end awc_cast_of_a_name
+
+@test("a pointer the block moved along writes, by an ordinary store, what its type says")
+awc_moved_along()
+    val step = "@noinline\nput(x: *&Item, v: &Item)\n    var p = x\n    var q = x\n" +
+        "    asm\n        [aarch64, x86_64]\n            \"\"\n            inout p -> q : reg\n            writes p\n" +
+        "        [riscv64, riscv32, thumb, craft, wasm32] unavailable \"on the hosts\"\n    *q = v\n\n"
+
+    awc_prints(awc_local("a.item", "cur.v", "    put(&a.item, item(5))\n", step), "1111\n")
+end awc_moved_along
+
+// -- what the claim is for ------------------------------------------------------------------------
+
+// A block of an instruction that touches nothing, handed `p`, with `claim`.
+private awc_quiet(ty: string, claim: string) -> string
+    val said = if claim == "" then "" else s"            $claim\n"
+
+    s"@noinline\nquiet(p: *$ty)\n    asm\n        [aarch64, x86_64, thumb, riscv64, riscv32]\n" +
+        "            \"nop\"\n            in p : reg\n" + said +
+        "        [craft, wasm32] unavailable \"not this test's business\"\n\n"
+end awc_quiet
+
+// What the claim costs a walk that reads `read` and calls a block handed `&h.c.<place>`, above a block that
+// says it writes no memory.
+private awc_cost(read: string, ty: string, place: string, claim: string) -> usize
+    val call = s"    quiet(&h.c.$place)\n"
+
+    val none = awc_retains(awc_local(read, "cur.v", call, awc_quiet(ty, "preserves memory")), "walk")
+
+    awc_retains(awc_local(read, "cur.v", call, awc_quiet(ty, claim)), "walk") - none
+end awc_cost
+
+@test("a local takes a count exactly where the named operand's type can hold what was read")
+awc_counts()
+    if !awc_ready() then return
+
+    for claim in ["writes p", ""]
+        val free = if claim == "" then 1usize else 0usize
+
+        // No store of these replaces a reference to an 'Item' in a cell.
+        assert_eq(awc_cost("a.item", "int", "n", claim), free, s"int, '$claim'")
+        assert_eq(awc_cost("a.item", "string", "name", claim), free, s"string, '$claim'")
+        assert_eq(awc_cost("a.item", "Pair", "pair", claim), free, s"Pair, '$claim'")
+
+        // And each of these does.
+        assert_eq(awc_cost("a.item", "&Item", "item", claim), 1, s"&Item, '$claim'")
+        assert_eq(awc_cost("a.pair.left", "Pair", "pair", claim), 1, s"Pair's own, '$claim'")
+
+        // An element of an array laid out in the object is counted whatever the block says.
+        val row = awc_local("a.row[1]", "cur.v", "    quiet(&h.c.row)\n", awc_quiet("[3]&Item", claim))
+
+        assert(awc_retains(row, "walk") > 0, s"[3]&Item, '$claim'")
+    end for
+end awc_counts
+
+// The block in the walk itself, which is judged where it stands and not by a callee's summary.
+@test("a block in the reader's own body is judged by its operands too")
+awc_counts_inline()
+    if !awc_ready() then return
+
+    var said: [4]usize = [0; 4]
+    val claims = ["preserves memory", "writes p", "writes q", ""]
+
+    for i in 0..<4
+        val line = if claims[i] == "" then "" else s"            ${claims[i]}\n"
+        val block = "    val p = &h.c.n\n    val q = &h.c.item\n    asm\n" +
+            "        [aarch64, x86_64, thumb, riscv64, riscv32]\n            \"nop\"\n            in p : reg\n" +
+            "            in q : reg\n" + line + "        [craft, wasm32] unavailable \"not here\"\n"
+
+        said[i] = awc_retains(awc_local("a.item", "cur.v", block), "walk")
+    end for
+
+    assert_eq(said[1], said[0])
+    assert_eq(said[2], said[0] + 1)
+    assert_eq(said[3], said[0] + 1)
+end awc_counts_inline
+
+@test("two lines name what one line of two does, and a block writing through one of two operands runs")
+awc_two_lines()
+    val head = awc_head() + "@noinline\nexchange(x: *&Item, y: *&Item)\n    var p = x\n    var q = y\n" +
+        "    var n: usize = 8\n" + awc_swap("writes p\n            writes q") + "\n"
+
+    awc_prints(head + "@noinline\nwalk(a: &Cell, h: &Hold) -> int\n    val cur = a.item\n" +
+               "    exchange(&a.item, &h.c.item)\n    val z = let_go(h)\n    cur.v * 1000 + z\n\n" + awc_main(), "1111\n")
+
+    // The names of the claim are ordinary names, one of them an operand.
+    awc_prints("""
+        put(writes: *int, v: int)
+            asm
+                [aarch64]
+                    "str {v}, [{writes}]"
+                    in writes : reg
+                    in v : reg
+                    writes writes
+                [x86_64]
+                    "movl {v}, ({writes})"
+                    in writes : reg
+                    in v : reg
+                    writes writes
+                [riscv64, riscv32, thumb, craft, wasm32] unavailable "on the hosts"
+
+        var n = 1
+        put(&n, 42)
+        println(n)
+        """, "42\n")
+end awc_two_lines
+
+@test("a claimed block still clobbers memory, and carries no memory attribute")
+awc_emitted()
+    if !awc_ready() then return
+
+    var calls: usize = 0
+
+    for line in lines_of(awc_ir(awc_quiet("int", "writes p") + "var n = 1\nquiet(&n)\n"))
+        if !line.contains("asm sideeffect") then continue
+
+        calls += 1
+        assert(line.contains("~{memory}"), line)
+        assert(!line.contains("memory("), line)
+
+    assert_eq(calls, 1)
+end awc_emitted
+
+// -- the other questions asked of a block ---------------------------------------------------------
+
+private awc_block(operands: []const string, pad: string = "    ") -> string
+    var out = s"${pad}asm\n$pad    [aarch64, x86_64, thumb, riscv64, riscv32, craft, wasm32]\n$pad        \"\"\n"
+
+    for line in operands
+        out += s"$pad        $line\n"
+
+    out
+end awc_block
+
+private awc_refused(text: string, why: string)
+    val said = awc_ir(text)
+
+    assert(said.contains(why), s"$text\n$said")
+    assert(!said.contains("define "), s"$text\nwas compiled")
+end awc_refused
+
+private awc_accepted(text: string)
+    val said = awc_ir(text)
+
+    assert(said.contains("define "), s"$text\n$said")
+
+@test("a local's address may go into a block that stores only through what cannot hold it")
+awc_kept_pointers()
+    if !awc_ready() then return
+
+    val head = "var last: *int = null\n\nput(slot: **int, into: *int)\n    var x = 5\n    val p = &x\n\n"
+    val call = "\nvar n = 1\nput(&last, &n)\n"
+    val ops = ["in p : reg", "in slot : reg", "in into : reg"]
+    val outlives = "it is stored in '*slot', which outlives 'put'"
+
+    awc_refused(head + awc_block(ops) + call, outlives)
+    awc_refused(head + awc_block(["in p : reg", "in slot : reg", "in into : reg", "writes slot"]) + call, outlives)
+    awc_refused(head + awc_block(["in p : reg", "in slot : reg", "in into : reg", "writes into, slot"]) + call, outlives)
+    awc_accepted(head + awc_block(["in p : reg", "in slot : reg", "in into : reg", "writes into"]) + call)
+
+    // What a block leaves in an output may be any pointer that went in, whatever it writes.
+    awc_refused("var last: *int = null\n\nput(into: *int)\n    var x = 5\n    val p = &x\n    var q: *int = null\n\n" +
+                awc_block(["in p : reg", "in into : reg", "out q : reg", "writes into"]) +
+                "\n    last = q\n\nvar n = 1\nput(&n)\n", "which outlives 'put'")
+end awc_kept_pointers
+
+// `b` lent to one child of a scope, which runs `setup` and a block with `operands`.
+private awc_scope(setup: string, operands: []const string) -> string =
+    "import sysl.threads.scope\n\nstruct Box\n    n: i64\n    m: int\n\n" +
+        "val b: &Box = Box(1, 2)\nval r = scope((s) ->\n    val j = s.spawn(() ->\n        var x: i64 = 0\n" +
+        s"        val mine = &x\n        $setup\n" + awc_block(operands, "        ") +
+        "        b.m)\n    j.join())\nprintln(r, b.n)\n"
+
+@test("in a scope that lends, a claimed block is judged by the operands it names")
+awc_lending()
+    if !awc_ready() then return
+
+    val refused = "this 'asm' block writes through 'p', which reaches what 'b' does, and 'b' is lent to the threads " +
+        "of this scope, which may be reading it at the same moment. Run the block after the scope returns"
+    val field = "val p = &b.n"
+
+    awc_refused(awc_scope(field, ["in p : reg", "in mine : reg", "writes p"]), refused)
+    // On two lines: a comma in a closure written as an argument ends the closure.
+    awc_refused(awc_scope(field, ["in p : reg", "in mine : reg", "writes mine", "writes p"]), refused)
+    awc_accepted(awc_scope(field, ["in p : reg", "in mine : reg", "writes mine"]))
+    awc_refused(awc_scope(field, ["in p : reg", "in mine : reg"]), "this 'asm' block may write through 'p'")
+
+    // What a pointer stored there leads to is not written.
+    awc_refused(awc_scope("var q = &b.n\n        val p = &q", ["in p : reg"]), "this 'asm' block may write through 'p'")
+    awc_accepted(awc_scope("var q = &b.n\n        val p = &q", ["in p : reg", "writes p"]))
+
+    // A reference it could replace.
+    awc_refused(awc_scope("var h = b\n        val p = &h", ["in p : reg", "writes p"]),
+                "this 'asm' block is handed 'p', a writable pointer to a '&Box', so it may change what 'b' reaches")
+end awc_lending
+
+@test("a shared object's member may hand its field to a block that writes through another operand")
+awc_shared()
+    if !awc_ready() then return
+
+    val head = "trait Tick\n    tick(*self) -> int\n\nstruct Cell\n    n: int\n\nimpl Tick for Cell\n" +
+        "    tick(*self) -> int\n        var got = 0\n        val p = &self.n\n        val into = &got\n"
+    val tail = "        got\n\nrun()\n    var c = Cell(0)\n    val t: *sync Tick = &c\n    println(t.tick())\n\nrun()\n"
+
+    awc_accepted(head + awc_block(["in p : reg", "in into : reg", "writes into"], "        ") + tail)
+    awc_refused(head + awc_block(["in p : reg", "in into : reg", "writes p"], "        ") + tail,
+                "it hands the address of its receiver to an 'asm' block that says it 'writes' through it")
+    awc_refused(head + awc_block(["in p : reg", "in into : reg"], "        ") + tail,
+                "block that does not say 'preserves memory', so it may write")
+end awc_shared
+
+// -- what is refused ------------------------------------------------------------------------------
+
+private awc_claiming(operands: []const string) -> string =
+    "f(p: *int, c: *const int, n: usize)\n    var q = p\n    var r = p\n\n" + awc_block(operands) +
+        "\nvar v = 1\nf(&v, &v, 2)\n"
+
+@test("a name on a 'writes' line that is no operand, or that the arm only writes, is refused")
+awc_no_operand()
+    if !awc_ready() then return
+
+    awc_refused(awc_claiming(["in p : reg", "writes other"]),
+                "'other' is not an operand of this arm, so 'writes' says nothing about it. Name an 'in' or 'inout' " +
+                "operand the instructions store through")
+
+    // A variable in scope that the arm was not handed.
+    awc_refused(awc_claiming(["in p : reg", "writes q"]), "'q' is not an operand of this arm")
+    awc_refused(awc_claiming(["out q : reg", "writes q"]),
+                "'q' is only written by this arm: it points at nothing when the instructions start, so 'writes' " +
+                "cannot say where they store by it. Name the 'in' or 'inout' operand that holds the address")
+    awc_refused(awc_claiming(["inout q -> r : reg", "writes r"]), "Name 'q', the pointer that goes in")
+    awc_accepted(awc_claiming(["inout q -> r : reg", "writes q"]))
+end awc_no_operand
+
+@test("an operand that is no pointer, or one only read through, is refused")
+awc_no_pointer()
+    if !awc_ready() then return
+
+    awc_refused(awc_claiming(["in n : reg", "writes n"]),
+                "'n' is a 'usize', which is not a pointer, so there is no storage to write through it")
+    awc_refused(awc_claiming(["in c : reg", "writes c"]),
+                "'c' is a '*const int', which is only read through, so this arm cannot say it writes through it. " +
+                "Hand the block a '*int' if the instructions store there")
+
+    // The data pointer of a read-only view.
+    awc_refused("f(xs: []const int)\n    val p = &xs[0]\n\n" + awc_block(["in p : reg", "writes p"]) +
+                "\nf([1, 2][..])\n", "'p' is a '*const int', which is only read through")
+end awc_no_pointer
+
+@test("an operand named twice is refused, on one line and on two")
+awc_twice()
+    if !awc_ready() then return
+
+    val again = "'p' is already named as an operand this arm writes through. Name it once"
+
+    awc_refused(awc_claiming(["in p : reg", "writes p, p"]), again)
+    awc_refused(awc_claiming(["in p : reg", "writes p", "writes p"]), again)
+end awc_twice
+
+@test("a 'writes' line beside any other claim about memory is refused, whichever comes first")
+awc_contradictions()
+    if !awc_ready() then return
+
+    for claim in ["preserves", "avoids"]
+        val why = s"'$claim memory' says this arm writes no memory, and 'writes p' says it writes through 'p'. Keep " +
+            "the one that is true of the instructions"
+
+        awc_refused(awc_claiming(["in p : reg", "writes p", s"$claim memory"]), why)
+        awc_refused(awc_claiming(["in p : reg", s"$claim memory", "writes p"]), why)
+    end for
+
+    awc_refused(awc_claiming(["in p : reg", "writes p", "clobbers \"memory\""]),
+                "'writes p' says this arm writes memory only through the operands it names, and 'clobbers " +
+                "\"memory\"' says it may write any")
+    awc_accepted(awc_claiming(["in p : reg", "writes p", "preserves flags"]))
+end awc_contradictions
+
+@test("an arm this build does not choose is checked, and so are a line of no name and a block outside a function")
+awc_elsewhere()
+    if !awc_ready() then return
+
+    awc_refused("f(p: *int)\n    asm\n        [craft]\n            \"\"\n            in p : reg\n            writes z\n" +
+                "        [aarch64, x86_64, thumb, riscv64, riscv32, wasm32] \"\"\n\nvar v = 1\nf(&v)\n",
+                "'z' is not an operand of this arm")
+    awc_refused(awc_claiming(["in p : reg", "writes"]), "identifier expected")
+    awc_refused(awc_claiming(["in p : reg", "writes p,"]), "identifier expected")
+    awc_refused("asm\n    [aarch64, x86_64, thumb, riscv64, riscv32, craft, wasm32]\n        \"\"\n        writes p\n\n" +
+                "println(1)\n", "'writes' tells the code around an 'asm' block what it may keep across it")
+end awc_elsewhere
+
+// -- the library's kernels ------------------------------------------------------------------------
+
+@test("a value read out of storage is not counted across a big integer's arithmetic in place")
+awc_kernels()
+    if !awc_ready() then return
+
+    // A kernel of its own rather than the library's private one, handed what those are.
+    val kernel = "@noinline\nbump(r: []u64, by: u64)\n    val p = &r[0]\n    asm\n        [aarch64]\n" +
+        "            \"str {by}, [{p}]\"\n            in p : reg\n            in by : reg\nCLAIM" +
+        "        [x86_64]\n            \"movq {by}, ({p})\"\n            in p : reg\n            in by : reg\nCLAIM" +
+        "        [riscv64, riscv32, thumb, craft, wasm32] unavailable \"on the hosts\"\n\n"
+    val block = "    var limbs: [2]u64 = [0; 2]\n    bump(limbs[..], 7)\n"
+
+    val plain = awc_retains(awc_local("a.item", "cur.v", block, kernel.replace_all("CLAIM", "")), "walk")
+    val named = awc_retains(awc_local("a.item", "cur.v", block,
+                                      kernel.replace_all("CLAIM", "            writes p\n")), "walk")
+
+    assert_eq(plain, named + 1)
+end awc_kernels

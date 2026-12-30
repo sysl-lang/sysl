@@ -54,6 +54,7 @@ had when it was pthreads by symbol, kept for the programs that import it.
 | `scope_in(slots, body)`, `SlotScope.start(&body, arg)` | the same, on `ScopeSlot` records the caller lays out, allocating nothing |
 | `barrier(n)`, `Barrier.wait` | `n` threads meeting phase by phase, one leader each phase |
 | `current()` | the calling thread's own handle |
+| `stack_bounds()` | where the running thread's stack is, answering `Option[StackBounds]` |
 | `yield_now()` | offers the processor away — a hint, not a wait |
 | `SleepLock` | a sleeping lock that guards nothing of its own, and implements `sysl.sync.Lock` |
 | `Mutex[T]` | mutual exclusion that owns what it protects |
@@ -1119,9 +1120,63 @@ processor straight back. It answers whether the system took the offer.
 `id` is the one `spawn` answered for the thread; it cannot be joined, a thread waiting for itself
 waiting for ever.
 
+## `stack_bounds`
+
+**`stack_bounds()` answers where the running thread's stack is**, as an `Option[StackBounds]`: `low`,
+the lowest address the thread may use, above any guard page; `size`, the bytes from there to the
+stack's high end; and `high()`, the address just past it. A stack grows down, so a program that
+recurses as deeply as its input asks — an interpreter, a parser — compares the address of a local with
+`low`, and stops while there is still room to say so:
+
+```sysl
+import sysl.threads.*
+
+struct Walk
+    floor: usize
+    stopped: bool
+
+descend(w: *Walk, n: int) -> int
+    var here: [64]int = [n; 64]
+
+    if usize(&here[0]) < w.floor
+        w.stopped = true
+        return 0
+
+    descend(w, n + 1) + here[63] - n
+end descend
+
+walk(w: *Walk)
+    w.floor = stack_bounds().unwrap().low + 65536
+    descend(w, 0)
+
+var w = Walk(0, false)
+
+spawn(&walk, &w).unwrap().join()
+
+println(w.stopped)
+```
+
+```output
+true
+```
+
+It answers for any thread: the main one, one `spawn` started, and one C made that called in. A thread
+on storage of the program's own (`spawn_on`) is answered the part of that storage its stack is in.
+Bounds do not move while a thread runs, except the main thread's as described below, so a program asks
+once per thread and keeps the answer.
+
+**The main thread's stack is as large as its limit allows when the call is made** (`ulimit -s`). Linux
+grows it as it is used and stops short of the mapping below it; the bounds leave that distance out, and
+under an unlimited one they reach down to the nearest mapping there is at the time.
+
+**On a [fiber](/library/fiber/)'s own stack the answer is `None`**, as it is on any stack the system did
+not give the thread. The system knows the thread's stack and not the one it was switched to, and the
+thread's bounds would be wrong for the code asking. A fiber's own are its `Stack`'s `low()` and
+`high()`, which whoever started it holds.
+
 ## On a target with no C library
 
-**Everything above is written over six hooks**, the `extern`s of `sysl.threads.sys` — the shape
+**Everything above is written over seven hooks**, the `extern`s of `sysl.threads.sys` — the shape
 `sysl.fs.sys` and `sysl.env.sys` already have. On a hosted target `sysl.threads.hosted` answers them
 over pthreads and the platform's futex (`futex(2)` on Linux and Android, `os_sync_wait_on_address` on
 macOS 14.4 and later); a program for a target with no C library answers each one it reaches with an
@@ -1132,6 +1187,7 @@ macOS 14.4 and later); a program for a target with no C library answers each one
 | `sysl_thread_spawn(entry, arg, stack, stack_len, tls, tid: *u64) -> int` | zero, after writing the id to `*tid` | `clone` with `CLONE_SETTLS`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID` on `tid`; the child calls `entry(arg)` then `exit` |
 | `sysl_thread_join(tid: *u64) -> int` | zero once the thread is off its stack | `futex(FUTEX_WAIT)` on `tid` until the kernel has cleared it |
 | `sysl_thread_self() -> u64` | the running thread's id | `gettid` |
+| `sysl_thread_stack(low: *usize, size: *usize) -> int` | zero, after writing the running thread's lowest usable address and the bytes from there to its stack's high end | nothing: the `stack` and `stack_len` the spawn hook was handed |
 | `sysl_thread_yield() -> int` | zero | `sched_yield` |
 | `sysl_futex_wait(addr: *u32, expected: u32, timeout_ns: i64) -> int` | zero on any return the caller re-checks, one where the time ran out | `futex(FUTEX_WAIT_PRIVATE)` |
 | `sysl_futex_wake(addr: *u32, n: int) -> int` | how many it woke | `futex(FUTEX_WAKE_PRIVATE)` |

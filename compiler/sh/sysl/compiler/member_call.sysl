@@ -1491,7 +1491,7 @@ private call_declared(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, nam
         val owners = member_owners(cx.an, rty, name)
 
         if owners.len() > 1
-            val picked = owner_for_call(cx, span, rty, name, owners, args, via, Some(receiver))
+            val picked = owner_for_call(cx, span, rty, name, owners, args, via, Some(receiver), targs)
 
             if picked.is_none() then return bad_expr(span)
 
@@ -2665,7 +2665,7 @@ end instantiation_scope
 
 // Each argument's own type, read as a trial and put back -- or nothing, where it has none until its
 // parameter gives it one.
-private trial_arg_types(cx: &Analyzer, args: Buf[Expr]) -> Buf[Option[Type]]
+trial_arg_types(cx: &Analyzer, args: Buf[Expr]) -> Buf[Option[Type]]
     var out: Buf[Option[Type]] = buf()
 
     for arg in args
@@ -2689,13 +2689,11 @@ end trial_arg_types
 // Where nothing takes the arguments the first owner answers, and the refusal is that owner's own, as
 // it was when it was the only one. Nothing where the call is ambiguous between owners, said here.
 //
-// **An argument with no type of its own (`[]`, `None`) is read at each candidate's parameter only
-// where the call settles nothing without it** (`untyped`), and there the first owner answers wherever
-// it takes the call: the farther ones are asked for what the nearest cannot take.
+// **A call writing its type arguments (`targs`) chooses first by how many it writes**, across the
+// owners as within one (`type_args_fit`).
 private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
                        owners: Buf[(string, Buf[Type])], args: Buf[Expr], via: Buf[string],
-                       receiver: Option[TExpr],
-                       untyped: Untyped = ReadsAlone) -> Option[(string, Buf[Type])]
+                       receiver: Option[TExpr], targs: Buf[Expr]) -> Option[(string, Buf[Type])]
     // **An argument given by name is weighed as its value is, at the parameter it names**, so a name
     // is no reason to prefer the nearer owner: `b.tk(x = 3)` is as ambiguous as `b.tk(3)`.
     val values = argument_values(args)
@@ -2710,16 +2708,20 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
     for owner in own_owners(cx.an, rty)
         own.push(owner.0)
 
+    var takes = 0
+
+    if !targs.is_empty()
+        for owner in owners
+            for cand in filed_under(cx, owner.0, mname)
+                if owner_offers(cx, owner.0, cand, via)
+                    takes = takes.max(type_args_fit(cx, owner.0, cand, targs.len()))
+
     for o in 0..<owners.len()
         val base = owners[o].0
-        val alts = cx.an.tables.members.alts.get(member_key_of(base, mname))
-        var cands: Buf[string] = buf()
 
-        if alts.is_some() then cands = alts.unwrap() else cands.push(mname)
-
-        for cand in cands
-            if !member_reachable(cx, base, cand, via) && !member_reachable(cx, base, cand, via, implicit = true) then
-                continue
+        for cand in filed_under(cx, base, mname)
+            if !owner_offers(cx, base, cand, via) then continue
+            if takes > 0 && type_args_fit(cx, base, cand, targs.len()) < takes then continue
 
             // A bound applied to arguments promised one of the trait's blocks, and another owner's
             // block at other arguments is not what the body meant.
@@ -2737,13 +2739,11 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
             if leaves_a_gap(places) then return Some(owners[0])
 
             val params = member_accepts(cx, rty, owners[o], cand, in_places(values, places),
-                                        in_places(arg_tys, places), receiver, untyped = untyped)
+                                        in_places(arg_tys, places), receiver, targs, ReadsAtParameter)
 
             if params.is_none() then continue
-            if untyped != ReadsAlone && o == 0 then return Some(owners[0])
 
-            val taken = in_written_order(params.unwrap(), places)
-            val beside = if untyped == ReadsAlone then taken else one_an_argument(taken, values.len())
+            val beside = one_an_argument(in_written_order(params.unwrap(), places), values.len())
 
             // **The tie rule**: a farther owner's candidate at the parameter types a nearer one's
             // already takes is hidden by it, and is no candidate at all. Not between two of the
@@ -2772,11 +2772,7 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
         end for
     end for
 
-    if fitted.is_empty()
-        if untyped != ReadsAlone || weighed(cx, values, arg_tys) then return Some(owners[0])
-
-        return owner_for_call(cx, span, rty, mname, owners, args, via, receiver, ClosuresAside)
-    end if
+    if fitted.is_empty() then return Some(owners[0])
 
     var one = true
 
@@ -2785,8 +2781,7 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
 
     if one then return Some(owners[at[0]])
 
-    val chosen = if untyped == ReadsAlone then narrowed_by_elements(cx, declared, generic, fitted, values, arg_tys)
-                 else settled_at(cx, declared, generic, fitted, values, arg_tys)
+    val chosen = settled_at(cx, declared, generic, fitted, values, natural_types(cx, values))
 
     if chosen.len() == 1 then return Some(owners[at[chosen[0]]])
 
@@ -2816,12 +2811,28 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
         b.push(")")
     end for
 
-    cx.fault(span, s"'$subject.$mname' is ambiguous here — ${tied.len()} members of that name, given " +
-             s"by different owners, take these arguments:${b.finish()}" +
-             s"${element_note(cx, fitted, values, arg_tys)}\nAnnotate an argument, or name " +
-             "the type a literal is meant at")
+    choice_fault(cx, span, s"'$subject.$mname' is ambiguous here — ${tied.len()} members of that " +
+                 s"name, given by different owners, take these arguments:${b.finish()}" +
+                 s"${element_note(cx, fitted, values, arg_tys)}\nAnnotate an argument, or name " +
+                 "the type a literal is meant at")
     None
 end owner_for_call
+
+// The keys an owner's members of a name are filed under: the name's own, or each of its alternatives.
+private filed_under(cx: &Analyzer, base: string, mname: string) -> Buf[string]
+    val alts = cx.an.tables.members.alts.get(member_key_of(base, mname))
+
+    if alts.is_some() then return alts.unwrap()
+
+    var one: Buf[string] = buf()
+
+    one.push(mname)
+    one
+end filed_under
+
+// Whether a call here may weigh an owner's member: one this file names, or one an impl it sees gives.
+private owner_offers(cx: &Analyzer, base: string, cand: string, via: Buf[string]) -> bool =
+    member_reachable(cx, base, cand, via) || member_reachable(cx, base, cand, via, implicit = true)
 
 // Which parameter of a member each argument of a call stands at: its own position, or that of the
 // parameter it names. Nothing where it names none, or one that is already filled.
@@ -3046,9 +3057,9 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
     for arg in args
         *arg.kind match
             NamedArg(_, _) ->
-                cx.fault(arg.span, s"$from, and which is meant is read off the arguments as " +
-                         "written — so an argument given by name leaves nothing to tell them " +
-                         "apart. Write them in declared order")
+                choice_fault(cx, arg.span, s"$from, and which is meant is read off the arguments as " +
+                             "written — so an argument given by name leaves nothing to tell them " +
+                             "apart. Write them in declared order")
                 return None
             _ -> ()
 
@@ -3059,43 +3070,28 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
     // decided by -- picks the one written at the arguments' own types, and leaves two reached only
     // by conversion ambiguous.
     //
-    // **An argument with no type until its parameter gives it one waits** -- `[]`, `None`, `.Ripe`, a
-    // closure. The call is weighed first with such an argument fitting no candidate but one solved
-    // from the whole call, and only where that settles nothing is it weighed again with the argument
-    // read at each candidate's parameter, as a function's overloads read it.
-    val waits = !provided && !weighed(cx, args, arg_tys)
+    // **An argument with no type until its parameter gives it one** -- `[]`, `None`, `.Ripe`, a
+    // closure -- is read at each candidate's parameter, as a function's overloads read it, and every
+    // candidate is weighed at once: one solved for the call is no better placed than one written out.
+    // The compiler's own member reads no such argument, so beside it a written block does not either.
+    val at = if provided then ReadsAlone
+             elif overloads || any_solved(cx, base, cands) then ReadsAtParameter
+             else ClosuresAside
     var fell_back = false
-    var fit = fitting_members(cx, rty, found, cands, args, arg_tys, receiver, targs, ReadsAlone)
+    var fit = fitting_members(cx, rty, found, cands, args, arg_tys, receiver, targs, at)
 
     // **Nothing the file names takes these arguments, so the fallback is weighed**, by the same rule
     // and in its place: where one fits it is the call's, several go to the tie-breaks and to the
-    // ambiguity a call naming none of their traits is refused with.
+    // ambiguity a call naming none of their traits is refused with. A closure weighs no candidate
+    // against another, so a call writing one falls back only to a member solved for it.
     if fit.names.is_empty() && !fallback.is_empty()
-        fit = fitting_members(cx, rty, found, fallback, args, arg_tys, receiver, targs, ReadsAlone)
+        fit = fitting_members(cx, rty, found, fallback, args, arg_tys, receiver, targs,
+                              if any_declines(args) then ReadsAlone else ClosuresAside)
         fell_back = !fit.names.is_empty()
 
-    var tied = tied_members(cx, fit, args, arg_tys, false)
+    val tied = tied_members(cx, fit, args)
 
     if tied.len() == 1 then return Some(tied[0])
-
-    if waits
-        val at = if overloads && !fell_back then ReadsAtParameter else ClosuresAside
-        var again = fitting_members(cx, rty, found, if fell_back then fallback else cands, args, arg_tys,
-                                    receiver, targs, at)
-
-        // A closure weighs no candidate against another, so a call writing one keeps what the file
-        // names (`reference/traits.md § Two traits may declare a member of one name`).
-        if again.names.is_empty() && !fallback.is_empty() && !fell_back && !any_declines(args)
-            again = fitting_members(cx, rty, found, fallback, args, arg_tys, receiver, targs, ClosuresAside)
-            fell_back = !again.names.is_empty()
-
-        if !again.names.is_empty()
-            fit = again
-            tied = tied_members(cx, fit, args, arg_tys, true)
-
-            if tied.len() == 1 then return Some(tied[0])
-        end if
-    end if
 
     val fits = fit.names
     val fitted = fit.fitted
@@ -3107,8 +3103,8 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
         from = s"'$mname' comes from ${quantity(cands.len(), "implementation")} of one trait on $subject"
     else if fits.is_empty() && !fallback.is_empty()
         if weighed(cx, args, arg_tys)
-            cx.fault(span, s"no '$subject.$mname' takes these arguments — the declarations this file " +
-                     s"names are:\n${member_signatures(cx, base, subject, mname, cands)}\nand those " +
+            choice_fault(cx, span, s"no '$subject.$mname' takes these arguments — the declarations " +
+                     s"this file names are:\n${member_signatures(cx, base, subject, mname, cands)}\nand those " +
                      "it reaches through a trait it does not name, weighed once none of these fit:\n" +
                      member_signatures(cx, base, subject, mname, fallback, traits = true))
             read_all_beside_unknown(cx, args)
@@ -3122,7 +3118,7 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
 
     if overloads && !provided
         if fits.len() > 1
-            cx.fault(span, s"'$subject.$mname' is ambiguous here — ${tied.len()} of its " +
+            choice_fault(cx, span, s"'$subject.$mname' is ambiguous here — ${tied.len()} of its " +
                      s"declarations take these arguments:\n${member_signatures(cx, base, subject, mname, tied)}" +
                      element_note(cx, fitted, args, arg_tys) +
                      "\nAnnotate an argument, or name the type a literal is meant at")
@@ -3141,7 +3137,7 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
 
         if plausible.len() == 1 then return Some(plausible[0])
 
-        cx.fault(span, s"no '$subject.$mname' takes these arguments — the declarations of that " +
+        choice_fault(cx, span, s"no '$subject.$mname' takes these arguments — the declarations of that " +
                  s"name are:\n${member_signatures(cx, base, subject, mname, cands)}")
         // No candidate is the one meant, so what the arguments name is read with nothing expected.
         read_all_beside_unknown(cx, args)
@@ -3171,25 +3167,25 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
             if !seen then traits.push(module_show(tr.unwrap()))
 
     if traits.len() > 1 && implicit
-        cx.fault(span, s"'$mname' on $subject comes from ${conjoin(traits)}, and this file names " +
+        choice_fault(cx, span, s"'$mname' on $subject comes from ${conjoin(traits)}, and this file names " +
                  "none of them — nothing in the call says which was meant; import the one that " +
                  "was meant")
         return None
     end if
 
     if traits.len() > 1
-        cx.fault(span, s"'$mname' on $subject comes from ${conjoin(traits)}, and each is in scope " +
+        choice_fault(cx, span, s"'$mname' on $subject comes from ${conjoin(traits)}, and each is in scope " +
                  "here — nothing in the call says which was meant")
         return None
     end if
 
     if fits.is_empty()
-        cx.fault(span, s"$from, and none of them takes (${shown_args(arg_tys)}) — write the " +
+        choice_fault(cx, span, s"$from, and none of them takes (${shown_args(arg_tys)}) — write the " +
                  "argument at the type of the implementation that was meant")
         return None
     end if
 
-    cx.fault(span, s"$from, and the arguments do not say which was meant" +
+    choice_fault(cx, span, s"$from, and the arguments do not say which was meant" +
              element_note(cx, fitted, args, arg_tys))
     None
 end chosen_member
@@ -3225,7 +3221,7 @@ end member_signatures
 
 // The argument types a refusal quotes back, with an argument that could not be read left as a
 // question mark rather than as a guess.
-private shown_args(arg_tys: Buf[Option[Type]]) -> string
+shown_args(arg_tys: Buf[Option[Type]]) -> string
     var b = str_builder()
 
     for i in 0..<arg_tys.len()
@@ -3289,7 +3285,7 @@ end by_receiver
 
 // What an argument with no type of its own -- `[]`, `None`, `.Ripe`, a closure -- says of a candidate.
 private enum Untyped
-    // Nothing until it is read at a parameter, so no candidate takes it.
+    // Nothing until it is read at a parameter, so only a candidate solved for the whole call takes it.
     ReadsAlone
     // Whether the candidate's parameter reads it, as a function's overloads are told apart.
     ReadsAtParameter
@@ -3319,29 +3315,31 @@ private fitting_members(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), ca
 
         out.names.push(cand)
         out.declared.push(d.params.len())
-
-        if untyped == ReadsAlone
-            out.fitted.push(params.unwrap())
-            out.generic.push(cx.an.tables.members.generic.get(member_key_of(found.0, cand)).is_some())
-        else
-            out.fitted.push(one_an_argument(params.unwrap(), args.len()))
-            // The receiver fixes the parameters of the block, so a member is generic only in its own.
-            out.generic.push(!d.tparams.is_empty())
-        end if
+        out.fitted.push(one_an_argument(params.unwrap(), args.len()))
+        // The receiver fixes the parameters of the block, so a member is generic only in its own.
+        out.generic.push(!d.tparams.is_empty())
     end for
 
     out
 end fitting_members
 
-// The members a call is left meaning: one where it is decided, several where it is ambiguous, none
-// where nothing fits. `waited` is whether an argument with no type of its own was read at each
-// candidate's parameter, where the whole of a function's rule applies (`settled_at`).
-private tied_members(cx: &Analyzer, fit: Fitting, args: Buf[Expr], arg_tys: Buf[Option[Type]],
-                     waited: bool) -> Buf[string]
+// Whether any of these members has type parameters of its own, which a call solves by reading every
+// argument, a closure among them.
+private any_solved(cx: &Analyzer, base: string, cands: Buf[string]) -> bool
+    for cand in cands
+        val m = member_at(cx.an, base, cand)
+
+        if m.is_some() && !m.unwrap().tparams.is_empty() then return true
+
+    false
+end any_solved
+
+// The members a call is left meaning, by the rule a function's overloads are decided by
+// (`settled_at`): one where it is decided, several where it is ambiguous, none where nothing fits.
+private tied_members(cx: &Analyzer, fit: Fitting, args: Buf[Expr]) -> Buf[string]
     if fit.names.len() < 2 then return fit.names
 
-    val chosen = if waited then settled_at(cx, fit.declared, fit.generic, fit.fitted, args, arg_tys)
-                 else narrowed_by_elements(cx, fit.declared, fit.generic, fit.fitted, args, arg_tys)
+    val chosen = settled_at(cx, fit.declared, fit.generic, fit.fitted, args, natural_types(cx, args))
 
     if chosen.is_empty() then return fit.names
 
@@ -3354,7 +3352,7 @@ private tied_members(cx: &Analyzer, fit: Fitting, args: Buf[Expr], arg_tys: Buf[
 end tied_members
 
 // Parameter types with one at least for each argument: what a variadic tail takes stands at none.
-private one_an_argument(params: Buf[Type], count: usize) -> Buf[Type]
+one_an_argument(params: Buf[Type], count: usize) -> Buf[Type]
     var out: Buf[Type] = buf()
 
     for p in params
@@ -3431,10 +3429,9 @@ private member_accepts(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), fil
     if !counted then return None
 
     // **An argument with no type of its own takes its whole shape from the parameter it is read at**,
-    // so `untyped` says whether it is read there: a first weighing has it fit no candidate, and a
-    // second, asked only where the first settled nothing, reads it at each. A closure is read among a
-    // type's own overloads alone; between the implementations of traits it says nothing, and a call
-    // it alone would have to settle is reported as not settled.
+    // so `untyped` says whether it is read there. A closure is read among a type's own overloads, and
+    // wherever a candidate is solved by reading it; between the implementations of traits it says
+    // nothing otherwise, and a call it alone would have to settle is reported as not settled.
     //
     // **An argument in the literal's tier is the exception** (`literal_valued`): read with nothing
     // expected it is an `int`, and refused where it does not fit one, but that reading is no more its
@@ -3483,7 +3480,7 @@ private called_sig(cx: &Analyzer, t: TExpr) -> Option[FuncSig] = *t.kind match
     _ -> None
 
 // An argument that is a closure or a trailing block, which no implementation is chosen by.
-private declines(e: Expr) -> bool = *e.kind match
+declines(e: Expr) -> bool = *e.kind match
     Lambda(_, _, _) -> true
     BlockArg(_) -> true
     _ -> false
@@ -3508,7 +3505,7 @@ private untyped_argument(cx: &Analyzer, e: Expr, own: Option[Type]) -> bool =
 // **"At that type" is agreement, as a call's own argument check asks it** (`disagree`): a measured
 // `c type` is the integer it was measured as, so a `Ulong` stands at a `ulong` parameter here exactly
 // as it does in `f(u)`.
-private reads_at(cx: &Analyzer, e: Expr, want: Type) -> bool
+reads_at(cx: &Analyzer, e: Expr, want: Type) -> bool
     val tried = begin_trial(cx)
     val t = analyze_expected(cx, e, Some(want))
     val refused = refused_since(cx, tried)
@@ -3898,26 +3895,37 @@ no_bound_traits() -> Buf[string] = buf()
 // those with exactly that many parameters of their own, or failing any, those it is a prefix of or
 // spreads over a pack of. Where there is none every candidate stays, and the call says why.
 private taking_type_args(cx: &Analyzer, base: string, cands: Buf[string], count: usize) -> Buf[string]
-    var exact: Buf[string] = buf()
-    var longer: Buf[string] = buf()
+    var most = 0
 
     for cand in cands
-        val m = member_at(cx.an, base, cand)
+        most = most.max(type_args_fit(cx, base, cand, count))
 
-        if m.is_none() then continue
+    if most == 0 then return cands
 
-        val authored = authored_tparams(m.unwrap().tparams)
+    var out: Buf[string] = buf()
 
-        if authored.len() == count then exact.push(cand)
-        else if !m.unwrap().tparams.is_empty() &&
-                (authored.len() > count || reaches_a_pack(authored, m.unwrap().tpacks, count))
-            longer.push(cand)
-    end for
+    for cand in cands
+        if type_args_fit(cx, base, cand, count) == most then out.push(cand)
 
-    if !exact.is_empty() then exact
-    else if !longer.is_empty() then longer
-    else cands
+    out
 end taking_type_args
+
+// How well a member takes a written list of `count` type arguments: 2 where it has exactly that many
+// parameters of its own, 1 where the list is a prefix of them or spreads over a pack, 0 otherwise.
+private type_args_fit(cx: &Analyzer, base: string, cand: string, count: usize) -> int
+    val m = member_at(cx.an, base, cand)
+
+    if m.is_none() then 0 else list_fit(m.unwrap(), count)
+end type_args_fit
+
+// The same, of the declaration itself.
+list_fit(m: MethodDecl, count: usize) -> int
+    val authored = authored_tparams(m.tparams)
+
+    if authored.len() == count then return 2
+    if m.tparams.is_empty() then return 0
+    if authored.len() > count || reaches_a_pack(authored, m.tpacks, count) then 1 else 0
+end list_fit
 
 // No written type-argument list, which is what nearly every member call has.
 no_written_members() -> Buf[Expr] = buf()

@@ -244,6 +244,83 @@ yield_now() -> bool = tsys.yield_now() == 0
  */
 current() -> Thread = Thread(tsys.self_id(), null, null)
 
+/** Where a thread's stack is, as `stack_bounds` answers it. */
+struct StackBounds
+
+    /** The lowest address the thread may use, above any guard page: a stack grows down to it. */
+    low: usize
+
+    /** How many bytes there are from `low` to the stack's high end, those in use included. */
+    size: usize
+
+    /** The address just past the stack's highest byte. */
+    high(self) -> usize = self.low + self.size
+end StackBounds
+
+/** The bounds of the stack the calling thread is running on, or `None` where they are not known.
+ *
+ * What a program that recurses as deeply as its input asks -- an interpreter, a parser -- compares the
+ * address of a local with, to stop while there is room to say so:
+ *
+ * ```sysl
+ * import sysl.threads.stack_bounds
+ *
+ * val limit = stack_bounds().unwrap().low + 65536
+ * var here: u8 = 0
+ *
+ * println(usize(&here) > limit)
+ * ```
+ *
+ * It answers for **any** thread: the main one, one `spawn` started, and one C made that called in. A
+ * thread on storage the program gave it (`spawn_on`) is answered that storage, less the thread's own
+ * word and what trimming to whole pages took.
+ *
+ * **On a fiber's own stack the answer is `None`** (`sysl.fiber`), and so it is on any stack the system
+ * did not give the thread, a signal handler's own among them: the system knows the thread's stack and
+ * not the one it was switched to, so the answer is given only where the caller is running inside it. A
+ * fiber's own bounds are its `Stack`'s `low()` and `high()`, which whoever started it holds.
+ *
+ * **The main thread's stack is as large as its limit allows when this is called** (`ulimit -s`). On
+ * Linux it is grown as it is used, so an unlimited one reaches down to the nearest mapping there is
+ * now, and one made later may come closer.
+ *
+ * The bounds of a thread do not move while it runs, that apart, so a program asks once per thread and
+ * keeps the answer: on Linux the main thread's is read out of `/proc`. On a target with no C library
+ * the program answers `sysl_thread_stack` itself (`sysl.threads.sys`).
+ */
+stack_bounds() -> Option[StackBounds]
+    var low: usize = 0
+    var size: usize = 0
+
+    if tsys.stack(&low, &size) != 0 then return None
+
+    val here = running_at()
+
+    if here < low || here - low >= size then None else Some(StackBounds(low, size))
+end stack_bounds
+
+// An address on whichever stack is running: the stack pointer, where the processor's is read here. A
+// local's address would do but for AddressSanitizer, which on Linux keeps locals in frames of its own
+// off the stack; so it is what the other processors use.
+private[threads] running_at() -> usize
+    var at: usize = 0
+
+#if aarch64 || x86_64
+    asm
+        [aarch64]
+            "mov {at}, sp"
+            out at : reg
+        [x86_64]
+            "movq %rsp, {at}"
+            out at : reg
+        [riscv64, riscv32, thumb, craft, wasm32] unavailable "a local's address serves the rest"
+#else
+    at = usize(&at)
+#endif
+
+    at
+end running_at
+
 // -- the thread-local template --------------------------------------------------------------------
 
 /** How many bytes one thread's block of `@thread_local` storage needs, slack for its alignment

@@ -403,6 +403,7 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
     var tracks: Buf[&FrameTrack] = buf()
     var bodies: Buf[TFunc] = buf()
     var closures: Buf[Buf[TExpr]] = buf()
+    var unasked: Map[string, Map[usize, bool]] = map()
 
     for f in funcs
         if module_bare(f.name) == "entry file" then continue
@@ -416,7 +417,7 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
         walk_frame(ft, f)
 
         // What follows is worked out for a body and all it calls, which may be the whole program, so it is asked of no
-        // body that nothing below could refuse.
+        // body that nothing below could refuse, and of no call that has no say in it (`unasked_calls`).
         val outward = linking_module(cx, f, linking)
 
         if outward.is_empty() && ft.faults.items.is_empty() then continue
@@ -425,6 +426,8 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
         tracks.push(ft)
         bodies.push(f)
         closures.push(outward)
+
+        if cx.an.field_paths is Some(fx) then unasked.put(f.name, unasked_calls(fx, f, fault_places(ft), outward))
     end for
 
     if names.is_empty() || cx.an.field_paths.is_none() then return
@@ -433,7 +436,7 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
 
     whole.linked = names
 
-    val fx = fpa_with_links(whole, names)
+    val fx = fpa_with_links(whole, names, unasked)
     var foreign: Option[&Fpa] = None
     var allocated: Option[Map[string, bool]] = None
 
@@ -444,7 +447,7 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
 
         if !met.is_empty() && foreign.is_none()
             allocated = Some(fpa_allocated(cx.an, funcs))
-            foreign = Some(fpa_with_links(whole, names, map(), allocated))
+            foreign = Some(fpa_with_links(whole, names, unasked, map(), allocated))
         end if
 
         var out = if met.is_empty() then met
@@ -456,7 +459,7 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
         val answered = if any_unmet(ft, met) then module_calls(cx, bodies[i]) else map()
 
         if !answered.is_empty()
-            val by_pointer = fpa_let_out_at(fpa_with_links(whole, one_name(names[i]), answered), names[i])
+            val by_pointer = fpa_let_out_at(fpa_with_links(whole, one_name(names[i]), unasked, answered), names[i])
             var more: Buf[ViewLink] = buf()
 
             for l in links_of(ft, by_pointer)
@@ -465,7 +468,7 @@ note_view_links(cx: &KeepsCx, funcs: Buf[TFunc])
             if !more.is_empty()
                 if allocated.is_none() then allocated = Some(fpa_allocated(cx.an, funcs))
 
-                val told = fpa_let_out_at(fpa_with_links(whole, one_name(names[i]), answered, allocated), names[i])
+                val told = fpa_let_out_at(fpa_with_links(whole, one_name(names[i]), unasked, answered, allocated), names[i])
 
                 for l in dangling_links(cx, whole, ft, bodies[i], more, by_pointer, told)
                     out.push(l)
@@ -500,6 +503,15 @@ private dangling_links(cx: &KeepsCx, whole: &Fpa, ft: &FrameTrack, f: TFunc, met
 
     out
 end dangling_links
+
+private fault_places(ft: &FrameTrack) -> Buf[Span]
+    var out: Buf[Span] = buf()
+
+    for item in ft.faults.items
+        out.push(item.1)
+
+    out
+end fault_places
 
 private one_name(name: string) -> Buf[string]
     var out: Buf[string] = buf()

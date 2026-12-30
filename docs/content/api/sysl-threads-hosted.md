@@ -9,7 +9,7 @@ requires: "requires { libc }, requires { os }"
 
 ## Index
 
-[`supply_futex_wait`](#supply_futex_wait) [`supply_futex_wake`](#supply_futex_wake) [`supply_join`](#supply_join) [`supply_self`](#supply_self) [`supply_spawn`](#supply_spawn) [`supply_yield`](#supply_yield)
+[`supply_futex_wait`](#supply_futex_wait) [`supply_futex_wake`](#supply_futex_wake) [`supply_join`](#supply_join) [`supply_self`](#supply_self) [`supply_spawn`](#supply_spawn) [`supply_stack`](#supply_stack) [`supply_yield`](#supply_yield)
 
 ## Functions
 
@@ -41,6 +41,12 @@ supply_self() -> u64
 
 ```sysl
 supply_spawn(entry: *extern(*u8) -> unit, arg: *u8, stack: *u8, stack_len: usize, tls: *u8, tid: *u64) -> int
+```
+
+### `supply_stack`
+
+```sysl
+supply_stack(low: *usize, size: *usize) -> int
 ```
 
 ### `supply_yield`
