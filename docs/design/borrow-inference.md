@@ -162,11 +162,13 @@ own body holds it (`opaque_in`) — the words `--explain-borrows` will quote. A 
 - **`within`**: a type written through a pointer, view or `ref`. It meets an edge whose held value
   lays that type out by value (`*p = None` with `p: *Option[&Node]` meets `(Node, next)` and
   `(Holder, inner)` where `inner: Inner` holds one). Every pointer write is noted counted or not, and
-  judged against the program's **writable** casts (a cast to a non-`const` pointer from another
-  pointee type, an integer or anything not a named object; a non-read-only `view_as`): a write
-  through a type such a cast made from anything is `opaque`; one made from a named object's address
-  writes that object's counted edges; read-only casts and views (`x.bytes`) are not counted, since
-  nothing can store through them;
+  judged against the program's casts from a pointer or a view to one of another type
+  (`StoreCasts`): a write of a type that a pointer to a count-holding type was cast to, in one step
+  or several, also writes the type it was cast from -- the edges inside it, and every edge whose
+  value lays one out; one made from a local's own address writes only the edges inside the object. A
+  cast to a type leads to its parts (`&p.x` of a cast `*Pair`). A cast that ends at a read-only
+  pointer adds nothing, since nothing can store through it, and neither does one made of an integer,
+  whose address is the author's to answer for;
 - **the slot forms**: `slot_place`, `slot_place_run`, `slot_take` and `slot_vacate` write
   `(slot of E)` and the counted edges inside an `E`; `slot_put` (fills an empty slot) and
   `slot_storage` write nothing a reader could have read, and neither does relocation;

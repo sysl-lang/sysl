@@ -1318,7 +1318,7 @@ struct Untouched
     // go through, the program they were read from (for the foreign functions and what C can call), and
     // the least fixed point once it has been asked for, indexed by `edge_index`.
     edge_own: Buf[EdgeWrites]
-    edge_casts: Casts
+    edge_casts: StoreCasts
     edge_program: Option[TProgram]
     edge_closed: bool
     edge_fix: Buf[EdgeWrites]
@@ -1352,7 +1352,7 @@ end Untouched
 // An empty summary, for an emitter that has not read a program yet.
 untouched_none() -> Untouched =
     Untouched(buf(), buf(), buf(), buf(), buf(), no_casts(), buf(), map(), buf(), buf(), buf(), buf(), buf(), buf(),
-              buf(), map(), 0, 0, buf(), no_casts(), None, false, buf(), map(), map(), None, map(), None, buf(), map(),
+              buf(), map(), 0, 0, buf(), no_store_casts(), None, false, buf(), map(), map(), None, map(), None, buf(), map(),
               buf(), buf())
 
 // The functions one question to `untouched_by` cleared, as one bit a name over the summary's numbering.
@@ -1402,7 +1402,7 @@ private struct ReachSink
     opaque: bool
     releases: Buf[Type]
     writes: &EdgeSink
-    wcasts: &CastSink
+    wcasts: &StoreCastSink
     memo: &DropMemo
 
     read(*self, symbol: string)
@@ -1417,7 +1417,7 @@ private struct ReachSink
         if !has_type(self.releases, t) && self.memo.runs_drop(t) then self.releases.push(t)
 end ReachSink
 
-private reach_sink(memo: &DropMemo) -> &ReachSink = ReachSink(set(), false, buf(), edge_sink(), cast_sink(), memo)
+private reach_sink(memo: &DropMemo) -> &ReachSink = ReachSink(set(), false, buf(), edge_sink(), store_cast_sink(), memo)
 
 // **What `holds_dropping` and `may_run_drop` answered of each type, over one list of dropping types.**
 // `untouched_summary` asks both of the type of every node of every body, and the same few hundred types
@@ -1609,7 +1609,7 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
     val quiet = quiet_callees(p, call_summary(p, owning))
     val tables: Option[TraitTables] = if closed && p.entry_point then Some(tables_by_trait(p.vtables)) else None
 
-    val wlaundered = cast_sink()
+    val wlaundered = store_cast_sink()
 
     // `drops` is asked during the walk, of the program's own tables.
     u.dropping = dropping
@@ -1701,11 +1701,8 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
         u.edge_drops.push(dropped)
         u.edge_own.push(reach.writes.w)
 
-        for item in reach.wcasts.c.anywhere
-            wlaundered.anywhere(item)
-
-        for j in 0..<reach.wcasts.c.into.len()
-            wlaundered.add(reach.wcasts.c.into[j], reach.wcasts.c.from[j])
+        for item in reach.wcasts.found
+            wlaundered.add(item)
 
         val moved = f.marks.relocates && !f.params.is_empty()
 
@@ -1731,7 +1728,7 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
         if is_buffer_symbol(x.symbol) then runtime_buffer_body(&u, x)
 
     u.laundered = laundered.c
-    u.edge_casts = wlaundered.c
+    u.edge_casts = store_casts(wlaundered.found)
     u.edge_program = Some(p)
     u.edge_closed = tables.is_some()
     u
@@ -3751,8 +3748,8 @@ private edge_node(reach: &ReachSink, aliases: Set[string], fills: Fills, closed:
         Some(e) -> reach.writes.pointer(e)
         None -> reach.writes.hide("a vector store the summary cannot name")
     TVCall(recv, _, _, _, _) -> if !closed && closure_table(texpr_type(recv)) then reach.writes.hide("a call through a closure")
-    TCast(_, _) -> note_wcast(reach.wcasts, x)
-    TViewAs(_, _) -> note_wcast(reach.wcasts, x)
+    TCast(_, _) -> note_wcast(reach.wcasts, aliases, x)
+    TViewAs(_, _) -> note_wcast(reach.wcasts, aliases, x)
 
     // **The code a node runs writes what that code writes**: the functions one names -- a call, an
     // operator's `impl`, a conversion, an invariant, a `where` predicate -- are the body's callees, joined
@@ -3963,33 +3960,174 @@ note_slots(sink: &EdgeSink, op: string, elem: Type)
     if holds_count(elem)
         sink.key(slot_key(elem))
         note_whole(sink, elem)
+    else
+        // The storage may be a view made over storage of another type (`edge_finish`).
+        sink.pointer(elem)
+    end if
 
     if op == "slot_vacate" || op == "slot_pop" then sink.count(elem)
 end note_slots
 
-// The pointer casts a store could go through: a cast to a pointer that is not read-only, from
-// something that is not a pointer to the same type, and a view read at another element type that is
-// not read-only. A read-only one -- `x.bytes`, a `*const` -- cannot be written through.
-private note_wcast(out: &CastSink, x: TExpr) = *x.kind match
+// One place a body reads an address at another type: a pointer to `into` made of one to `from`, or a
+// view of the one made of a view of the other, and whether each may only be read through. `base` says
+// what `from` is: the type pointed at, or the whole of the local or the global whose address it is.
+struct StoreCast
+    into: Type
+    into_ro: bool
+    from: Type
+    from_ro: bool
+    base: CastBase
+end StoreCast
+
+enum CastBase
+    BasePointer
+    BaseLocal
+    BaseGlobal
+
+private struct StoreCastSink
+    found: Buf[StoreCast]
+    seen: Set[string]
+
+    add(*self, c: StoreCast)
+        val key = s"${int(c.base)} ${cast_node(c.into, c.into_ro)} ${cast_node(c.from, c.from_ro)}"
+
+        if self.seen.has(key) then return
+
+        self.seen.add(key)
+        self.found.push(c)
+    end add
+end StoreCastSink
+
+private store_cast_sink() -> &StoreCastSink = StoreCastSink(buf(), set())
+
+private cast_node(t: Type, read_only: bool) -> string =
+    if read_only then s"const ${mangle(underlying(t))}" else mangle(underlying(t))
+
+// The casts of one body, for `store_casts`. **One made of the address of a local or a global leads into
+// that object and nowhere else**, so where the object holds no count it is nothing to a store. A `ref`
+// is no such object: it names somebody else's storage.
+private note_wcast(out: &StoreCastSink, aliases: Set[string], x: TExpr) = *x.kind match
     TCast(operand, ty) -> repr(ty) match
         Ptr(inner, read_only, _) ->
-            val from = pointee(texpr_type(operand))
+            val given = texpr_type(operand)
+            val from_ro = repr(given) match
+                Ptr(_, ro, _) -> ro
+                _ -> false
+            val base = cast_base(operand, aliases)
 
-            if !read_only && (from.is_none() || underlying(from.unwrap()) != underlying(*inner)) then
-                named_object(operand) match
-                    Some(obj) -> out.add(underlying(*inner), underlying(obj))
-                    None -> out.anywhere(underlying(*inner))
+            if base != BasePointer
+                val obj = named_object(operand).unwrap()
+
+                if holds_count(obj) then out.add(StoreCast(*inner, read_only, obj, false, base))
+            else
+                pointee(given) match
+                    Some(from) -> note_retyped(out, *inner, read_only, from, from_ro)
+                    None -> ()
+            end if
         _ -> ()
-    TViewAs(_, ty) -> repr(ty) match
-        Slice(elem, read_only) -> if !read_only then out.anywhere(underlying(*elem))
+    TViewAs(arg, ty) -> (repr(texpr_type(arg)), repr(ty)) match
+        (Slice(from, from_ro), Slice(elem, read_only)) -> note_retyped(out, *elem, read_only, *from, from_ro)
         _ -> ()
     _ -> ()
 
-// A body's own writes, judged against the program's writable casts: **a write through a pointer a cast
-// made is a write of the type it stores**, as any write through a pointer is -- so one through a cast
-// from an unnamed source is kept where that type holds a count, like the rest; one to a type made from
-// the address of a named object lands in that object, whose counted edges it may then overwrite.
-edge_finish(own: EdgeWrites, casts: Casts) -> EdgeWrites
+// A cast that keeps the type and gives no leave to write is no cast.
+private note_retyped(out: &StoreCastSink, into: Type, into_ro: bool, from: Type, from_ro: bool)
+    if underlying(into) != underlying(from) || from_ro && !into_ro then
+        out.add(StoreCast(into, into_ro, from, from_ro, BasePointer))
+
+private cast_base(x: TExpr, aliases: Set[string]) -> CastBase = *x.kind match
+    TAddrOf(place, _) ->
+        if named_object(x).is_none() then BasePointer
+        else if own_base(place, aliases) then BaseLocal
+        else if global_base(place) then BaseGlobal
+        else BasePointer
+    _ -> BasePointer
+
+private global_base(place: TExpr) -> bool = *place.kind match
+    TGlobal(_, _, _) -> true
+    TField(r, _, _) -> global_base(r)
+    TIndex(r, _, _) -> global_base(r)
+    _ -> false
+
+// Storage holding a count that a pointer to some other type may lead to: storage of type `held`, which
+// is the body's own local where `local` is set.
+struct CastOrigin
+    held: Type
+    local: bool
+
+// **Where a store through a pointer may land, beside the type it writes**, by the type written
+// (`cast_node`): every type holding a count that a pointer to it was cast from, anywhere in the program,
+// in one step or several. A pointer to a type also leads to each part it lays out by value, so
+// `&p.x` of a `*Pair` cast from a `*&Item` is a pointer into storage of a `&Item` too. One cast to a
+// read-only pointer allows no store, but is a step on the way to one that does.
+//
+// **The question is asked of the cast, so a program pays for the casts it makes**: a type nothing
+// holding a count was ever cast to has no row, and a store of one changes no edge.
+struct StoreCasts
+    origins: Map[string, Buf[CastOrigin]]
+
+private no_store_casts() -> StoreCasts = StoreCasts(map())
+
+private store_casts(found: Buf[StoreCast]) -> StoreCasts
+    var out = no_store_casts()
+    var parts: Buf[Buf[string]] = buf()
+
+    for c in found
+        var types: Buf[Type] = buf()
+        var nodes: Buf[string] = buf()
+
+        by_value_parts(c.into, &types)
+
+        for t in types
+            nodes.push(cast_node(t, true))
+
+            if !c.into_ro then nodes.push(cast_node(t, false))
+
+        parts.push(nodes)
+    end for
+
+    var grew = true
+
+    while grew
+        grew = false
+
+        for i in 0..<found.len()
+            val c = found[i]
+
+            var from: Buf[CastOrigin] = buf()
+
+            if holds_count(c.from) then from.push(CastOrigin(underlying(c.from), c.base == BaseLocal))
+
+            if c.base == BasePointer
+                for o in out.origins.get(cast_node(c.from, c.from_ro)).unwrap_or(buf())
+                    from.push(o)
+
+            for node in parts[i]
+                for o in from
+                    grew = add_origin(&out, node, o) || grew
+        end for
+    end while
+
+    out
+end store_casts
+
+private add_origin(out: *StoreCasts, node: string, o: CastOrigin) -> bool
+    var had = out.origins.get(node).unwrap_or(buf())
+
+    for item in had
+        if item.local == o.local && item.held == o.held then return false
+
+    had.push(o)
+    out.origins.put(node, had)
+    true
+end add_origin
+
+// A body's own writes, judged against the program's casts: **a write through a pointer a cast made is a
+// write of the type it stores, and of every type holding a count that the pointer may have been cast
+// from** (`StoreCasts`) -- the edges inside a value of that type, and every edge whose value lays one
+// out. Where the cast was of a local's own address, only the edges inside the object are anybody's: the
+// local is no edge. A write of a type that holds no count, and that no such cast leads to, changes none.
+edge_finish(own: EdgeWrites, casts: StoreCasts) -> EdgeWrites
     var out = edge_writes_none()
     val sink = edge_sink()
 
@@ -4002,13 +4140,16 @@ edge_finish(own: EdgeWrites, casts: Casts) -> EdgeWrites
         out.count(item)
 
     for item in own.within
-        casts.froms.get(mangle(item)) match
-            Some(objs) ->
-                for obj in objs
-                    note_whole(sink, obj)
+        casts.origins.get(cast_node(item, false)) match
+            Some(from) ->
+                for o in from
+                    note_whole(sink, o.held)
+
+                    if !o.local then sink.pointer(o.held)
             None -> ()
 
         if holds_count(item) then out.inside(item)
+    end for
 
     out.join(sink.w)
     out
@@ -4084,7 +4225,7 @@ private edge_quiet(w: EdgeWrites) -> bool =
 // one writes what it is handed a writable pointer or view to -- a value with no count in it, or it is
 // not trusted -- and is opaque where it is variadic, `@abandons`, returns twice, or is handed anything
 // else that holds an address or a count.
-private foreign_edges(p: TProgram, casts: Casts, distrust: string) -> Map[string, EdgeWrites]
+private foreign_edges(p: TProgram, casts: StoreCasts, distrust: string) -> Map[string, EdgeWrites]
     var out: Map[string, EdgeWrites] = map()
 
     for x in p.externs
