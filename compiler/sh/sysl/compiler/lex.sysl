@@ -1279,24 +1279,244 @@ private scan_punct(s: *Scanner, lay: *Layout, out: *Buf[Spanned[Tok]], m: usize)
                 lay.open_bracket()
             elif op == ")" || op == "]" || op == "}"
                 emit_drain(out, lay.close_bracket(), at)
-            elif op == "," && !in_a_multi_assignment(s, lay, out)
+            elif op == "," && comma_closes_a_block(lay) && !comma_is_the_lines(s, lay, out)
                 emit_drain(out, lay.close_blocks_in_bracket(), at)
 
             out.push(Spanned(Keyword(op), at))
             Ok(())
 end scan_punct
 
+// -- a comma inside a bracketed block --------------------------------------------------------------
+
+// Whether the `,` just read, at the level of a block that opened inside brackets, is a comma of the
+// line it is on rather than the bracket's, so that it ends nothing.
+//
+// **A comma at a bracketed block's level ends the block**, so that `apply((x) -> ... doubled + 1, 5)`
+// hands `5` to the call. Three lines keep theirs: a multi-assignment, a `val` or `var` binding several
+// names, and any line that the block goes on after -- `require n > 0, "none"`, `clobbers "x9", "x10"`,
+// `return 1, 2` -- since an argument is not followed by a statement.
+private comma_is_the_lines(s: *Scanner, lay: *Layout, out: *Buf[Spanned[Tok]]) -> bool =
+    in_a_multi_assignment(s, out) || in_a_multi_binding(s, out) || the_block_goes_on(s, lay)
+
+// Whether the `,` just read is one of `val a, b = 1, 2`'s, wherever in the block the line stands. No
+// single binding ends at its name, so a comma after one is a second name's, and one among the values is
+// read as it is in a multi-assignment.
+private in_a_multi_binding(s: *Scanner, out: *Buf[Spanned[Tok]]) -> bool
+    val from = line_start(out) match
+        None -> return false
+        Some(i) -> i
+
+    var i = from
+
+    while i < out.len() && (out[i].value == Keyword("private") || out[i].value == Keyword("static"))
+        i += 1
+
+    if i == out.len() || (out[i].value != Keyword("val") && out[i].value != Keyword("var")) then return false
+
+    i += 1
+
+    var names: usize = 0
+
+    loop
+        if i == out.len() then return false
+
+        out[i].value match
+            Ident(_) -> ()
+            QuotedIdent(_) -> ()
+            _ -> return false
+
+        names += 1
+        i += 1
+
+        if i == out.len() then return true
+        if out[i].value != Keyword(",") then break
+
+        i += 1
+    end loop
+
+    names > 1 && out[i].value == Keyword("=") && !argument_ahead(s.rest())
+end in_a_multi_binding
+
+// Whether the block has another statement under the line the cursor is on, which makes a comma on this
+// one the line's own.
+//
+// Were the comma the bracket's, what follows it would be an argument, inside the bracket, where a line
+// ending means nothing. **So the answer is yes only where no argument reads that way**: the rest of the
+// line ends an expression, and the next line begins with something no expression is continued by. A
+// line that is the block's last, or whose next is a `(x)` or a `-x` that the argument could run on
+// into, is read as the argument it could be.
+//
+// The tokens ahead are read with a layout of their own, and dropped.
+private the_block_goes_on(s: *Scanner, lay: *Layout) -> bool
+    var look = *s
+    var flat = layout()
+    var ahead: Buf[Spanned[Tok]] = buf()
+    var docs: Buf[Spanned[string]] = buf()
+
+    loop
+        if skip_trivia(&look, &docs).is_err() || look.at_end() then return false
+
+        if look.at_line_end()
+            if flat.brackets == 0
+                if ahead.is_empty() then return false
+
+                if !line_goes_on(&look, ahead[ahead.len() - 1].value) then break
+            end if
+
+            look.accept_newline()
+            continue
+        end if
+
+        if flat.brackets == 0
+            look.peek() match
+                Some(c) -> if c == u8(')') || c == u8(']') || c == u8('}') then return false
+                None -> ()
+
+        if scan_token(&look, &flat, &ahead).is_err() then return false
+    end loop
+
+    ends_an_expression(ahead[ahead.len() - 1].value) && statement_below(&look, lay, &ahead)
+end the_block_goes_on
+
+// Whether a line ending in the token `last`, whose end the cursor is at, runs on into the next one: it
+// ends in an operator, or the next begins with a `.`.
+private line_goes_on(s: *Scanner, last: Tok) -> bool
+    last match
+        Keyword(w) -> if is_continuation(w) then return true
+        _ -> ()
+
+    var look = *s
+
+    next_code_line(&look)
+    look.starts_with(".".bytes) && !look.starts_with("..".bytes)
+end line_goes_on
+
+// Move from a line's end to the first token of the next line that has one, and answer its column.
+private next_code_line(s: *Scanner) -> usize
+    var column: usize = 0
+
+    while !s.at_end() && s.at_line_end()
+        s.accept_newline()
+        column = measure_indent(s, TabWidth).columns
+        skip_trivia_quietly(s)
+
+    column
+end next_code_line
+
+// Whether a token can be an expression's last. A contextual word that takes an operand is not, since
+// inside a bracket the operand may stand on the next line.
+private ends_an_expression(t: Tok) -> bool = t match
+    Ident(n) -> !(n == "is" || n == "not" || n == "with" || n == "await" || n == "all" || n == "some" ||
+        n == "sync" || n == "become")
+    Keyword(w) -> is_value_word(w) || w == ")" || w == "]" || w == "}" || w == "?" || w == "++" || w == "--"
+    _ -> true
+
+// Whether the next line with code on it is in the block and begins a statement that could not be the
+// rest of the expression `ahead` ends in.
+private statement_below(s: *Scanner, lay: *Layout, ahead: *Buf[Spanned[Tok]]) -> bool
+    if next_code_line(s) < bracketed_margin(lay) || s.at_end() then return false
+
+    var flat = layout()
+    var head: Buf[Spanned[Tok]] = buf()
+
+    if scan_token(s, &flat, &head).is_err() || head.is_empty() then return false
+
+    head[0].value match
+        Ident(n) -> n != "is" && n != "with"
+        Keyword("[") -> asm_arm_below(s, lay, ahead)
+        Keyword("@") -> true
+        Keyword("*") -> assigned_below(s, &flat, &head)
+        Keyword("(") -> only_strings(ahead) || assigned_below(s, &flat, &head)
+        Keyword("else") -> !opens_a_branch(ahead)
+        Keyword("elif") -> !opens_a_branch(ahead)
+        Keyword(w) -> is_reserved(w) && !(w == "then" || w == "do" || w == "in" || w == "as" || w == "match")
+        _ -> true
+end statement_below
+
+// Whether the line whose first token is in `head` assigns, as `*p = 1` and `(a, b) = f()` do. An
+// argument running on into it would assign too, and an assignment by `=` or a compound of it is no
+// value. (`:=` is one, so it settles nothing.)
+private assigned_below(s: *Scanner, flat: *Layout, head: *Buf[Spanned[Tok]]) -> bool
+    loop
+        skip_trivia_quietly(s)
+
+        if s.at_end() || (s.at_line_end() && flat.brackets == 0) then return false
+
+        if s.at_line_end()
+            s.accept_newline()
+            continue
+
+        if flat.brackets == 0
+            s.peek() match
+                Some(c) -> if c == u8(')') || c == u8(']') || c == u8('}') then return false
+                None -> ()
+
+        if scan_token(s, flat, head).is_err() then return false
+
+        if flat.brackets == 0
+            head[head.len() - 1].value match
+                Keyword(w) -> if is_assign_op(w) then return !is_yielding_assign(w)
+                _ -> ()
+    end loop
+end assigned_below
+
+// Whether the tokens are string literals and the commas between them. A string is never called, so a
+// `(` under one begins a statement.
+private only_strings(ahead: *Buf[Spanned[Tok]]) -> bool
+    for i in 0..<ahead.len()
+        ahead[i].value match
+            StrLit(_) -> ()
+            Keyword(",") -> ()
+            _ -> return false
+
+    true
+end only_strings
+
+// The column of the outermost block opened inside the innermost open bracket.
+private bracketed_margin(lay: *Layout) -> usize
+    for i in 0..<lay.blocks.len()
+        if lay.blocks[i].brackets == lay.brackets then return lay.blocks[i].column
+
+    0
+end bracketed_margin
+
+// Whether an `if` or a loop is written in the tokens, whose `else` one on the next line would be.
+private opens_a_branch(ahead: *Buf[Spanned[Tok]]) -> bool
+    for i in 0..<ahead.len()
+        ahead[i].value match
+            Keyword(w) -> if w == "if" || w == "for" || w == "while" || w == "loop" || w == "do" then return true
+            _ -> ()
+
+    false
+end opens_a_branch
+
+// Whether the line whose `[` was just read begins an arm of an `asm` block, `[x86_64, riscv64]` and an
+// instruction, `unavailable` or a block under it, rather than a subscript of the expression above.
+private asm_arm_below(s: *Scanner, lay: *Layout, ahead: *Buf[Spanned[Tok]]) -> bool
+    val rest = s.rest()
+    var i: usize = 0
+
+    while i < rest.len && (is_name_byte(rest[i]) || rest[i] == u8(',') || rest[i] == u8(' '))
+        i += 1
+
+    if i >= rest.len || rest[i] != u8(']') then return false
+
+    s.reset(s.offset + i + 1)
+    skip_trivia_quietly(s)
+
+    if s.at_line_end() then return statement_below(s, lay, ahead)
+
+    s.starts_with("\"".bytes) || s.starts_with("unavailable".bytes)
+end asm_arm_below
+
 // -- a multi-assignment inside a bracketed block ---------------------------------------------------
 
 // Whether the `,` just read is one of a multi-assignment's own commas, written as a line of a block
 // that opened inside brackets, so that it ends nothing.
 //
-// **A comma at a bracketed block's level ends the block**, so that `apply((x) -> ... doubled + 1, 5)`
-// hands `5` to the call. **A line that is a multi-assignment is the exception**: `a, b = 5, 6` is a
-// statement of the block, and its commas are the statement's. The line is one when what it holds
-// so far is a comma list of places followed by an assignment operator (so this comma is among the
-// values), or is a list of places with an assignment operator still ahead on the same line (so this
-// comma is among the places). A place is a name, `self`, a field or tuple index, a subscript and a
+// The line is a multi-assignment, `a, b = 5, 6`, when what it holds so far is a comma list of places
+// followed by an assignment operator (so this comma is among the values), or is a list of places with
+// an assignment operator still ahead on the same line (so this comma is among the places). A place is a name, `self`, a field or tuple index, a subscript and a
 // `*`; anything else on the line -- an operator, a call, a literal -- makes it an expression, whose
 // comma ends the block as before.
 //
@@ -1304,18 +1524,15 @@ end scan_punct
 // value of the statement is written either way: `big, once = true, twice = 3)` is a block and two
 // arguments. Whether the `big, once = true` in front of it was the statement or an argument already
 // is the parser's to say, which has the whole line (`parse_stmt.sysl`'s `arguments_after_block`).
-private in_a_multi_assignment(s: *Scanner, lay: *Layout, out: *Buf[Spanned[Tok]]) -> bool
-    if !comma_closes_a_block(lay) then return false
-
+private in_a_multi_assignment(s: *Scanner, out: *Buf[Spanned[Tok]]) -> bool =
     line_start(out) match
         None -> false
         Some(from) -> line_so_far(out, from) match
             ValueList -> !argument_ahead(s.rest())
             NoPlaceList -> false
             PlaceList -> assigns_ahead(s.rest())
-end in_a_multi_assignment
 
-// Whether a comma here would end a block, which is the only time the question above is asked.
+// Whether a comma here would end a block, which is the only time the questions above are asked.
 private comma_closes_a_block(lay: *Layout) -> bool =
     lay.brackets > 0 && lay.depth() > 0 && lay.blocks[lay.blocks.len() - 1].brackets == lay.brackets
 

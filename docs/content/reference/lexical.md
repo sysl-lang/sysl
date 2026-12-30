@@ -1817,6 +1817,34 @@ call(() ->
 11
 ```
 
+**A line the block goes on after keeps its commas too**, whatever it is, since no statement can follow
+an argument: a `val` or `var` binding several names, a clause and its message, a list of `where` bounds,
+an `asm` block's `clobbers` and `preserves`.
+
+```sysl
+call(f: () -> int, n: int) -> int = f() + n
+
+println(call(() ->
+    val a, b = 1, 2
+    var i = 0
+
+    while i < 3
+        invariant i <= 3, "past the end"
+        i += 1
+
+    a + b + i, 4))
+```
+
+```output
+10
+```
+
+A line is the block's last wherever what follows could be the rest of an argument, so `clobbers "x9",
+"x10"` straight before the call's `)` ends the block at its comma and hands the call `"x10"`. The same
+goes for a next line that begins with `-x`, or with an `(x)` the argument could be called with. Two
+`clobbers` lines say the same thing with no comma. A binding of several names keeps its commas on the
+last line as well.
+
 **On a block's last line, `name = value` after a comma is the call's named argument.** `big, once = true`
 could be an assignment to two places, but where the line runs into the call's `)` it is the block's
 value and then the argument. More arguments may follow it, on that line or after a comma that ends it:
