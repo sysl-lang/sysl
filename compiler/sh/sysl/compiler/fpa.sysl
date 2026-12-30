@@ -170,6 +170,9 @@ struct Fpa
     // The bodies whose links were asked about once this one was made (`note_view_links`), each with all it calls.
     linked: Buf[string] = buf()
 
+    // Every body that was walked to answer that, the last time it was asked.
+    followed: Buf[string] = buf()
+
     // The analysis, which is alive for as long as anything asks this one a question.
     an(&self) -> &Analysis = self.owner.get().unwrap()
 end Fpa
@@ -366,17 +369,19 @@ private struct FCallees
     fx: &Fpa
     seen: Map[usize, bool]
     out: Buf[usize]
+    but: Map[usize, bool]
 end FCallees
 
-fpa_callees(fx: &Fpa, f: TFunc) -> Buf[usize]
-    val c: &FCallees = FCallees(fx, map(), buf())
+// `but` are calls by name, by node, that are not counted.
+fpa_callees(fx: &Fpa, f: TFunc, but: Map[usize, bool] = map()) -> Buf[usize]
+    val c: &FCallees = FCallees(fx, map(), buf(), but)
 
     walk_block_stmts(f.body, TWalk(false, e -> note_fpa_callees(c, e), w -> note_write_callee(c, w), s -> ()))
     c.out
 end fpa_callees
 
 private note_fpa_callees(c: &FCallees, e: TExpr)
-    note_fpa_callee(c, e)
+    if !c.but.has(node_id(e)) then note_fpa_callee(c, e)
 
     for x in fpa_hidden_calls(c.fx, e)
         note_fpa_callee(c, x)
@@ -4099,16 +4104,26 @@ end fpa_written
 // `module_calls` are the calls through a function pointer that are known to answer module storage's address.
 //
 // `allocated`, where it is given, follows what the program was given by something with no body here (`Fpa.foreign`).
-fpa_with_links(fx: &Fpa, names: Buf[string], module_calls: Map[usize, bool] = map(),
-               allocated: Option[Map[string, bool]] = None) -> &Fpa
+//
+// `unasked` are the calls of each of `names` that have no say in what is asked of it (`unasked_calls`). What only they
+// reach is left out, unless the body is itself reached by a call that is followed: then all it does is asked.
+fpa_with_links(fx: &Fpa, names: Buf[string], unasked: Map[string, Map[usize, bool]] = map(),
+               module_calls: Map[usize, bool] = map(), allocated: Option[Map[string, bool]] = None) -> &Fpa
     var taken: Buf[bool] = buf()
     var work: Buf[usize] = buf()
+
+    var named: Map[usize, bool] = map()
 
     for _ in 0..<fx.funcs.len()
         taken.push(false)
 
     for n in names
-        if fx.index.get(n) is Some(fi) then work.push(fi)
+        if fx.index.get(n) is Some(fi)
+            named.put(fi, true)
+
+            for c in fpa_callees(fx, fx.funcs[fi], unasked.get(n).unwrap_or(map()))
+                work.push(c)
+        end if
 
     while !work.is_empty()
         val fi = work[work.len() - 1]
@@ -4125,8 +4140,14 @@ fpa_with_links(fx: &Fpa, names: Buf[string], module_calls: Map[usize, bool] = ma
 
     var funcs: Buf[TFunc] = buf()
 
+    fx.followed = buf()
+
     for i in 0..<fx.funcs.len()
-        if taken[i] then funcs.push(fx.funcs[i])
+        if !taken[i] && !named.has(i) then continue
+
+        funcs.push(fx.funcs[i])
+        fx.followed.push(fx.funcs[i].name)
+    end for
 
     fpa_analyze(fx.an(), funcs, true, module_calls, allocated)
 end fpa_with_links
