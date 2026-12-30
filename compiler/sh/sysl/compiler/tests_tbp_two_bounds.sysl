@@ -1,0 +1,423 @@
+module sh.sysl.compiler
+@tests
+
+// **A type parameter bounded by one trait at two argument lists has the member of each**, and a call's
+// arguments choose between them where the body is written (`bound_choice.sysl`), as they choose among
+// the implementations at every instantiation (`member_call.sysl`'s `chosen_member`).
+//
+// The axes: what the argument is (typed, a literal, one with no type of its own, a sibling parameter, a
+// closure); the member's shape (a method, an associated function, one with type parameters of its own, a
+// property, a default left out); where the bounds stand (on a function, in a `where`, on a generic
+// struct, on an `impl`, through a trait that requires one); the trait (one at two argument lists, two
+// different traits); an operator, a subscript; the subject (a struct, a scalar, a generic instance); and
+// whether anything instantiates the body. Not covered: a trait object, which is formed at one argument
+// list and so has one member of a name -- one test holds that it is unchanged.
+
+private tbp_put() -> string = raw"""
+    trait Put[A]
+        put(self, a: A, xs: []int) -> string
+
+    struct P
+        n: int
+
+    impl Put[int] for P
+        put(self, a: int, xs: []int) -> string = s"int $a ${xs.len}"
+
+    impl Put[string] for P
+        put(self, a: string, xs: []int) -> string = s"string $a ${xs.len}"
+
+    """
+
+private tbp_prints(text: string, want: string)
+    if !azb_ready() then return
+
+    azb_prints(azb_main(text), want)
+end tbp_prints
+
+private tbp_refused(text: string, parts: []string, absent: []string)
+    if !azb_ready() then return
+
+    azb_refused_without(azb_main(text), parts, absent)
+end tbp_refused
+
+@test("each call reaches the bound whose member takes its arguments, in either order of the bounds")
+tbp_arguments_choose() = tbp_prints(tbp_put() + raw"""
+    f[T: Put[int] + Put[string]](t: T, xs: []int) -> string = t.put("s", xs) + ", " + t.put(1, xs)
+    g[T: Put[string] + Put[int]](t: T, xs: []int) -> string = t.put("s", xs) + ", " + t.put(1, xs)
+
+    println(f(P(0), [1, 2]))
+    println(g(P(0), []))
+    """, "string s 2, int 1 2\nstring s 0, int 1 0\n")
+
+@test("a where clause, a generic struct's parameter, an impl's and a method's own carry the pair alike")
+tbp_where_the_bounds_stand() = tbp_prints(tbp_put() + raw"""
+    struct Box[T: Put[int] + Put[string]]
+        v: T
+
+        both(self) -> string = self.v.put("s", []) + ", " + self.v.put(1, [])
+
+    struct Any[T]
+        v: T
+
+    trait Both
+        both(self) -> string
+
+    impl[T: Put[int] + Put[string]] Both for Any[T]
+        both(self) -> string = self.v.put("i", []) + ", " + self.v.put(2, [])
+
+    struct M
+        k: int
+
+        both[T: Put[int] + Put[string]](self, t: T) -> string = t.put("m", []) + ", " + t.put(self.k, [])
+
+    f[T](t: T) -> string where T: Put[int] + Put[string] = t.put("w", []) + ", " + t.put(4, [])
+
+    copied[T: Put[int] + Put[string]](t: T) -> string
+        val u = t
+        u.put("c", []) + ", " + u.put(5, [])
+
+    println(Box(P(0)).both())
+    println(Any(P(0)).both())
+    println(M(3).both(P(0)))
+    println(f(P(0)))
+    println(copied(P(0)))
+    """, "string s 0, int 1 0\nstring i 0, int 2 0\nstring m 0, int 3 0\nstring w 0, int 4 0\n" +
+         "string c 0, int 5 0\n")
+
+@test("an associated function is chosen by its arguments as a method is")
+tbp_associated() = tbp_prints(raw"""
+    trait Make[A]
+        make(a: A) -> Self
+
+    struct P
+        s: string
+
+    impl Make[int] for P
+        make(a: int) -> P = P(s"int $a")
+
+    impl Make[string] for P
+        make(a: string) -> P = P(s"string $a")
+
+    two[T: Make[int] + Make[string]]() -> (T, T) = (T.make("x"), T.make(3))
+
+    val made: (P, P) = two[P]()
+
+    println(made.0.s + ", " + made.1.s)
+    """, "string x, int 3\n")
+
+@test("the result has the chosen member's type, checked in the body")
+tbp_result_type() = tbp_prints(raw"""
+    trait Conv[A, B]
+        conv(self, a: A) -> B
+
+    struct P
+        n: int
+
+    impl Conv[int, string] for P
+        conv(self, a: int) -> string = s"<$a>"
+
+    impl Conv[string, int] for P
+        conv(self, a: string) -> int = int(a.len)
+
+    f[T: Conv[int, string] + Conv[string, int]](t: T) -> int = t.conv(t.conv(12)) + t.conv("abc") * 10
+
+    println(f(P(0)))
+    """, "34\n")
+
+@test("a literal and an argument with no type of its own are read at each bound's parameter")
+tbp_untyped_arguments() = tbp_prints(raw"""
+    trait Put[A]
+        put(self, a: A) -> string
+
+    struct P
+        n: int
+
+    impl Put[[]int] for P
+        put(self, a: []int) -> string = "list"
+
+    impl Put[Option[int]] for P
+        put(self, a: Option[int]) -> string = "option"
+
+    impl Put[long] for P
+        put(self, a: long) -> string = "long"
+
+    impl Put[real] for P
+        put(self, a: real) -> string = "real"
+
+    f[T: Put[Option[int]] + Put[[]int]](t: T) -> string = t.put([]) + " " + t.put(None) + " " + t.put([1])
+    g[T: Put[real] + Put[long]](t: T) -> string = t.put(4567890123) + " " + t.put(1.5)
+    h[T: Put[string] + Put[long]](t: T) -> string = t.put(1)
+
+    println(f(P(0)), g(P(0)))
+    """, "list option list long real\n")
+
+@test("bounds written over sibling parameters are chosen between by those parameters")
+tbp_sibling_parameters() = tbp_prints(tbp_put() + raw"""
+    f[T: Put[U] + Put[V], U, V](t: T, u: U, v: V) -> string = t.put(v, []) + ", " + t.put(u, [])
+    g[T: Put[U] + Put[string], U](t: T, u: U) -> string = t.put("k", []) + ", " + t.put(u, [])
+
+    println(f(P(0), 7, "v"))
+    println(f(P(0), 7, 8))
+    println(g(P(0), 9))
+    println(g(P(0), "u"))
+    """, "string v 0, int 7 0\nint 8 0, int 7 0\nstring k 0, int 9 0\nstring k 0, string u 0\n")
+
+@test("a pair reached through the traits the bounds require is the same pair")
+tbp_through_required_traits() = tbp_prints(tbp_put() + raw"""
+    trait Named: Put[string]
+        tag(self) -> int
+
+    trait Counted: Put[int]
+        count(self) -> int
+
+    impl Named for P
+        tag(self) -> int = 1
+
+    impl Counted for P
+        count(self) -> int = 2
+
+    f[T: Named + Counted](t: T) -> string = t.put("a", []) + ", " + t.put(t.tag(), [])
+    g[T: Named + Put[int]](t: T) -> string = t.put("b", []) + ", " + t.put(3, [])
+
+    // One promise reached twice is one candidate.
+    h[T: Named + Put[string]](t: T) -> string = t.put("c", [])
+
+    println(f(P(0)))
+    println(g(P(0)))
+    println(h(P(0)))
+    """, "string a 0, int 1 0\nstring b 0, int 3 0\nstring c 0\n")
+
+@test("two different traits declaring one name are chosen between by the arguments too")
+tbp_two_traits() = tbp_prints(raw"""
+    trait A
+        go(self, n: int) -> string
+
+    trait B
+        go(self, s: string) -> string
+
+    trait C
+        make(n: int) -> int
+
+    trait D
+        make(self) -> int
+
+    struct P
+        n: int
+
+    impl A for P
+        go(self, n: int) -> string = "A"
+
+    impl B for P
+        go(self, s: string) -> string = "B"
+
+    impl C for P
+        make(n: int) -> int = n
+
+    impl D for P
+        make(self) -> int = self.n
+
+    f[T: A + B](t: T) -> string = t.go("s") + t.go(1)
+    g[T: C + D](t: T) -> int = T.make(40) + t.make()
+
+    println(f(P(2)), g(P(2)))
+    """, "BA 42\n")
+
+@test("a member with type parameters of its own, and one with a default, are weighed as calls")
+tbp_own_parameters_and_defaults() = tbp_prints(raw"""
+    trait Mix[A]
+        mix[B](self, a: A, b: B) -> string
+        pad(self, a: A, n: int = 7) -> string
+
+    struct P
+        n: int
+
+    impl Mix[int] for P
+        mix[B](self, a: int, b: B) -> string = "int"
+        pad(self, a: int, n: int = 7) -> string = s"int $n"
+
+    impl Mix[string] for P
+        mix[B](self, a: string, b: B) -> string = "string"
+        pad(self, a: string, n: int = 7) -> string = s"string $n"
+
+    f[T: Mix[int] + Mix[string]](t: T) -> string =
+        t.mix("a", true) + " " + t.mix(1, true) + " " + t.mix[real]("a", 1.0) + " " + t.pad("a") + " " +
+            t.pad(1, 2)
+
+    println(f(P(0)))
+    """, "string int string string 7 int 2\n")
+
+@test("an operator and a subscript through two bounds of their trait are chosen by the operand")
+tbp_operators() = tbp_prints(raw"""
+    struct E
+        v: int
+
+    impl Mul[long, string] for E
+        mul(self, k: long) -> string = s"long $k"
+
+    impl Mul[real, string] for E
+        mul(self, k: real) -> string = s"real $k"
+
+    impl Index[int, string] for E
+        index(self, k: int) -> string = s"int $k"
+
+    impl Index[string, string] for E
+        index(self, k: string) -> string = s"string $k"
+
+    f[T: Mul[long, string] + Mul[real, string]](t: T, n: long, x: real) -> string =
+        (t * n) + ", " + (t * x) + ", " + (t * 2.5) + ", " + (t * 4567890123)
+
+    g[T: Index[int, string] + Index[string, string]](t: T) -> string = t["k"] + ", " + t[3]
+
+    println(f(E(0), 3, 0.5))
+    println(g(E(0)))
+    """, "long 3, real 0.5, real 2.5, long 4567890123\nstring k, int 3\n")
+
+@test("a scalar and a generic instance meet the pair as a struct does")
+tbp_other_subjects() = tbp_prints(raw"""
+    trait Put[A]
+        put(self, a: A) -> string
+
+    struct Box[E]
+        v: E
+
+    impl Put[bool] for int
+        put(self, a: bool) -> string = "int bool"
+
+    impl Put[string] for int
+        put(self, a: string) -> string = "int string"
+
+    impl[E] Put[bool] for Box[E]
+        put(self, a: bool) -> string = "box bool"
+
+    impl[E] Put[string] for Box[E]
+        put(self, a: string) -> string = "box string"
+
+    f[T: Put[bool] + Put[string]](t: T) -> string = t.put("s") + ", " + t.put(true)
+
+    println(f(1))
+    println(f(Box(1.5)))
+    """, "int string, int bool\nbox string, box bool\n")
+
+@test("an object is formed at one argument list and calls that one's member")
+tbp_objects_unchanged() = tbp_prints(tbp_put() + raw"""
+    f(a: &Put[int], b: &Put[string]) -> string = a.put(1, []) + ", " + b.put("o", [])
+
+    println(f(P(0), P(0)))
+    """, "int 1 0, string o 0\n")
+
+// -- what is refused --------------------------------------------------------------------------------
+
+private tbp_into() -> string = raw"""
+    trait Into[R]
+        into(self) -> R
+
+    trait Size[R]
+        size: int
+
+    """
+
+@test("a call nothing in tells the bounds apart is refused where it is written, naming both")
+tbp_ambiguous()
+    val why = "'into' on T comes from the bounds 'Into[string]' and 'Into[bool]', and nothing in the call " +
+              "says which was meant"
+
+    // Nothing instantiates the body, and an expected result tells the two apart no more than it does on
+    // a concrete type.
+    tbp_refused(tbp_into() + raw"""
+        f[T: Into[string] + Into[bool]](t: T) -> string
+            val s: string = t.into()
+            s
+
+        println(1)
+        """, [why], [])
+
+    // The instantiation does not say it again.
+    tbp_refused(tbp_into() + raw"""
+        struct P
+            n: int
+
+        impl Into[string] for P
+            into(self) -> string = "s"
+
+        impl Into[bool] for P
+            into(self) -> bool = true
+
+        f[T: Into[string] + Into[bool]](t: T) -> string = t.into()
+
+        println(f(P(0)))
+        """, [why], ["implementations of one trait"])
+
+    // A property has no arguments to choose by.
+    tbp_refused(tbp_into() + raw"""
+        f[T: Size[int] + Size[bool]](t: T) -> int = t.size
+
+        println(1)
+        """, ["'size' on T comes from the bounds 'Size[int]' and 'Size[bool]', and nothing in the call says " +
+              "which was meant"], [])
+end tbp_ambiguous
+
+@test("two different traits promising one signature are refused at the definition")
+tbp_ambiguous_traits() = tbp_refused(raw"""
+    trait A
+        pick() -> int
+
+    trait B
+        pick() -> int
+
+    f[T: A + B]() -> int = T.pick()
+
+    println(1)
+    """, ["'pick' on T comes from the bounds 'A' and 'B', and nothing in the call says which was meant"], [])
+
+@test("an argument no bound's member takes is refused, naming the bounds")
+tbp_none_takes()
+    val from = "'put' on T comes from the bounds 'Put[int]' and 'Put[string]'"
+
+    tbp_refused(tbp_put() + raw"""
+        f[T: Put[int] + Put[string]](t: T) -> string = t.put(true, [1])
+
+        println(1)
+        """, [from + ", and none of them takes (bool, "], [])
+
+    tbp_refused(tbp_put() + raw"""
+        f[T: Put[int] + Put[string]](t: T) -> string = t.put(true, [1])
+
+        println(f(P(0)))
+        """, [from + ", and none of them takes (bool, "], ["implementations of one trait"])
+
+    // A sibling parameter is no `int` and no `string`, whatever it is instantiated at.
+    tbp_refused(tbp_put() + raw"""
+        f[T: Put[int] + Put[string], U](t: T, u: U) -> string = t.put(u, [1])
+
+        println(f(P(0), 1))
+        """, [from + ", and none of them takes (U, "], [])
+
+    tbp_refused(tbp_put() + raw"""
+        f[T: Put[int] + Put[string]](t: T) -> string = t.put("s")
+
+        println(1)
+        """, [from + ", and none of them takes (string)"], [])
+end tbp_none_takes
+
+@test("an argument given by name chooses no bound, as it chooses no implementation")
+tbp_named_argument() = tbp_refused(tbp_put() + raw"""
+    f[T: Put[int] + Put[string]](t: T) -> string = t.put(a = "s", xs = [])
+
+    println(f(P(0)))
+    """, ["'put' on T comes from the bounds 'Put[int]' and 'Put[string]', and which is meant is read off the " +
+          "arguments as written — so an argument given by name leaves nothing to tell them apart"],
+    ["implementations of one trait"])
+
+@test("a name nothing declares among the arguments is still told")
+tbp_undefined_argument() = tbp_refused(tbp_put() + raw"""
+    f[T: Put[int] + Put[string]](t: T) -> string = t.put(gone, [])
+
+    println(f(P(0)))
+    """, ["gone"], [])
+
+@test("an operand between two bounds of one operator is refused as it is on the type")
+tbp_operator_ambiguous() = tbp_refused(raw"""
+    f[T: Mul[long, T] + Mul[i128, T]](t: T, k: bool) -> T = t * k
+
+    println(1)
+    """, ["'*'"], [])

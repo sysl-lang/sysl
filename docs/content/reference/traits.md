@@ -3147,8 +3147,7 @@ rule, which the language does not have.
 **A bound says which implementation a generic body means.** `[T: Into[string]]` promises the
 `Into[string]` block, so at a type that is `Into[bool]` as well, the body's `x.into()` is that
 block's member. The bound's arguments are read where the body is instantiated, so `[T: Into[U], U]`
-means the block at whatever `U` became. A body bounded by both, `[T: Into[string] + Into[bool]]`,
-promises both, and its `x.into()` is refused as the same call on the type itself would be:
+means the block at whatever `U` became:
 
 ```sysl
 trait Into[R]
@@ -3171,6 +3170,50 @@ println(named(P(true)), flag(P(false)))
 
 ```output
 p false
+```
+
+**A body bounded by one trait at two argument lists has the member of each**, and the arguments of a
+call choose between them as they do on the type itself. The choice is made where the body is written,
+against the signatures the bounds promise. It is the same for an associated function (`T.make(3)`), for
+an operator or a subscript, for a promise reached through a trait a bound requires, and for two
+different traits that declare one name:
+
+```sysl
+trait Put[A]
+    put(self, a: A) -> string
+
+struct Log
+    name: string
+
+impl Put[int] for Log
+    put(self, a: int) -> string = s"${self.name}: number $a"
+
+impl Put[string] for Log
+    put(self, a: string) -> string = s"${self.name}: text $a"
+
+both[T: Put[int] + Put[string]](t: T) -> string = t.put("s") + ", " + t.put(1)
+
+println(both(Log("log")))
+```
+
+```output
+log: text s, log: number 1
+```
+
+A call whose arguments say nothing of which bound was meant is refused there, whether or not anything
+instantiates the body. The result a call is wanted at is not an argument and chooses nothing:
+
+```sysl
+trait Into[R]
+    into(self) -> R
+
+both[T: Into[string] + Into[bool]](x: T) -> string = x.into()
+
+println("done")
+```
+
+```error
+'into' on T comes from the bounds 'Into[string]' and 'Into[bool]', and nothing in the call says which was meant
 ```
 
 One limit follows from distinguishing several implementations inside one namespace: **a property
