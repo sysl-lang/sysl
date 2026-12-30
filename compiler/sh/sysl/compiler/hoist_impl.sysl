@@ -62,10 +62,10 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
 
     block.trait_name = key.unwrap()
     block.methods = pair_setters(a, scope,
-                                 taken_from_trait(a, key.unwrap(), tr,
+                                 taken_from_trait(a, scope, key.unwrap(), tr,
                                                   opened_results(a, scope, key.unwrap(), tr, block)),
                                  written_subject(block),
-                                 tr.methods)
+                                 taken_properties(a, scope, key.unwrap(), tr))
 
     // A setter with no property to write has been told so, at the setter, and the block ends with
     // it: read on, the same member would be reported again as one the trait does not declare.
@@ -631,7 +631,7 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
 
         refuse_impl_defaults(a, scope, block.trait_name, item)
         refuse_added_condition(a, scope, block.trait_name, tr, item)
-        supplied.push(with_trait_marks(tr, with_trait_defaults(tr, item)))
+        supplied.push(with_trait_marks(tr, with_trait_defaults(a, scope, key.unwrap(), tr, item)))
 
     for item in inherited
         supplied.push(item)
@@ -2611,7 +2611,13 @@ end refuse_added_condition
 // An `impl` may declare none of its own -- a call through an object has no implementation to read one
 // off, so the trait is the only place they can be written -- which is what makes this a copy rather
 // than a merge, and what leaves nothing to decide when the two disagree.
-private with_trait_defaults(tr: TraitDecl, im: MethodDecl) -> MethodDecl
+//
+// **Each is the trait's text, so it is read in the trait's file** (`ReadAt`), with the trait's
+// parameters under the names the trait wrote (`trait_terms`), whatever the block's file means by one
+// of them. A literal names nothing and is left as it is, and so is every default where the two files
+// are one and no name is shared.
+private with_trait_defaults(a: &Analysis, scope: Scope, trait_key: string, tr: TraitDecl,
+                            im: MethodDecl) -> MethodDecl
     val tm = trait_method(tr, im.name)
 
     if tm.is_none() || tm.unwrap().params.len() != im.params.len() then return im
@@ -2623,18 +2629,32 @@ private with_trait_defaults(tr: TraitDecl, im: MethodDecl) -> MethodDecl
 
     if !any then return im
 
+    val shared = !known_there(a, scope, tr.tparams).is_empty()
+    val apart = trait_scope_of(a, trait_key).src.name != scope.src.name
     var out = im
     var ps: Buf[Param] = buf()
 
     for i in 0..<im.params.len()
         val p = im.params[i]
+        val given = tm.unwrap().params[i].default.map(d -> default_from_trait(trait_key, d, shared, apart))
 
-        ps.push(Param(p.span, p.name, p.typ, p.vis, tm.unwrap().params[i].default, p.by_name,
+        ps.push(Param(p.span, p.name, p.typ, p.vis, given, p.by_name,
                       p.rest))
 
     out.params = ps
     out
 end with_trait_defaults
+
+// A trait's default as a block's member carries it: `shared` says the block's file means something of
+// its own by one of the trait's parameters, and `apart` that the two were written in two files.
+private default_from_trait(trait_key: string, d: Expr, shared: bool, apart: bool) -> Expr
+    val reads = *d.kind match
+        IntLit(_, _, _) | BoolLit(_) | CharLit(_) | StrLit(_) -> false
+        Lambda(_, _, _) -> shared
+        _ -> shared || apart
+
+    if reads then expr(d.span, ReadAt(trait_key, d)) else d
+end default_from_trait
 
 // One of an `impl` block's methods, carrying the trait's `@views(self)`: the view a member the trait
 // marks answers is borrowed from its receiver whichever way the member is reached, so a call on the

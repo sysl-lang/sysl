@@ -523,25 +523,69 @@ member_function_named(cx: &Analyzer, e: Expr) -> Option[MethodDecl]
     m
 end member_function_named
 
-// The member of that name the type in front of the dot has: filed under its key, or -- for a type
-// parameter -- promised by one of its bounds, whose call `T.f(…)` reaches each instantiation's own.
+// The first member of that name the type in front of the dot has.
 private member_function_decl(cx: &Analyzer, receiver: Expr, name: string) -> Option[MethodDecl]
+    val held = member_function_decls(cx, receiver, name)
+
+    if held.is_empty() then None else Some(held[0])
+end member_function_decl
+
+// The members of that name the type in front of the dot has: those filed under its key, or -- for a
+// type parameter -- those its bounds promise, whose call `T.f(…)` reaches each instantiation's own.
+private member_function_decls(cx: &Analyzer, receiver: Expr, name: string) -> Buf[MethodDecl]
     val generic = written_on_generic_type(cx, receiver).is_some() || generic_type_head(cx, receiver).is_some()
     val ty = if generic then None else subject_named(cx, receiver)
+    var out: Buf[MethodDecl] = buf()
 
     if ty.is_some()
         ty.unwrap() match
             Abstract(_, bounds) ->
-                val found = bound_member(cx.an, ty.unwrap(), bounds, name)
+                for found in bound_members(cx.an, ty.unwrap(), bounds, name)
+                    out.push(found.2)
 
-                return if found.is_some() then Some(found.unwrap().2) else None
+                return out
             _ -> ()
     end if
 
     val owner = member_function_owner(cx, receiver, name)
 
-    if owner.is_none() then None else member_at(cx.an, owner.unwrap(), name)
-end member_function_decl
+    if owner.is_none() then return out
+
+    val first = member_at(cx.an, owner.unwrap(), name)
+
+    if first.is_some() then out.push(first.unwrap())
+
+    val alts = cx.an.tables.members.alts.get(member_key_of(owner.unwrap(), name))
+
+    if alts.is_none() then return out
+
+    for filed in alts.unwrap()
+        val m = if filed == name then None else member_at(cx.an, owner.unwrap(), filed)
+
+        if m.is_some() then out.push(m.unwrap())
+    end for
+
+    out
+end member_function_decls
+
+// The one of a type's members of this name a callable of these parameters means. A method takes its
+// receiver first, so where a method and an associated function share the name the first parameter says
+// which, and the call the value makes chooses among those of that shape by the rest.
+private member_function_meant(cx: &Analyzer, e: Expr, params: Buf[Type]) -> MethodDecl
+    val (receiver, name) = member_head(e)
+    val held = member_function_decls(cx, receiver, name)
+
+    for m in held
+        val mode = m.recv_mode()
+
+        if mode.is_some() && !params.is_empty() && params[0] != Unknown &&
+                receiver_mismatch(cx, e, mode.unwrap(), params[0]) == "" then return m
+
+    for m in held
+        if m.recv_mode().is_none() then return m
+
+    held[0]
+end member_function_meant
 
 // The key a type written in front of a member's dot files its members under: a generic type's, with
 // its arguments written or not, or the one a declared type, an alias or a scalar answers. A type
@@ -577,7 +621,7 @@ end member_function_owner
 // parameter's `T.f` is the member its bound promises, called at each instantiation as `T.f(…)` is.
 member_function_value(cx: &Analyzer, e: Expr, expected: Type) -> TExpr
     val want = callable_signature(cx.an, expected).unwrap()
-    val decl = member_function_named(cx, e).unwrap()
+    val decl = member_function_meant(cx, e, want.0)
     val at = anchor_of(e)
     val written = member_written(cx, e)
     val mode = decl.recv_mode()

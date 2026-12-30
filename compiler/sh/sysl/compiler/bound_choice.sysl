@@ -1,0 +1,203 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// Which of a type parameter's bounds a call means, where several of them declare a member of its name.
+//
+// **Each bound's member is a candidate, and the call's arguments choose among them**, by the rule the
+// members of a concrete type are chosen by (`member_call.sysl`'s `chosen_member`): in a body bounded
+// `[T: Put[int] + Put[string]]`, `t.put("s")` is `Put[string]`'s. The two have to agree, because an
+// instantiation makes the same choice again among the implementations the bounds promised.
+
+// A member one of a parameter's bounds declares: the bound -- or the trait it requires -- that names
+// it, the substitution its signature is read under, and the declaration.
+type BoundMember = (Bound, Buf[Binding], MethodDecl)
+
+// What every refusal of a choice between bounds says after its subject, which is how an instantiation
+// knows the call was refused where the body was written (`choice_fault`).
+private val AMONG_BOUNDS = " comes from the bounds "
+
+// The one member a call means, or nothing where the bounds do not settle it, which is said here.
+//
+// `receiver` is the value a method is called on, and nothing for `T.make(…)`: a member taking a
+// receiver and one taking none are told apart by the spelling, as they are on a concrete type.
+// `read` makes the call through one candidate, which is how a member with type parameters of its own
+// is weighed: nothing says what those are until the call has solved them.
+chosen_bound(cx: &Analyzer, span: Span, subject: Type, name: string, found: Buf[BoundMember],
+             args: Buf[Expr], has_receiver: bool, targs: Buf[Expr],
+             read: &Fn(BoundMember) -> TExpr) -> Option[BoundMember]
+    if found.len() == 1 then return Some(found[0])
+
+    val cands = taking_list(of_kind(found, has_receiver), targs.len())
+
+    if cands.len() == 1 then return Some(cands[0])
+
+    val from = s"'${source_member_name(name)}' on ${type_show(subject)}$AMONG_BOUNDS${bounds_named(cands)}"
+
+    // Which is meant is read off the arguments in the order they were written, so a name -- a refusal
+    // to say what an argument's position is -- leaves nothing to choose by.
+    for arg in args
+        *arg.kind match
+            NamedArg(_, _) ->
+                cx.an.bound_fault(cx.scope, arg.span, s"$from, and which is meant is read off the arguments " +
+                                  "as written — so an argument given by name leaves nothing to tell " +
+                                  "them apart. Write them in declared order")
+                read_all_beside_unknown(cx, args)
+                return None
+            _ -> ()
+
+    val arg_tys = trial_arg_types(cx, args)
+    var solved = false
+
+    for cand in cands
+        if !cand.2.tparams.is_empty() then solved = true
+
+    var fits: Buf[BoundMember] = buf()
+    var fitted: Buf[Buf[Type]] = buf()
+    var declared: Buf[usize] = buf()
+    var generic: Buf[bool] = buf()
+
+    for cand in cands
+        val params = bound_accepts(cx, cand, args, has_receiver, solved, read)
+
+        if params.is_none() then continue
+
+        fits.push(cand)
+        fitted.push(one_an_argument(params.unwrap(), args.len()))
+        declared.push(cand.2.params.len())
+        generic.push(!cand.2.tparams.is_empty())
+    end for
+
+    if fits.len() == 1 then return Some(fits[0])
+
+    if fits.is_empty()
+        // An argument whose type is still open here is one an instantiation weighs.
+        for i in 0..<args.len()
+            if arg_tys[i].is_none() && reads_open(cx, args[i])
+                read_all_beside_unknown(cx, args)
+                return None
+            end if
+
+        cx.an.bound_fault(cx.scope, span, s"$from, and none of them takes (${shown_args(arg_tys)}) — " +
+                          "write the argument at the type of the bound that was meant")
+        read_all_beside_unknown(cx, args)
+        return None
+    end if
+
+    val chosen = settled_at(cx, declared, generic, fitted, args, natural_types(cx, args))
+
+    if chosen.len() == 1 then return Some(fits[chosen[0]])
+
+    var tied: Buf[BoundMember] = buf()
+
+    for i in chosen
+        tied.push(fits[i])
+
+    cx.an.bound_fault(cx.scope, span, s"'${source_member_name(name)}' on ${type_show(subject)}$AMONG_BOUNDS" +
+                      s"${bounds_named(if tied.is_empty() then fits else tied)}, and nothing in the " +
+                      s"call says which was meant${element_note(cx, fitted, args, arg_tys)}")
+    None
+end chosen_bound
+
+// Records an instantiation's refusal of a choice between members, unless the body it instantiates was
+// refused that choice where it was written: it is the same call, and the reader has been told.
+choice_fault(cx: &Analyzer, span: Span, message: string)
+    if !cx.an.said_at(cx.scope, span, AMONG_BOUNDS) then cx.fault(span, message)
+end choice_fault
+
+// The candidates the call's spelling reaches: those taking a receiver, or those taking none. All of
+// them where it reaches neither, so the refusal is the one that names the kind.
+private of_kind(found: Buf[BoundMember], has_receiver: bool) -> Buf[BoundMember]
+    var kept: Buf[BoundMember] = buf()
+
+    for item in found
+        if item.2.recv_mode().is_some() == has_receiver then kept.push(item)
+
+    if kept.is_empty() then found else kept
+end of_kind
+
+// The candidates that best take a written list of `count` type arguments, and all of them where no
+// list was written or none takes it.
+private taking_list(cands: Buf[BoundMember], count: usize) -> Buf[BoundMember]
+    var most = 0
+
+    if count > 0
+        for item in cands
+            most = most.max(list_fit(item.2, count))
+
+    if most == 0 then return cands
+
+    var out: Buf[BoundMember] = buf()
+
+    for item in cands
+        if list_fit(item.2, count) == most then out.push(item)
+
+    out
+end taking_list
+
+// The parameter types one bound's member takes a call's arguments at, or nothing where it does not
+// take them -- `member_call.sysl`'s `member_accepts`, asked of a signature rather than of a block.
+private bound_accepts(cx: &Analyzer, cand: BoundMember, args: Buf[Expr], has_receiver: bool, solved: bool,
+                      read: &Fn(BoundMember) -> TExpr) -> Option[Buf[Type]]
+    val m = cand.2
+    var params: Buf[Type] = buf()
+
+    if !m.tparams.is_empty()
+        val tried = begin_trial(cx)
+        val made = read(cand)
+        val said = refused_or_kept_since(cx, tried)
+
+        discard_trial(cx, tried)
+
+        if said then return None
+
+        *made.kind match
+            TCall(_, ts, _, _) ->
+                for i in (if has_receiver then usize(1) else 0)..<ts.len()
+                    params.push(texpr_type(ts[i]))
+            _ -> return None
+
+        return Some(params)
+    end if
+
+    val scope = trait_scope_of(cx.an, cand.0.name)
+    var least: usize = 0
+
+    for param in m.params
+        params.push(resolve_type(cx.an, scope, param.typ, cand.1))
+
+        if param.default.is_none() then least += 1
+    end for
+
+    if args.len() < least || (args.len() > params.len() && !m.variadic) then return None
+
+    for i in 0..<params.len()
+        if i >= args.len() || params[i] == Unknown then continue
+
+        // Between the implementations of traits a closure says nothing, and the other arguments decide.
+        if !solved && declines(args[i]) then continue
+        if !reads_at(cx, args[i], params[i]) then return None
+    end for
+
+    Some(params)
+end bound_accepts
+
+// Whether an argument reads, with nothing said, to a type that is still open.
+private reads_open(cx: &Analyzer, e: Expr) -> bool
+    val tried = begin_trial(cx)
+    val t = type_expr(cx, e, None)
+    val said = refused_or_kept_since(cx, tried)
+
+    discard_trial(cx, tried)
+    !said && texpr_type(t) == Unknown
+end reads_open
+
+private bounds_named(cands: Buf[BoundMember]) -> string
+    var shown: Buf[string] = buf()
+
+    for item in cands
+        shown.push(s"'${item.0.show()}'")
+
+    conjoin(shown)
+end bounds_named

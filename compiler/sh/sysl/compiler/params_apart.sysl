@@ -20,17 +20,123 @@ import sysl.buf.{Buf, buf}
 // The name a block's parameter goes by inside a copied default that declares one of the same name.
 private apart_spelling(name: string) -> string = s"${ModuleSep}own_$name"
 
+// **A trait and a block that implements it are two authors, and neither one's names mean anything in
+// what the other wrote.** Three more meetings are kept apart here:
+//
+// - **the trait's parameters, in a member the block wrote** (`written_home_apart`): `impl Get[int,
+//   string] for B` of a `trait Get[A, B]` names the type `B`, whose `self` is no `string`;
+// - **the block's parameters, in a default the trait wrote** (`default_home_apart`): an `impl[T]`
+//   gives nothing to a default that names a type `T` of its own file;
+// - **what the block wrote, in a default's copy** (`subject_type_of`, `block_bounds_apart`): its
+//   subject and its bounds are read without the trait's parameters.
+
+// The name a trait's parameter goes by in what a block's member takes from the trait as written,
+// where the block's file has a meaning of its own for the parameter's.
+private taken_spelling(name: string) -> string = s"${ModuleSep}of_$name"
+
+// The bindings of a member the block wrote, as the trait's own text reads them: each trait's parameter
+// that goes by another spelling there is bound under its own name, ahead of everything else.
+trait_terms(subst: Buf[Binding]) -> Buf[Binding]
+    val prefix = taken_spelling("")
+    var out: Buf[Binding] = buf()
+
+    for item in subst
+        if is_taken_spelling(item.name) then
+            out.push(Binding(item.name[prefix.bytes.len..<item.name.bytes.len], item.ty))
+
+    if out.is_empty() then subst else joined_bindings(out, subst)
+end trait_terms
+
+// Whether a binding's name is one `taken_spelling` made, which no reader wrote.
+is_taken_spelling(name: string) -> bool = name.starts_with(taken_spelling(""))
+
+// Those of `names` that mean something in a file: a type, a function, a variant, storage or a module.
+known_there(a: &Analysis, scope: Scope, names: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if names.is_empty() then return out
+
+    val cx = analyzer_for(a, scope)
+
+    for name in names
+        if reaches_a_type(a, scope, name) || reaches_a_value(cx, name) || scope.imports.module_as(name).is_some() then
+            out.push(name)
+
+    out
+end known_there
+
+// The names `taken_spelling` gives each of these.
+taken_spellings(names: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for name in names
+        out.push(taken_spelling(name))
+
+    out
+end taken_spellings
+
+// The names of a set of bindings.
+binding_names(subst: Buf[Binding]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for item in subst
+        out.push(item.name)
+
+    out
+end binding_names
+
+// The home a member the block wrote is lowered under. A trait's parameter whose name means something
+// to the block -- a declaration its file reaches (`known`), or a parameter of the member's own -- is
+// bound only under the spelling a type taken from the trait names it by.
+written_home_apart(home: MemberHome, known: Buf[string], m: MethodDecl) -> MemberHome
+    var at = home
+    var outer: Buf[Binding] = buf()
+    var opened: Buf[Binding] = buf()
+
+    for item in home.outer
+        val own = holds_string(known, item.name) || holds_string(m.tparams, item.name)
+
+        outer.push(Binding(if own then taken_spelling(item.name) else item.name, item.ty))
+
+    for item in home.opened
+        val own = holds_string(known, item.name) || holds_string(m.tparams, item.name)
+
+        opened.push(Binding(if own then taken_spelling(item.name) else item.name, item.ty))
+
+    at.outer = outer
+    at.opened = opened
+    at
+end written_home_apart
+
+// What the implementing type a member was lowered for is, its subject read in the block's own terms:
+// the trait's parameters mean nothing there.
+subject_type_of(a: &Analysis, scope: Scope, member: string, subject: TypeRef, subst: Buf[Binding]) -> Type
+    val of_trait = a.tables.members.selves.get(member)
+
+    if of_trait.is_none() then return resolve_type(a, scope, subject, subst)
+
+    val trait_names = binding_names(of_trait.unwrap())
+    var own: Buf[Binding] = buf()
+
+    for item in subst
+        if item.name == "Self" || !holds_string(trait_names, item.name) then own.push(item)
+
+    resolve_type(a, scope, subject, own)
+end subject_type_of
+
 // The home a default of `m`'s parameters is copied under: `home` itself where no name is shared.
-default_home_apart(a: &Analysis, home: MemberHome, m: MethodDecl) -> MemberHome
+// `written_in` is the trait's file, whose own declarations the default's names mean.
+default_home_apart(a: &Analysis, home: MemberHome, m: MethodDecl, written_in: Scope) -> MemberHome
+    val there = known_there(a, written_in, home.tparams)
     var from: Buf[string] = buf()
     var to: Buf[string] = buf()
 
     for tparam in home.tparams
-        if holds_string(m.tparams, tparam)
+        if holds_string(m.tparams, tparam) || holds_string(there, tparam)
             from.push(tparam)
             to.push(apart_spelling(tparam))
 
-    if from.is_empty() then return home
+    if from.is_empty() then return block_bounds_apart(a, home, home)
 
     var at = home
     var bounds: Buf[NamedBounds] = buf()
@@ -80,17 +186,40 @@ default_home_apart(a: &Analysis, home: MemberHome, m: MethodDecl) -> MemberHome
 
     at.outer = outer
     at.opened = opened
-    at
+    block_bounds_apart(a, at, home)
 end default_home_apart
 
-private apart_name(name: string, from: Buf[string], to: Buf[string]) -> string
+// The same home with each type the block's bounds and value parameters name spelled by its key, where
+// one is spelled as a trait's parameter: the copy is read with those parameters bound.
+private block_bounds_apart(a: &Analysis, at: MemberHome, home: MemberHome) -> MemberHome
+    val trait_names = binding_names(home.outer)
+    var shared = false
+
+    for item in at.bounds
+        for bound in item.bounds
+            if bound.args.any(t -> ref_mentions(t, trait_names)) then shared = true
+
+    for item in at.tvalues
+        if ref_mentions(item.typ, trait_names) then shared = true
+
+    if !shared then return at
+
+    var out = at
+    val block = TakenFrom("", home.scope, at.tparams, buf(), buf())
+
+    out.bounds = keyed_named_bounds(a, block, at.bounds)
+    out.tvalues = keyed_bindings(a, block, at.tvalues)
+    out
+end block_bounds_apart
+
+apart_name(name: string, from: Buf[string], to: Buf[string]) -> string
     for i in 0..<from.len()
         if from[i] == name then return to[i]
 
     name
 end apart_name
 
-private apart_names(names: Buf[string], from: Buf[string], to: Buf[string]) -> Buf[string]
+apart_names(names: Buf[string], from: Buf[string], to: Buf[string]) -> Buf[string]
     var out: Buf[string] = buf()
 
     for name in names
@@ -156,7 +285,7 @@ private apart_ref(t: TypeRef, from: Buf[string], to: Buf[string]) -> TypeRef = *
 // A written count or value argument, looked into exactly as far as its form is read
 // (`resolve_type.sysl`'s `names_stand_in`): an operator's operands, a comparison's, a call's arguments
 // and an `if`'s condition and branches.
-private apart_expr(e: Expr, from: Buf[string], to: Buf[string]) -> Expr = *e.kind match
+apart_expr(e: Expr, from: Buf[string], to: Buf[string]) -> Expr = *e.kind match
     Ident(n) -> expr(e.span, Ident(apart_name(n, from, to)))
     Unary(op, operand) -> expr(e.span, Unary(op, apart_expr(operand, from, to)))
     Binary(op, l, r) -> expr(e.span, Binary(op, apart_expr(l, from, to), apart_expr(r, from, to)))
