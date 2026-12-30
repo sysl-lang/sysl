@@ -1,0 +1,743 @@
+module sh.sysl.compiler
+@tests
+
+// **An object of a generic trait whose requirement is written over the trait's own parameters**:
+// `&Get[string, int]` where `trait Get[A, B]: Base[B]`. The requirement used to be read with nothing
+// standing for `B` while the object's associated types were listed, and the object was refused with
+// "unknown type 'B'". Four other places asked a trait's declaration a question the same way: whether
+// an object or a type meets a bound, which trait a `derive` body's call means, and whether a slot's
+// declaration says `@keeps`.
+//
+// Axes: how the parameters are passed on (one, two, swapped, inside a compound type, down a chain,
+// round a diamond, a value parameter, a bounded one, one the requirement leaves to its default); the
+// object (`&T`, `*T`, `&sync T`, one in a `Buf`, one that fixes an associated type); the member (the
+// trait's own, a required one's, a required one's default); where the trait is (this file, another
+// module); and one type at two argument lists, each object reaching its own table.
+
+@test("one parameter passed on to the required trait")
+gtb_one_parameter()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Base[T]
+            base(self) -> T
+
+        trait Get[T]: Base[T]
+            get(self, by: int) -> T
+
+        struct S
+            n: int
+
+        impl Base[int] for S
+            base(self) -> int = self.n
+
+        impl Get[int] for S
+            get(self, by: int) -> int = self.n * by
+
+        use(g: &Get[int]) -> int = g.get(10) + g.base()
+
+        println(use(S(4)))
+        """), "44\n")
+end gtb_one_parameter
+
+// Two parameters of which the second is passed on, and what the tests of one shape share.
+private gtb_two() -> string = raw"""
+        trait Base[T]
+            base(self) -> T
+
+            twice(self) -> (T, T) = (self.base(), self.base())
+
+        trait Get[A, B]: Base[B]
+            get(self, a: A) -> B
+
+        struct S
+            n: int
+
+        impl Base[int] for S
+            base(self) -> int = self.n
+
+        impl Get[string, int] for S
+            get(self, a: string) -> int = self.n * 10 + int(a.len)
+
+        """
+
+@test("two parameters, the second passed on, through a '&Trait' and through a bound")
+gtb_two_parameters()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(gtb_two() + raw"""
+        use(g: &Get[string, int]) -> int = g.get("ab") + g.base()
+        both[T: Get[string, int]](t: T) -> int = t.get("ab") + t.base()
+
+        println(use(S(4)), both(S(3)))
+        """), "46 35\n")
+end gtb_two_parameters
+
+@test("a required trait's default method is called through the object")
+gtb_required_default()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(gtb_two() + raw"""
+        use(g: &Get[string, int])
+            println(g.twice())
+
+        use(S(4))
+        """), "(4, 4)\n")
+end gtb_required_default
+
+@test("a '*Trait' writes through to the value it points at, and a '&sync Trait' reads")
+gtb_other_sigils()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Base[T]
+            base(self) -> T
+
+        trait Step[A, B]: Base[B]
+            step(*self, a: A)
+
+        trait Get[A, B]: Base[B]
+            get(self, a: A) -> B
+
+        struct S
+            n: int
+
+        impl Base[int] for S
+            base(self) -> int = self.n
+
+        impl Step[string, int] for S
+            step(*self, a: string)
+                self.n += int(a.len)
+
+        impl Get[string, int] for S
+            get(self, a: string) -> int = self.n * 10 + int(a.len)
+
+        main()
+            var s = S(1)
+            val p: *Step[string, int] = &s
+            p.step("abc")
+            println(p.base(), s.n)
+
+            val q: &sync Get[string, int] = S(5)
+            println(q.get("ab"), q.base())
+        """), "4 4\n52 5\n")
+end gtb_other_sigils
+
+@test("objects of two types in a 'Buf', each reaching its own members")
+gtb_in_a_buf()
+    if !azb_ready() then return
+
+    azb_prints(azb_main("import sysl.buf.{Buf, buf}\n\n" + gtb_two() + raw"""
+        struct Q
+            s: string
+
+        impl Base[int] for Q
+            base(self) -> int = int(self.s.len)
+
+        impl Get[string, int] for Q
+            get(self, a: string) -> int = if self.s == a then 1 else 0
+
+        main()
+            var all: Buf[&Get[string, int]] = buf()
+            all.push(S(4))
+            all.push(Q("abc"))
+            all.push(S(7))
+
+            for g in all
+                println(g.get("abc"), g.base(), g.twice())
+        """), "43 4 (4, 4)\n1 3 (3, 3)\n73 7 (7, 7)\n")
+end gtb_in_a_buf
+
+@test("the parameters passed on in swapped order")
+gtb_swapped()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Base2[X, Y]
+            first(self) -> X
+            second(self, x: X) -> Y
+
+        trait Get[A, B]: Base2[B, A]
+            get(self, a: A) -> B
+
+        struct S
+            n: int
+
+        impl Base2[int, string] for S
+            first(self) -> int = self.n
+            second(self, x: int) -> string = s"s${self.n + x}"
+
+        impl Get[string, int] for S
+            get(self, a: string) -> int = self.n * 10 + int(a.len)
+
+        use(g: &Get[string, int])
+            println(g.first(), g.second(g.first()), g.get(g.second(1)))
+
+        use(S(4))
+        """), "4 s8 42\n")
+end gtb_swapped
+
+@test("a parameter passed on inside a 'Buf' and inside a tuple")
+gtb_compound()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        import sysl.buf.{Buf, buf}
+
+        trait Base[T]
+            base(self) -> T
+
+        trait Many[A, B]: Base[Buf[B]]
+            many(self, a: A) -> B
+
+        trait Pair[A, B]: Base[(A, B)]
+            pair(self, a: A) -> B
+
+        struct M
+            n: int
+
+        impl Base[Buf[int]] for M
+            base(self) -> Buf[int]
+                var out: Buf[int] = buf()
+                out.push(self.n)
+                out.push(self.n + 1)
+                out
+
+        impl Many[string, int] for M
+            many(self, a: string) -> int = self.n * int(a.len)
+
+        struct P
+            s: string
+
+        impl Base[(string, int)] for P
+            base(self) -> (string, int) = (self.s + "!", 9)
+
+        impl Pair[string, int] for P
+            pair(self, a: string) -> int = int(a.len + self.s.len)
+
+        many(g: &Many[string, int])
+            val all = g.base()
+            println(all.len(), all[0], all[1], g.many("abc"))
+
+        pair(g: &Pair[string, int])
+            val (a, b) = g.base()
+            println(a, b, g.pair("abc"))
+
+        many(M(5))
+        pair(P("xy"))
+        """), "2 5 6 15\nxy! 9 5\n")
+end gtb_compound
+
+@test("a chain of three generic traits, the parameter renamed at each step")
+gtb_chain()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Root[R]
+            root(self) -> R
+
+            rooted(self) -> (R, int) = (self.root(), 1)
+
+        trait Mid[M, N]: Root[N]
+            mid(self, m: M) -> N
+
+        trait Top[A, B]: Mid[B, A]
+            top(self) -> B
+
+        struct S
+            n: int
+
+        impl Root[string] for S
+            root(self) -> string = s"r${self.n}"
+
+        impl Mid[int, string] for S
+            mid(self, m: int) -> string = s"m${self.n + m}"
+
+        impl Top[string, int] for S
+            top(self) -> int = self.n
+
+        use(t: &Top[string, int])
+            println(t.top(), t.mid(t.top()), t.root(), t.rooted())
+
+        use(S(4))
+        """), "4 m8 r4 (r4, 1)\n")
+end gtb_chain
+
+@test("a diamond over one generic trait carries its members once")
+gtb_diamond()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Base[T]
+            base(self) -> T
+
+        trait L[T]: Base[T]
+            left(self) -> T
+
+        trait R[T]: Base[T]
+            right(self) -> T
+
+        trait D[A, B]: L[B] + R[B]
+            down(self, a: A) -> B
+
+        struct S
+            n: int
+
+        impl Base[int] for S
+            base(self) -> int = self.n
+
+        impl L[int] for S
+            left(self) -> int = self.n + 1
+
+        impl R[int] for S
+            right(self) -> int = self.n + 2
+
+        impl D[string, int] for S
+            down(self, a: string) -> int = self.n + 3
+
+        use(d: &D[string, int])
+            println(d.base(), d.left(), d.right(), d.down(""))
+
+        use(S(4))
+        """), "4 5 6 7\n")
+end gtb_diamond
+
+@test("one type at two argument lists: each object reaches its own table")
+gtb_two_argument_lists()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Base[T]
+            base(self) -> T
+
+        trait Get[A, B]: Base[B]
+            get(self, a: A) -> B
+
+        struct S
+            n: int
+
+        impl Base[int] for S
+            base(self) -> int = self.n
+
+        impl Base[string] for S
+            base(self) -> string = s"b${self.n}"
+
+        impl Get[string, int] for S
+            get(self, a: string) -> int = self.n * 10 + int(a.len)
+
+        impl Get[int, string] for S
+            get(self, a: int) -> string = s"g${self.n + a}"
+
+        numbers(g: &Get[string, int])
+            println(g.get("ab"), g.base())
+
+        words(g: &Get[int, string])
+            println(g.get(2), g.base())
+
+        val s: &S = S(4)
+        numbers(s)
+        words(s)
+        numbers(S(5))
+        words(S(6))
+        """), "42 4\ng6 b4\n52 5\ng8 b6\n")
+end gtb_two_argument_lists
+
+@test("the object meets a bound on the required trait at the argument passed on")
+gtb_object_meets_the_required_bound()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(gtb_two() + raw"""
+        base_of[T: Base[int]](t: T) -> int = t.base()
+
+        use(g: &Get[string, int]) -> int = base_of(g)
+
+        println(use(S(4)))
+        """), "4\n")
+end gtb_object_meets_the_required_bound
+
+@test("a generic function over an object at its own parameters")
+gtb_in_a_generic_function()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(gtb_two() + raw"""
+        use[A, B](g: &Get[A, B], a: A) -> (B, B) = (g.get(a), g.base())
+
+        val g: &Get[string, int] = S(4)
+        println(use(g, "ab"))
+        """), "(42, 4)\n")
+end gtb_in_a_generic_function
+
+// The associated types are what the walk was listing: one of a required generic trait is fixed by
+// the object under its own name, and by a bound in the same words.
+@test("an associated type of a required generic trait, fixed by the object and by a bound")
+gtb_associated_type()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Base[T]
+            type Note
+            base(self) -> T
+            note(self) -> Self::Note
+
+        trait Get[A, B]: Base[B]
+            get(self, a: A) -> B
+
+        struct S
+            n: int
+
+        impl Base[int] for S
+            type Note = string
+            base(self) -> int = self.n
+            note(self) -> Self::Note = s"n${self.n}"
+
+        impl Get[string, int] for S
+            get(self, a: string) -> int = self.n * 10 + int(a.len)
+
+        use(g: &Get[string, int, Note = string])
+            println(g.get("ab"), g.base(), g.note() + "!")
+
+        both[T: Get[string, int, Note = string]](t: T)
+            println(t.get("ab"), t.base(), t.note() + "!")
+
+        use(S(4))
+        both(S(5))
+        """), "42 4 n4!\n52 5 n5!\n")
+end gtb_associated_type
+
+@test("a bounded parameter passed on to one with a bound of its own")
+gtb_bounded_parameter()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Base[T: Display]
+            base(self) -> T
+
+            shown(self) -> string = s"<${self.base()}>"
+
+        trait Get[A, B: Display]: Base[B]
+            get(self, a: A) -> B
+
+        struct S
+            n: int
+
+        impl Base[int] for S
+            base(self) -> int = self.n
+
+        impl Get[string, int] for S
+            get(self, a: string) -> int = self.n * 10 + int(a.len)
+
+        use(g: &Get[string, int])
+            println(g.get("ab"), g.shown())
+
+        use(S(4))
+        """), "42 <4>\n")
+end gtb_bounded_parameter
+
+@test("a value parameter passed on, and an array type over one")
+gtb_value_parameter()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Sized[const N: usize]
+            size(self) -> usize = N
+
+        trait Base[T]
+            base(self) -> T
+
+        trait Block[const N: usize]: Sized[N] + Base[[N]u8]
+            sum(self) -> int
+
+        struct S
+            n: u8
+
+        impl Sized[3] for S
+
+        impl Base[[3]u8] for S
+            base(self) -> [3]u8 = [self.n, self.n, 1]
+
+        impl Block[3] for S
+            sum(self) -> int = int(self.n) * 2 + 1
+
+        use(b: &Block[3])
+            val bytes = b.base()
+            println(b.size(), bytes[0], bytes[2], b.sum())
+
+        bound[T: Block[3]](t: T) -> usize = t.size() + t.base().len
+
+        use(S(4))
+        println(bound(S(4)))
+        """), "3 4 1 9\n6\n")
+end gtb_value_parameter
+
+@test("a required trait's parameter left to a default naming the one passed on")
+gtb_defaulted_parameter()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Base[X, Y = X]
+            base(self, x: X) -> Y
+
+        trait Get[A, B = int]: Base[B]
+            get(self, a: A) -> B
+
+        struct S
+            n: int
+
+        impl Base[int] for S
+            base(self, x: int) -> int = self.n + x
+
+        impl Get[string] for S
+            get(self, a: string) -> int = self.n * 10 + int(a.len)
+
+        use(g: &Get[string])
+            println(g.get("ab"), g.base(1))
+
+        use(S(4))
+        """), "42 5\n")
+end gtb_defaulted_parameter
+
+@test("the traits in another module, the required one never imported")
+gtb_another_module()
+    if !azb_ready() then return
+
+    azb_prints([("", "main.sysl", raw"""
+        import wire.Get
+
+        struct S
+            n: int
+
+        impl wire.Base[int] for S
+            base(self) -> int = self.n
+
+        impl Get[string, int] for S
+            get(self, a: string) -> int = self.n * 10 + int(a.len)
+
+        use(g: &Get[string, int]) -> int = g.get("ab") + g.base()
+
+        println(use(S(4)))
+        """), ("wire", "w.sysl", raw"""
+        module wire
+
+        trait Base[T]
+            base(self) -> T
+
+        trait Get[A, B]: Base[B]
+            get(self, a: A) -> B
+        """)], "46\n")
+end gtb_another_module
+
+// -- the other places a trait's requirements were read with nothing standing for its parameters -------
+
+// An object asked whether it meets a bound: `Self` in a requirement had nothing standing for it.
+@test("an object of a trait requiring one at 'Self' meets a bound on its trait")
+gtb_requirement_at_self()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Base[T]
+            base(self) -> int
+
+        trait Vec: Base[Self]
+            v(self) -> int
+
+        struct S
+            n: int
+
+        impl Base[S] for S
+            base(self) -> int = self.n
+
+        impl Vec for S
+            v(self) -> int = self.n + 1
+
+        bound[T: Vec](t: T) -> int = t.v() + t.base()
+        use(g: &Vec) -> int = g.v() + g.base()
+        over(g: &Vec) -> int = bound(g)
+
+        println(bound(S(3)), use(S(4)), over(S(5)))
+        """), "7 9 11\n")
+end gtb_requirement_at_self
+
+// A bound a type does not meet, on a trait of that shape, says so and nothing about `Self`.
+@test("a type that does not meet a bound on such a trait is refused for that alone")
+gtb_requirement_at_self_unmet()
+    if !azb_ready() then return
+
+    azb_refused_without(azb_main(raw"""
+        trait Base[T]
+            base(self) -> int
+
+        trait Vec: Base[Self]
+            v(self) -> int
+
+        bound[T: Vec](t: T) -> int = t.v()
+
+        println(bound(3))
+        """), ["'Vec'"], ["'Self' names the type"])
+end gtb_requirement_at_self_unmet
+
+// A `derive` body calling the trait's own member, which asks which trait declares the name.
+@test("a derived trait passing a defaulted parameter on, and one requiring a trait at 'Self'")
+gtb_derived()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Base[T]
+            base(self) -> T
+
+        trait Same[T]
+            same(self, o: T) -> bool
+
+        trait Size[B = int]: Base[B] + Same[Self]
+            size(self) -> int
+
+            derive[T] size(self: T) -> int
+                var n = 0
+
+                for const f in T::Fields
+                    n += self.(f).size()
+
+                n
+
+        impl Base[int] for int
+            base(self) -> int = self
+
+        impl Same[int] for int
+            same(self, o: int) -> bool = self == o
+
+        impl Size for int
+            size(self) -> int = self
+
+        struct P derives Size
+            a: int
+            b: int
+
+        impl Base[int] for P
+            base(self) -> int = self.a
+
+        impl Same[P] for P
+            same(self, o: P) -> bool = self.a == o.a
+
+        println(P(1, 2).size(), P(5, 2).base())
+        """), "3 5\n")
+end gtb_derived
+
+// The view analysis reads the trait's declaration for the slot an implementation fills.
+private gtb_sink(mark: string) -> string = raw"""
+        trait Base[T]
+            base(self) -> T
+
+        trait Sink[A, B]: Base[B]
+        """ + mark + raw"""
+            put(*self, xs: []A)
+
+        struct K
+            held: []int
+
+        impl Base[int] for K
+            base(self) -> int = self.held[0]
+
+        impl Sink[int, int] for K
+            put(*self, xs: []int)
+                self.held = xs
+
+        use(k: &Sink[int, int]) -> int
+            var a = [7, 8]
+            k.put(a[..])
+            k.base()
+
+        var none: [1]int = [0]
+        println(use(K(none[..])))
+        """
+
+@test("an implementation keeping a view its generic trait's declaration lets it keep")
+gtb_kept_view()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(gtb_sink("    @keeps(xs)\n")), "7\n")
+end gtb_kept_view
+
+@test("and refused, for that alone, where the declaration does not")
+gtb_borrowed_view()
+    if !azb_ready() then return
+
+    azb_refused_without(azb_main(gtb_sink("\n")), ["keeps what it is passed as 'xs'"], ["unknown type"])
+end gtb_borrowed_view
+
+// -- refusals ---------------------------------------------------------------------------------------
+
+// An object is not erased a second time (`reference/traits.md`), whatever the required trait is
+// applied to.
+@test("a '&Get[string, int]' does not become the '&Base[int]' it requires")
+gtb_no_upcast()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(gtb_two() + raw"""
+        base_of(b: &Base[int]) -> int = b.base()
+        use(g: &Get[string, int]) -> int = base_of(g)
+
+        println(use(S(4)))
+        """), ["a &Get[string, int] has forgotten which type it holds, so there is nothing for a " +
+               "&Base[int] to be built from"])
+end gtb_no_upcast
+
+@test("a wrong argument at the object's own member and at the required one's result")
+gtb_wrong_argument()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(gtb_two() + raw"""
+        use(g: &Get[string, int]) -> int = g.get(5)
+
+        println(use(S(4)))
+        """), ["'a' of method 'Get[string, int].get' is string, but int was given"])
+
+    azb_refused(azb_main(gtb_two() + raw"""
+        use(g: &Get[string, int]) -> string = g.base()
+
+        println(use(S(4)))
+        """), ["function 'use' should return string, but its body yields int"])
+end gtb_wrong_argument
+
+@test("a type without the trait at the object's arguments, and too few arguments")
+gtb_wrong_object()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(gtb_two() + raw"""
+        use(g: &Get[int, string]) -> string = g.get(5)
+
+        println(use(S(4)))
+        """), ["a &Get[int, string] needs a type that implements 'Get[int, string]', and S does not — " +
+               "it implements 'Get[string, int]'"])
+
+    azb_refused(azb_main(gtb_two() + raw"""
+        use(g: &Get[string]) -> int = 1
+
+        println(use(S(4)))
+        """), ["trait 'Get' takes 2 type arguments, but 1 type argument was given"])
+end gtb_wrong_object
+
+// The requirement is held at the argument passed on: `Base[string]` does not meet `Get[string, int]`.
+@test("an implementation whose required trait is at another argument")
+gtb_requirement_at_another_argument()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(raw"""
+        trait Base[T]
+            base(self) -> T
+
+        trait Get[A, B]: Base[B]
+            get(self, a: A) -> B
+
+        struct S
+            n: int
+
+        impl Base[string] for S
+            base(self) -> string = "s"
+
+        impl Get[string, int] for S
+            get(self, a: string) -> int = self.n
+
+        use(g: &Get[string, int]) -> int = g.base()
+
+        println(use(S(4)))
+        """), ["'Get' requires 'Base[int]'"])
+end gtb_requirement_at_another_argument

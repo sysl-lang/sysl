@@ -42,11 +42,32 @@ check_object_written(a: &Analysis, scope: Scope, inner: TypeRef, made: Type, sig
         _ -> false
 end check_object_written
 
+// A trait applied to its own parameters, each standing for itself: what is walked where the question
+// is about the trait's declaration rather than any use of it.
+at_own_params(a: &Analysis, key: string) -> Bound
+    var own: Buf[Type] = buf()
+    val d = trait_decl_at(a, key)
+
+    if d.is_some()
+        for item in own_params_subst(a, trait_scope_of(a, key), d.unwrap())
+            own.push(item.ty)
+
+    plain_bound(key, own)
+end at_own_params
+
+// A trait's parameters, each bound to itself and carrying no bounds: a type parameter to a stand-in,
+// a value parameter to a value, so that `[N]u8` over one reads as an array.
+own_params_subst(a: &Analysis, scope: Scope, d: TraitDecl) -> Buf[Binding] =
+    abstract_subst(a, scope, d.tparams, buf(), d.tvalues, buf(), buf())
+
 // Every associated type an object over this trait has to account for: the trait's own, and those of
 // every trait it requires. One flat list, because a type may implement at most one trait declaring an
 // associated type of any given name -- the rule that lets a projection be written without its trait.
+//
+// Which names are declared does not turn on the object's arguments, so the trait is walked at its own
+// parameters: a requirement written over one (`trait Get[A, B]: Base[B]`) has to resolve.
 object_assocs(a: &Analysis, key: string) -> Buf[AssocDecl]
-    val closure = trait_closure(a, plain_bound(key, buf()), self_binding(Abstract("Self", buf())))
+    val closure = trait_closure(a, at_own_params(a, key), self_binding(Abstract("Self", buf())))
     var out: Buf[AssocDecl] = buf()
     var seen: Buf[string] = buf()
 
