@@ -1,0 +1,357 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{Search, str_builder}
+
+// **A type's members are chosen among as functions are** (`reference/declarations.md § Overloading a
+// member`): where a member with type parameters of its own and one written out both fit a call, at the
+// same types, the written-out one is meant. So each set of declarations here is written as functions,
+// as methods, as associated functions, and on a generic type, and one call is made of every form.
+
+// One declaration of `f`: its type parameters, its parameters, and what it answers with.
+private struct GwmDecl
+    tparams: string
+    params: string
+    answer: string
+
+private gwm_decls(decls: []const GwmDecl, receiver: string, indent: string) -> string
+    var b = str_builder()
+
+    for d in decls
+        b.push(s"${indent}f${d.tparams}($receiver${d.params}) -> string = \"${d.answer}\"\n")
+
+    b.finish()
+end gwm_decls
+
+private val gwm_shared = raw"""
+    import sysl.buf.{Buf, buf}
+
+    enum Fruit
+        Ripe
+        Green
+
+    enum Col
+        Ripe
+        Blue
+
+    trait Tag
+        tag(self) -> string
+
+    impl Tag for string
+        tag(self) -> string = "t"
+
+    var arr: [3]u8 = [1, 2, 3]
+    val ints: []int = [1, 2]
+    val some: Option[int] = Some(1)
+
+    """
+
+// The forms the declarations are written in beside the function's, each with the call it is reached by.
+private val gwm_forms: [](string, string, string, string) = [
+    ("struct S\n    n: int\n\n", "self, ", "", "S(1).f"),
+    ("struct R\n    n: int\n\n", "&self, ", "val r: &R = R(1)\n", "r.f"),
+    ("struct A\n    n: int\n\n", "", "", "A.f"),
+    ("struct B[U]\n    v: U\n\n", "self, ", "", "B(1).f"),
+    ("struct C[U]\n    v: U\n\n", "", "", "C[int].f"),
+]
+
+// Every form in one program, its answers in order: the function's, each of `gwm_forms`, and the
+// generic type's from a body that does not know its argument.
+private gwm_all(decls: []const GwmDecl, call: string) -> string
+    var b = str_builder()
+
+    b.push(gwm_shared)
+    b.push(gwm_decls(decls, "", ""))
+
+    for form in gwm_forms
+        b.push(s"\n${form.0}${gwm_decls(decls, form.1, "    ")}\n")
+
+    b.push(s"go[Q](b: B[Q]) -> string = b.f($call)\n\n")
+
+    for form in gwm_forms
+        b.push(form.2)
+
+    b.push(s"println(f($call)")
+
+    for form in gwm_forms
+        b.push(s", ${form.3}($call)")
+
+    b.push(", go(B(1)))\n")
+    xvr_ran([("main.sysl", b.finish())])
+end gwm_all
+
+// That the call means the declaration answering `want` in every form.
+private gwm_every(decls: []const GwmDecl, call: string, want: string)
+    if xvr_no_library() then return
+
+    assert_eq(gwm_all(decls, call), s"$want $want $want $want $want $want $want\n")
+
+// That the call is ambiguous in every form, each asked in a program of its own.
+private gwm_ambiguous(decls: []const GwmDecl, call: string)
+    if xvr_no_library() then return
+
+    val alone = xvr_ir([("main.sysl", s"$gwm_shared${gwm_decls(decls, "", "")}\nprintln(f($call))\n")])
+
+    assert(alone.contains("is ambiguous here"), alone)
+
+    for form in gwm_forms
+        val said = xvr_ir([("main.sysl", s"$gwm_shared${form.0}${gwm_decls(decls, form.1, "    ")}\n" +
+                                         s"${form.2}println(${form.3}($call))\n")])
+
+        assert(said.contains("is ambiguous here"), s"${form.3}: $said")
+end gwm_ambiguous
+
+@test("beside an empty array literal the written-out member is chosen, in either order, and the generic one where only it fits")
+gwm_empty_array()
+    val solved = GwmDecl("[T]", "a: T, xs: []const int", "solved")
+    val written = GwmDecl("", "a: string, xs: []const int", "written")
+
+    gwm_every([solved, written], "\"x\", []", "written")
+    gwm_every([written, solved], "\"x\", []", "written")
+    gwm_every([solved, written], "3, []", "solved")
+
+@test("and where the empty literal stands first, or in the parameter the type is solved from")
+gwm_empty_places()
+    gwm_every([GwmDecl("[T]", "xs: []const int, a: T", "solved"),
+               GwmDecl("", "xs: []const int, a: string", "written")], "[], \"x\"", "written")
+    gwm_every([GwmDecl("[T]", "a: T, xs: []const T", "solved"),
+               GwmDecl("", "a: int, xs: []const int", "written")], "1, []", "written")
+
+@test("beside None, a variant by its bare name, null, Some([]) and a call solved by its position")
+gwm_other_untyped()
+    gwm_every([GwmDecl("[T]", "a: T, o: Option[int]", "solved"),
+               GwmDecl("", "a: string, o: Option[int]", "written")], "\"x\", None", "written")
+    gwm_every([GwmDecl("[T]", "a: T, o: Fruit", "solved"),
+               GwmDecl("", "a: string, o: Fruit", "written")], "\"x\", .Ripe", "written")
+    gwm_every([GwmDecl("[T]", "a: T, o: *int", "solved"),
+               GwmDecl("", "a: string, o: *int", "written")], "\"x\", null", "written")
+    gwm_every([GwmDecl("[T]", "a: T, o: Option[[]const int]", "solved"),
+               GwmDecl("", "a: string, o: Option[[]const int]", "written")], "\"x\", Some([])", "written")
+    gwm_every([GwmDecl("[T]", "a: T, o: Buf[int]", "solved"),
+               GwmDecl("", "a: string, o: Buf[int]", "written")], "\"x\", buf()", "written")
+end gwm_other_untyped
+
+@test("with every argument typed, on a generic type as on a plain one")
+gwm_typed()
+    val pair = [GwmDecl("[T]", "a: T", "solved"), GwmDecl("", "a: string", "written")]
+
+    gwm_every(pair, "\"x\"", "written")
+    gwm_every(pair, "3", "solved")
+    gwm_every([GwmDecl("[T]", "a: T", "solved"), GwmDecl("", "a: int", "written")], "0", "written")
+    gwm_every([GwmDecl("[T]", "a: []T", "solved"), GwmDecl("", "a: []u8", "written")], "arr", "written")
+    gwm_every([GwmDecl("[T]", "a: []const T", "solved"),
+               GwmDecl("", "a: []const u8", "written")], "[1u8, 2]", "written")
+end gwm_typed
+
+@test("the written-out one is no answer where the generic one alone is exact, or fits at another type")
+gwm_generic_kept()
+    gwm_every([GwmDecl("", "a: []const int", "written"), GwmDecl("[T]", "a: T", "solved")], "ints", "solved")
+    gwm_every([GwmDecl("[T]", "a: T", "solved"), GwmDecl("", "a: long", "written")], "0", "solved")
+    gwm_every([GwmDecl("[T]", "a: T, xs: []const int", "solved"),
+               GwmDecl("", "a: long, xs: []const int", "written")], "i16(3), []", "solved")
+
+@test("with several type parameters, a bound, and a default left out")
+gwm_parameters()
+    gwm_every([GwmDecl("[A, B]", "a: A, b: B, xs: []const int", "solved"),
+               GwmDecl("", "a: int, b: string, xs: []const int", "written")], "1, \"x\", []", "written")
+    gwm_every([GwmDecl("[T: Tag]", "a: T, xs: []const int", "solved"),
+               GwmDecl("", "a: string, xs: []const int", "written")], "\"x\", []", "written")
+    gwm_every([GwmDecl("[T]", "a: T, xs: []const int, k: int = 0", "solved"),
+               GwmDecl("", "a: string, xs: []const int, k: int = 0", "written")], "\"x\", []", "written")
+    gwm_every([GwmDecl("[T]", "a: T, xs: []const int", "solved"),
+               GwmDecl("", "a: string, xs: []const int, k: int = 0", "written")], "\"x\", []", "solved")
+end gwm_parameters
+
+@test("a less generic member is not ranked above a more generic one, and a written-out one is above both")
+gwm_two_generic()
+    val wide = GwmDecl("[T]", "a: T", "wide")
+    val inner = GwmDecl("[T]", "a: Option[T]", "inner")
+
+    gwm_ambiguous([wide, inner], "some")
+    gwm_every([wide, inner, GwmDecl("", "a: Option[int]", "written")], "some", "written")
+
+@test("a call a function set finds ambiguous is ambiguous of members, a generic one among them or not")
+gwm_ambiguous_alike()
+    gwm_ambiguous([GwmDecl("[T]", "a: T, xs: []const int", "solved"),
+                   GwmDecl("", "a: string, xs: []const int", "ints"),
+                   GwmDecl("", "a: string, xs: []const string", "strings")], "\"x\", []")
+    gwm_ambiguous([GwmDecl("[T]", "a: T, o: Fruit", "solved"),
+                   GwmDecl("", "a: string, o: Col", "written")], "\"x\", .Ripe")
+    gwm_ambiguous([GwmDecl("[F: Fn(int) -> int]", "a: string, k: F", "solved"),
+                   GwmDecl("", "a: string, k: &Fn(int) -> int", "written")], "\"x\", y -> y + 1")
+    gwm_ambiguous([GwmDecl("[T]", "a: T, xs: []const int", "solved"),
+                   GwmDecl("", "a: []const int, xs: []const int", "written")], "ints, []")
+end gwm_ambiguous_alike
+
+@test("a closure only one of the two can read chooses it")
+gwm_closure()
+    gwm_every([GwmDecl("[F: Fn(int) -> int]", "k: F", "solved"),
+               GwmDecl("", "k: &Fn(int) -> string", "written")], "y -> y + 1", "solved")
+
+@test("a trait's member beside the type's own, whichever of them is generic, and two traits' members")
+gwm_traits()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("main.sysl", raw"""
+        trait Solves
+            f[T](self, a: T, xs: []const int) -> string
+
+        trait Writes
+            f(self, a: string, xs: []const int) -> string
+
+        struct P
+            n: int
+
+            f(self, a: string, xs: []const int) -> string = "own written"
+
+        impl Solves for P
+            f[T](self, a: T, xs: []const int) -> string = "solved"
+
+        struct Q
+            n: int
+
+            f[T](self, a: T, xs: []const int) -> string = "own solved"
+
+        impl Writes for Q
+            f(self, a: string, xs: []const int) -> string = "written"
+
+        struct W
+            n: int
+
+        impl Solves for W
+            f[T](self, a: T, xs: []const int) -> string = "solved"
+
+        impl Writes for W
+            f(self, a: string, xs: []const int) -> string = "written"
+
+        by_solves[X: Solves](x: X) -> string = x.f("x", [])
+        by_writes[X: Writes](x: X) -> string = x.f("x", [])
+
+        println(P(1).f("x", []), P(1).f(3, []))
+        println(Q(1).f("x", []), Q(1).f(3, []))
+        println(W(1).f("x", []), W(1).f(3, []))
+        println(by_solves(P(1)), by_solves(W(1)), by_writes(Q(1)), by_writes(W(1)))
+        """)]), "own written solved\nwritten own solved\nwritten solved\nsolved solved written written\n")
+end gwm_traits
+
+@test("between two traits' members a closure the written-out one cannot read leaves the generic one")
+gwm_trait_closures()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("main.sysl", raw"""
+        trait Solves
+            f[F: Fn(int) -> int](self, a: string, k: F) -> string
+
+        trait Writes
+            f(self, a: string, k: &Fn(int) -> string) -> string
+
+        struct W
+            n: int
+
+        impl Solves for W
+            f[F: Fn(int) -> int](self, a: string, k: F) -> string = "solved"
+
+        impl Writes for W
+            f(self, a: string, k: &Fn(int) -> string) -> string = "written"
+
+        println(W(1).f("x", y -> y + 1), W(1).f("x", y -> "s"))
+        """)]), "solved written\n")
+
+@test("a shape's block and one type's: the nearer hides the farther at the same types, and otherwise the rule is the same")
+gwm_owners()
+    if xvr_no_library() then return
+
+    val traits = raw"""
+        trait Solves
+            f[T](self, a: T, xs: []const int) -> string
+
+        trait Writes
+            f(self, a: string, xs: []const int) -> string
+
+        trait Reads
+            f(self, a: string, xs: []const string) -> string
+
+        val r: []const u16 = [1]
+
+        """
+
+    assert_eq(xvr_ran([("main.sysl", traits + raw"""
+        impl[E] Solves for []const E
+            f[T](self, a: T, xs: []const int) -> string = "solved"
+
+        impl Writes for []const u16
+            f(self, a: string, xs: []const int) -> string = "written"
+
+        println(r.f("x", []), r.f(3, []))
+        """)]), "written solved\n")
+
+    assert_eq(xvr_ran([("main.sysl", traits + raw"""
+        impl Solves for []const u16
+            f[T](self, a: T, xs: []const int) -> string = "solved"
+
+        impl[E] Writes for []const E
+            f(self, a: string, xs: []const int) -> string = "written"
+
+        println(r.f("x", []), r.f(3, []))
+        """)]), "solved solved\n")
+
+    val said = xvr_ir([("main.sysl", traits + raw"""
+        impl[E] Reads for []const E
+            f(self, a: string, xs: []const string) -> string = "strings"
+
+        impl Writes for []const u16
+            f(self, a: string, xs: []const int) -> string = "ints"
+
+        println(r.f("x", []))
+        """)])
+
+    assert(said.contains("'[]const ushort.f' is ambiguous here — 2 members of that name, given by different owners"), said)
+end gwm_owners
+
+@test("type arguments a call writes choose the member that takes them, a shape's as one type's own")
+gwm_type_arguments()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("main.sysl", raw"""
+        trait Solves
+            f[T](self, a: T) -> string
+
+        trait Writes
+            f(self, a: string) -> string
+
+        impl[E] Solves for []const E
+            f[T](self, a: T) -> string = "solved"
+
+        impl Writes for []const u16
+            f(self, a: string) -> string = "written"
+
+        struct S
+            n: int
+
+            f[T](self, a: T) -> string = "solved"
+            f(self, a: string) -> string = "written"
+
+        val r: []const u16 = [1]
+
+        println(r.f[string]("x"), r.f("x"), S(1).f[string]("x"), S(1).f("x"))
+        """)]), "solved written solved written\n")
+
+@test("a generic member of a trait the file names does not hide the type's own written-out one from a closure's call")
+gwm_own_beside_trait_closure()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("main.sysl", raw"""
+        struct S
+            n: int
+
+            f(self, a: string, k: &Fn(int) -> int) -> string = "own"
+
+        trait Solves
+            f[T](self, a: T, k: &Fn(int) -> int) -> string
+
+        impl Solves for S
+            f[T](self, a: T, k: &Fn(int) -> int) -> string = "solved"
+
+        println(S(1).f("x", y -> y + 1), S(1).f(2, y -> y + 1))
+        """)]), "own solved\n")
