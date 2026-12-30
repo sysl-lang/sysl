@@ -1,0 +1,414 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.cstring
+
+private extern "setenv" dfd_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" dfd_c_unsetenv(name: *u8) -> int
+
+// **A raw pointer into an array literal, stored through a local that a closure assigned, or through what a function in
+// a field of an object behind a reference answered** (`keeps_runs.sysl`, `keeps_given.sysl`).
+// `reference/memory.md § A borrowed pointer cannot escape` is the specification, and `tests_dfc_told_closure.sysl` asks
+// the same of a closure that stores through what it captured, and of a field held by value.
+//
+// The axes, of the local: **what it held before** (`null`, storage of the frame's own) x **how the closure gives it
+// another value** (assigns it, a field of it, in a branch, by a closure of its own) x **what runs the closure** (the body, a
+// callee, a generic one, nothing) x **what else gives it a value, and when**. Of the field: **how the object is come by**
+// (a local, another name, a callee, a field, a buffer, a choice, a `*Desk`) x **whether anything in the program gives
+// such a field another value**. Each is refused where module storage plainly is what is stored through, and accepted
+// where it is not, or where the program does not say.
+
+private val dfd_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.raw.ptr_cast
+
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    struct Desk
+        f: &Fn() -> *Head
+        n: int
+
+    struct Shelf
+        d: &Desk
+        n: int
+
+    struct Job
+        f: &Fn() -> unit
+        n: int
+
+    extern "malloc" c_malloc(n: usize) -> *u8
+    extern "free" c_free(p: *Head) -> unit
+
+    var pooled: Head = Head(null, 1)
+    var lasting: Head = Head(null, 5)
+    var by: []Head = []
+
+    node() -> *Head
+        val p = ptr_cast[*Head](c_malloc(16))
+
+        p.next = null
+        p.word = 7
+        p
+
+    cur() -> *Head = &pooled
+    cur2() -> *Head = &lasting
+    link(o: *Head, p: *Head) = o.next = p
+    hang_r(l: &Pair) = l.far = &pooled
+    does(f: &Fn() -> unit) = f()
+    does_any[F: Fn() -> unit](f: F) = f()
+    ignores(f: &Fn() -> unit) = ()
+    desk() -> &Desk = Desk(cur, 1)
+
+    """
+
+private val dfd_home = "    var home: []Head = [Head(null, 5); 4]\n"
+private val dfd_null = "    var q: *Head = null\n"
+private val dfd_own = "    var y: Head = Head(null, 5)\n    var q: *Head = &y\n"
+private val dfd_gives = "    val g = () -> q = &pooled\n"
+private val dfd_store = "    q.next = &home[0]\n"
+private val dfd_desk = "    val d: &Desk = Desk(cur, 1)\n"
+
+struct DfdRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private dfd_run(text: string, level: string) -> DfdRun
+    val root = make_temp_dir("sysl-dfd").unwrap()
+
+    write_text(s"$root/main.sysl", dfd_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    dfd_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    dfd_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return DfdRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> DfdRun(false, "could not be started", hooks)
+        Ok(o) -> DfdRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end dfd_run
+
+// Prints `want` at both ends of the optimizer under AddressSanitizer, with the instrumentation in the binary.
+private dfd_sound(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization]
+        val got = dfd_run(text, level)
+
+        assert(got.ok, s"-O$level: $text${got.out}")
+        assert_eq(got.out, want, s"-O$level: $text")
+        assert(got.hooks > 0, s"-O$level: not instrumented")
+    end for
+end dfd_sound
+
+// Each body refused with the words given.
+private dfd_refused_in(cells: []const (string, string))
+    if xvr_no_library() then return
+
+    for (body, want) in cells
+        val text = "run()\n" + dfd_home + body + "main() = run()\n"
+        val got = dfd_run(text, "0")
+
+        assert(!got.ok && got.out.contains(want), text + got.out)
+    end for
+end dfd_refused_in
+
+// Each body refused, in the words the same store is refused in where it is written to module storage's address.
+private dfd_refused(cells: []const (string, string))
+    for (body, place) in cells
+        dfd_refused_in([(body, s"'&home[0]' is the address of an array literal in 'run', and it is stored in '$place', which " +
+            "'run' cannot show is its own storage — store the value itself, or storage that lasts")])
+end dfd_refused
+
+private val dfd_linked = "'link' keeps its parameter 'p' (it is stored in 'o.next'), and '&home[0]' is the address of an " +
+    "array literal in 'run'"
+
+// -- a local that a closure assigned --
+
+@test("a local that a closure the body ran pointed at module storage is stored through no more than that storage is")
+dfd_assigned()
+    dfd_refused([(dfd_null + dfd_gives + "    g()\n" + dfd_store, "q.next"),
+                 (dfd_null + "    val g: &Fn() -> unit = () -> q = &pooled\n    g()\n" + dfd_store, "q.next"),
+                 (dfd_null + "    val g = () -> q = cur()\n    g()\n" + dfd_store, "q.next"),
+                 (dfd_null + dfd_gives + "    does(g)\n" + dfd_store, "q.next"),
+                 (dfd_null + dfd_gives + "    does_any(g)\n" + dfd_store, "q.next"),
+                 ("    var l = Pair(null, null)\n    val g = () -> l.far = &pooled\n    g()\n    l.far.next = &home[0]\n",
+                  "l.far.next")])
+    dfd_refused_in([(dfd_null + dfd_gives + "    g()\n    link(q, &home[0])\n", dfd_linked)])
+end dfd_assigned
+
+@test("and so one the closure assigned in a branch, was run in one, or ran a closure of its own to assign")
+dfd_assigned_ways() =
+    dfd_refused([(dfd_null + "    val g = () -> if by.len == 0 then q = &pooled\n    g()\n" + dfd_store, "q.next"),
+                 (dfd_null + dfd_gives + "    if by.len == 0 then g()\n" + dfd_store, "q.next"),
+                 (dfd_null + dfd_gives + "    val h = () -> g()\n    h()\n" + dfd_store, "q.next"),
+                 // It is run on the turn before.
+                 (dfd_null + dfd_gives + "    for i in 0..<2\n        if i == 1 then q.next = &home[0]\n        g()\n",
+                  "q.next")])
+
+@test("and so one that held the frame's own storage before the closure was run")
+dfd_assigned_over_own()
+    dfd_refused([(dfd_own + dfd_gives + "    g()\n" + dfd_store, "q.next"),
+                 (dfd_own + "    val g = () -> q = cur()\n    does(g)\n" + dfd_store, "q.next")])
+    dfd_refused_in([(dfd_own + dfd_gives + "    g()\n    link(q, &home[0])\n", dfd_linked),
+                    // The address of a plain local is let out the same way.
+                    ("    var x: Head = Head(null, 5)\n" + dfd_own + dfd_gives + "    g()\n    q.next = &x\n",
+                     "'&x' is the address of a local of 'run', and it is stored in 'q.next', which 'run' cannot show is " +
+                     "its own storage")])
+end dfd_assigned_over_own
+
+@test("a local a closure did not have the last word on, or was never run to assign, is stored through")
+dfd_assigned_neighbours() =
+    dfd_sound(raw"""
+    never_run()
+        var home: []Head = [Head(null, 5); 4]
+        var y: Head = Head(null, 2)
+        var q: *Head = &y
+        val g = () -> q = &pooled
+
+        ignores(g)
+        q.next = &home[0]
+        println(y.next.word)
+    end never_run
+
+    run_after()
+        var home: []Head = [Head(null, 5); 4]
+        var y: Head = Head(null, 2)
+        var q: *Head = &y
+        val g = () -> q = &pooled
+
+        q.next = &home[0]
+        println(q.next.word)
+        g()
+        println(q.word)
+    end run_after
+
+    assigned_back()
+        var home: []Head = [Head(null, 5); 4]
+        var y: Head = Head(null, 2)
+        var q: *Head = null
+        val g = () -> q = &pooled
+
+        g()
+        q = &y
+        q.next = &home[0]
+        println(y.next.word)
+        g()
+        q = node()
+        q.next = &home[1]
+        println(q.next.word)
+        c_free(q)
+    end assigned_back
+
+    another_last()
+        var home: []Head = [Head(null, 5); 4]
+        var q: *Head = null
+        val g = () -> q = &pooled
+        val h = () -> q = node()
+
+        g()
+        h()
+        q.next = &home[0]
+        println(q.next.word)
+        c_free(q)
+    end another_last
+
+    a_node_in_a_branch(c: bool)
+        var home: []Head = [Head(null, 5); 4]
+        var q: *Head = null
+        val g = () -> if c then q = node() else q = &pooled
+
+        g()
+
+        if c
+            q.next = &home[0]
+            println(q.next.word)
+            c_free(q)
+        end if
+    end a_node_in_a_branch
+
+    taken_from_it()
+        var home: []Head = [Head(null, 5); 4]
+        var y: Head = Head(null, 2)
+        var q: *Head = &y
+        val g = () -> q = &pooled
+        val h = () -> q = null
+
+        g()
+        h()
+
+        if q != null then q.next = &home[0]
+
+        println(q == null)
+    end taken_from_it
+
+    another_field()
+        var home: []Head = [Head(null, 5); 4]
+        var l = Pair(null, null)
+        val g = () -> l.far = &pooled
+
+        g()
+        l.near = node()
+        l.near.next = &home[0]
+        println(l.near.next.word, l.far.word)
+        c_free(l.near)
+    end another_field
+
+    another_local()
+        var home: []Head = [Head(null, 5); 4]
+        var q: *Head = null
+        val g = () -> q = &pooled
+
+        g()
+
+        val r = node()
+
+        r.next = &home[0]
+        println(r.next.word, q.word)
+        c_free(r)
+    end another_local
+
+    through_it()
+        var home: []Head = [Head(null, 5); 4]
+        var y: Head = Head(null, 2)
+        var q: *Head = &y
+        val g = () -> q.next = &pooled
+
+        g()
+        println(q.next.word)
+        q.next = &home[0]
+        println(y.next.word)
+    end through_it
+
+    put_back()
+        var home: []Head = [Head(null, 5); 4]
+        var q: *Head = null
+        val g = () -> q = &pooled
+
+        g()
+        q.next = &home[0]
+        println(q.next.word)
+        q.next = null
+    end put_back
+
+    kept()
+        var home: []Head = [Head(null, 5); 4]
+        var q: *Head = null
+        val g = () -> q = &pooled
+
+        by = home
+        g()
+        q.next = &home[0]
+    end kept
+
+    main()
+        never_run()
+        run_after()
+        assigned_back()
+        another_last()
+        a_node_in_a_branch(true)
+        a_node_in_a_branch(false)
+        taken_from_it()
+        another_field()
+        another_local()
+        through_it()
+        put_back()
+        kept()
+        println(pooled.next.word)
+    end main
+    """, "5\n5\n1\n5\n5\n5\n5\ntrue\n5 1\n5 1\n1\n5\n5\n5\n")
+
+// -- a function in a field of an object behind a reference --
+
+@test("module storage that a function in a field of an object behind a reference answers is stored through no more")
+dfd_field()
+    dfd_refused([(dfd_desk + "    d.f().next = &home[0]\n", "d.f().next"),
+                 (dfd_desk + "    val q = d.f()\n    q.next = &home[0]\n", "q.next"),
+                 // Another field of it is no business of this one's.
+                 (dfd_desk + "    d.n = 4\n    d.f().next = &home[0]\n", "d.f().next"),
+                 (dfd_desk + "    val e = d\n    e.f().next = &home[0]\n", "e.f().next"),
+                 ("    val d = desk()\n    d.f().next = &home[0]\n", "d.f().next"),
+                 ("    val d: &Desk = if by.len == 0 then Desk(cur, 1) else Desk(cur2, 2)\n    d.f().next = &home[0]\n",
+                  "d.f().next")])
+    dfd_refused_in([(dfd_desk + "    link(d.f(), &home[0])\n", dfd_linked)])
+end dfd_field
+
+@test("and so where the object is behind two references, in a buffer, or a local behind a *Desk")
+dfd_field_held() =
+    dfd_refused([("    val s: &Shelf = Shelf(Desk(cur, 1), 1)\n    s.d.f().next = &home[0]\n", "s.d.f().next"),
+                 ("    var ds: Buf[&Desk] = buf()\n    ds.push(Desk(cur, 1))\n    ds[0].f().next = &home[0]\n",
+                  "ds[0].f().next"),
+                 ("    var d = Desk(cur, 1)\n    val p: *Desk = &d\n    p.f().next = &home[0]\n", "p.f().next")])
+
+@test("and where the function in the field puts module storage in what it captured")
+dfd_field_run() =
+    dfd_refused([("    val l: &Pair = Pair(null, null)\n    val j: &Job = Job(() -> hang_r(l), 1)\n    j.f()\n" +
+                  "    l.far.next = &home[0]\n", "l.far.next")])
+
+@test("where the program gives such a field another value, or the object may be another, it is stored through")
+dfd_field_neighbours()
+    // Each is a program of its own, since what one writes says of every object of the type that it may be written.
+    val shapes: []const (string, string) =
+        [("", dfd_desk + "    d.f = node\n    val n = d.f()\n"),
+         ("alter(d: &Desk) = d.f = node\n", dfd_desk + "    alter(d)\n    val n = d.f()\n"),
+         ("", dfd_desk + "    val g = () -> d.f = node\n    g()\n    val n = d.f()\n"),
+         ("", dfd_desk + "    *d = Desk(node, 1)\n    val n = d.f()\n"),
+         ("", "    val d: &Desk = Desk(node, 1)\n    val n = d.f()\n"),
+         ("", "    var d: &Desk = Desk(cur, 1)\n    d = Desk(node, 1)\n    val n = d.f()\n"),
+         ("", "    val d: &Desk = if by.len == 0 then Desk(node, 1) else Desk(cur, 2)\n    val n = d.f()\n"),
+         ("", "    val s: &Shelf = Shelf(Desk(cur, 1), 1)\n    s.d = Desk(node, 1)\n    val n = s.d.f()\n"),
+         ("", "    val s: &Shelf = Shelf(Desk(cur, 1), 1)\n    s.d.f = node\n    val n = s.d.f()\n"),
+         ("", "    var d = Desk(cur, 1)\n    val p: *Desk = &d\n    d = Desk(node, 2)\n    val n = p.f()\n"),
+         ("", "    var d = Desk(cur, 1)\n    val p: *Desk = &d\n    p.f = node\n    val n = d.f()\n"),
+         ("", "    var ds: Buf[&Desk] = buf()\n    ds.push(Desk(cur, 1))\n    ds[0] = Desk(node, 1)\n    val n = ds[0].f()\n"),
+         ("", "    val c: &Desk = Desk(cur, 1)\n    val d: &Desk = Desk(node, 1)\n    val n = d.f()\n    println(c.n)\n")]
+
+    for (before, body) in shapes
+        dfd_sound(before + "main()\n" + dfd_home + body + "    n.next = &home[0]\n    println(n.next.word)\n    c_free(n)\n",
+                  if body.contains("println(c.n)") then "1\n5\n" else "5\n")
+end dfd_field_neighbours
+
+// A buffer of functions whose element is given another by number: what was pushed says nothing of what is there.
+@test("a buffer's element that is given another function by number is stored through as that one is")
+dfd_buffer_replaced() =
+    dfd_sound(raw"""
+    main()
+        var home: []Head = [Head(null, 5); 4]
+        var fs: Buf[&Fn() -> *Head] = buf()
+
+        fs.push(cur)
+        fs[0] = node
+
+        val n = fs[0]()
+
+        n.next = &home[0]
+        println(n.next.word)
+        c_free(n)
+    end main
+    """, "5\n")
