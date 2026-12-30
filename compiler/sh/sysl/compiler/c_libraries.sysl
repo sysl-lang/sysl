@@ -435,7 +435,7 @@ private files_matching(tree: string, pattern: string) -> Buf[string]
     val start = join(head.view(), "/")
     var all: Buf[string] = buf()
 
-    files_under(under(tree, start), start, &all, 0)
+    files_under(under(tree, start), under(tree, start), start, &all, 0)
 
     var out: Buf[string] = buf()
 
@@ -445,7 +445,7 @@ private files_matching(tree: string, pattern: string) -> Buf[string]
     sort_names(out)
 end files_matching
 
-private files_under(dir: string, rel: string, out: *Buf[string], depth: usize)
+private files_under(top: string, dir: string, rel: string, out: *Buf[string], depth: usize)
     if depth > 32 then return
 
     val names = build_names(dir) match
@@ -456,7 +456,8 @@ private files_under(dir: string, rel: string, out: *Buf[string], depth: usize)
         val full = join_path(dir, name)
         val place = if rel == "" then name else s"$rel/$name"
 
-        if is_directory(full) then files_under(full, place, out, depth + 1)
+        if is_directory(full)
+            if !link_leads_back(top, full) then files_under(top, full, place, out, depth + 1)
         else out.push(place)
 end files_under
 
@@ -1061,13 +1062,13 @@ c_library_inputs(tree: string, m: &Manifest) -> Buf[(string, string)]
             if !holds(dirs, rel) then dirs.push(rel)
 
     for rel in dirs
-        headers_under(under(tree, rel), rel, &out, 0)
+        headers_under(under(tree, rel), under(tree, rel), rel, &out, 0)
 
     out
 end c_library_inputs
 
 // Every `.h` below a directory, depth-limited so that a link that loops cannot walk for ever.
-private headers_under(dir: string, rel: string, out: *Buf[(string, string)], depth: usize)
+private headers_under(top: string, dir: string, rel: string, out: *Buf[(string, string)], depth: usize)
     if depth > 32 then return
 
     val names = build_names(dir) match
@@ -1078,7 +1079,8 @@ private headers_under(dir: string, rel: string, out: *Buf[(string, string)], dep
         val full = join_path(dir, name)
         val place = if rel == "" then name else s"$rel/$name"
 
-        if is_directory(full) then headers_under(full, place, out, depth + 1)
+        if is_directory(full)
+            if !link_leads_back(top, full) then headers_under(top, full, place, out, depth + 1)
         else if name.ends_with(".h")
             build_text(full) match
                 Ok(text) -> out.push((place, text))

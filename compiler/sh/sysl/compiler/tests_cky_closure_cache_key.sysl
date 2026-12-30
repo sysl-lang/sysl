@@ -1,0 +1,122 @@
+module sh.sysl.compiler
+@tests
+
+// Whether a type may hold an address is worked out once and remembered under the type's text, and every
+// closure is shown as "a closure": the key has to say which closure (`type_key`), or a `Cell` of a closure
+// capturing nothing, asked about first, answers for the `Cell` of one capturing a local's address, and the
+// address leaves. Here at a struct, an enum, a `Buf` of them, and two in one value, where the walk's own list
+// of what it has met is what tells them apart -- each beside the same program without the first closure, and
+// the last in the other order.
+
+private const CkyHead: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    trait Ask
+        ask(self) -> int
+
+    struct Cell[F: Fn() -> int]
+        f: F
+
+    impl[F: Fn() -> int] Ask for Cell[F]
+        ask(self) -> int = (self.f)()
+
+    enum Held[F: Fn() -> int]
+        Empty
+        Full(f: F)
+
+    impl[F: Fn() -> int] Ask for Held[F]
+        ask(self) -> int = self match
+            Full(f) -> f()
+            Empty -> 0
+
+    held[F: Fn() -> int](f: F) -> Held[F] = Full(f)
+
+    struct Nest[F: Fn() -> int]
+        cells: Buf[Cell[F]]
+
+    impl[F: Fn() -> int] Ask for Nest[F]
+        ask(self) -> int = (self.cells[0].f)()
+
+    nest[F: Fn() -> int](f: F) -> Nest[F]
+        var b: Buf[Cell[F]] = buf()
+
+        b.push(Cell(f))
+        Nest(b)
+
+    struct Two[F: Fn() -> int, G: Fn() -> int]
+        a: Cell[F]
+        b: Cell[G]
+
+    impl[F: Fn() -> int, G: Fn() -> int] Ask for Two[F, G]
+        ask(self) -> int = (self.a.f)() + (self.b.f)()
+
+
+    """
+
+private cky_plain(made: string) -> string = s"plain() -> &Ask = $made\n\n"
+
+private cky_leak(made: string) -> string =
+    s"leak(n: int) -> &Ask\n    var x = n\n    val p = &x\n\n    $made\n\n"
+
+private const CkyBoth: string = "println(plain().ask())\nprintln(leak(41).ask())\n"
+
+private cky_refused(text: string)
+    if !rng_ready() then return
+
+    rng_ran(CkyHead + text) match
+        Ok(r) -> assert(false, s"it was accepted, and printed: ${r.out}${r.err}")
+        Err(why) -> assert(why.contains("is returned, but it holds the address of a local of 'leak'"), why)
+end cky_refused
+
+@test("a struct of a closure capturing an address, alone and after one capturing nothing or a number")
+cky_struct()
+    val leak = cky_leak("Cell(() -> *p)")
+
+    cky_refused(leak + "println(leak(41).ask())\n")
+    cky_refused(cky_plain("Cell(() -> 1)") + leak + CkyBoth)
+    cky_refused("plain() -> &Ask\n    val k = 3\n\n    Cell(() -> k)\n\n" + leak + CkyBoth)
+end cky_struct
+
+@test("the same with the address asked about first")
+cky_other_order()
+    cky_refused(cky_leak("Cell(() -> *p)") + cky_plain("Cell(() -> 1)") +
+                "println(leak(41).ask())\nprintln(plain().ask())\n")
+end cky_other_order
+
+@test("an enum of a closure capturing an address, alone and after one capturing nothing")
+cky_enum()
+    val leak = cky_leak("held(() -> *p)")
+
+    cky_refused(leak + "println(leak(41).ask())\n")
+    cky_refused(cky_plain("held(() -> 1)") + leak + CkyBoth)
+end cky_enum
+
+@test("a buffer of such structs, alone and after one of closures capturing nothing")
+cky_nested()
+    val leak = cky_leak("nest(() -> *p)")
+
+    cky_refused(leak + "println(leak(41).ask())\n")
+    cky_refused(cky_plain("nest(() -> 1)") + leak + CkyBoth)
+end cky_nested
+
+@test("two such structs in one value, whichever comes first")
+cky_two_in_one()
+    cky_refused(cky_leak("Two(Cell(() -> 1), Cell(() -> *p))") + "println(leak(41).ask())\n")
+    cky_refused(cky_leak("Two(Cell(() -> *p), Cell(() -> 1))") + "println(leak(41).ask())\n")
+end cky_two_in_one
+
+@test("closures capturing nothing and numbers are still returned in every shape")
+cky_still_accepted()
+    if !rng_ready() then return
+
+    rng_prints(CkyHead + cky_plain("Two(Cell(() -> 1), Cell(() -> 2))") + raw"""
+        counted(k: int) -> &Ask = Cell(() -> k)
+        fulled(k: int) -> &Ask = held(() -> k)
+        nested(k: int) -> &Ask = nest(() -> k)
+
+        println(plain().ask())
+        println(counted(4).ask())
+        println(fulled(5).ask())
+        println(nested(6).ask())
+        """, "3\n4\n5\n6\n")
+end cky_still_accepted
