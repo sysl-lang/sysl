@@ -2452,8 +2452,10 @@ private judge_write_in(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope
 // `preserves memory` or `avoids memory` writes nothing. **One that says nothing is judged as a foreign
 // call is**: it writes what the writable pointers it is handed reach, and is refused outright where one
 // leads to something holding a count, whose references it could change. The count checks take such a
-// block to write any memory (`asm_may_write`), which costs a count where they are wrong; here it would
-// refuse a program, and a spin's pause and the multi-word arithmetic of a `BigInt` are such blocks.
+// block to write any memory (`asm_may_write_any`), which costs a count where they are wrong; here it
+// would refuse a program, and a spin's pause is such a block.
+//
+// One with a `writes` line writes what the pointers it names point at, and nothing those lead on to.
 //
 // An operand is handed over where the block reads it: `in`, or either form of `inout`. **An integer is
 // a number, whatever it was made from** (`reference/memory.md § An address as an integer leaves the
@@ -2473,7 +2475,7 @@ end AsmWrite
 private asm_writes(cx: &LendCx, r: &FnRead, operands: Buf[TAsmOperand], effects: AsmEffects, at: Span) -> Buf[AsmWrite]
     var out: Buf[AsmWrite] = buf()
 
-    if !asm_may_write(effects.memory) then return out
+    if effects.memory != MemoryWritten then return out
 
     // A pointer the block moves along is handed to it where it stood before.
     var before = r
@@ -2485,17 +2487,20 @@ private asm_writes(cx: &LendCx, r: &FnRead, operands: Buf[TAsmOperand], effects:
             break
 
     for op in operands
-        if op.dir == Out then continue
+        if op.dir == Out || !asm_may_write_through(effects, op.name) then continue
 
         var seen: Set[string] = set()
 
-        writes_through(cx, op, op.ty, eval(cx, before, TExpr(op.name_at, TLoad(op.slot, op.ty))), &out, &seen)
+        writes_through(cx, op, op.ty, eval(cx, before, TExpr(op.name_at, TLoad(op.slot, op.ty))),
+                       effects.writes.is_empty(), &out, &seen)
 
     out
 end asm_writes
 
-// What a block may write through a value of `t`, and through every writable pointer that leads to.
-private writes_through(cx: &LendCx, op: TAsmOperand, t: Type, fact: Fact, out: *Buf[AsmWrite], seen: *Set[string])
+// What a block may write through a value of `t`, and, where it may go `on`, through every writable
+// pointer that leads to.
+private writes_through(cx: &LendCx, op: TAsmOperand, t: Type, fact: Fact, on: bool, out: *Buf[AsmWrite],
+                       seen: *Set[string])
     underlying(t) match
         Ptr(inner, read_only, _) ->
             if read_only then return
@@ -2509,15 +2514,15 @@ private writes_through(cx: &LendCx, op: TAsmOperand, t: Type, fact: Fact, out: *
 
             out.push(AsmWrite(op, fact, key, None))
 
-            if seen.add(mangle(*inner)) then writes_through(cx, op, *inner, fact_unknown(), out, seen)
-        Array(_, elem, _) -> writes_through(cx, op, *elem, fact, out, seen)
+            if on && seen.add(mangle(*inner)) then writes_through(cx, op, *inner, fact_unknown(), on, out, seen)
+        Array(_, elem, _) -> writes_through(cx, op, *elem, fact, on, out, seen)
         Struct(d) ->
             for item in d.fields
-                writes_through(cx, op, item.1, fact, out, seen)
+                writes_through(cx, op, item.1, fact, on, out, seen)
         Enum(d) ->
             for variant in d.variants
                 for item in variant.fields
-                    writes_through(cx, op, item.1, fact, out, seen)
+                    writes_through(cx, op, item.1, fact, on, out, seen)
         _ -> ()
 end writes_through
 
@@ -2549,20 +2554,30 @@ private judge_asm_in(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: 
         for item in asm_writes(cx, r, operands, effects, at)
             if item.counted.is_none() && !lent_hit(lent, item.fact, item.key) then continue
 
-            refuse_asm(cx, lent, is_body, scope, item)
+            refuse_asm(cx, lent, is_body, scope, item, !effects.writes.is_empty())
             said.done = true
             return
         end for
     _ -> ()
 
-// A block refused for what it is handed, naming the operand.
-private refuse_asm(cx: &LendCx, lent: Lent, is_body: bool, scope: Scope, w: AsmWrite)
+// A block refused for what it is handed, naming the operand. One that says it `writes` through it is not
+// told to claim that it does not.
+private refuse_asm(cx: &LendCx, lent: Lent, is_body: bool, scope: Scope, w: AsmWrite, says: bool)
     val o = hit_origin(lent, w.key)
     val does = w.counted match
         Some(t) -> s"is handed '${w.op.name}', a writable pointer to a '${type_show(t)}', so it may change what " +
                    s"'${o.0}' reaches"
-        None -> s"may write through '${w.op.name}', which reaches what '${o.0}' does"
+        None ->
+            val how = if says then "writes" else "may write"
+
+            s"$how through '${w.op.name}', which reaches what '${o.0}' does"
     val later = if is_body then "before the scope or after it returns" else "after the scope returns"
+
+    if says
+        cx.a.fault(scope, w.op.name_at, s"this 'asm' block $does, and '${o.0}' is lent to the threads of this " +
+                   s"scope, which may be reading it at the same moment. Run the block $later")
+        return
+    end if
 
     cx.a.fault(scope, w.op.name_at, s"this 'asm' block $does, and '${o.0}' is lent to the threads of this scope, " +
                "which may be reading it at the same moment. Say 'preserves memory' or 'avoids memory' if that is " +

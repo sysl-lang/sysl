@@ -5457,8 +5457,8 @@ program never calls through the object and a default member of the trait as well
 followed wherever it goes in sight: into the members and helpers it is handed to, a local bound to
 it, and the body of a closure capturing it, such as the one handed to a `Mutex`'s `with`. Storing it
 anywhere else counts as a write, since nothing then says what is written through it, and so does
-handing it to an `asm` block that does not say `preserves memory`. Reading is
-never in question. A plain field written through the receiver is refused at the erasure, naming the
+handing it to an `asm` block, unless the block says `preserves memory` or its `writes` line names only
+other operands. Reading is never in question. A plain field written through the receiver is refused at the erasure, naming the
 member and the write:
 
 ```sysl
