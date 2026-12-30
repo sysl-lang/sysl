@@ -845,11 +845,16 @@ through a `*int` could replace a string. Without the `writes` line it would be c
 **A block writes through an operand as a store through that pointer would.** It may write what the
 pointer points at when the block starts and, where that is an element of an array or a view, the other
 elements, each as a value of the type the pointer names. What a pointer stored *there* leads to is not
-included, and neither is the field beside the one it points at. A pointer made by `ptr_cast` is one to
-the type it was cast to, so a block that replaces a reference is handed a pointer to a reference, not
-the same address as a `*u64`. An `inout` pointer the instructions move along is still the pointer that
-went in. Stores to the stack the block itself makes room for and gives back are its own, and need no
-name.
+included, and neither is the field beside the one it points at. An `inout` pointer the instructions move
+along is still the pointer that went in. Stores to the stack the block itself makes room for and gives
+back are its own, and need no name.
+
+**The type the operand's pointer names is part of the promise.** A pointer made by `ptr_cast` is one to
+the type it was cast to, so `writes p` on a `*u64` says the block stores numbers there. A block that
+stores a reference, a string or anything else that holds one through a `*u64` cannot truthfully say
+`writes p`: it takes a pointer to what it stores (a `*&T`, a `*string`), or it carries no `writes` line
+and is taken to write anything. The compiler cannot check this, and with a claim that is not true a
+value read before the block can be freed while it is still in use.
 
 What is written still counts as written. Where the operand is a `**T`, a `*&T` or a pointer to a struct
 that holds a string, everything of those types read out of storage is counted while the block runs, as
