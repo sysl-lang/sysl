@@ -1035,7 +1035,7 @@ inert_leaf(x: TExpr) -> bool = *x.kind match
 // type, or of any type the sequence is made of, could be in** (`untouched_by`) -- the second is what
 // clears the printing helpers, which end in a foreign call, and a library's compiled functions. **Where
 // the sequence is a `Buf`'s own storage** (`walks_buffer`), **a call may also write no element's slot**
-// (`edge_writes`, `leaves_elements`): the third is what clears a callee that makes and lets go of values
+// (`edge_writes`, `element_disturbed`): the third is what clears a callee that makes and lets go of values
 // of the element's type, or pushes onto a buffer of them, and leaves the walked ones where they are.
 //
 // **Keeping the variable is no reason to refuse.** A variable that holds no count is what a borrowed
@@ -1095,15 +1095,25 @@ lent_element(e: *Emit, name: string, elem_ty: Type, seq: TExpr, body: Buf[TStmt]
                            w -> lent_write(e, v, calls, locals, walked, w),
                            s -> lent_stmt(e, v, calls, parts, s)))
 
-    if !v.ok then return None
+    if !v.ok
+        note_loop(e, seq, name, elem_ty, "the body itself keeps or writes what the element may be reached by, or runs code no call names")
+        return None
 
     // The summary is asked only where the coarser question fails, so a loop that one clears needs none.
     val stored = walks_buffer(seq)
 
     for callee in calls.names
         if e.inert.has(callee) || untouched_by_all(e, callee, types.types) then continue
-        if !stored || !leaves_elements(edge_writes(&e.untouched, callee), elem_ty) then return None
 
+        val why = if stored then element_disturbed(edge_writes(&e.untouched, callee), elem_ty)
+                  else "may let go of an element, and what the loop walks is not a 'Buf' of its own"
+
+        if why != ""
+            note_loop(e, seq, name, elem_ty, s"'${qualified_name(callee)}' $why")
+            return None
+    end for
+
+    note_loop(e, seq, name, elem_ty, "")
     Some(parts)
 end lent_element
 
@@ -1120,7 +1130,7 @@ end untouched_by_all
 // so the storage outlives the loop whatever becomes of the buffer, and with it every element still in a
 // slot: a growth meanwhile finds a second holder and copies the elements out, each with a count of its
 // own, and `truncate`, `clear` and `pop` leave the slots as they are. All that can let go of an element
-// is then a write of its slot, which the edge-write summary names (`leaves_elements`).
+// is then a write of its slot, which the edge-write summary names (`element_disturbed`).
 //
 // Any other sequence keeps the coarser question: a view of an array inside an object, or one made of a
 // pointer, may count nothing, or be written as part of what the array is in. So does a buffer reached
@@ -1146,23 +1156,26 @@ end walks_buffer
 // **Whether what a function writes leaves every element of type `elem` in a counted buffer's storage as
 // it was**, and reads no count an element's own copy would show in: it writes no slot of the type,
 // writes through no pointer a value an element may be part of or that may be part of an element, and
-// asks the count of nothing an element holds. A trait object says nothing of what it names, so a count
-// asked of any reference may be of what one in an element names, and the other way round.
-private leaves_elements(w: EdgeWrites, elem: Type) -> bool
-    if w.opaque != "" || w.named.has(slot_key(elem).text) then return false
+// asks the count of nothing an element holds. The answer is what it may do otherwise, in the words
+// `--explain-borrows` quotes after the callee's name, and empty where it leaves them. A trait object says
+// nothing of what it names, so a count asked of any reference may be of what one in an element names, and
+// the other way round.
+private element_disturbed(w: EdgeWrites, elem: Type) -> string
+    if w.opaque != "" then return s"reaches ${w.opaque}, in '${qualified_name(w.opaque_in)}'"
+    if w.named.has(slot_key(elem).text) then return s"may write ${edge_text(slot_key(elem))}"
 
     var parts: Buf[Type] = buf()
 
     by_value_parts(elem, &parts)
 
     for item in w.within
-        if held_with(item, elem, parts) then return false
+        if held_with(item, elem, parts) then return s"may write a '${type_show(item)}' through a pointer"
 
     var erased = false
     var refers = false
 
     for item in parts
-        if w.has_count(item) then return false
+        if w.has_count(item) then return s"may read the count of a '${type_show(item)}'"
 
         if erased_trait(item).is_some() then erased = true
 
@@ -1172,11 +1185,13 @@ private leaves_elements(w: EdgeWrites, elem: Type) -> bool
 
     for item in w.counts
         item match
-            Ref(_, _, _) -> if erased || refers && erased_trait(item).is_some() then return false
+            Ref(_, _, _) ->
+                if erased || refers && erased_trait(item).is_some()
+                    return s"may read the count of a '${type_show(item)}'"
             _ -> ()
 
-    true
-end leaves_elements
+    ""
+end element_disturbed
 
 // Whether `x` reads a part of one of `roots` held in its own storage: the name itself, or a field of
 // one reached by fields of values, never through a reference or a pointer, whose target is storage
