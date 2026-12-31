@@ -376,7 +376,7 @@ pointer_answers_module(cx: &KeepsCx, f: TFunc, call: TExpr, callee: TExpr, depth
 end pointer_answers_module
 
 // Every function a value may be, where the program says so: what it was last given, or everything it is ever given. The
-// body a closure is run by stands for the closure.
+// body a closure is run by stands for the closure, and the type any other object is of for the object.
 functions_held(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: int) -> Option[Buf[string]]
     if depth > 8 then return None
 
@@ -385,7 +385,9 @@ functions_held(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: in
         TErase(v, _, _) ->
             literal_base(texpr_type(v)) match
                 Some(base) -> Some(one_name(closure_body_name(base)))
-                None -> functions_held(cx, f, steps, v, depth + 1)
+                None -> erased_from(v) match
+                    Some(of) -> Some(one_name(of))
+                    None -> functions_held(cx, f, steps, v, depth + 1)
         _ -> ways_given(cx, f, steps, e, depth) match
             Some(ways) -> held_by_all(cx, ways, depth)
             None -> None
@@ -630,7 +632,7 @@ private ever_given(cx: &KeepsCx, f: TFunc, name: string) -> Buf[(TFunc, Buf[Body
 end ever_given
 
 // What each call of a function in the program hands it as the parameter `name`; a call of itself that hands on its own
-// says nothing new.
+// says nothing new. None where it may be called where no call names it.
 private handed_by_callers(cx: &KeepsCx, f: TFunc, name: string) -> Buf[(TFunc, Buf[BodyStep], TExpr)]
     var out: Buf[(TFunc, Buf[BodyStep], TExpr)] = buf()
     var at = f.params.len()
@@ -638,7 +640,7 @@ private handed_by_callers(cx: &KeepsCx, f: TFunc, name: string) -> Buf[(TFunc, B
     for i in 0..<f.params.len()
         if f.params[i].0 == name then at = i
 
-    if at == f.params.len() then return out
+    if at == f.params.len() || called_unnamed(cx, f.name) then return out
 
     for c in callers_of(cx, f.name)
         *c.1.kind match

@@ -165,6 +165,10 @@ struct Fpa
     // while it runs: what one points at module storage is pointed there where it is written (`keeps_runs.sysl`).
     ran: Map[string, bool] = map()
 
+    // The calls through a trait object, by node, that are taken to do what the bodies they may run all do, with those
+    // bodies (`keeps_lands.sysl`).
+    landed: Map[usize, Buf[string]] = map()
+
     // **Whether an address the program was given by something with no body here is followed as well** (`Foreign`), so
     // that one of module storage is told from one that may be either. `allocated` are the types a pointer is made to
     // out of such an address anywhere in the program, by what they are of: one read out of module storage may be to
@@ -257,7 +261,8 @@ struct FApplied
 // Every function's summary, callees first; a function whose summary grows sends its callers round
 // again until none does.
 fpa_analyze(a: &Analysis, funcs: Buf[TFunc], links: bool = false, module_calls: Map[usize, bool] = map(),
-            allocated: Option[Map[string, bool]] = None, ran: Map[string, bool] = map()) -> &Fpa
+            allocated: Option[Map[string, bool]] = None, ran: Map[string, bool] = map(),
+            landed: Map[usize, Buf[string]] = map()) -> &Fpa
     var index: Map[string, usize] = map()
 
     for i in 0..<funcs.len()
@@ -269,6 +274,7 @@ fpa_analyze(a: &Analysis, funcs: Buf[TFunc], links: bool = false, module_calls: 
 
     fx.module_calls = module_calls
     fx.ran = ran
+    fx.landed = landed
 
     if allocated is Some(types)
         fx.foreign = true
@@ -448,6 +454,9 @@ end fpa_write_call
 private note_fpa_callee(c: &FCallees, e: TExpr)
     *e.kind match
         TCall(name, _, _, _) -> note_fpa_named(c, name)
+        TVCall(_, _, _, _, _) ->
+            for name in c.fx.landed.get(node_id(e)).unwrap_or(buf())
+                note_fpa_named(c, name)
 
         // A closure's body is read where the closure is written (`closure_lets_out`).
         TStructNew(st, _) -> if is_closure_literal(Struct(st)) then note_fpa_named(c, closure_body_name(st.base))
@@ -3982,11 +3991,164 @@ private vcall(fb: &FBody, e: TExpr, recv: TExpr, slot: int, args: Buf[TExpr], ar
 
         join_into(&out, anywhere_in(fb, answered_arg(fb.fx(), ty, args, k, argv[k])))
 
+    // What the bodies it may run all do with what they are handed. What they answer is as it is of any object.
+    if fb.fx().landed.get(node_id(e)) is Some(names)
+        if done_by_all(fb.fx(), names, fb.f.name) is Some(sum)
+            var handed: Buf[Buf[FAtom]] = buf()
+
+            handed.push(rv)
+
+            for v in argv
+                handed.push(v)
+
+            apply(fb, e, sum, with_receiver(recv, args), handed)
+        end if
+    end if
+
     // One known to answer module storage's address answers nothing else.
     if fb.fx().module_calls.has(node_id(e)) && pointee_of(ty) is Some(to) then
         single(atom(fb, buf(), module_root(fb.fx(), to), buf()))
     else out
 end vcall
+
+// **What several bodies all do with what they are handed**: the summary of one, or the stores that each of them makes
+// one like (`stores_alike`). What is kept is what the trait declares, which `vcall` answers for. None where a body is
+// not in sight, or runs as a task.
+//
+// `within` is the body the call is in. An object that holds one of its own trait runs itself again only until it comes
+// to one that does not, so what the others do is what is done in the end.
+private done_by_all(fx: &Fpa, names: Buf[string], within: string) -> Option[&FpaSum]
+    var sums: Buf[&FpaSum] = buf()
+
+    for n in names
+        if n == within && names.len() > 1 then continue
+
+        val at = fx.index.get(n)
+
+        if at.is_none() || fx.funcs[at.unwrap()].marks.is_async() then return None
+
+        sums.push(fx.sums[at.unwrap()])
+    end for
+
+    if sums.is_empty() then return None
+    if sums.len() == 1 then return Some(sums[0])
+
+    val out = empty_sum(sums[0].kept.len())
+
+    for s in sums
+        // The size says which summaries it is of, since each only ever grows (`FApplied`).
+        out.size += s.size
+
+        for w in s.writes
+            if all_store(sums, w) then out.writes.push(w)
+
+        for w in s.outer_at
+            if all_point(sums, w) then out.outer_at.push(w)
+    end for
+
+    Some(out)
+end done_by_all
+
+// Whether each body stores what `w` does in a place like it.
+private all_store(sums: Buf[&FpaSum], w: (usize, usize, Buf[FStep], Buf[FStep])) -> bool
+    for s in sums
+        var found = false
+
+        for o in s.writes
+            if o.0 == w.0 && o.1 == w.1 && same_steps(o.2, w.2, 0, 0) && stores_alike(w.0, o.3, w.3) then found = true
+
+        if !found then return false
+    end for
+
+    true
+end all_store
+
+// Whether each body points a place like the one in `w` at the same module storage.
+private all_point(sums: Buf[&FpaSum], w: (usize, Buf[FStep], string)) -> bool
+    for s in sums
+        var found = false
+
+        for o in s.outer_at
+            if o.0 == w.0 && o.2 == w.2 && stores_alike(w.0, o.1, w.1) then found = true
+
+        if !found then return false
+    end for
+
+    true
+end all_point
+
+// Whether two bodies store in one place: along the same path or, through the object the call is on, in the same part of
+// what it holds a pointer to, wherever each type holds that.
+private stores_alike(dest: usize, a: Buf[FStep], b: Buf[FStep]) -> bool
+    val i = aim_mark(a)
+    val j = aim_mark(b)
+
+    same_steps(a, b, 0, 0) || dest == 0 && i > 0 && j > 0 && i < a.len() && j < b.len() && same_steps(a, b, i, j)
+end stores_alike
+
+// Whether two paths are one, from step `i` of the first and `j` of the second.
+private same_steps(a: Buf[FStep], b: Buf[FStep], i: usize, j: usize) -> bool
+    if a.len() - i != b.len() - j then return false
+
+    for k in 0..<a.len() - i
+        if a[i + k].id != b[j + k].id then return false
+
+    true
+end same_steps
+
+// Whether a body stores anything in what it is handed, a pointer to module storage or what else it was handed.
+fpa_leaves(fx: &Fpa, name: string) -> bool
+    fx.index.get(name) match
+        Some(at) -> !fx.sums[at].writes.is_empty() || !fx.sums[at].foreign.is_empty()
+        None -> false
+end fpa_leaves
+
+// Whether a place a callee stores in (`through_of`) may be the field `place`: it is not where it plainly is another
+// field of the same type.
+private may_be_field(at: Buf[FStep], place: Option[(string, Buf[usize])]) -> bool
+    val mark = aim_mark(at)
+
+    if place.is_none() || mark == at.len() || at[mark].n != place.unwrap().0 then return true
+
+    val fields = place.unwrap().1
+
+    for j in 0..<fields.len()
+        val i = mark + 1 + j
+
+        if i >= at.len() || !at[i].s.starts_with(".") then return true
+        if at[i].s != s".${fields[j]}" then return false
+    end for
+
+    true
+end may_be_field
+
+// Whether a callee points the field `place` of something its parameter `i` reaches at module storage, as far as is known.
+fpa_points_there(fx: &Fpa, name: string, i: usize, place: Option[(string, Buf[usize])]) -> bool
+    fx.index.get(name) match
+        Some(at) ->
+            for w in fx.sums[at].foreign
+                if w.0 == i then return true
+
+            for w in fx.sums[at].outer_at
+                if w.0 == i && may_be_field(w.1, place) then return true
+        None -> ()
+
+    false
+end fpa_points_there
+
+// The parameters whose value a callee stores in what its parameter `dest` reaches, where it may be the field `place`,
+// each with whether it is the value itself.
+fpa_stored_in(fx: &Fpa, name: string, dest: usize, place: Option[(string, Buf[usize])]) -> Buf[(usize, bool)]
+    var out: Buf[(usize, bool)] = buf()
+
+    fx.index.get(name) match
+        Some(at) ->
+            for w in fx.sums[at].writes
+                if w.0 == dest && may_be_field(w.3, place) then out.push((w.1, w.2.is_empty()))
+        None -> ()
+
+    out
+end fpa_stored_in
 
 // -- answers --------------------------------------------------------------------------------------
 
@@ -4185,7 +4347,8 @@ end fpa_written
 // `module_calls` are the calls through a function pointer or a `*Fn` that are known to answer module storage's address,
 // and the stores and calls known to store through one.
 //
-// `ran` are the closures known to be run where they are written or kept, whose module storage is followed.
+// `ran` are the closures known to be run where they are written or kept, whose module storage is followed, and `landed`
+// the calls through an object that are read as the bodies they may run (`Fpa.landed`).
 //
 // `allocated`, where it is given, follows what the program was given by something with no body here (`Fpa.foreign`).
 //
@@ -4193,11 +4356,14 @@ end fpa_written
 // reach is left out, unless the body is itself reached by a call that is followed: then all it does is asked.
 fpa_with_links(fx: &Fpa, names: Buf[string], unasked: Map[string, Map[usize, bool]] = map(),
                module_calls: Map[usize, bool] = map(), allocated: Option[Map[string, bool]] = None,
-               ran: Map[string, bool] = map()) -> &Fpa
+               ran: Map[string, bool] = map(), landed: Map[usize, Buf[string]] = map()) -> &Fpa
     var taken: Buf[bool] = buf()
     var work: Buf[usize] = buf()
 
     var named: Map[usize, bool] = map()
+
+    // What a call through an object may run is among what the body calls, while that is worked out.
+    fx.landed = landed
 
     for _ in 0..<fx.funcs.len()
         taken.push(false)
@@ -4234,7 +4400,8 @@ fpa_with_links(fx: &Fpa, names: Buf[string], unasked: Map[string, Map[usize, boo
         fx.followed.push(fx.funcs[i].name)
     end for
 
-    fpa_analyze(fx.an(), funcs, true, module_calls, allocated, ran)
+    fx.landed = map()
+    fpa_analyze(fx.an(), funcs, true, module_calls, allocated, ran, landed)
 end fpa_with_links
 
 // **The types the program makes a pointer to out of something else**, an address of another type, a number or an

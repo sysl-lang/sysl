@@ -1,0 +1,229 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **What a call through a trait object leaves behind it, and what it answers**, for the pointer that is let out through
+// module storage one of them put there or answered (`note_view_links`). A pointer handed to such a call is not asked
+// about here: the trait says which it keeps (`@keeps`), and every implementation is held to that.
+//
+// The field-path analysis has no body to read at such a call. A program sees every table an object in it can carry
+// (`Analysis.closed`), so the bodies one call may run are known: those of the types the object is known to be of, where
+// the program says which, and those of every type erased to the trait where it does not. **The call is taken to do what
+// all of them do** (`Fpa.landed`), so a pointer into an array literal is refused where none of them leaves it a place to
+// go that is the frame's own, and accepted where one may. An archive that may be handed an object from outside has no
+// tables to read, and nothing is asked of it.
+//
+// The analysis has no order, so a refusal is owed only where such a call had the last word (`came_last`).
+
+// The bodies a call through an object may run, by the call's node; none for a closure's, which `keeps_runs.sysl` answers
+// for, nor where the program does not see every table.
+lands_in(cx: &KeepsCx, f: TFunc, call: TExpr, recv: TExpr, slot: int) -> Buf[string]
+    if calls_closure(recv) then return buf()
+
+    cx.lands.get(node_id(call)) match
+        Some(known) -> return known
+        None -> ()
+
+    val all = landing(cx, recv, slot)
+    var out = all
+
+    if all.len() > 1 && functions_held(cx, f, steps_to(f, node_id(call)), recv, 0) is Some(types)
+        out = buf()
+
+        for t in types
+            for name in landing_as(cx, recv, slot, t)
+                if !holds_string(out, name) then out.push(name)
+    end if
+
+    cx.lands.put(node_id(call), out)
+    out
+end lands_in
+
+// Whether each body a call may run answers an address of module storage.
+all_answer_module(cx: &KeepsCx, names: Buf[string], depth: int) -> bool
+    for n in names
+        if !answers_module(cx, n, depth + 1) then return false
+
+    !names.is_empty()
+end all_answer_module
+
+// The calls through an object in a body, and in all that it calls, each with the bodies it may run; none where nothing
+// any of those bodies does could leave module storage anywhere.
+private landings_from(cx: &KeepsCx, whole: &Fpa, f: TFunc) -> Map[usize, Buf[string]]
+    val out: Map[usize, Buf[string]] = map()
+    val seen: Map[string, bool] = map()
+    var work = one_name(f.name)
+    var leaves = false
+
+    while !work.is_empty()
+        val name = work[work.len() - 1]
+
+        work.truncate(work.len() - 1)
+
+        if seen.has(name) then continue
+
+        seen.put(name, true)
+
+        if cx.find(name) is Some(body)
+            val met: &LandedAt = LandedAt(buf())
+
+            walk_block_stmts(body.body, expr_walk(false, x -> *x.kind match
+                TVCall(recv, slot, _, _, _) ->
+                    val names = lands_in(cx, body, x, recv, slot)
+
+                    if !names.is_empty() then met.items.push((node_id(x), names))
+                _ -> ()))
+
+            for m in met.items
+                out.put(m.0, m.1)
+
+                for n in m.1
+                    if fpa_leaves(whole, n) then leaves = true
+
+                    work.push(n)
+            end for
+
+            for c in fpa_callees(whole, body)
+                work.push(whole.funcs[c].name)
+        end if
+    end while
+
+    if leaves then out else map()
+end landings_from
+
+private struct LandedAt
+    items: Buf[(usize, Buf[string])]
+
+// **The refusals of a body that what a call through an object leaves behind it bears out**, which nothing else did: not
+// one already met, nor one where a view of the same array is let out as well.
+note_landings(cx: &KeepsCx, whole: &Fpa, ft: &FrameTrack, f: TFunc, met: Buf[ViewLink],
+              unasked: Map[string, Map[usize, bool]], funcs: Buf[TFunc], allocated: *Option[Map[string, bool]],
+              out: *Buf[ViewLink])
+    val landed = landings_from(cx, whole, f)
+
+    if landed.is_empty() then return
+
+    val fx = fpa_with_links(whole, one_name(f.name), unasked, map(), None, map(), landed)
+    val let_out = fpa_let_out_at(fx, f.name)
+    var more: Buf[ViewLink] = buf()
+
+    for l in links_of(ft, let_out)
+        if has_link(met, l.at) || has_link(*out, l.at) || any_view_left(ft, f, l.reaches, let_out) then continue
+
+        if came_last(cx, fx, f, l.by.unwrap(), l.value) && !taken_back(cx, ft, f, l) then more.push(l)
+    end for
+
+    if more.is_empty() then return
+
+    if allocated.is_none() then *allocated = Some(fpa_allocated(cx.an, funcs))
+
+    val foreign = fpa_with_links(whole, one_name(f.name), unasked, map(), *allocated, map(), landed)
+
+    for l in dangling_links(cx, whole, ft, f, more, let_out, fpa_let_out_at(foreign, f.name))
+        out.push(l)
+end note_landings
+
+// What a call through an object leaves in what the local `root` leads to (`word_of`): module storage only where every
+// body it may run leaves that and nothing else, in the field `place` where it says which.
+object_said(cx: &KeepsCx, fx: &Fpa, f: TFunc, call: TExpr, names: Buf[string], handed: Buf[TExpr], root: string,
+            place: Option[(string, Buf[usize])], said: &Said)
+    val held = may_hold_root(cx, f, steps_to(f, node_id(call)), handed[0], root, 0)
+    var lasting: usize = 0
+    var other = false
+
+    for n in names
+        var leaves = false
+
+        for k in 0..<handed.len()
+            // What an object made in sight holds nothing of, it leaves nothing in.
+            if k == 0 && !held then continue
+
+            if fpa_points_there(fx, n, k, place) then leaves = true
+
+            if k > 0 && read_root(handed[k]) != Some(root) then continue
+
+            for s in fpa_stored_in(fx, n, k, place)
+                // A pointer handed over that is module storage's is module storage's there.
+                if s.1 && s.0 < handed.len() && module_address(cx, f, handed[s.0], 0) then leaves = true else other = true
+        end for
+
+        if leaves then lasting += 1
+    end for
+
+    if other || lasting > 0 && lasting < names.len() then said.other = true
+    else if lasting > 0 then said.lasting = true
+end object_said
+
+// Whether an object may hold what the local `root` leads to: it does unless it was last given one made in sight out of
+// values that name neither `root` nor anything whose own value is not in sight.
+private may_hold_root(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, root: string, depth: int) -> bool
+    if depth > 8 then return true
+
+    *e.kind match
+        TErase(v, _, _) -> may_hold_root(cx, f, steps, v, root, depth + 1)
+        TBox(v, _) -> may_hold_root(cx, f, steps, v, root, depth + 1)
+        TLoad(name, ty) ->
+            if name == root then return true
+            if !may_hold_pointer(cx, ty) then return false
+
+            last_given(cx, f, steps, name) match
+                Some(g) -> may_hold_root(cx, f, g.steps, g.value, root, depth + 1)
+                None -> true
+        TStructNew(_, args) ->
+            for a in args
+                if may_hold_pointer(cx, texpr_type(a)) && may_hold_root(cx, f, steps, a, root, depth + 1) then return true
+
+            false
+        TNullLit(_) -> false
+        _ -> true
+end may_hold_root
+
+// The field a place is, as the type a pointer to what holds it is of and the fields from there; none where it is no
+// field of what a pointer points at.
+field_of_place(p: TExpr) -> Option[(string, Buf[usize])] = *p.kind match
+    TField(r, k, _) -> pointee(texpr_type(r)) match
+        Some(of) ->
+            var fields: Buf[usize] = buf()
+
+            fields.push(usize(k))
+            Some((type_key(of), fields))
+        None -> field_of_place(r) match
+            Some(outer) ->
+                var fields = outer.1.copy()
+
+                fields.push(usize(k))
+                Some((outer.0, fields))
+            None -> None
+    TDeref(op, _) -> pointee(texpr_type(op)).map((of) -> (type_key(of), buf()))
+    _ -> None
+
+// The type an erased value is of, by the name a table's type goes by (`landing_as`); none for a function.
+erased_from(v: TExpr) -> Option[string]
+    if erased_trait(texpr_type(v)).is_some() then return None
+
+    pointee(texpr_type(v)) match
+        Some(t) -> Some(type_show(t))
+        None -> None
+end erased_from
+
+// Whether a function may be called where no call names it: through a table, or by its address.
+called_unnamed(cx: &KeepsCx, name: string) -> bool
+    if cx.unnamed.is_none()
+        val found: Map[string, bool] = map()
+
+        for (_, tables) in cx.tables
+            for vt in tables
+                for s in vt.slots
+                    found.put(s.target, true)
+
+        for f in cx.funcs
+            walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
+                TFuncAddr(n, _, _) -> found.put(n, true)
+                _ -> ()))
+
+        cx.unnamed = Some(found)
+    end if
+
+    cx.unnamed.unwrap().has(name)
+end called_unnamed

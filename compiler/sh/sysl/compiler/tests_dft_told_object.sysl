@@ -1,0 +1,636 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.cstring
+
+private extern "setenv" dft_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" dft_c_unsetenv(name: *u8) -> int
+
+// **A raw pointer into an array literal, stored through a pointer that a method called on a trait object answered or
+// left behind** (`keeps_lands.sysl`). `reference/memory.md § A borrowed pointer cannot escape` is the specification;
+// `tests_dfp_told_pointer.sysl` asks the same of a `*Fn` and `tests_dfc_told_closure.sysl` of a closure.
+//
+// The axes: **what the method does** (answers module storage, puts it in what its object holds or in what it is handed)
+// x **which object** (`&Trait`, `*Trait`, a generic trait's, a default method's, one inside another) x **where it is
+// held** (a local, one given another, a choice, a field, a parameter) x **how many implementations** (one, several that
+// all do it, several of which one does) x **what else happens there** (another field, another object, a later store).
+// Each is refused where every body the call may run leaves the pointer no place that is the frame's own, and accepted
+// where one may, or where the program does not say.
+//
+// A pointer handed to such a call is the trait's to answer for (`@keeps`), as it was: those cells pin that refusal.
+// Not refused yet (`dft_left_deeper`): what is left by an object inside another or in a buffer.
+
+private val dft_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.raw.ptr_cast
+
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    extern "malloc" c_malloc(n: usize) -> *u8
+    extern "free" c_free(p: *Head) -> unit
+
+    var pooled: Head = Head(null, 1)
+    var lasting: Head = Head(null, 5)
+    var by: []Head = []
+
+    node() -> *Head
+        val p = ptr_cast[*Head](c_malloc(16))
+
+        p.next = null
+        p.word = 7
+        p
+
+    link(o: *Head, p: *Head) = o.next = p
+    hang_r(l: &Pair) = l.far = &pooled
+
+    trait Sets
+        set(&self)
+
+    struct Setter
+        l: &Pair
+
+    impl Sets for Setter
+        set(&self) = hang_r(self.l)
+
+    struct Named
+        n: int
+        l: &Pair
+
+    impl Sets for Named
+        set(&self) = self.l.far = &lasting
+
+    struct Ticker
+        l: &Pair
+
+    impl Sets for Ticker
+        set(&self) = self.l.near = null
+
+    struct Nears
+        l: &Pair
+
+    impl Sets for Nears
+        set(&self) = self.l.near = &lasting
+
+    struct Maker
+        l: &Pair
+
+    impl Sets for Maker
+        set(&self) = self.l.far = node()
+
+    struct Inner
+        o: &Sets
+
+    impl Sets for Inner
+        set(&self) = self.o.set()
+
+    trait Gives
+        at(&self) -> *Head
+
+    struct Pool
+        n: int
+
+    impl Gives for Pool
+        at(&self) -> *Head = &pooled
+
+    struct Last
+        n: int
+
+    impl Gives for Last
+        at(&self) -> *Head = &lasting
+
+    struct Fresh
+        n: int
+
+    impl Gives for Fresh
+        at(&self) -> *Head = node()
+
+    struct Desk
+        o: &Sets
+        g: &Gives
+
+    runs(o: &Sets) = o.set()
+    gets(o: &Gives) -> *Head = o.at()
+
+    """
+
+private val dft_home = "    var home: []Head = [Head(null, 5); 4]\n"
+private val dft_pair = "    val l: &Pair = Pair(null, null)\n"
+private val dft_store = "    l.far.next = &home[0]\n"
+
+struct DftRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private dft_run(text: string, level: string) -> DftRun
+    val root = make_temp_dir("sysl-dft").unwrap()
+
+    write_text(s"$root/main.sysl", dft_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    dft_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    dft_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return DftRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> DftRun(false, "could not be started", hooks)
+        Ok(o) -> DftRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end dft_run
+
+// Prints `want` at both ends of the optimizer under AddressSanitizer, with the instrumentation in the binary.
+private dft_sound(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization]
+        val got = dft_run(text, level)
+
+        assert(got.ok, s"-O$level: $text${got.out}")
+        assert_eq(got.out, want, s"-O$level: $text")
+        assert(got.hooks > 0, s"-O$level: not instrumented")
+    end for
+end dft_sound
+
+private dft_said(place: string) -> string =
+    s"'&home[0]' is the address of an array literal in 'run', and it is stored in '$place', which 'run' " +
+        "cannot show is its own storage — store the value itself, or storage that lasts"
+
+// Each body refused, in the words the same store is refused in where it is written to module storage's address.
+private dft_refused(cells: []const (string, string), before: string = "")
+    if xvr_no_library() then return
+
+    for (body, place) in cells
+        val text = before + "run()\n" + dft_home + body + "main() = run()\n"
+        val got = dft_run(text, "0")
+
+        assert(!got.ok && got.out.contains(dft_said(place)), text + got.out)
+    end for
+end dft_refused
+
+// -- a method that answers module storage --
+
+@test("module storage a method of an object answers is stored through no more than its address is")
+dft_answer()
+    dft_refused([("    val o: &Gives = Pool(1)\n    o.at().next = &home[0]\n", "o.at().next"),
+                 ("    val o: &Gives = Pool(1)\n    val q = o.at()\n    q.next = &home[0]\n", "q.next"),
+                 ("    val o: &Gives = if home[0].word == 5 then Pool(1) else Last(1)\n    o.at().next = &home[0]\n", "o.at().next"),
+                 ("    val f: &Gives = Fresh(1)\n    c_free(f.at())\n    val o: &Gives = Pool(1)\n    o.at().next = &home[0]\n",
+                  "o.at().next"),
+                 ("    val o: &Gives = Pool(1)\n    gets(o).next = &home[0]\n", "gets(o).next"),
+                 (dft_pair + "    val d = Desk(Ticker(l), Pool(1))\n    d.g.at().next = &home[0]\n", "d.g.at().next"),
+                 (dft_pair + "    val o: &Gives = Pool(1)\n    l.far = o.at()\n" + dft_store, "l.far.next")])
+
+    if xvr_no_library() then return
+
+    val handed = dft_run("run()\n" + dft_home + "    val o: &Gives = Pool(1)\n    link(o.at(), &home[0])\nmain() = run()\n", "0")
+
+    assert(!handed.ok && handed.out.contains("'link' keeps its parameter 'p' (it is stored in 'o.next'), and '&home[0]' " +
+                                             "is the address of an array literal in 'run'"), handed.out)
+end dft_answer
+
+// -- a method that leaves module storage behind --
+
+@test("what a method of an object left in what it holds is stored through no more than module storage is")
+dft_left() =
+    dft_refused([(dft_pair + "    val o: &Sets = Setter(l)\n    o.set()\n" + dft_store, "l.far.next"),
+                 (dft_pair + "    val o: &Sets = Setter(l)\n    runs(o)\n" + dft_store, "l.far.next"),
+                 (dft_pair + "    runs(Setter(l))\n" + dft_store, "l.far.next"),
+                 // The method's is the last word, whatever was there before it.
+                 (dft_pair + "    var near = Head(null, 2)\n    l.far = &near\n    val o: &Sets = Setter(l)\n    o.set()\n" +
+                  dft_store, "l.far.next"),
+                 // It is run on the turn before.
+                 (dft_pair + "    val o: &Sets = Setter(l)\n    for i in 0..<2\n        if i == 1 then l.far.next = &home[0]\n" +
+                  "        o.set()\n", "l.far.next")])
+
+@test("and so where each implementation the object may be leaves it, or the one it is known to be")
+dft_left_several() =
+    dft_refused([(dft_pair + "    val o: &Sets = if home[0].word == 5 then Setter(l) else Named(1, l)\n    o.set()\n" + dft_store,
+                  "l.far.next"),
+                 (dft_pair + "    val o: &Sets = home[0].word match\n        5 -> Setter(l)\n        _ -> Named(1, l)\n" +
+                  "    o.set()\n" + dft_store, "l.far.next"),
+                 (dft_pair + "    val t: &Sets = Ticker(l)\n    t.set()\n    val o: &Sets = Setter(l)\n    o.set()\n" + dft_store,
+                  "l.far.next"),
+                 (dft_pair + "    var o: &Sets = Ticker(l)\n    o = Setter(l)\n    o.set()\n" + dft_store, "l.far.next"),
+                 (dft_pair + "    val d = Desk(Setter(l), Pool(1))\n    d.o.set()\n" + dft_store, "l.far.next")])
+
+// TODO: un-ignore when the field-path analysis follows a pointer through a box inside a box, and an element of a buffer
+@test("and where the object is in another, or in a buffer", ignore: "a direct call through a box in a box, or an element of a buffer, is not refused either")
+dft_left_deeper() =
+    dft_refused([(dft_pair + "    val o: &Sets = Inner(Setter(l))\n    o.set()\n" + dft_store, "l.far.next"),
+                 (dft_pair + "    var os: Buf[&Sets] = buf()\n    os.push(Setter(l))\n    os[0].set()\n" + dft_store,
+                  "l.far.next")])
+
+@test("and through a '*Trait', a generic trait's object, a default method, and what the method is handed")
+dft_left_kinds()
+    dft_refused([(dft_pair + "    var s = Raw(l)\n    val o: *Lays = &s\n    o.lay()\n" + dft_store, "l.far.next"),
+                 ("    var s = Raw(Pair(null, null))\n    val o: *Lays = &s\n    o.at().next = &home[0]\n", "o.at().next")], raw"""
+    trait Lays
+        lay(*self)
+        at(*self) -> *Head
+
+    struct Raw
+        l: &Pair
+
+    impl Lays for Raw
+        lay(*self) = self.l.far = &pooled
+        at(*self) -> *Head = &pooled
+
+    """)
+
+    dft_refused([(dft_pair + "    val o: &Lets[int] = Gen(1)\n    println(o.let_go(l))\n" + dft_store, "l.far.next"),
+                 (dft_pair + "    val o: &Lets[int] = Gen(1)\n    o.again(l)\n" + dft_store, "l.far.next"),
+                 (dft_pair + "    val o: &Lets[int] = Gen(1)\n    o.aim(l, &pooled)\n" + dft_store, "l.far.next")], raw"""
+    trait Lets[T]
+        let_go(&self, l: &Pair) -> T
+        again(&self, l: &Pair) = l.far = &pooled
+        @keeps(h)
+        aim(&self, l: &Pair, h: *Head)
+
+    struct Gen
+        n: int
+
+    impl Lets[int] for Gen
+        let_go(&self, l: &Pair) -> int
+            l.far = &pooled
+            1
+
+        aim(&self, l: &Pair, h: *Head) = l.far = h
+
+    """)
+end dft_left_kinds
+
+// -- the neighbours, each a correct program --
+
+@test("an object that may answer a node is stored through, and so is module storage where the array is kept")
+dft_answer_neighbours() =
+    dft_sound(raw"""
+    either(c: bool)
+        var home: []Head = [Head(null, 5); 4]
+        val o: &Gives = if c then Fresh(1) else Pool(1)
+        val n = o.at()
+
+        n.next = &home[0]
+        println(n.next.word)
+        c_free(n)
+
+    the_other()
+        var home: []Head = [Head(null, 5); 4]
+        val p: &Gives = Pool(1)
+        val o: &Gives = Fresh(1)
+        val n = gets(o)
+
+        println(p.at().word)
+        n.next = &home[0]
+        println(n.next.word)
+        c_free(n)
+    end the_other
+
+    kept()
+        var home: []Head = [Head(null, 6); 4]
+        val o: &Gives = Pool(1)
+
+        by = home
+        o.at().next = &home[0]
+
+    undone()
+        var home: []Head = [Head(null, 5); 4]
+        val o: &Gives = Last(1)
+        val q = o.at()
+
+        q.next = &home[0]
+        q.next = null
+
+    main()
+        either(true)
+        the_other()
+        kept()
+        undone()
+        println(pooled.next.word, lasting.next == null)
+    """, "5\n1\n5\n6 true\n")
+
+@test("a pointer that a method did not have the last word on is the frame's own to store through")
+dft_left_neighbours() =
+    dft_sound(raw"""
+    ticked()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val l: &Pair = Pair(null, &near)
+        val o: &Sets = Ticker(l)
+
+        o.set()
+        l.far.next = &home[0]
+        println(near.next.word)
+
+    another_field()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val l: &Pair = Pair(null, &near)
+        val o: &Sets = Nears(l)
+
+        o.set()
+        l.far.next = &home[0]
+        println(near.next.word)
+    end another_field
+
+    another_pair()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val l: &Pair = Pair(null, &near)
+        val o: &Sets = Setter(Pair(null, null))
+
+        o.set()
+        l.far.next = &home[0]
+        println(near.next.word)
+    end another_pair
+
+    given_anew()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val l: &Pair = Pair(null, &near)
+        var o: &Sets = Setter(Pair(null, null))
+
+        o.set()
+        o = Ticker(l)
+        o.set()
+        l.far.next = &home[0]
+        println(near.next.word)
+    end given_anew
+
+    restored()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val l: &Pair = Pair(null, null)
+        val o: &Sets = Setter(l)
+        val t: &Sets = Ticker(l)
+
+        o.set()
+        l.far = &near
+        t.set()
+        l.far.next = &home[0]
+        println(near.next.word)
+    end restored
+
+    set_later()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val l: &Pair = Pair(null, &near)
+        val o: &Sets = Setter(l)
+        val t: &Sets = Ticker(l)
+
+        t.set()
+        l.far.next = &home[0]
+        o.set()
+        println(near.next.word)
+    end set_later
+
+    made()
+        var home: []Head = [Head(null, 5); 4]
+        val l: &Pair = Pair(null, null)
+        val o: &Sets = Maker(l)
+
+        o.set()
+        l.far.next = &home[0]
+        println(l.far.next.word)
+        c_free(l.far)
+    end made
+
+    main()
+        ticked()
+        another_field()
+        another_pair()
+        given_anew()
+        restored()
+        set_later()
+        made()
+        println(pooled.next == null, lasting.next == null)
+    """, "5\n5\n5\n5\n5\n5\n5\ntrue true\n")
+
+@test("and where only one implementation the object may be leaves module storage, or the array is kept")
+dft_several_neighbours() =
+    dft_sound(raw"""
+    one_of_two(c: bool)
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val l: &Pair = Pair(null, &near)
+        val o: &Sets = if c then Setter(l) else Ticker(l)
+
+        o.set()
+        l.far.next = &home[0]
+        println(near.next.word)
+    end one_of_two
+
+    through_one_callee()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val l: &Pair = Pair(null, &near)
+
+        runs(Setter(Pair(null, null)))
+        runs(Ticker(l))
+        l.far.next = &home[0]
+        println(near.next.word)
+    end through_one_callee
+
+    from_a_buffer()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val l: &Pair = Pair(null, null)
+        var os: Buf[&Sets] = buf()
+
+        l.far = &near
+
+        os.push(Setter(Pair(null, null)))
+        os.push(Ticker(l))
+
+        for o in os
+            o.set()
+
+        l.far.next = &home[0]
+        println(near.next.word)
+    end from_a_buffer
+
+    inside_another()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val l: &Pair = Pair(null, &near)
+        val o: &Sets = Inner(Ticker(l))
+
+        o.set()
+        l.far.next = &home[0]
+        println(near.next.word)
+    end inside_another
+
+    kept()
+        var home: []Head = [Head(null, 6); 4]
+        val l: &Pair = Pair(null, null)
+        val o: &Sets = Setter(l)
+
+        by = home
+        o.set()
+        l.far.next = &home[0]
+
+    main()
+        one_of_two(false)
+        through_one_callee()
+        from_a_buffer()
+        inside_another()
+        kept()
+        println(pooled.next.word)
+    """, "5\n5\n5\n5\n6\n")
+
+@test("a parameter of a function that a table or a pointer reaches may be any object")
+dft_called_unnamed() =
+    dft_sound(raw"""
+    trait Uses
+        use(&self, o: &Sets)
+
+    struct User
+        n: int
+
+    impl Uses for User
+        use(&self, o: &Sets) = o.set()
+
+    by_a_table()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val l: &Pair = Pair(null, &near)
+        val direct: &User = User(1)
+        val u: &Uses = User(2)
+
+        direct.use(Setter(Pair(null, null)))
+        u.use(Ticker(l))
+        l.far.next = &home[0]
+        println(near.next.word)
+    end by_a_table
+
+    by_a_pointer()
+        var home: []Head = [Head(null, 5); 4]
+        var near = Head(null, 2)
+        val l: &Pair = Pair(null, &near)
+        val f: *Fn(&Sets) -> unit = runs
+
+        runs(Setter(Pair(null, null)))
+        f(Ticker(l))
+        l.far.next = &home[0]
+        println(near.next.word)
+    end by_a_pointer
+
+    main()
+        by_a_table()
+        by_a_pointer()
+    """, "5\n5\n")
+
+// -- what a method is handed --
+
+@test("a pointer handed to an object is refused by what its trait declares")
+dft_handed()
+    if xvr_no_library() then return
+
+    val held = "is passed through a trait object, which holds on to it, so it would outlive the frame"
+    val shelves = raw"""
+    trait Puts
+        @keeps(p)
+        put(&self, p: *Head)
+        @keeps(p)
+        also(&self, p: *Head) = self.put(p)
+
+    struct Shelf
+        n: int
+
+    impl Puts for Shelf
+        put(&self, p: *Head) = pooled.next = p
+
+    struct Slot
+        p: *Head
+
+    impl Puts for Slot
+        put(&self, p: *Head) = self.p = p
+
+    var desk: &Puts = Slot(null)
+
+    """
+
+    for body in ["    val o: &Puts = Shelf(1)\n    o.put(&home[0])\n", "    val o: &Puts = Shelf(1)\n    o.also(&home[0])\n",
+                 "    val o: &Puts = Slot(null)\n    o.put(&home[0])\n", "    desk.put(&home[0])\n"]
+        val got = dft_run(shelves + "run()\n" + dft_home + body + "main() = run()\n", "0")
+
+        assert(!got.ok && got.out.contains(held), body + got.out)
+    end for
+
+    // A method that stores it without the mark is refused where it is written.
+    val unmarked = dft_run(raw"""
+    trait Takes
+        take(&self, p: *Head)
+
+    struct Taker
+        n: int
+
+    impl Takes for Taker
+        take(&self, p: *Head) = pooled.next = p
+
+    main() = ()
+    """, "0")
+
+    assert(!unmarked.ok && unmarked.out.contains("a call through an object sees no body"), unmarked.out)
+end dft_handed
+
+// -- an archive --
+
+// What `build-c` said of a program, or nothing where it wrote the archive.
+private dft_archived(text: string) -> string
+    val root = make_temp_dir("sysl-dft").unwrap()
+
+    make_dir_all(s"$root/lib").unwrap()
+    write_text(s"$root/lib/main.sysl", dft_prelude + text).unwrap()
+
+    val out = build_c_archive(s"$root/lib", None, None, "0", Some(s"$root/lib.a"), None, (m) -> ()) match
+        Err(why) -> failure_text(why)
+        Ok(_) -> ""
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end dft_archived
+
+@test("an archive no object comes into is as closed as a program, and one that may be handed an object is not asked")
+dft_archive()
+    if xvr_no_library() then return
+
+    val run = "@export(\"run\")\nrun()\n" + dft_home + "    val o: &Gives = Pool(1)\n    o.at().next = &home[0]\n"
+    val open = raw"""
+    struct Box
+        g: &Gives
+
+    @export("take")
+    take(b: *Box) -> usize = b.g.at().word
+
+    """
+
+    val closed = dft_archived(run)
+
+    assert(closed.contains(dft_said("o.at().next")), closed)
+    assert_eq(dft_archived(open + run), "")
+end dft_archive
