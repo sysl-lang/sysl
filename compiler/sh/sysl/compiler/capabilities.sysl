@@ -1113,6 +1113,7 @@ check_gated_modules(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: B
 
     val needed = environment_requirements(a)
     var told: Buf[(string, string)] = buf()
+    var refused: Buf[string] = buf()
 
     // An edge is refused once, at the first reference to it that is refused -- one written inside a
     // declaration that wrote `@needs` for the capability is charged where that declaration is
@@ -1158,8 +1159,48 @@ check_gated_modules(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: B
         else "this"
         val wanted = if cap == CapPosixC then "'posix' and 'libc'" else s"'$cap'"
 
+        refused.push(e.to)
         a.fault(e.scope, e.span, s"$what reaches '${qualified_name(e.to)}', which requires $wanted, and $why")
+
+    check_heap_module(a, funcs, needed, refused)
 end check_gated_modules
+
+// Refuses a heap written in a module this machine cannot run. **The manifest is what reaches it**, so
+// there is no reference to refuse where nothing imports it, and a package's own clauses are otherwise
+// asked only where the program refers to it. `refused` holds the modules a reference was already
+// refused over, which need no second word.
+private check_heap_module(a: &Analysis, funcs: Buf[TFunc], needed: Buf[(string, string)],
+                          refused: Buf[string])
+    val target = a.tables.target
+    var asked: Buf[string] = buf()
+
+    for f in funcs
+        if f.exported.is_none() || !heap_half(f.exported.unwrap()) then continue
+
+        val home = module_of(f.name)
+
+        if !holds_string(a.tables.supplied_modules, home) || holds_string(refused, home) then continue
+        if holds_string(asked, home) then continue
+
+        asked.push(home)
+
+        val posix_c = !os_posix(target.os) && holds_pair(needed, home, CapPosix) && holds_pair(needed, home, CapLibc)
+        var missing = if posix_c then Some(CapPosixC) else None
+
+        for cap in capability_core()
+            if missing.is_some() || !is_environment(cap) then continue
+            if holds_pair(needed, home, cap) && target.lacks_capability(cap) then missing = Some(cap)
+
+        if missing.is_none() then continue
+
+        val cap = missing.unwrap()
+        val wanted = if cap == CapPosixC then "'posix' and 'libc'" else s"'$cap'"
+        val why = if cap == CapPosixC then not_a_posix_system(a) else target_lacks_it(a, cap)
+
+        a.fault(func_home(a, f.name), f.span,
+                s"'${f.exported.unwrap()}' is a half of the program's heap, and '${qualified_name(home)}', " +
+                s"which defines it, requires $wanted, and $why")
+end check_heap_module
 
 // -- a type is charged for the code it runs -------------------------------------------------------
 

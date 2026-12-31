@@ -218,6 +218,16 @@ private suppliers_reached(p: TProgram, live: &Live, exports: Buf[TFunc], extra: 
                     extra.push(f)
                     more = true
 
+    // **A half of the heap the manifest named is asked for by every allocation**, and the emitter
+    // writes that call, the runtime's own text and the standard module's object among them: no
+    // `extern` declares it and no walk could count its callers. So the pair is kept wherever it is
+    // written, as an `extern`'s supplier is, and the linker drops it from a program that never
+    // allocates.
+    for f in exports
+        if heap_half(f.exported.unwrap()) && !holds_func(*extra, f.name)
+            extra.push(f)
+            more = true
+
     // **The quad runtime is the sixth kind, and the call is LLVM's**: an `f128` operation lowers
     // to `fadd fp128` and the back end turns it into `__addtf3`, so nothing in any body names the
     // definition. Where a reached body computes with `f128`, the whole runtime is kept -- the
@@ -730,6 +740,19 @@ struct ValsReader
         walk_texpr(init, expr_walk(false, e -> take_node_of(p, root, e)))
         reached_from(p, self.index, root).vals
     end read
+
+    // What the program's heap reads, where a manifest named a pair and the program writes it: every
+    // initializer that allocates calls it, and no tree says so.
+    read_by_heap(self) -> Buf[string]
+        val root = no_reached()
+
+        for f in self.p.funcs
+            f.exported match
+                Some(symbol) -> if heap_half(symbol) then add_call(root, f.name)
+                None -> ()
+
+        reached_from(self.p, self.index, root).vals
+    end read_by_heap
 end ValsReader
 
 vals_reader(funcs: Buf[TFunc], vtables: Buf[TVtable]) -> ValsReader

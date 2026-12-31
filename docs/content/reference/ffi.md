@@ -2709,6 +2709,11 @@ Three things it does **not** do:
 **A supplier's own body is followed**, so a supplier that itself calls an `extern` some third module
 answers pulls that one in as well.
 
+**The heap a manifest names is asked for the same way.** Every allocation calls the two functions of its
+`allocator` block, and no `extern` in the program says so, so the module exporting either of them is
+kept as a supplier is, with nothing importing it
+([one heap](/reference/packages/#one-heap-and-the-package-that-names-it)).
+
 ### The supplier is held to the declaration's signature
 
 The linker joins a declaration and a definition by the symbol and nothing else, so a supplier

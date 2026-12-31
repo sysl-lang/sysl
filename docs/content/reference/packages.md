@@ -2086,6 +2086,23 @@ called as 'free(p: *u8, size: usize, align: usize)' — told the size and bounda
 with. This one takes 1 parameter, so its arguments would not be the ones it is passed
 ```
 
+**The manifest is all a program needs.** The module that defines a pair written in sysl is part of
+every program the pair is settled for, whether or not anything imports it: a dependency, a dependency
+of a dependency, a `--lib` root or the program's own package may hold it, and depending on the package
+is what puts its heap in the program. What the pair calls comes with it, the storage it reads is filled
+before any other module's, so an initializer may allocate, and what its module requires is asked of the
+machine as for a module the program imports:
+
+```
+'pool_alloc' is a half of the program's heap, and 'pool.heap', which defines it, requires 'os', and
+'thumbv7em-freestanding' does not provide it
+```
+
+A program that allocates nothing still has the pair, for the linker to drop; a machine whose
+manifest says `heap = false` has nothing to call it and gets none. A pair defined in C, or by the C
+library, is the linker's to find as it always was, and two modules defining the same half are refused as
+[two suppliers of one symbol](/reference/ffi/#a-module-may-supply-another-modules-extern) are.
+
 Counting proves it: a pair that records each block it hands out and checks every free against the
 record sees every free match, whether the program is a program, a `build-c` archive or a `--shared`
 library a C host links. `SYSL_COUNT_ALLOCS=1` builds a program on such a pair of the compiler's own,

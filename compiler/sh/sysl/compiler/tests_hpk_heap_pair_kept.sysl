@@ -1,0 +1,468 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **The module writing the heap a manifest names is kept wherever it lives** (`reference/packages.md
+// § One heap, and the package that names it`). The manifest is what reaches it: every allocation
+// calls the pair and no line of the program says so, so a pair written in a dependency nothing
+// imports was pruned and the link named `_my_alloc`.
+//
+// The axes: where the heap module is (the program's own package, a path dependency, a dependency of
+// a dependency, a `--lib` root); what is built (`build`, `run`, `test` of the program and of the heap
+// package, `build-c`, `--shared`, `emit-llvm` for a bare machine); whether the program also imports
+// it; and what the heap module holds (private pieces, an import of its own, storage a call fills).
+//
+// Skipped, and why: a pair written in C or libc's own is untouched by this and is
+// `tests_ahs_alloc_hook_sizes.sysl`'s; `build-lib` settles no heap, and the program linking the
+// library is what must hold the pair.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private val hpk_manifest: string =
+    "package { name = \"heapkg\", version = \"0.0.1\" }\n" +
+    "allocator {\n  alloc = \"hpk_alloc\"\n  free = \"hpk_free\"\n}\n"
+
+// A heap that writes `H` on its first block and `F` on the first one back, so that a program's output
+// says whether its storage came from here. The mark is made by a private function in a second module,
+// and `base` is filled by a call: an allocation made before that would end the program with 9.
+private val hpk_heap: string = raw"""
+    module heapkg.heap
+
+    import heapkg.mark.mark
+
+    extern malloc(n: usize) -> *u8
+    extern "free" c_free(p: *u8)
+    extern "exit" c_exit(code: int) -> never
+
+    var base: usize = first_address()
+    var taken = false
+    var given = false
+
+    private first_address() -> usize = usize(malloc(16))
+
+    private take(size: usize) -> *u8
+        if base == 0 then c_exit(9)
+        if !taken then mark(72)
+
+        taken = true
+        malloc(size)
+
+    @export("hpk_alloc")
+    hpk_alloc(size: usize, align: usize) -> *u8 = take(size)
+
+    @export("hpk_free")
+    hpk_free(p: *u8, size: usize, align: usize)
+        if !given then mark(70)
+
+        given = true
+        c_free(p)
+    """
+
+private val hpk_mark: string = raw"""
+    module heapkg.mark
+
+    extern "write" c_write(fd: int, p: *u8, n: usize) -> long
+
+    mark(c: u8)
+        var b = c
+
+        c_write(1, &b, 1)
+    """
+
+// A program that boxes a tree and prints how many leaves it has, which is 6.
+private val hpk_main: string = raw"""
+    enum Expr
+        Num(n: long)
+        Sum(a: &Expr, b: &Expr)
+
+    build(d: int) -> &Expr = if d == 0 then Num(1) else Sum(build(d - 1), Num(long(d)))
+
+    size(e: &Expr) -> long = *e match
+        Num(_) -> 1
+        Sum(a, b) -> size(a) + size(b)
+
+    main() = println(size(build(5)))
+    """
+
+private hpk_put(root: string, at: string, text: string)
+    val file = s"$root/$at"
+
+    make_dir_all(parent_of(file).unwrap_or(root)).unwrap()
+    write_text(file, text).unwrap()
+end hpk_put
+
+private hpk_app_manifest(deps: string) -> string =
+    s"package { name = \"app\", version = \"0.0.1\" }\ndependencies {\n$deps\n}\n"
+
+// A directory holding `heapkg/`, the package with the heap, and `app/`, a program depending on it.
+private hpk_tree(main: string) -> string
+    val root = lbr_temp("sysl-hpk")
+
+    hpk_put(root, "heapkg/sysl.hocon", hpk_manifest)
+    hpk_put(root, "heapkg/heapkg/heap/heap.sysl", hpk_heap)
+    hpk_put(root, "heapkg/heapkg/mark/mark.sysl", hpk_mark)
+    hpk_put(root, "app/sysl.hocon", hpk_app_manifest("  heapkg { path = \"../heapkg\" }"))
+    hpk_put(root, "app/main.sysl", main)
+    root
+end hpk_tree
+
+// What the program `sysl build` makes of `app` with `more` said, or what the build refused with.
+private hpk_built(root: string, more: []const string) -> string
+    var args: Buf[string] = buf()
+
+    for a in ["sysl", "build", s"$root/app", "-o", s"$root/built"]
+        args.push(a)
+
+    for a in more
+        args.push(a)
+
+    val said = lbr_cli(args.view())
+
+    if said.0 != 0 then return said.1
+
+    hpk_ran(s"$root/built")
+end hpk_built
+
+private hpk_ran(exe: string) -> string = capture(exe, [], "", [], true) match
+    Err(_) -> "could not be run"
+    Ok(o) -> s"${o.text}${o.err.unwrap_or("")}[${if o.status.ok() then "0" else "failed"}]"
+
+private hpk_drop(root: string) = remove_dir_all(root).unwrap_or(())
+
+// Built and run: the tree's six leaves and nodes counted, every block from the package's heap.
+private hpk_check(root: string, more: []const string)
+    val said = hpk_built(root, more)
+
+    hpk_drop(root)
+    assert(said.starts_with("H"), said)
+    assert(said.contains("F"), said)
+    assert(said.contains("6"), said)
+    assert(said.ends_with("[0]"), said)
+end hpk_check
+
+// -- where the heap lives ---------------------------------------------------------------------------
+
+@test("a dependency's heap is kept although nothing imports its module")
+hpk_dependency()
+    if !lbr_ready() then return
+
+    hpk_check(hpk_tree(hpk_main), [])
+
+@test("and at -O2, where the calls are the optimizer's to move")
+hpk_dependency_optimized()
+    if !lbr_ready() then return
+
+    hpk_check(hpk_tree(hpk_main), ["-O2"])
+
+@test("a program importing the module as well holds one of it")
+hpk_imported_too()
+    if !lbr_ready() then return
+
+    hpk_check(hpk_tree("import heapkg.heap\n" + hpk_main), [])
+
+@test("a dependency of a dependency's heap is kept")
+hpk_two_deep()
+    if !lbr_ready() then return
+
+    val root = hpk_tree(hpk_main)
+
+    hpk_put(root, "mid/sysl.hocon", "package { name = \"mid\", version = \"0.0.1\" }\n" +
+        "dependencies {\n  heapkg { path = \"../heapkg\" }\n}\n")
+    hpk_put(root, "mid/mid/mid.sysl", "module mid\n\ntwice(n: int) -> int = n * 2\n")
+    hpk_put(root, "app/sysl.hocon", hpk_app_manifest("  mid { path = \"../mid\" }"))
+    hpk_check(root, [])
+end hpk_two_deep
+
+@test("a --lib root's heap is kept, the library compiled from source and as an object")
+hpk_lib_root()
+    if !lbr_ready() then return
+
+    for more in ["--no-std-lib", "-O0"]
+        val root = hpk_tree(hpk_main)
+
+        hpk_put(root, "app/sysl.hocon", "package { name = \"app\", version = \"0.0.1\" }\n")
+        hpk_check(root, ["--lib", s"$root/heapkg", more])
+end hpk_lib_root
+
+@test("the program's own unimported module is kept as before")
+hpk_own_package()
+    if !lbr_ready() then return
+
+    val root = hpk_tree(hpk_main)
+
+    hpk_put(root, "app/sysl.hocon", hpk_manifest)
+    hpk_put(root, "app/heapkg/heap/heap.sysl", hpk_heap)
+    hpk_put(root, "app/heapkg/mark/mark.sysl", hpk_mark)
+    hpk_check(root, [])
+end hpk_own_package
+
+// -- what the heap module holds -------------------------------------------------------------------------
+
+// `base` is zero until its initializer runs, and the heap ends the program with 9 where it is asked
+// for a block before that.
+@test("the heap's own storage is filled before any storage whose initializer allocates")
+hpk_heap_storage_first()
+    if !lbr_ready() then return
+
+    val early = hpk_main.replace_all("main() = println(size(build(5)))",
+        "main() = println(size(build(5)), first.held.len(), z_table.held.len())")
+    val table = "import sysl.buf.{Buf, buf}\n\nextern \"getpid\" c_getpid() -> int\n\n" +
+        "var held: Buf[int] = fill()\n\nprivate fill() -> Buf[int]\n    var out: Buf[int] = buf()\n\n" +
+        "    out.push(c_getpid())\n    out\n"
+
+    // Storage nothing orders is filled as its files are read, a package's by name and ahead of the
+    // program's: `heapkg.first` is the one that came before `heapkg.heap`. A `var`, as `base` is, since
+    // the two kinds are gathered apart.
+    val root = hpk_tree("import heapkg.first\nimport z_table\n" + early)
+
+    hpk_put(root, "heapkg/heapkg/first/first.sysl", "module heapkg.first\n\n" + table)
+    hpk_put(root, "app/z_table/z_table.sysl", "module z_table\n\n" + table)
+
+    val said = hpk_built(root, [])
+
+    hpk_drop(root)
+    assert(said.starts_with("H"), said)
+    assert(said.contains("6 1 1"), said)
+    assert(said.ends_with("[0]"), said)
+end hpk_heap_storage_first
+
+@test("two modules exporting one half are refused, naming both")
+hpk_two_heaps()
+    if !lbr_ready() then return
+
+    val root = hpk_tree(hpk_main)
+
+    hpk_put(root, "heapkg/heapkg/other/other.sysl",
+        "module heapkg.other\n\n@export(\"hpk_free\")\nother_free(p: *u8, size: usize, align: usize) = ()\n")
+
+    val said = hpk_built(root, [])
+
+    hpk_drop(root)
+    assert(said.contains("'hpk_free' is exported by"), said)
+    assert(said.contains("one symbol is one definition"), said)
+end hpk_two_heaps
+
+@test("a half of the wrong shape is refused at its definition, imported or not")
+hpk_wrong_shape()
+    if !lbr_ready() then return
+
+    val root = hpk_tree(hpk_main)
+
+    hpk_put(root, "heapkg/heapkg/heap/heap.sysl", "module heapkg.heap\n\nextern malloc(n: usize) -> *u8\n\n" +
+        "@export(\"hpk_alloc\")\nhpk_alloc(size: usize, align: usize) -> *u8 = malloc(size)\n\n" +
+        "@export(\"hpk_free\")\nhpk_free(p: *u8) = ()\n")
+
+    val said = hpk_built(root, [])
+
+    hpk_drop(root)
+    assert(said.contains("the half of the program's heap giving back every block"), said)
+end hpk_wrong_shape
+
+// -- what is built ----------------------------------------------------------------------------------
+
+@test("a program that allocates nothing builds and runs, and the heap hands out nothing")
+hpk_allocates_nothing()
+    if !lbr_ready() then return
+
+    val root = hpk_tree("extern \"putchar\" c_putchar(c: int) -> int\n\nmain()\n    c_putchar(110)\n    ()\n")
+    val said = hpk_built(root, [])
+
+    hpk_drop(root)
+    assert_eq(said, "n[0]")
+end hpk_allocates_nothing
+
+// The counting runtime replaces libc's pair alone.
+@test("SYSL_COUNT_ALLOCS leaves the package's heap the program's")
+hpk_counted()
+    if !lbr_ready() then return
+
+    force_alloc_counting(true)
+
+    val root = hpk_tree(hpk_main)
+    val said = hpk_built(root, [])
+
+    force_alloc_counting(false)
+    hpk_drop(root)
+    assert(said.starts_with("H"), said)
+    assert(said.ends_with("[0]"), said)
+end hpk_counted
+
+// The program ends with a status of the heap's own making, so the answer is the heap's: 41, and once
+// the heap module says otherwise, 42 -- a replay of the first binary would say 41 again.
+@test("sysl run uses the heap, and a change in its module is not answered by the run before it")
+hpk_run()
+    if !lbr_ready() then return
+
+    val cache = lbr_temp("sysl-hpk-cache")
+    val root = hpk_tree(hpk_main)
+    val ends = "module heapkg.heap\n\nextern \"exit\" c_exit(code: int) -> never\n\n" +
+        "@export(\"hpk_alloc\")\nhpk_alloc(size: usize, align: usize) -> *u8 = c_exit(41)\n\n" +
+        "@export(\"hpk_free\")\nhpk_free(p: *u8, size: usize, align: usize) = ()\n"
+
+    use_run_cache_dir(Some(cache))
+    hpk_put(root, "heapkg/heapkg/heap/heap.sysl", ends)
+
+    val first = azd_cli(["sysl", "run", s"$root/app"])
+    val again = azd_cli(["sysl", "run", s"$root/app"])
+
+    hpk_put(root, "heapkg/heapkg/heap/heap.sysl", ends.replace_all("41", "42"))
+
+    val changed = azd_cli(["sysl", "run", s"$root/app"])
+
+    use_run_cache_dir(None)
+    hpk_drop(cache)
+    hpk_drop(root)
+    assert_eq(first.0, 41, first.1)
+    assert_eq(again.0, 41, again.1)
+    assert_eq(changed.0, 42, changed.1)
+end hpk_run
+
+@test("sysl test links the heap for the program's tests and for the heap package's own")
+hpk_tested()
+    if !lbr_ready() then return
+
+    val root = hpk_tree(hpk_main)
+    // Kept in module storage, since a box that dies in the function making it may live on the frame.
+    val checks = "@tests\n\nstruct Cell\n    v: int\n\nvar kept: Option[&Cell] = None\n\n" +
+        "@test(\"boxes\")\nboxes()\n    kept = Some(Cell(3))\n    assert_eq(kept.unwrap().v, 3)\n"
+
+    hpk_put(root, "app/tests_app.sysl", checks)
+    hpk_put(root, "heapkg/heapkg/heap/tests_heap.sysl", "module heapkg.heap\n" + checks +
+        "\n@test(\"is the heap\")\nis_the_heap()\n    kept = Some(Cell(4))\n    assert(taken && kept.unwrap().v == 4)\n")
+
+    val app = azd_cli(["sysl", "test", s"$root/app"])
+    val own = azd_cli(["sysl", "test", s"$root/heapkg"])
+
+    hpk_drop(root)
+    assert_eq(app.0, 0, app.1)
+    assert(app.1.contains("1 passed"), app.1)
+    assert_eq(own.0, 0, own.1)
+    assert(own.1.contains("2 passed"), own.1)
+end hpk_tested
+
+// What a C host prints, linked against the archive or the shared library made of the program.
+private hpk_hosted(shared: bool) -> string
+    val root = hpk_tree(hpk_main.replace_all("main() = println(size(build(5)))",
+        "@export(\"hpk_answer\")\nanswer() -> long = size(build(5))"))
+    val lib = if shared then s"$root/libhpk.dylib" else s"$root/libhpk.a"
+    var args: Buf[string] = buf()
+
+    for a in ["sysl", "build-c", s"$root/app", "-o", lib]
+        args.push(a)
+
+    if shared then args.push("--shared")
+
+    val made = lbr_cli(args.view())
+
+    if made.0 != 0
+        hpk_drop(root)
+        return made.1
+
+    hpk_put(root, "host.c", "#include <stdio.h>\nlong hpk_answer(void);\n" +
+        "int main(void) { long n = hpk_answer(); printf(\"%ld\\n\", n); return 0; }\n")
+
+    val linked = capture("clang", [s"$root/host.c", lib, "-o", s"$root/host", "-lm", "-pthread",
+                                   s"-Wl,-rpath,$root"], "", [], true) match
+        Ok(o) -> if o.status.ok() then "" else s"the host failed to build: ${o.text}${o.err.unwrap_or("")}"
+        Err(_) -> "clang could not be run"
+    val said = if linked.is_empty() then hpk_ran(s"$root/host") else linked
+
+    hpk_drop(root)
+    said
+end hpk_hosted
+
+@test("a build-c archive carries the heap its manifest's dependency names")
+hpk_archive()
+    if !lbr_ready() then return
+
+    assert_eq(hpk_hosted(false), "HF6\n[0]")
+
+@test("a --shared library carries the heap its manifest's dependency names")
+hpk_shared()
+    if !lbr_ready() then return
+
+    assert_eq(hpk_hosted(true), "HF6\n[0]")
+
+// -- a bare machine -----------------------------------------------------------------------------------
+
+private val hpk_pool: string = raw"""
+    module heapkg.heap
+
+    var pool: [4096]u8
+    var used: usize = 0
+
+    @export("hpk_alloc")
+    hpk_alloc(size: usize, align: usize) -> *u8
+        val at = (used + align - 1) / align * align
+
+        if at + size > 4096 then return null
+
+        used = at + size
+        &pool[at]
+
+    @export("hpk_free")
+    hpk_free(p: *u8, size: usize, align: usize) = ()
+    """
+
+private val hpk_board: string = raw"""
+    struct P
+        x: int
+
+    @export("start")
+    start() -> int
+        val p: &P = P(5)
+
+        p.x
+    """
+
+// The lowered text of a board's program over the package, its own manifest holding `more`.
+private hpk_bare(heap: string, main: string, more: string) -> (int, string)
+    val root = hpk_tree(main)
+
+    hpk_put(root, "heapkg/heapkg/heap/heap.sysl", heap)
+    hpk_put(root, "app/sysl.hocon", hpk_app_manifest("  heapkg { path = \"../heapkg\" }") + more)
+
+    val said = azd_cli(["sysl", "emit-llvm", s"$root/app", "--target", "thumbv7em-freestanding"])
+
+    hpk_drop(root)
+    said
+end hpk_bare
+
+@test("a bare machine's image defines the pair, and declares neither half beside it")
+hpk_bare_machine()
+    if !lbr_ready() then return
+
+    val said = hpk_bare(hpk_pool, hpk_board, "")
+
+    assert_eq(said.0, 0, said.1)
+    assert(said.1.contains("ptr @hpk_alloc(i32"), said.1)
+    assert(said.1.contains("void @hpk_free(ptr"), said.1)
+    assert(!said.1.contains("declare ptr @hpk_alloc"), said.1)
+    assert(!said.1.contains("declare void @hpk_free"), said.1)
+end hpk_bare_machine
+
+@test("a machine with no heap carries no pool, since nothing there can allocate")
+hpk_no_heap()
+    if !lbr_ready() then return
+
+    val said = hpk_bare(hpk_pool, "@export(\"start\")\nstart() -> int = 5\n",
+        "capabilities { heap = false }\n")
+
+    assert_eq(said.0, 0, said.1)
+    assert(!said.1.contains("hpk_alloc"), said.1)
+end hpk_no_heap
+
+@test("a heap needing what the machine lacks is refused at its definition, though nothing imports it")
+hpk_requires()
+    if !lbr_ready() then return
+
+    val said = hpk_bare(hpk_pool.replace_all("module heapkg.heap\n", "module heapkg.heap\n@requires(os)\n"), hpk_board,
+        "capabilities { os = false }\n")
+
+    assert(said.0 != 0, said.1)
+    assert(said.1.contains("'hpk_alloc' is a half of the program's heap, and 'heapkg.heap', which defines it, requires 'os'"), said.1)
+end hpk_requires
