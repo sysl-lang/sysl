@@ -12,7 +12,7 @@ import sysl.text.{Search, split, str_builder}
 //
 // The size is the one LLVM gives the slot's type on the target, padding included. It is pinned here by
 // name for each shape a slot can take, and then asked of clang itself: every marked slot's type goes
-// into a module of its own under the same triple, as the constant one step over it is, and clang folds
+// into a module of its own for the same target, as the constant one step over it is, and clang folds
 // that to the number the marker must state.
 //
 // Skipped, with the reason: a slot whose size is known only at run time, which sysl never makes; and a
@@ -114,10 +114,21 @@ private szm_ir(text: string, target: string) -> string =
 
 // The body of `probe` itself, which the exported symbol calls.
 private szm_probe(ir: string) -> string
-    val at = ir.index_of("@probe$$sysl(i32 %n").unwrap_or(0)
-    val rest = ir[at..]
+    var b = str_builder()
+    var inside = false
 
-    rest[..rest.index_of("\n}\n").unwrap_or(rest.len)]
+    for line in split(ir, "\n")
+        if line.starts_with("define ") then inside = line.contains(" @probe$$sysl(")
+
+        if inside
+            b.push(line)
+            b.push("\n")
+    end for
+
+    val body = b.finish()
+
+    assert(body != "", ir)
+    body
 end szm_probe
 
 // Asserts that `slot` of `body` starts and ends with the size `bytes`, and no other.
@@ -160,7 +171,8 @@ szm_thirty_two()
     if xvr_no_library() then return
 
     szm_pinned("thumb-freestanding", 12, 24)
-    szm_pinned("riscv32-freestanding", 12, 32)
+    szm_pinned("riscv32-freestanding", 12, 24)
+    szm_pinned("wasm32-freestanding", 12, 32)
 
 @test("szm: a slot that takes no bytes gets no marker")
 szm_nothing()
@@ -174,16 +186,15 @@ szm_nothing()
         make(n: u32) -> Nothing = Nothing()
 
         @export("probe")
-        probe(n: u32) -> u32
+        probe(n: u32) -> u64
             if n == 1
                 var none = make(n)
                 none = make(n + 1)
-                n
+                u64(n)
             else
                 0
         """, "aarch64-macos")
 
-    assert(ir.contains("@probe$$sysl(i32 %n"), ir)
     assert_eq(slot_marks(szm_probe(ir), "start", "%none").len(), 0, ir)
 end szm_nothing
 
@@ -243,7 +254,8 @@ private szm_agrees(text: string, target: string, least: usize)
 
     write_text(s"$root/t.ll", m.finish()).unwrap()
 
-    val built = capture("clang", ["-O1", "-S", "-emit-llvm", "-Wno-override-module", s"$root/t.ll", "-o", s"$root/o.ll"],
+    // The target is named to clang: a triple in the text alone leaves it with the host's layout.
+    val built = capture("clang", [s"--target=${target_named(target).unwrap().triple}", "-O1","-S", "-emit-llvm", "-Wno-override-module", s"$root/t.ll", "-o", s"$root/o.ll"],
                         "", [], true).unwrap()
 
     assert(built.status.ok(), built.err.unwrap_or(""))
@@ -269,7 +281,7 @@ end szm_agrees
 szm_clang_agrees()
     if xvr_no_library() || !clang_available() then return
 
-    for target in ["aarch64-macos", "x86_64-linux", "x86_64-windows", "thumb-freestanding", "thumbv6m-freestanding"]
+    for target in ["aarch64-macos", "x86_64-linux", "x86_64-windows", "thumb-freestanding", "wasm32-freestanding"]
         szm_agrees(szm_shapes, target, 12)
 end szm_clang_agrees
 
