@@ -1,0 +1,408 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **A pointer that is certain to be to storage no one else can reach**, for the refusals of a raw pointer into an array
+// literal that is stored through one (`note_view_links`). The field-path analysis has no order, so it says of a pointer
+// all that it is ever given. Two that hold module storage at some time are told here from one that does at the store:
+//
+// - a local, or a field of one held in place, whose last value before the store is the address of a local
+//   (`last_ours`): `p.far = &near`, or `*pq = &near` where `pq` is only ever `&q`;
+// - what a function the body is handed answers, where every function any caller hands it answers a node it has just
+//   allocated and has shown no one, and the body shows no one either (`fresh_node`).
+//
+// **Each is an answer that holds however the program runs.** The first says only where the store lands, so the analysis is
+// asked again with that known, and the refusal goes only where nothing of the array is then let out of the body anywhere:
+// what is read back out of `near` later leaves by a way of its own.
+
+// The refusals of a body that are left once each is asked that.
+still_let_out(cx: &KeepsCx, whole: &Fpa, f: TFunc, ls: Buf[ViewLink]) -> Buf[ViewLink]
+    // An `asm` block may write any of it, and a task may be left between two of its statements.
+    if ls.is_empty() || f.marks.is_async() || has_asm(f) then return ls
+
+    val ours: Map[usize, TExpr] = map()
+    var asked: Buf[ViewLink] = buf()
+    var out: Buf[ViewLink] = buf()
+
+    for l in ls
+        val into = if l.by is Some(at) && l.closure.is_none() then store_pointer(at) else None
+
+        if into.is_none()
+            out.push(l)
+            continue
+        end if
+
+        if fresh_node(cx, whole, f, l.by.unwrap()) then continue
+
+        last_ours(cx, f, steps_to(f, node_id(l.by.unwrap())), into.unwrap(), 0) match
+            Some(target) ->
+                ours.put(node_id(into.unwrap()), target)
+                asked.push(l)
+            None -> out.push(l)
+    end for
+
+    if asked.is_empty() then return out
+
+    // Every call is followed here (`unasked`): any of them may let out what the local holds.
+    val gone = fpa_leaving(fpa_with_links(whole, one_name(f.name), map(), map(), None, map(), map(), ours), f.name)
+
+    for l in asked
+        if any_root(gone, l.reaches) then out.push(l)
+
+    out
+end still_let_out
+
+// The pointer a store's place is reached through; none for a call.
+private store_pointer(at: TExpr) -> Option[TExpr] = *at.kind match
+    TCall(_, _, _, _) -> None
+    _ -> base_pointer(at, true)
+
+private has_asm(f: TFunc) -> bool
+    val found: &Counted = Counted(0)
+
+    walk_block_stmts(f.body, stmt_walk(false, s -> s match
+        TAsm(_, _, _, _) -> found.n = found.n + 1
+        _ -> ()))
+
+    found.n > 0
+end has_asm
+
+// -- what a local was last given --
+
+// The address of a local's own storage that a pointer is certain to be where it is read, as it was written.
+private last_ours(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: int) -> Option[TExpr]
+    if depth > 8 then return None
+
+    *e.kind match
+        TAddrOf(place, _) -> if in_local(place) then Some(e) else None
+        TLoad(name, _) -> put_last(cx, f, steps, name, -1, depth)
+        TField(r, i, _) if pointee(texpr_type(r)).is_none() -> *r.kind match
+            TLoad(name, _) -> put_last(cx, f, steps, name, i, depth)
+            _ -> None
+        TDeref(op, _) -> *op.kind match
+            TLoad(a, _) -> settled_vals(cx, f).get(a) match
+                Some(init) -> names_whole(init) match
+                    Some(name) -> put_last(cx, f, steps, name, -1, depth)
+                    None -> None
+                None -> None
+            _ -> None
+        _ -> None
+end last_ours
+
+// Whether a place is in what a local holds in place.
+private in_local(place: TExpr) -> bool = *place.kind match
+    TLoad(_, _) -> true
+    TField(r, _, _) -> pointee(texpr_type(r)).is_none() && in_local(r)
+    TIndex(r, _, _) -> is_array_type(texpr_type(r)) && in_local(r)
+    _ -> false
+
+// The local an address is of, where it is of all of it.
+private names_whole(e: TExpr) -> Option[string] = *e.kind match
+    TAddrOf(place, _) -> *place.kind match
+        TLoad(name, _) -> Some(name)
+        _ -> None
+    _ -> None
+
+// The same of a local, or of its field `field` where that is not -1: what gives it its value is a statement of its own
+// that is run whenever the place is come to, with nothing between that may give it another.
+private put_last(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], name: string, field: int, depth: int) -> Option[TExpr]
+    val others = other_names(cx, f, name)
+
+    if others.is_none() then return None
+
+    val names = others.unwrap()
+    var level = steps.len()
+
+    while level > 0
+        level -= 1
+
+        val s = steps[level]
+
+        // The statement the place is in: a branch, a loop's body or a condition in it may give the local another value,
+        // and what is held back until the frame leaves runs after all that follows it.
+        if puts_in(s.items[s.at], name, field, names) then return None
+
+        if level + 1 < steps.len() && s.items[s.at] is TDefer(_, _) then return None
+
+        var i = s.at
+
+        while i > 0
+            i -= 1
+
+            val item = s.items[i]
+
+            if item is TVarDecl(n, _, init, _) && n == name
+                return if field < 0 then last_ours(cx, f, up_to(steps, level, i), init, depth + 1)
+                else field_ours(cx, f, up_to(steps, level, i), init, field, depth)
+
+            if !puts_in(item, name, field, names) then continue
+
+            if as_store(item) is Some(st)
+                // The value may itself give the local another before it is stored.
+                if puts_in(TExprStmt(st.1), name, field, names) then return None
+
+                if is_named(st.0, name, field, names) then return last_ours(cx, f, up_to(steps, level, i), st.1, depth + 1)
+
+                if field >= 0 && is_named(st.0, name, -1, names)
+                    return field_ours(cx, f, up_to(steps, level, i), st.1, field, depth)
+            end if
+
+            return None
+        end while
+    end while
+
+    None
+end put_last
+
+private field_ours(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], v: TExpr, field: int, depth: int) -> Option[TExpr] = *v.kind match
+    TStructNew(_, args) -> if usize(field) < args.len() then last_ours(cx, f, steps, args[usize(field)], depth + 1) else None
+    _ -> None
+
+// Whether a place is the local, or its field, by its own name or through a local that is its address.
+private is_named(place: TExpr, name: string, field: int, others: Buf[string]) -> bool =
+    is_place(place, name, field) || (*place.kind match
+        TDeref(op, _) -> field < 0 && (*op.kind match
+            TLoad(a, _) -> holds_string(others, a)
+            _ -> false)
+        _ -> false)
+
+// Whether a statement may give a value to it, by any of its names.
+private puts_in(s: TStmt, name: string, field: int, others: Buf[string]) -> bool
+    val found: &Counted = Counted(0)
+    val meets = (place: TExpr) ->
+        if overlaps(place, name, field) || through_name(place, others) then found.n = found.n + 1
+
+    walk_stmt(s, TWalk(false, x -> *x.kind match
+        TStore(place, _, _, _) -> meets(place)
+        TUpdate(place, _, _, _, _, _, _) -> meets(place)
+        TIncDec(place, _, _, _, _) -> meets(place)
+        _ -> (), w -> meets(w.place), t -> ()))
+
+    found.n > 0
+end puts_in
+
+private through_name(place: TExpr, others: Buf[string]) -> bool = *place.kind match
+    TDeref(op, _) -> *op.kind match
+        TLoad(a, _) -> holds_string(others, a)
+        _ -> false
+    TField(r, _, _) -> pointee(texpr_type(r)).is_none() && through_name(r, others)
+    TIndex(r, _, _) -> is_array_type(texpr_type(r)) && through_name(r, others)
+    _ -> false
+
+// **Every other name a local goes by**: each local that is declared as its address, is never given another, and is only
+// read and written through. None where its address goes anywhere else, or a closure may give it a value, since what is
+// written there is then not in sight.
+private other_names(cx: &KeepsCx, f: TFunc, name: string) -> Option[Buf[string]]
+    if closure_assigns(cx, f, name) then return None
+
+    var out: Buf[string] = buf()
+
+    for (a, init) in settled_vals(cx, f)
+        if names_whole(init) == Some(name) && only_followed(f, a) then out.push(a)
+
+    val taken: &Counted = Counted(0)
+    val meets = (place: TExpr) -> if overlaps(place, name, -1) then taken.n = taken.n + 1
+
+    walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
+        TAddrOf(place, _) -> meets(place)
+        TSlice(base, _, _, _, _) -> if is_array_type(texpr_type(base)) then meets(base)
+        _ -> (), w -> (), t -> t match
+            TRefDecl(_, _, place) -> meets(place)
+            _ -> ()))
+
+    if taken.n == out.len() then Some(out) else None
+end other_names
+
+// Whether a local that is a pointer is only ever followed.
+private only_followed(f: TFunc, name: string) -> bool
+    val all: &Counted = Counted(0)
+    val fine: &Counted = Counted(0)
+
+    walk_block_stmts(f.body, expr_walk(false, x -> *x.kind match
+        TLoad(n, _) -> if n == name then all.n = all.n + 1
+        TDeref(op, _) -> if names_it(op, name) then fine.n = fine.n + 1
+        // The address of what it points at is another name for that.
+        TAddrOf(place, _) -> if read_root(place) == Some(name) then all.n = all.n + 1
+        _ -> ()))
+
+    all.n == fine.n
+end only_followed
+
+private names_it(e: TExpr, name: string) -> bool = *e.kind match
+    TLoad(n, _) -> n == name
+    _ -> false
+
+// -- a node that was just allocated --
+
+// Whether a store is in a node that a function the body is handed has just allocated, whichever it is handed, and that
+// neither shows anyone.
+private fresh_node(cx: &KeepsCx, whole: &Fpa, f: TFunc, at: TExpr) -> bool
+    if !cx.an.closed then return false
+
+    val name = *at.kind match
+        TField(r, _, _) -> followed(r) match
+            Some(n) -> n
+            None -> return false
+        _ -> return false
+    val init = settled_vals(cx, f).get(name)
+
+    if init.is_none() || !stays_here(cx, f, name, false, 0) then return false
+
+    val callee = *init.unwrap().kind match
+        TCallPtr(callee, args, _, _) if args.is_empty() -> callee
+        TVCall(recv, _, args, _, _) if args.is_empty() && calls_closure(recv) -> recv
+        _ -> return false
+
+    all_handed(cx, whole, f, callee, 0) match
+        Some(names) ->
+            for n in names
+                if !makes_node(cx, n, 0) then return false
+
+            !names.is_empty()
+        None -> false
+end fresh_node
+
+// Every function a value may be, where each is written out by whoever hands it over; none where one is read out of
+// anything that may have been given another.
+private all_handed(cx: &KeepsCx, whole: &Fpa, f: TFunc, e: TExpr, depth: int) -> Option[Buf[string]]
+    if depth > 8 then return None
+
+    *e.kind match
+        TFuncAddr(name, _, _) -> Some(one_name(name))
+        TErase(v, _, _) -> literal_base(texpr_type(v)) match
+            Some(base) -> Some(one_name(closure_body_name(base)))
+            None -> if erased_from(v).is_some() then None else all_handed(cx, whole, f, v, depth + 1)
+        TLoad(name, _) ->
+            if settled_vals(cx, f).get(name) is Some(init) then return all_handed(cx, whole, f, init, depth + 1)
+
+            if f.exported.is_some() || f.conv.is_some() || f.section.is_some() || called_apart(cx, whole, f.name) then return None
+
+            if written_in(f, name) || closure_assigns(cx, f, name) then return None
+
+            var out: Buf[string] = buf()
+
+            for w in handed_by_callers(cx, f, name)
+                all_handed(cx, whole, w.0, w.2, depth + 1) match
+                    Some(names) ->
+                        for n in names
+                            if !holds_string(out, n) then out.push(n)
+                    None -> return None
+            end for
+
+            if out.is_empty() then None else Some(out)
+        _ -> None
+end all_handed
+
+// Whether a function is called where no body has a call of it by name: in the initializer of module storage, or by an
+// operator, a check or a conversion.
+private called_apart(cx: &KeepsCx, whole: &Fpa, name: string) -> bool
+    if cx.apart.is_none()
+        val found: Map[string, bool] = map()
+        val note = (x: TExpr) -> if *x.kind is TCall(n, _, _, _) then found.put(n, true)
+        val unseen = (x: TExpr) ->
+            for c in fpa_hidden_calls(whole, x)
+                note(c)
+        val written = (w: TWrite) -> if w.dispatch.is_some() then note(fpa_write_call(whole, w))
+
+        for f in cx.funcs
+            walk_block_stmts(f.body, TWalk(false, unseen, written, t -> ()))
+
+        for v in cx.vals
+            if v.init is Some(init) then walk_stmt(TExprStmt(init), TWalk(false, x ->
+                note(x)
+                unseen(x), written, t -> ()))
+
+        cx.apart = Some(found)
+    end if
+
+    cx.apart.unwrap().has(name)
+end called_apart
+
+// Whether every way a function answers is a node that an `extern` handed no pointer has just answered it, which nothing
+// it does shows anyone.
+private makes_node(cx: &KeepsCx, name: string, depth: int) -> bool
+    val found = cx.find(name)
+
+    if found.is_none() || depth > 4 then return false
+
+    val f = found.unwrap()
+
+    if f.marks.is_async() || has_asm(f) then return false
+
+    val ways = ways_answered(f)
+
+    for w in ways
+        if w.failure.is_some() || !is_new_node(cx, f, w.value, depth) then return false
+
+    !ways.is_empty()
+end makes_node
+
+private is_new_node(cx: &KeepsCx, f: TFunc, e: TExpr, depth: int) -> bool = *e.kind match
+    TCast(from, _) -> is_new_node(cx, f, from, depth)
+    TLoad(name, _) -> settled_vals(cx, f).get(name) match
+        Some(init) -> stays_here(cx, f, name, true, 0) && is_new_node(cx, f, init, depth)
+        None -> false
+    TCall(name, args, _, _) -> cx.an.tables.externs.get(name) match
+        Some(_) ->
+            for a in args
+                if may_hold_pointer(cx, texpr_type(a)) then return false
+
+            true
+        None -> makes_node(cx, name, depth + 1)
+    _ -> false
+
+// **Whether a body only reads and writes the fields of what a local points at**, or hands it to what does no more or to
+// an `extern` that keeps nothing: neither the pointer nor one held there goes anywhere. `answered` is whether it may be
+// the body's answer as well.
+private stays_here(cx: &KeepsCx, f: TFunc, name: string, answered: bool, depth: int) -> bool
+    val all: &Counted = Counted(0)
+    val fine: &Counted = Counted(0)
+    val put = (place: TExpr) -> if is_link_of(cx, place, name) then fine.n = fine.n + 1
+
+    walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
+        TLoad(n, _) -> if n == name then all.n = all.n + 1
+        TField(r, _, ty) -> if followed(r) == Some(name) && !may_hold_pointer(cx, ty) then fine.n = fine.n + 1
+        TStore(place, _, _, _) -> put(place)
+        TAddrOf(place, _) -> if read_root(place) == Some(name) then all.n = all.n + 1
+        TCompare(operands, _) ->
+            for o in operands
+                if names_it(o, name) then fine.n = fine.n + 1
+        TCall(callee, args, ty, _) ->
+            for k in 0..<args.len()
+                if names_it(args[k], name) && lent_only(cx, callee, k, ty, depth) then fine.n = fine.n + 1
+        _ -> (), w -> if w.op == "=" && w.dispatch.is_none() then put(w.place), t -> t match
+            TRefDecl(_, _, place) -> if read_root(place) == Some(name) then all.n = all.n + 1
+            _ -> ()))
+
+    if answered
+        for w in ways_answered(f)
+            if w.failure.is_none() && names_it(w.value, name) then fine.n = fine.n + 1
+
+    all.n == fine.n
+end stays_here
+
+// Whether a place is a field of what the local points at that may hold a pointer.
+private is_link_of(cx: &KeepsCx, place: TExpr, name: string) -> bool = *place.kind match
+    TField(r, _, ty) -> followed(r) == Some(name) && may_hold_pointer(cx, ty)
+    _ -> false
+
+// The local that is a pointer to what a field is read out of, or stored in, where that is all of what it points at.
+private followed(r: TExpr) -> Option[string] = *r.kind match
+    TLoad(n, ty) -> if pointee(ty).is_some() then Some(n) else None
+    TDeref(op, _) -> *op.kind match
+        TLoad(n, _) -> Some(n)
+        _ -> None
+    _ -> None
+
+private lent_only(cx: &KeepsCx, callee: string, k: usize, answer: Type, depth: int) -> bool
+    if depth > 3 || may_hold_pointer(cx, answer) then return false
+
+    if cx.an.tables.externs.get(callee) is Some(d) then
+        return k < d.params.len() && !holds_string(d.keeps, d.params[k].name)
+
+    cx.find(callee) match
+        Some(g) -> !g.marks.is_async() && !has_asm(g) && k < g.params.len() && !written_in(g, g.params[k].0) &&
+            stays_here(cx, g, g.params[k].0, false, depth + 1)
+        None -> false
+end lent_only

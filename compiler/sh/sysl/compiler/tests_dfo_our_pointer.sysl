@@ -1,0 +1,381 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.cstring
+
+private extern "setenv" dfo_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" dfo_c_unsetenv(name: *u8) -> int
+
+// **A raw pointer into an array literal, stored through a pointer that held module storage at some time and is certain
+// to be to the body's own where it is stored through** (`keeps_ours.sysl`; `fpa.sysl`, `landed_at`).
+// `reference/memory.md § A borrowed pointer cannot escape` is the specification.
+//
+// The axes: **what gives the pointer its last value** (a store in a field, in a local, by way of a local's address, a
+// function the body is handed, a method that writes the field beside it) x **what may give it another** (a later store, a
+// branch, a loop, a `defer`, a callee, a closure, another name for it) x **what becomes of the array after** (it stays in
+// the local, or is read back out of it and stored, answered or handed on). Each cell that dangles is refused in the words
+// of the store itself; each that does not runs under AddressSanitizer and reads the array where it was stored.
+
+private val dfo_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.raw.ptr_cast
+
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    extern "malloc" c_malloc(n: usize) -> *u8
+    extern "free" c_free(p: *Head) -> unit
+
+    var pooled: Head = Head(null, 1)
+    var lasting: Head = Head(null, 5)
+    var spare: *Head = null
+    var shelf: Buf[Head] = buf()
+
+    node() -> *Head
+        val p = ptr_cast[*Head](c_malloc(16))
+
+        p.next = null
+        p.word = 7
+        p
+
+    node2() -> *Head = node()
+    cur() -> *Head = &pooled
+    some() -> *Head = if pooled.word == 1 then &pooled else node()
+
+    parks() -> *Head
+        val p = node()
+
+        spare = p
+        p
+
+    stows(h: *Head) = spare = h
+
+    helped() -> *Head
+        val p = node()
+
+        stows(p)
+        p
+
+    nexts() -> *Head
+        val p = node()
+
+        p.next = &pooled
+        p.next
+
+    resets(p: *Pair) = p.far = &pooled
+    points(a: **Head) = *a = &pooled
+    outs(h: *Head) = pooled.next = h.next
+
+    points_back(p: *Pair) -> bool
+        p.far = &pooled
+        true
+
+    trait Sets
+        set(&self)
+
+    struct Nears
+        l: &Pair
+
+    impl Sets for Nears
+        set(&self) = self.l.near = &lasting
+
+    struct Fars
+        l: &Pair
+
+    impl Sets for Fars
+        set(&self) = self.l.far = &lasting
+
+    """
+
+private val dfo_home = "    var home: []Head = [Head(null, 9); 4]\n    var near = Head(null, 2)\n"
+private val dfo_main = "main() = run()\n"
+
+struct DfoRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private dfo_run(text: string, level: string) -> DfoRun
+    val root = make_temp_dir("sysl-dfo").unwrap()
+
+    write_text(s"$root/main.sysl", dfo_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    dfo_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    dfo_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return DfoRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> DfoRun(false, "could not be started", hooks)
+        Ok(o) -> DfoRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end dfo_run
+
+// Prints `want` at both ends of the optimizer under AddressSanitizer, with the instrumentation in the binary.
+private dfo_sound(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization]
+        val got = dfo_run(text, level)
+
+        assert(got.ok, s"-O$level: $text${got.out}")
+        assert_eq(got.out, want, s"-O$level: $text")
+        assert(got.hooks > 0, s"-O$level: not instrumented")
+    end for
+end dfo_sound
+
+private dfo_said(place: string) -> string =
+    s"'&home[0]' is the address of an array literal in 'run', and it is stored in '$place', which 'run' " +
+        "cannot show is its own storage — store the value itself, or storage that lasts"
+
+private dfo_refused(text: string, place: string)
+    if xvr_no_library() then return
+
+    val got = dfo_run(text, "0")
+
+    assert(!got.ok && got.out.contains(dfo_said(place)), text + got.out)
+end dfo_refused
+
+// Each body of `run` refused at the store in `place`.
+private dfo_bodies(place: string, bodies: []const string, before: string = "")
+    for b in bodies
+        dfo_refused(before + "run()\n" + dfo_home + b + dfo_main, place)
+end dfo_bodies
+
+// -- a field given a pointer just before --
+
+private val dfo_pair = "    var p = Pair(null, &pooled)\n"
+private val dfo_near = "    p.far = &near\n"
+private val dfo_store = "    p.far.next = &home[0]\n"
+
+@test("a field that was given the address of a local is stored through, whatever it held before")
+dfo_field()
+    val read = "    println(near.next.word)\n    println(pooled.next == null)\n"
+
+    for b in [dfo_pair + dfo_near + dfo_store,
+              dfo_pair + dfo_near + "    p.near = &pooled\n" + dfo_store,
+              dfo_pair + dfo_near + "    println(p.far.word)\n    p.far.next = &home[0]\n",
+              dfo_pair + "    if home[0].word == 9\n        p.far = &near\n        p.far.next = &home[0]\n",
+              dfo_pair + "    var q: *Head = &pooled\n    q = &near\n    p.far = q\n" + dfo_store,
+              dfo_pair + dfo_near + dfo_store + "    p.far = &pooled\n"]
+        val before = if b.contains("println") then "2\n" else ""
+
+        dfo_sound("run()\n" + dfo_home + b + read + dfo_main, before + "9\ntrue\n")
+    end for
+
+    // An element of an array in place, and a parameter held by value.
+    dfo_sound("run()\n" + dfo_home + "    var ns: [2]Head = [Head(null, 1), Head(null, 2)]\n" + dfo_pair +
+              "    p.far = &ns[1]\n" + dfo_store + "    println(ns[1].next.word)\n" + dfo_main, "9\n")
+    dfo_sound("run(h: Head)\n" + dfo_home + dfo_pair + "    p.far = &h\n" + dfo_store + "    println(h.next.word)\n" +
+              "main() = run(Head(null, 4))\n", "9\n")
+end dfo_field
+
+@test("and is not where it may have been given module storage since, on any way there")
+dfo_field_back() = dfo_bodies("p.far.next", [
+    dfo_pair + dfo_near + "    p.far = &pooled\n" + dfo_store,
+    dfo_pair + "    if home[0].word == 9 then p.far = &near\n" + dfo_store,
+    dfo_pair + "    if home[0].word == 9 then p.far = &near else p.far = &pooled\n" + dfo_store,
+    dfo_pair + "    p.near = &near\n" + dfo_store,
+    dfo_pair + "    var o = Pair(null, &pooled)\n    o.far = &near\n" + dfo_store,
+    dfo_pair + dfo_near + "    p = Pair(null, &pooled)\n" + dfo_store,
+    dfo_pair + dfo_near + "    p.near, p.far = p.far, &pooled\n" + dfo_store,
+    dfo_pair + "    var q: *Head = &near\n    q = &pooled\n    p.far = q\n" + dfo_store,
+    dfo_pair + "    for i in 0..<2\n        p.far.next = &home[0]\n        p.far = &near\n",
+    dfo_pair + dfo_near + "    for i in 0..<2\n        p.far.next = &home[0]\n        p.far = &pooled\n",
+    dfo_pair + "    for i in 0..<2\n        if home[0].word == 9 then break\n        p.far = &near\n" + dfo_store,
+    dfo_pair + dfo_near + "    home.len match\n        4 -> p.far = &pooled\n        _ -> ()\n" + dfo_store,
+    dfo_pair + dfo_near + "    defer p.far.next = &home[0]\n    p.far = &pooled\n"])
+
+@test("nor where a callee, a closure or another name for it may have")
+dfo_field_lent()
+    dfo_bodies("p.far.next", [
+        dfo_pair + "    val t = &p\n" + dfo_near + "    t.far = &pooled\n" + dfo_store,
+        dfo_pair + "    val t = &p.far\n" + dfo_near + "    *t = &pooled\n" + dfo_store,
+        dfo_pair + dfo_near + "    resets(&p)\n" + dfo_store,
+        dfo_pair + dfo_near + "    if points_back(&p) then p.far.next = &home[0]\n",
+        dfo_pair + "    ref v = p.far\n" + dfo_near + "    v = &pooled\n" + dfo_store,
+        "    ref v = pooled\n" + dfo_pair + "    p.far = &v\n" + dfo_store,
+        dfo_pair + "    val f: &Fn() -> unit = () ->\n        p.far = &pooled\n" + dfo_near + "    f()\n" + dfo_store])
+
+    // The name is another variable's there.
+    dfo_bodies("p.far.next", [
+        dfo_pair + dfo_near + "    val o: Option[Pair] = Some(Pair(null, &pooled))\n    if o is Some(p) then p.far.next = &home[0]\n",
+        dfo_pair + dfo_near + "    val ps: [1]Pair = [Pair(null, &pooled)]\n    for p in ps\n        p.far.next = &home[0]\n"])
+end dfo_field_lent
+
+@test("and what is stored there is refused where the local's own lets it out after")
+dfo_field_out()
+    val g = dfo_pair + dfo_near + dfo_store
+
+    dfo_bodies("p.far.next", [
+        g + "    pooled = near\n", g + "    pooled.next = near.next\n", g + "    pooled.next = p.far.next\n",
+        g + "    pooled = *p.far\n", g + "    outs(&near)\n", g + "    outs(p.far)\n", g + "    shelf.push(near)\n",
+        g + "    val f: *Fn(*Head) -> unit = outs\n    f(&near)\n",
+        g + "    val f: &Fn() -> unit = () -> outs(p.far)\n    f()\n"])
+
+    dfo_refused("run() -> Head\n" + dfo_home + g + "    near\nmain() = println(run().next.word)\n", "p.far.next")
+    dfo_refused("run() -> *Head\n" + dfo_home + g + "    near.next\nmain() = println(run().word)\n", "p.far.next")
+    dfo_refused("run(into: *Head)\n" + dfo_home + g + "    *into = near\nmain() = run(&pooled)\n", "p.far.next")
+end dfo_field_out
+
+// -- a local by way of its address --
+
+private val dfo_q = "    var q: *Head = &near\n    var r: *Head = &pooled\n    q = &pooled\n"
+private val dfo_far = "    q.next = &home[0]\n"
+
+@test("a local that was given the address of another by way of its own address is stored through")
+dfo_lent_early()
+    for b in ["    val pq = &q\n    q = &pooled\n    *pq = &near\n" + dfo_far,
+              "    val pq = &q\n    *pq = &near\n" + dfo_far,
+              "    val pq = &q\n    *pq = &near\n    (*pq).next = &home[0]\n"]
+        dfo_sound("run()\n" + dfo_home + dfo_q + b + "    println(near.next.word)\n    println(pooled.next == null)\n" + dfo_main,
+                  "9\ntrue\n")
+    end for
+end dfo_lent_early
+
+@test("and is not where that address is another local's, or may have given it module storage since")
+dfo_lent_early_back()
+    val pq = "    val pq = &q\n"
+
+    dfo_bodies("q.next", [
+        dfo_q + "    val pq = &r\n    q = &pooled\n    *pq = &near\n" + dfo_far,
+        dfo_q + pq + "    *pq = &near\n    q = &pooled\n" + dfo_far,
+        dfo_q + pq + "    if home[0].word == 9 then *pq = &near\n" + dfo_far,
+        dfo_q + pq + "    *pq = &near\n    *pq = &pooled\n" + dfo_far,
+        dfo_q + pq + "    val pr = &q\n    *pq = &near\n    *pr = &pooled\n" + dfo_far,
+        dfo_q + pq + "    val pr = pq\n    *pq = &near\n    *pr = &pooled\n" + dfo_far,
+        dfo_q + pq + "    *pq = &near\n    points(pq)\n" + dfo_far,
+        dfo_q + pq + "    for i in 0..<2\n        q = &pooled\n        q.next = &home[0]\n        *pq = &near\n",
+        dfo_q + pq + "    *pq = &near\n" + dfo_far + "    pooled.next = (*pq).next\n"])
+
+    if xvr_no_library() then return
+
+    // One that may be either local's is refused at the store through it.
+    for b in ["    var pq = &q\n    pq = &r\n    *pq = &near\n", "    val pq = if home[0].word == 9 then &r else &q\n    *pq = &near\n"]
+        val got = dfo_run("run()\n" + dfo_home + dfo_q + b + dfo_far + dfo_main, "0")
+
+        assert(!got.ok && got.out.contains("'&near' is the address of a local of 'run', and it is stored in '*pq', which " +
+                                           "'run' cannot show is its own storage"), b + got.out)
+    end for
+end dfo_lent_early_back
+
+// -- a node a function the caller hands has just allocated --
+
+private val dfo_takes = "run(f: *Fn() -> *Head)\n"
+private val dfo_node = "    val n = f()\n    n.next = &home[0]\n"
+private val dfo_free = "    println(n.word)\n    c_free(n)\n"
+
+@test("a node that every function a caller hands has just allocated is stored through")
+dfo_handed()
+    val run = dfo_takes + dfo_home + dfo_node + dfo_free
+
+    dfo_sound(run + "main() = run(node)\n", "7\n")
+    dfo_sound(run + "main()\n    run(node)\n    run(node2)\n    run(() -> node())\n", "7\n7\n7\n")
+    dfo_sound(run + "outer(f: *Fn() -> *Head) = run(f)\nmain() = outer(node)\n", "7\n")
+    dfo_sound("run(f: &Fn() -> *Head)\n" + dfo_home + dfo_node + dfo_free + "main() = run(() -> node())\n", "7\n")
+    dfo_sound(dfo_takes + dfo_home + "    val n = f()\n\n    if n == null then return\n\n    n.next = &home[0]\n" + dfo_free +
+              "main() = run(node)\n", "7\n")
+end dfo_handed
+
+@test("and is not where one caller hands a function that may answer another, or that shows the node to someone")
+dfo_handed_other()
+    val run = dfo_takes + dfo_home + dfo_node
+
+    for m in ["main() = run(cur)\n", "main()\n    run(node)\n    run(cur)\n", "main() = run(() -> &pooled)\n",
+              "main() = run(some)\n", "main() = run(if pooled.word == 1 then cur else node)\n",
+              "main()\n    var g: *Fn() -> *Head = node\n    g = cur\n    run(g)\n",
+              "outer(f: *Fn() -> *Head) = run(f)\nmain()\n    run(node)\n    outer(cur)\n",
+              "main()\n    run(node)\n    val g: *Fn(*Fn() -> *Head) -> unit = run\n    g(cur)\n",
+              "main()\n    val t = &pooled\n    run(() -> t)\n",
+              "main() = run(parks)\n", "main() = run(helped)\n", "main() = run(nexts)\n"]
+        dfo_refused(run + m, "n.next")
+
+    // A caller that is no body's: an initializer, and an operator.
+    dfo_refused("val ran = run(cur)\nrun(f: *Fn() -> *Head) -> int\n" + dfo_home + dfo_node +
+                "    1\nmain() = println(run(node) + ran)\n", "n.next")
+    dfo_refused(raw"""
+    struct Eng
+        n: int
+
+    impl Shl[*Fn() -> *Head] for Eng
+        type Output = Eng
+
+        shl(self, f: *Fn() -> *Head) -> Eng
+            run(f)
+            self
+
+    """ + run + "main()\n    var e = Eng(1)\n    run(node)\n    e <<= cur\n    println(e.n)\n", "n.next")
+end dfo_handed_other
+
+@test("nor where the body shows it to someone, or what was stored in it")
+dfo_handed_out()
+    for b in ["    pooled.next = n.next\n", "    pooled = *n\n", "    outs(n)\n", "    val w = &n.next\n    pooled.next = *w\n",
+              "    val g: &Fn() -> unit = () -> pooled.next = n.next\n    g()\n"]
+        dfo_refused(dfo_takes + dfo_home + dfo_node + b + "main() = run(node)\n", "n.next")
+end dfo_handed_out
+
+// -- an object whose method writes the field beside it --
+
+private val dfo_l = "    val l: &Pair = Pair(null, null)\n    l.far = &near\n"
+private val dfo_l_store = "    l.far.next = &home[0]\n"
+
+@test("a method that writes one field of what its object holds says nothing of the next")
+dfo_beside()
+    val read = "    println(l.far.next.word)\n    println(lasting.next == null)\n"
+
+    for b in ["    val o: &Nears = Nears(l)\n    o.set()\n", "    val o: &Nears = Nears(l)\n    o.set()\n    o.set()\n",
+              "    val o: &Sets = Nears(l)\n    o.set()\n",
+              "    var os: Buf[&Nears] = buf()\n    os.push(Nears(l))\n    os[0].set()\n",
+              "    val k: &Pair = Pair(null, null)\n    val o: &Fars = Fars(k)\n    o.set()\n"]
+        dfo_sound("run()\n" + dfo_home + dfo_l + b + dfo_l_store + read + dfo_main, "9\ntrue\n")
+
+    // By way of a function, and a method of the type's own.
+    dfo_sound(raw"""
+    nears(l: &Pair) = l.near = &lasting
+
+    struct Own
+        l: &Pair
+
+        set(&self) = nears(self.l)
+
+    """ + "run()\n" + dfo_home + dfo_l + "    val o: &Own = Own(l)\n    o.set()\n" + dfo_l_store + read + dfo_main, "9\ntrue\n")
+end dfo_beside
+
+@test("and one that writes that field, or may, is refused, the object being held in a buffer or not")
+dfo_beside_far()
+    dfo_bodies("l.far.next", [
+        dfo_l + "    val o: &Fars = Fars(l)\n    o.set()\n" + dfo_l_store,
+        dfo_l + "    var os: Buf[&Fars] = buf()\n    os.push(Fars(l))\n    os[0].set()\n" + dfo_l_store,
+        dfo_l + "    var os: Buf[&Sets] = buf()\n    os.push(Fars(l))\n    os[0].set()\n" + dfo_l_store])
+    dfo_bodies("l.near.next", [dfo_l + "    val o: &Nears = Nears(l)\n    o.set()\n    l.near.next = &home[0]\n"])
+
+    for body in ["\n            self.l.near = &lasting\n            self.l.far = &pooled",
+                 "\n            self.l.near = &lasting\n            if self.l.near.word == 5 then self.l.far = &pooled",
+                 "*self.l = Pair(null, &pooled)", "points(&self.l.far)", "resets(&*self.l)"]
+        dfo_bodies("l.far.next", [dfo_l + "    val o: &Own = Own(l)\n    o.set()\n" + dfo_l_store],
+                   s"struct Own\n    l: &Pair\n\n    set(&self) = $body\n\n")
+end dfo_beside_far

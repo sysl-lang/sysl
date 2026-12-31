@@ -169,6 +169,10 @@ struct Fpa
     // bodies (`keeps_lands.sysl`).
     landed: Map[usize, Buf[string]] = map()
 
+    // The pointers a store goes through, by node, that are certain to be the address there of a local's storage written
+    // here (`keeps_ours.sysl`). Then what is handed to a body that is not in sight is held to be let out (`lend`).
+    ours: Map[usize, TExpr] = map()
+
     // **Whether an address the program was given by something with no body here is followed as well** (`Foreign`), so
     // that one of module storage is told from one that may be either. `allocated` are the types a pointer is made to
     // out of such an address anywhere in the program, by what they are of: one read out of module storage may be to
@@ -231,6 +235,10 @@ struct FBody
     // has grown, which says whether a path followed earlier is still what following it would give.
     rooted: int
 
+    // What each heap object made here is a value of, by its cell, where nothing it leads to is one as well
+    // (`landed_at`).
+    made_of: Map[string, string] = map()
+
     // What each store and call lets out, while that is being asked (`fpa_let_out_at`).
     watch: Option[&FLetOut] = None
 
@@ -262,7 +270,7 @@ struct FApplied
 // again until none does.
 fpa_analyze(a: &Analysis, funcs: Buf[TFunc], links: bool = false, module_calls: Map[usize, bool] = map(),
             allocated: Option[Map[string, bool]] = None, ran: Map[string, bool] = map(),
-            landed: Map[usize, Buf[string]] = map()) -> &Fpa
+            landed: Map[usize, Buf[string]] = map(), ours: Map[usize, TExpr] = map()) -> &Fpa
     var index: Map[string, usize] = map()
 
     for i in 0..<funcs.len()
@@ -275,6 +283,7 @@ fpa_analyze(a: &Analysis, funcs: Buf[TFunc], links: bool = false, module_calls: 
     fx.module_calls = module_calls
     fx.ran = ran
     fx.landed = landed
+    fx.ours = ours
 
     if allocated is Some(types)
         fx.foreign = true
@@ -2487,6 +2496,8 @@ end eval_asm
 // operator, so that frame paid once per level holds a chain to about four hundred terms on the
 // system's stack (`tests_dpn_deep_operators.sysl`), and any arm that grows takes from it.
 private eval(fb: &FBody, e: TExpr) -> Buf[FAtom]
+    if !fb.fx().ours.is_empty() && fb.fx().ours.get(node_id(e)) is Some(own) then return eval(fb, own)
+
     val v = *e.kind match
         TBinary(_, _, _, _) | TUnary(_, _, _) | TLogical(_, _, _) -> eval_operator(fb, e)
         TCast(operand, _) -> eval(fb, operand)
@@ -2556,6 +2567,7 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
         val held = eval(fb, value)
 
         add_to(fb, name, held)
+        note_made(fb, e, name)
 
         val made = single(atom(fb, buf(), name, buf()))
 
@@ -3183,8 +3195,23 @@ private fresh_of(fb: &FBody, e: TExpr, held: Buf[FAtom]) -> Buf[FAtom]
     val name = heap_site(e)
 
     add_to(fb, name, held)
+    note_made(fb, e, name)
     single(atom(fb, buf(), name, buf()))
 end fresh_of
+
+// Notes what the object a node makes is a value of (`FBody.made_of`).
+private note_made(fb: &FBody, e: TExpr, name: string)
+    if !fb.fx().links || fb.made_of.has(name) then return
+
+    texpr_type(e) match
+        Ref(inner, _, _) ->
+            // One of a type that leads to itself may be reached by way of another.
+            val leads = module_leads(fb.fx(), *inner)
+
+            if is_told_apart(*inner) && !holds_string(leads, "g") && !holds_string(leads, module_root(fb.fx(), *inner))
+                fb.made_of.put(name, type_key(*inner))
+        _ -> ()
+end note_made
 
 // **A heap object is named by the node that makes it** (`node_id`), never by where it was written: a
 // default's reading, a chain of calls and a generic instantiation put many nodes at one place. The
@@ -3898,13 +3925,20 @@ private store_through(fb: &FBody, v: Buf[FAtom], at: Buf[FStep], held: Buf[FAtom
     var place: Buf[FAtom] = buf()
 
     for a in written_at(fb, v, prefix_of(at, mark), memo)
-        if may_aim_at(fb.fx(), a, key) then place.push(a)
+        if may_aim_at(fb.fx(), a, key) then place.push(landed_at(fb, a, key))
 
     for i in mark + 1..<whole.len()
         place = addr_step(fb, place, whole[i])
 
     store_at(fb, place, vals, through)
 end store_through
+
+// **The address of an object a box holds, for a store through a pointer to a `key`** the callee read out of that box: it
+// is somewhere in what the box holds, which is one cell, but where the object is itself a `key` the store lands in that
+// object at the place it says, and not anywhere in it.
+private landed_at(fb: &FBody, a: FAtom, key: string) -> FAtom =
+    if key != "" && !a.off.is_empty() && a.path.is_empty() && fb.made_of.get(a.root) == Some(key) then moved(fb, buf(), a)
+    else a
 
 private has_box_step(p: Buf[FStep]) -> bool
     for st in p
@@ -3981,11 +4015,15 @@ private vcall(fb: &FBody, e: TExpr, recv: TExpr, slot: int, args: Buf[TExpr], ar
     val task = task_result(ty).is_some()
     var out = anywhere_in(fb, reachable(fb, rv))
 
+    if !fb.fx().ours.is_empty() then lend(fb, rv)
+
     for k in 0..<argv.len()
         val kept = if callable then marks_kept(assocs, k) else task || object_declares_kept(fb.fx().an(), rt, slot, k + 1)
 
         if kept then keep(fb, argv[k])
         else if callable then lend(fb, argv[k])
+
+        if !kept && !callable && !fb.fx().ours.is_empty() then lend(fb, argv[k])
 
         if callable && !kept && marks_lets_out(assocs, k) then keep(fb, reached_through(fb, argv[k]))
 
@@ -4350,13 +4388,16 @@ end fpa_written
 // `ran` are the closures known to be run where they are written or kept, whose module storage is followed, and `landed`
 // the calls through an object that are read as the bodies they may run (`Fpa.landed`).
 //
+// `ours` are the pointers stored through that are known to be the address of a local's storage (`Fpa.ours`).
+//
 // `allocated`, where it is given, follows what the program was given by something with no body here (`Fpa.foreign`).
 //
 // `unasked` are the calls of each of `names` that have no say in what is asked of it (`unasked_calls`). What only they
 // reach is left out, unless the body is itself reached by a call that is followed: then all it does is asked.
 fpa_with_links(fx: &Fpa, names: Buf[string], unasked: Map[string, Map[usize, bool]] = map(),
                module_calls: Map[usize, bool] = map(), allocated: Option[Map[string, bool]] = None,
-               ran: Map[string, bool] = map(), landed: Map[usize, Buf[string]] = map()) -> &Fpa
+               ran: Map[string, bool] = map(), landed: Map[usize, Buf[string]] = map(),
+               ours: Map[usize, TExpr] = map()) -> &Fpa
     var taken: Buf[bool] = buf()
     var work: Buf[usize] = buf()
 
@@ -4401,7 +4442,7 @@ fpa_with_links(fx: &Fpa, names: Buf[string], unasked: Map[string, Map[usize, boo
     end for
 
     fx.landed = map()
-    fpa_analyze(fx.an(), funcs, true, module_calls, allocated, ran, landed)
+    fpa_analyze(fx.an(), funcs, true, module_calls, allocated, ran, landed, ours)
 end fpa_with_links
 
 // **The types the program makes a pointer to out of something else**, an address of another type, a number or an
@@ -4491,6 +4532,29 @@ fpa_let_out_at(fx: &Fpa, name: string) -> Map[usize, Buf[string]]
 
     out.by
 end fpa_let_out_at
+
+// **The storage of its own a body lets go of at all**: all that is reached from what it keeps, answers, hands to a body
+// that is not in sight or stores through a parameter, named as `fpa_let_out_at` names it. The analysis is one
+// `fpa_with_links` made.
+fpa_leaving(fx: &Fpa, name: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    fx.index.get(name).and_then((i) -> fx.bodies.get(i)) match
+        Some(fb) ->
+            var held: Buf[FAtom] = buf()
+
+            for n in ["$ret", "$kept", "$lent"]
+                join_into(&held, cell(fb, n))
+
+            for d in fb.dest_list
+                join_into(&held, cell(fb, d.0))
+
+            for a in reachable(fb, held)
+                if !holds_string(out, a.root) then out.push(a.root)
+        None -> ()
+
+    out
+end fpa_leaving
 
 // The field of a struct of `count` fields a path first steps into, where it does: a path that is
 // empty, or begins anywhere else, is of the whole value.
