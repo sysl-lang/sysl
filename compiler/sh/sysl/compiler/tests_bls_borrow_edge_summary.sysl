@@ -634,28 +634,36 @@ bls_table_call()
 
     assert(bls_quiet(bls_of(&looks, "go")), bls_says(bls_of(&looks, "go")))
 
-@test("a thread spawn is opaque")
+// The body is a function C can call, and what it writes is the spawner's to answer for.
+private bls_spawns(does: string) -> string = bls_head() + s"""
+    import sysl.threads.spawn
+
+    struct Job
+        at: *Node
+
+    run(j: *Job)
+        $does
+
+    start(n: *Node)
+        var job = Job(n)
+
+        spawn(&run, &job).unwrap().join()
+
+    """
+
+@test("a thread spawn writes what the body it starts writes")
 bls_spawn()
     if bls_no_library() then return
 
-    val text = bls_head() + """
-        import sysl.threads.spawn
+    val w = bls_writes(bls_spawns("j.at.next = None"), "start")
 
-        struct Job
-            out: int
+    assert(w.opaque == "" && w.waits, bls_says(w))
+    assert(bls_has(w, "m.Node.next"), bls_says(w))
 
-        run(j: *Job)
-            j.out = 1
+    val none = bls_writes(bls_spawns("_ = j.at.next.is_none()"), "start")
 
-        start()
-            var job = Job(0)
-
-            spawn(&run, &job).unwrap().join()
-
-        """
-    val w = bls_writes(text, "start")
-
-    assert(w.opaque != "", bls_says(w))
+    assert(none.opaque == "" && none.waits, bls_says(none))
+    assert(!bls_has(none, "m.Node.next"), bls_says(none))
 
 @test("an await is opaque")
 bls_await()
