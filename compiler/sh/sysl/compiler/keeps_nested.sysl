@@ -1,0 +1,419 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **What a callee points at module storage in an object that its own object holds**, for the pointer that is let out
+// through it (`note_view_links`): `n = Nest(Mid(l))`, then `n.aim()`, whose body says `self.m.l.far = &pooled`.
+//
+// The field-path analysis follows a path as far as the first box, whose interior is one cell, so it says that something
+// `n` holds is pointed there and not that `l.far` is. Followed further it says what may be: an object that was replaced
+// before the call, or one of two that a field has held, would be taken for the one the callee reached. So the way there
+// is read off the bodies instead, and answered only where it holds however they run:
+//
+// - the callee does the store whatever else it does (`aims_met`), under no condition but the variant that the object it
+//   looks at was made as;
+// - each object on the way is one the caller made in sight, as a value of its type written out (`made_as`);
+// - no field on the way may have been given another value between that and the store (`unwritten`), by a statement of the
+//   caller, a callee, or whatever a call that names no body may run.
+//
+// The object it ends at is held by a local as well, and what is stored there is said of the statement that makes the call,
+// as for an object in a module variable (`parkings_of`). Whether that was the last word is asked there.
+
+// A place in an object that a local of the asking body holds, which a statement points at module storage, and the address.
+struct NestedAim
+    local: string
+    place: TExpr
+    value: TExpr
+    read: Buf[ReadField]
+end NestedAim
+
+// A field that was read on the way to an object, by what a write of it is known by (`keys_of`), and the local whose
+// making is the making of the object that holds it; none where that is made in the call.
+struct ReadField
+    keys: Buf[string]
+    home: string
+end ReadField
+
+// An object or a value of the body that asks, as it is written there, and the local it was written for.
+private struct AskedValue
+    e: TExpr
+    home: string
+end AskedValue
+
+// What names stand for in a body: the asking body's values, and addresses of module storage.
+private struct Names
+    f: TFunc
+    objects: Map[string, AskedValue]
+    modules: Map[string, Meant]
+end Names
+
+// The body that asks, and what the reading under way has gone through.
+private struct Way
+    cx: &KeepsCx
+    asks: TFunc
+    read: Buf[ReadField]
+end Way
+
+// How many calls, and how many fields and locals, one answer is followed through.
+private val CallsDeep = 6
+private val ReadsDeep = 12
+
+// What the statement `s` of a body, before which `steps` were taken, points at module storage in such objects.
+nested_aims(cx: &KeepsCx, f: TFunc, s: TStmt, steps: Buf[BodyStep]) -> Buf[NestedAim]
+    var out: Buf[NestedAim] = buf()
+    val call = call_of(s)
+
+    if call.is_none() then return out
+
+    for a in called(cx, f, Names(f, map(), map()), call.unwrap(), 0)
+        var kept = true
+
+        for r in a.read
+            if !unwritten(cx, steps, r) then kept = false
+
+        if kept then out.push(a)
+    end for
+
+    out
+end nested_aims
+
+private call_of(s: TStmt) -> Option[TExpr]
+    val x = s match
+        TExprStmt(e) -> e
+        TVarDecl(_, _, init, _) -> init
+        _ -> return None
+
+    *x.kind match
+        TCall(_, _, _, _) -> Some(x)
+        TVCall(_, _, _, _, _) -> Some(x)
+        _ -> None
+end call_of
+
+// Whether a field still holds what it was made with, when the statement after `steps` is run.
+private unwritten(cx: &KeepsCx, steps: Buf[BodyStep], r: ReadField) -> bool
+    if r.home == "" then return true
+
+    var level = steps.len()
+
+    while level > 0
+        level -= 1
+
+        val s = steps[level]
+        var i = s.at
+
+        while i > 0
+            i -= 1
+
+            if s.items[i] is TVarDecl(n, _, _, _) && n == r.home then return true
+            if stmt_writes(cx, s.items[i], r.keys) then return false
+        end while
+
+        // On the turn before this one all of the loop was run.
+        if s.looped
+            for item in s.items
+                if stmt_writes(cx, item, r.keys) then return false
+    end while
+
+    false
+end unwritten
+
+// -- what a body does --
+
+private called(cx: &KeepsCx, asks: TFunc, at: Names, call: TExpr, depth: int) -> Buf[NestedAim]
+    val nothing: Buf[NestedAim] = buf()
+
+    if depth > CallsDeep then return nothing
+
+    var name = ""
+    var args: Buf[TExpr] = buf()
+
+    // The object a method is called on says which body it is; reading that is reading the way there.
+    val way: &Way = Way(cx, asks, buf())
+
+    *call.kind match
+        TCall(n, given, _, _) ->
+            name = n
+            args = given
+        TVCall(recv, slot, given, _, _) ->
+            if calls_closure(recv) then return nothing
+
+            val object = asked_value(way, at, recv, 0).and_then((h) -> made_as(way, h, 0))
+
+            if object.is_none() then return nothing
+
+            val bodies = landing_as(cx, recv, slot, type_show(texpr_type(object.unwrap().e)))
+
+            if bodies.len() != 1 then return nothing
+
+            name = bodies[0]
+            args = with_receiver(recv, given)
+        _ -> return nothing
+
+    val body = cx.find(name)
+
+    if body.is_none() || body.unwrap().marks.is_async() then return nothing
+
+    val g = body.unwrap()
+
+    // The asking body's locals are told from a callee's by the body.
+    if g.name == asks.name then return nothing
+
+    val inner = Names(g, map(), map())
+
+    for k in 0..<args.len()
+        if k >= g.params.len() || !plain_param(g, k) then continue
+
+        if address_taken(cx, at.f, at.modules, args[k], 0) is Some(v) then inner.modules.put(g.params[k].0, MeantModule(v))
+        else if asked_value(way, at, args[k], 0) is Some(h) then inner.objects.put(g.params[k].0, h)
+    end for
+
+    if inner.objects.is_empty() then return nothing
+
+    var out: Buf[NestedAim] = buf()
+
+    for a in aims_met(cx, asks, inner, with_result(g.body.stmts, g.body.result), depth + 1)
+        val all = joined_reads(way.read, a.read)
+        var kept = true
+
+        // What the call is handed is worked out before it is made, and may write what it goes through.
+        for x in args
+            if writes_read(cx, TExprStmt(x), all) then kept = false
+
+        if kept then out.push(NestedAim(a.local, a.place, a.value, all))
+    end for
+
+    out
+end called
+
+private joined_reads(a: Buf[ReadField], b: Buf[ReadField]) -> Buf[ReadField]
+    var out: Buf[ReadField] = buf()
+
+    for r in a
+        out.push(r)
+
+    for r in b
+        out.push(r)
+
+    out
+end joined_reads
+
+private writes_read(cx: &KeepsCx, s: TStmt, read: Buf[ReadField]) -> bool
+    for r in read
+        if stmt_writes(cx, s, r.keys) then return true
+
+    false
+end writes_read
+
+// What the statements of a body point there and leave so, up to where the rest may not be come to.
+private aims_met(cx: &KeepsCx, asks: TFunc, at: Names, items: Buf[TStmt], depth: int) -> Buf[NestedAim]
+    var out: Buf[NestedAim] = buf()
+    var left = false
+
+    for i in 0..<items.len()
+        var still: Buf[NestedAim] = buf()
+
+        for a in out
+            if !stmt_writes(cx, items[i], keys_of(field_of_place(a.place).unwrap())) then still.push(a)
+
+        out = still
+
+        if left then continue
+
+        for a in aims_of_one(cx, asks, at, items[i], depth)
+            var kept = true
+
+            for j in 0..<i
+                if writes_read(cx, items[j], a.read) then kept = false
+
+            if kept then out.push(a)
+        end for
+
+        if may_leave(items[i]) then left = true
+    end for
+
+    out
+end aims_met
+
+private aims_of_one(cx: &KeepsCx, asks: TFunc, at: Names, s: TStmt, depth: int) -> Buf[NestedAim]
+    val nothing: Buf[NestedAim] = buf()
+
+    if as_store(s) is Some(st)
+        val base = base_pointer(st.0, false)
+
+        if base.is_none() || !is_counted(texpr_type(base.unwrap())) || field_of_place(st.0).is_none() then return nothing
+
+        val led = address_taken(cx, at.f, at.modules, st.1, 0)
+
+        if led.is_none() then return nothing
+
+        val way: &Way = Way(cx, asks, buf())
+        val object = asked_value(way, at, base.unwrap(), 0)
+
+        if object.is_none() then return nothing
+
+        *object.unwrap().e.kind match
+            TLoad(name, _) -> return one_aim(NestedAim(name, st.0, led.unwrap(), way.read))
+            _ -> return nothing
+    end if
+
+    if call_of(s) is Some(x) then return called(cx, asks, at, x, depth)
+
+    s match
+        TExprStmt(x) -> *x.kind match
+            TBlockExpr(b) -> aims_met(cx, asks, at, with_result(b.stmts, b.result), depth)
+            TIf(cond, yes, _, _) ->
+                if cond.len() != 1 then return nothing
+
+                cond[0] match
+                    TCondIs(subject, patterns, false) ->
+                        if patterns.len() != 1 then return nothing
+
+                        looked_at(cx, asks, at, subject, one_arm(patterns, yes), depth)
+                    _ -> nothing
+            TMatch(subject, arms, _) -> looked_at(cx, asks, at, subject, arms, depth)
+            _ -> nothing
+        _ -> nothing
+end aims_of_one
+
+private one_aim(a: NestedAim) -> Buf[NestedAim]
+    var out: Buf[NestedAim] = buf()
+
+    out.push(a)
+    out
+end one_aim
+
+private one_arm(patterns: Buf[TPattern], body: TBlock) -> Buf[TArm]
+    var out: Buf[TArm] = buf()
+
+    out.push(TArm(patterns, None, body))
+    out
+end one_arm
+
+private is_counted(t: Type) -> bool = t match
+    Ref(_, _, _) -> true
+    _ -> false
+
+// What is done where an object is matched: by the arm that the variant it was made as comes to, where no arm before may
+// be taken instead.
+private looked_at(cx: &KeepsCx, asks: TFunc, at: Names, subject: TExpr, arms: Buf[TArm], depth: int) -> Buf[NestedAim]
+    val nothing: Buf[NestedAim] = buf()
+    val way: &Way = Way(cx, asks, buf())
+    val made = asked_value(way, at, subject, 0).and_then((h) -> made_as(way, h, 0))
+
+    if made.is_none() then return nothing
+
+    val object = made.unwrap()
+
+    *object.e.kind match
+        TEnumNew(enum_ty, variant, args) ->
+            way.read.push(ReadField(keys_of((type_key(enum_ty), buf())), object.home))
+
+            for a in arms
+                if passes_by(a, variant.name) then continue
+                if a.guard.is_some() || a.patterns.len() != 1 then return nothing
+
+                val inner = Names(at.f, map(), at.modules)
+
+                for (n, h) in at.objects
+                    inner.objects.put(n, h)
+
+                a.patterns[0] match
+                    TWildPattern(_) -> ()
+                    TVariantPattern(_, _, parts) ->
+                        for k in 0..<parts.len()
+                            parts[k] match
+                                TBindPattern(name, _) -> inner.objects.put(name, AskedValue(args[k], object.home))
+                                TWildPattern(_) -> ()
+                                _ -> return nothing
+                    _ -> return nothing
+
+                var out: Buf[NestedAim] = buf()
+
+                for met in aims_met(cx, asks, inner, with_result(a.body.stmts, a.body.result), depth)
+                    out.push(NestedAim(met.local, met.place, met.value, joined_reads(way.read, met.read)))
+
+                return out
+            end for
+        _ -> ()
+
+    nothing
+end looked_at
+
+// Whether each pattern of an arm is of another variant.
+private passes_by(a: TArm, variant: string) -> bool
+    for p in a.patterns
+        p match
+            TVariantPattern(_, v, _) -> if v.name == variant then return false
+            _ -> return false
+
+    true
+end passes_by
+
+// -- which object is read --
+
+// What a value read in a body is, in the body that asks: a local of its own, or what one was made with.
+private asked_value(way: &Way, at: Names, e: TExpr, depth: int) -> Option[AskedValue]
+    if depth > ReadsDeep then return None
+
+    *e.kind match
+        TLoad(name, _) ->
+            if at.objects.get(name) is Some(h) then return Some(h)
+
+            if at.f.name == way.asks.name then return Some(AskedValue(e, name))
+            if !is_counted(texpr_type(e)) then return None
+
+            settled_vals(way.cx, at.f).get(name) match
+                Some(init) -> asked_value(way, at, init, depth + 1)
+                None -> None
+        TField(r, k, _) ->
+            val held = asked_value(way, at, r, depth + 1).and_then((h) -> made_as(way, h, depth + 1))
+
+            if held.is_none() then return None
+
+            field_of_made(way, held.unwrap(), usize(k), texpr_type(r))
+        TDeref(op, _) -> asked_value(way, at, op, depth + 1)
+        TErase(v, _, _) -> asked_value(way, at, v, depth + 1)
+        TBox(_, _) -> if at.f.name == way.asks.name then Some(AskedValue(e, "")) else None
+        TStructNew(_, _) -> if at.f.name == way.asks.name then Some(AskedValue(e, "")) else None
+        TEnumNew(_, _, _) -> if at.f.name == way.asks.name then Some(AskedValue(e, "")) else None
+        _ -> None
+end asked_value
+
+private field_of_made(way: &Way, made: AskedValue, k: usize, holder: Type) -> Option[AskedValue]
+    *made.e.kind match
+        TStructNew(_, args) ->
+            if k >= args.len() then return None
+
+            var fields: Buf[usize] = buf()
+
+            fields.push(k)
+            way.read.push(ReadField(keys_of((type_key(pointee(holder).unwrap_or(holder)), fields)), made.home))
+            Some(AskedValue(args[k], made.home))
+        _ -> None
+end field_of_made
+
+// The value an object of the asking body was made as, written out; none where the body does not say.
+private made_as(way: &Way, h: AskedValue, depth: int) -> Option[AskedValue]
+    if depth > ReadsDeep then return None
+
+    *h.e.kind match
+        TLoad(name, ty) ->
+            // A field of a local that is the struct itself may be written with nothing to say so (`field_of_place`).
+            if !is_counted(ty) then return None
+
+            settled_vals(way.cx, way.asks).get(name) match
+                Some(init) -> made_as(way, AskedValue(init, name), depth + 1)
+                None -> None
+        TErase(v, _, _) -> made_as(way, AskedValue(v, h.home), depth + 1)
+        TBox(v, _) -> made_as(way, AskedValue(v, h.home), depth + 1)
+        TStructNew(_, _) -> Some(h)
+        TEnumNew(_, _, _) -> Some(h)
+        TField(r, k, _) ->
+            val held = made_as(way, AskedValue(r, h.home), depth + 1)
+
+            if held.is_none() then return None
+
+            field_of_made(way, held.unwrap(), usize(k), texpr_type(r)).and_then((v) -> made_as(way, v, depth + 1))
+        _ -> None
+end made_as

@@ -35,7 +35,7 @@ struct LedField
 end LedField
 
 // What a parameter stands for in a callee's body: what a slot holds, or an address of module storage.
-private enum Meant
+enum Meant
     MeantSlot(symbol: string, slot: string)
     MeantModule(value: TExpr)
 end Meant
@@ -88,7 +88,7 @@ end touches_of
 
 // Whether a statement, or anything it calls, may write one of `keys`. A call that names no body may run any that is
 // called so.
-private stmt_writes(cx: &KeepsCx, s: TStmt, keys: Buf[string]) -> bool
+stmt_writes(cx: &KeepsCx, s: TStmt, keys: Buf[string]) -> bool
     val t: &Touches = Touches(map(), map(), false)
 
     walk_stmt(s, touches_walk(t))
@@ -163,7 +163,7 @@ private named_write(cx: &KeepsCx, name: string, keys: Buf[string]) -> (bool, boo
 end named_write
 
 // A field, with the whole of what holds it.
-private keys_of(at: (string, Buf[usize])) -> Buf[string]
+keys_of(at: (string, Buf[usize])) -> Buf[string]
     var out = one_name(written_key(at))
 
     if !at.1.is_empty() then out.push(s"f:${at.0}.")
@@ -202,7 +202,7 @@ private slot_read(cx: &KeepsCx, f: TFunc, binds: Map[string, Meant], e: TExpr, d
 end slot_read
 
 // The address of module storage a value is, as it is written where it is taken.
-private address_taken(cx: &KeepsCx, f: TFunc, binds: Map[string, Meant], e: TExpr, depth: int) -> Option[TExpr]
+address_taken(cx: &KeepsCx, f: TFunc, binds: Map[string, Meant], e: TExpr, depth: int) -> Option[TExpr]
     if depth > 8 then return None
 
     *e.kind match
@@ -365,7 +365,7 @@ private called_aims(cx: &KeepsCx, f: TFunc, name: string, args: Buf[TExpr], bind
 end called_aims
 
 // Whether a parameter is never given another value.
-private plain_param(g: TFunc, k: usize) -> bool
+plain_param(g: TFunc, k: usize) -> bool
     for s in with_result(g.body.stmts, g.body.result)
         if changes(s, g.params[k].0, -1) then return false
 
@@ -530,7 +530,8 @@ private struct Parkings
     items: Buf[TStmt]
 
 // What the statements of a body point at module storage in an object one of its locals holds as well, by the statement:
-// the place, through that local, and the address.
+// the place, through that local, and the address. The callee came by the object through a module variable, or through
+// the objects it was handed (`keeps_nested.sysl`).
 private parkings_of(cx: &KeepsCx, f: TFunc) -> Map[usize, Buf[(TExpr, TExpr)]]
     val out: Map[usize, Buf[(TExpr, TExpr)]] = map()
     val all: &Parkings = Parkings(buf())
@@ -539,11 +540,16 @@ private parkings_of(cx: &KeepsCx, f: TFunc) -> Map[usize, Buf[(TExpr, TExpr)]]
 
     for s in all.items
         val met = aims_of(cx, f, s, map(), 0)
-
-        if met.is_empty() then continue
-
         val steps = steps_to(f, stmt_id(s))
         var led: Buf[(TExpr, TExpr)] = buf()
+
+        // What the callee points there in an object that one it is handed holds.
+        for a in nested_aims(cx, f, s, steps)
+            if first_settled(cx, f, a.local)
+                val base = base_pointer(a.place, false).unwrap()
+
+                led.push((reached_by(a.place, TExpr(base.span, TLoad(a.local, texpr_type(base)))), a.value))
+            end if
 
         for a in met
             if standing(cx, f, steps, a.symbol, a.slot, 0) is InLocal(n)
