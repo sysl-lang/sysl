@@ -45,8 +45,14 @@ enum IrAttr
 
     // The pointer is never null: a `*nonnull T` sysl proved, at a parameter or a result.
     AttrNonNull
+
+    // This address carries a by-value argument between two sysl functions: the callee reads the value
+    // out of it and keeps nothing that points into it, so the storage may end once the call returns.
+    // It is the emitter's own note, read by `emit_lifetime.sysl`, and is written as nothing at all.
+    AttrValueAt
 end IrAttr
 
+// What LLVM is told of an attribute, or nothing for one that is a note between the emitter's passes.
 attr_render(a: IrAttr) -> string = a match
     AttrSRet(ty) -> s"sret(${l_render(ty)})"
     AttrByVal(ty) -> s"byval(${l_render(ty)})"
@@ -59,6 +65,7 @@ attr_render(a: IrAttr) -> string = a match
     AttrZeroExt -> "zeroext"
     AttrSignExt -> "signext"
     AttrNonNull -> "nonnull"
+    AttrValueAt -> ""
 
 // Several attributes as one run of words, which is how LLVM writes them.
 attr_text(attrs: Buf[IrAttr]) -> string
@@ -309,14 +316,25 @@ end IrArg
 // An argument with nothing said about it.
 ir_arg(ty: LType, value: Val) -> IrArg = IrArg(ty, value, no_ir_attrs())
 
+// The address a by-value argument of a sysl call crosses at (`AttrValueAt`).
+value_at_arg(value: Val) -> IrArg
+    var attrs: Buf[IrAttr] = buf()
+
+    attrs.push(AttrValueAt)
+    IrArg(LPtr, value, attrs)
+end value_at_arg
+
 arg_render(a: IrArg) -> string
     var b = str_builder()
 
     b.push(l_render(a.ty))
 
     for attr in a.attrs
-        b.push_char(' ')
-        b.push(attr_render(attr))
+        val text = attr_render(attr)
+
+        if text != ""
+            b.push_char(' ')
+            b.push(text)
 
     val v = v_render(a.value)
 
