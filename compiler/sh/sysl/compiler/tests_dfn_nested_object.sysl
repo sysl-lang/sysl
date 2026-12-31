@@ -1,0 +1,367 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.cstring
+
+private extern "setenv" dfn_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" dfn_c_unsetenv(name: *u8) -> int
+
+// **A raw pointer into an array literal, stored through a pointer that a callee left in an object which the object it was
+// handed holds** (`keeps_nested.sysl`): `n = Nest(Mid(l))`, `n.aim()`, `l.far.next = &home[0]`.
+// `reference/memory.md § A borrowed pointer cannot escape` is the specification.
+//
+// The axes: **how deep** (one object in another, up to five) x **what holds it** (a field, a struct in place, an enum's
+// payload, an `Option`, a trait object) x **how the callee comes to it** (a method, a function, a deeper callee, a local
+// of its own, a pattern) x **what happens on the way** (a field replaced by the body, a callee, a closure, a function
+// pointer or a trait's method; the pointer put back; another object).
+//
+// Each is refused where the callee is certain to have left the pointer there, and accepted where it may not have. So these
+// are let out still: a callee that does it under a condition or walks there in a loop, and an object whose field the body
+// gave another value after it was made.
+
+private val dfn_prelude = raw"""
+    import sysl.raw.ptr_cast
+
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    extern "malloc" c_malloc(n: usize) -> *u8
+    extern "free" c_free(p: *Head) -> unit
+
+    var pooled: Head = Head(null, 1)
+
+    node() -> *Head
+        val p = ptr_cast[*Head](c_malloc(16))
+
+        p.next = null
+        p.word = 7
+        p
+
+    hang_r(l: &Pair) = l.far = &pooled
+    apart() -> &Pair = Pair(null, null)
+
+    trait Sets
+        set(&self)
+
+    struct Setter
+        l: &Pair
+
+    impl Sets for Setter
+        set(&self) = hang_r(self.l)
+
+    struct Ticker
+        l: &Pair
+
+    impl Sets for Ticker
+        set(&self) = self.l.near = null
+
+    struct Inner
+        o: &Sets
+
+    impl Sets for Inner
+        set(&self) = self.o.set()
+
+    struct Mid
+        l: &Pair
+
+    struct Nest
+        m: &Mid
+
+        aim(&self) = self.m.l.far = &pooled
+        aim_near(&self) = self.m.l.near = &pooled
+        aim_node(&self) = self.m.l.far = node()
+
+        aim_by_local(&self)
+            val m = self.m
+            val l = m.l
+
+            l.far = &pooled
+
+        aim_other(&self, l: &Pair)
+            self.m = Mid(l)
+            self.m.l.far = &pooled
+
+        aim_unless(&self, c: bool)
+            if c then return
+
+            self.m.l.far = &pooled
+
+    impl Sets for Nest
+        set(&self) = self.m.l.far = &pooled
+
+    aim_free(n: &Nest) = n.m.l.far = &pooled
+    aim_thru(n: &Nest) = hang_r(n.m.l)
+    aim_after(n: &Nest, k: int) = n.m.l.far = &pooled
+
+    aim_if(n: &Nest, c: bool) =
+        if c then n.m.l.far = &pooled
+
+    refill(n: &Nest) = n.m = Mid(apart())
+    refill_by(n: &Nest, f: &Fn(&Nest) -> unit) = f(n)
+    refill_ptr(n: &Nest, f: *Fn(&Nest) -> unit) = f(n)
+
+    refilled(n: &Nest) -> &Nest
+        n.m = Mid(apart())
+        n
+
+    trait Refills
+        refill(&self, n: &Nest)
+
+    struct Refiller
+        n: int
+
+    impl Refills for Refiller
+        refill(&self, n: &Nest) = n.m = Mid(apart())
+
+    struct Deep
+        n: &Nest
+
+        aim(&self) = self.n.m.l.far = &pooled
+
+    struct Deeper
+        d: &Deep
+
+        aim(&self) = self.d.n.m.l.far = &pooled
+
+    struct Deepest
+        d: &Deeper
+
+        aim(&self) = self.d.d.n.m.l.far = &pooled
+
+    enum Hold
+        Has(l: &Pair)
+        Also(l: &Pair)
+        Nope
+
+    struct Cased
+        h: &Hold
+
+        aim(&self) = *self.h match
+            Has(l) -> l.far = &pooled
+            _ -> ()
+
+    aim_let(c: &Cased) =
+        if *c.h is Has(l) then l.far = &pooled
+
+    aim_guard(c: &Cased, b: bool) = *c.h match
+        Has(l) if b -> l.far = &pooled
+        _ -> ()
+
+    struct Two
+        a: &Pair
+        b: &Pair
+
+    struct Twice
+        t: &Two
+
+        aim(&self) = self.t.a.far = &pooled
+
+    struct Link
+        next: Option[&Link]
+        l: &Pair
+
+    struct Chain
+        first: &Link
+
+        aim(&self) = self.first.l.far = &pooled
+
+        aim_next(&self) = self.first.next match
+            Some(n) -> n.l.far = &pooled
+            None -> ()
+
+        aim_last(&self)
+            var at = self.first
+
+            loop
+                at.next match
+                    Some(n) -> at = n
+                    None -> break
+
+            at.l.far = &pooled
+
+    """
+
+private val dfn_home = "    var home: []Head = [Head(null, 5); 4]\n"
+
+private struct DfnRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private dfn_run(text: string, level: string) -> DfnRun
+    val root = make_temp_dir("sysl-dfn").unwrap()
+
+    write_text(s"$root/main.sysl", dfn_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    dfn_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    dfn_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return DfnRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> DfnRun(false, "could not be started", hooks)
+        Ok(o) -> DfnRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end dfn_run
+
+// Each way of leaving the pointer in `l.far` is refused, in the words the store is refused in where it is written to
+// module storage's address.
+private dfn_refused(bodies: []const string)
+    if xvr_no_library() then return
+
+    for body in bodies
+        val text = "run()\n" + dfn_home + "    val l: &Pair = Pair(null, null)\n" + body +
+            "    l.far.next = &home[0]\nmain() = run()\n"
+        val got = dfn_run(text, "0")
+        val said = "'&home[0]' is the address of an array literal in 'run', and it is stored in 'l.far.next', which " +
+            "'run' cannot show is its own storage — store the value itself, or storage that lasts"
+
+        assert(!got.ok && got.out.contains(said), text + got.out)
+    end for
+end dfn_refused
+
+// Each is a correct program, in which `l.far` is the frame's own `near` when the pointer is stored through it: run at both
+// ends of the optimizer under AddressSanitizer, with the instrumentation in the binary.
+private dfn_sound(bodies: []const string)
+    if xvr_no_library() then return
+
+    var text = ""
+    var calls = ""
+    var want = ""
+
+    for i in 0..<bodies.len
+        text = text + s"run$i()\n" + dfn_home + "    var near = Head(null, 2)\n    val l: &Pair = Pair(null, &near)\n" +
+            bodies[i] + "    l.far.next = &home[0]\n    println(near.next.word)\n\n"
+        calls = calls + s"    run$i()\n"
+        want = want + "5\n"
+    end for
+
+    for level in ["0", DefaultOptimization]
+        val got = dfn_run(text + "main()\n" + calls + "    println(pooled.next == null)\n", level)
+
+        assert(got.ok, s"-O$level: $text${got.out}")
+        assert_eq(got.out, want + "true\n", s"-O$level: $text")
+        assert(got.hooks > 0, s"-O$level: not instrumented")
+    end for
+end dfn_sound
+
+private val dfn_nest = "    val n: &Nest = Nest(Mid(l))\n"
+
+// -- what is refused --
+
+@test("a pointer a callee left in an object inside the one it was handed is module storage's, however it came to it")
+dfn_nested() =
+    dfn_refused([dfn_nest + "    n.aim()\n", dfn_nest + "    n.aim_by_local()\n", dfn_nest + "    aim_free(n)\n",
+                 dfn_nest + "    aim_thru(n)\n", dfn_nest + "    for i in 0..<2\n        n.aim()\n",
+                 "    val m: &Mid = Mid(l)\n    val n: &Nest = Nest(m)\n    n.aim()\n",
+                 "    val k = l\n    val n: &Nest = Nest(Mid(k))\n    val o = n\n    o.aim()\n"])
+
+@test("and so through a trait object, and one that holds another of its own trait")
+dfn_nested_objects() =
+    dfn_refused(["    val o: &Sets = Inner(Setter(l))\n    o.set()\n",
+                 "    val o: &Sets = Inner(Inner(Setter(l)))\n    o.set()\n",
+                 "    val s: &Setter = Setter(l)\n    val i: &Sets = Inner(s)\n    val o: &Sets = Inner(i)\n    o.set()\n",
+                 "    val o: &Sets = Nest(Mid(l))\n    o.set()\n"])
+
+@test("and so several objects deep, and in one field of two")
+dfn_nested_deeper() =
+    dfn_refused(["    val d: &Deep = Deep(Nest(Mid(l)))\n    d.aim()\n",
+                 "    val d: &Deeper = Deeper(Deep(Nest(Mid(l))))\n    d.aim()\n",
+                 "    val d: &Deepest = Deepest(Deeper(Deep(Nest(Mid(l)))))\n    d.aim()\n",
+                 "    val t: &Twice = Twice(Two(l, apart()))\n    t.aim()\n"])
+
+@test("and so in an enum's payload, and an object an 'Option' holds")
+dfn_nested_payload() =
+    dfn_refused(["    val c: &Cased = Cased(Has(l))\n    c.aim()\n", "    aim_let(Cased(Has(l)))\n",
+                 "    val c: &Chain = Chain(Link(None, l))\n    c.aim()\n",
+                 "    val c: &Chain = Chain(Link(Some(Link(None, l)), apart()))\n    c.aim_next()\n"])
+
+@test("a write of another object's field, or of another field, does not hide it")
+dfn_nested_beside() =
+    dfn_refused([dfn_nest + "    val s: &Ticker = Ticker(l)\n    s.l = apart()\n    n.aim()\n",
+                 dfn_nest + "    n.aim()\n    n.m.l.near = null\n"])
+
+// -- the neighbours, each a correct program --
+
+@test("an object replaced before the call is not the one the callee reached, whoever replaced it")
+dfn_replaced() =
+    dfn_sound([dfn_nest + "    n.m = Mid(apart())\n    n.aim()\n",
+               dfn_nest + "    val o: &Sets = n\n    n.m = Mid(apart())\n    o.set()\n",
+               dfn_nest + "    val k = n\n    k.m = Mid(apart())\n    n.aim()\n",
+               dfn_nest + "    val pm = &n.m\n    *pm = Mid(apart())\n    n.aim()\n",
+               "    val m: &Mid = Mid(l)\n    val n: &Nest = Nest(m)\n    m.l = apart()\n    n.aim()\n",
+               "    val s: &Setter = Setter(l)\n    val o: &Sets = Inner(s)\n    s.l = apart()\n    o.set()\n",
+               "    val o: &Inner = Inner(Setter(l))\n    o.o = Ticker(l)\n    o.set()\n",
+               dfn_nest + "    for i in 0..<2\n        n.m = Mid(apart())\n        n.aim()\n"])
+
+@test("nor one a callee replaced, a closure, a function pointer or a method of an object among them")
+dfn_replaced_by_callee() =
+    dfn_sound([dfn_nest + "    refill(n)\n    n.aim()\n", dfn_nest + "    n.aim_other(apart())\n",
+               dfn_nest + "    refill_by(n, x -> x.m = Mid(apart()))\n    n.aim()\n",
+               dfn_nest + "    val f: &Fn(&Nest) -> unit = x -> x.m = Mid(apart())\n    f(n)\n    n.aim()\n",
+               dfn_nest + "    refill_ptr(n, refill)\n    n.aim()\n",
+               dfn_nest + "    val r: &Refills = Refiller(1)\n    r.refill(n)\n    n.aim()\n",
+               dfn_nest + "    aim_after(refilled(n), 1)\n"])
+
+@test("nor an object of the same shape beside it, or another field")
+dfn_other_object() =
+    dfn_sound(["    val n: &Nest = Nest(Mid(apart()))\n    n.aim()\n",
+               "    val o: &Sets = Inner(Setter(apart()))\n    o.set()\n",
+               "    val n: &Nest = Nest(Mid(apart()))\n    val k: &Nest = Nest(Mid(l))\n    n.aim()\n    k.aim_near()\n",
+               "    val n: &Nest = if home[0].word == 5 then Nest(Mid(apart())) else Nest(Mid(l))\n    n.aim()\n",
+               "    val t: &Twice = Twice(Two(apart(), l))\n    t.aim()\n", dfn_nest + "    n.aim_near()\n",
+               "    val o: &Sets = Inner(Ticker(l))\n    o.set()\n",
+               "    val c: &Chain = Chain(Link(Some(Link(None, apart())), l))\n    c.aim_next()\n",
+               "    val c: &Chain = Chain(Link(Some(Link(None, l)), apart()))\n    c.aim()\n",
+               "    val c: &Chain = Chain(Link(Some(Link(None, apart())), l))\n    c.aim_last()\n"])
+
+@test("nor where the pointer was put back, or the callee may not have come to the store")
+dfn_put_back() =
+    dfn_sound([dfn_nest + "    n.aim()\n    l.far = &near\n",
+               "    val o: &Sets = Inner(Setter(l))\n    o.set()\n    l.far = &near\n",
+               dfn_nest + "    aim_if(n, home[0].word == 9)\n", dfn_nest + "    n.aim_unless(home[0].word == 5)\n",
+               "    aim_guard(Cased(Has(l)), home[0].word == 9)\n"])
+
+@test("nor where the enum was another variant, or was given one before the call")
+dfn_other_variant() =
+    dfn_sound(["    val c: &Cased = Cased(Also(l))\n    c.aim()\n", "    aim_let(Cased(Also(l)))\n",
+               "    val c: &Cased = Cased(Has(l))\n    c.h = Nope\n    c.aim()\n",
+               "    val h: &Hold = Has(l)\n    val c: &Cased = Cased(h)\n    *h = Nope\n    c.aim()\n"])
+
+@test("a node the callee allocated, and a store made before the call, are the program's own")
+dfn_node_and_before()
+    if xvr_no_library() then return
+
+    val got = dfn_run("noded()\n" + dfn_home + "    val l: &Pair = Pair(null, null)\n" + dfn_nest +
+        "    n.aim_node()\n    l.far.next = &home[0]\n    println(l.far.next.word)\n    c_free(l.far)\n\nbefore()\n" + dfn_home +
+        "    var near = Head(null, 2)\n    val l: &Pair = Pair(null, &near)\n" + dfn_nest +
+        "    l.far.next = &home[0]\n    n.aim()\n    println(near.next.word)\n\nmain()\n    noded()\n    before()\n", "0")
+
+    assert(got.ok, got.out)
+    assert_eq(got.out, "5\n5\n")
+    assert(got.hooks > 0, "not instrumented")
+end dfn_node_and_before
