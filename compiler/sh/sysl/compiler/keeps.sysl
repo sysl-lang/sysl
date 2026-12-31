@@ -1135,6 +1135,60 @@ end reads_past
 // The deepest step a read question through a type that reaches itself tells apart.
 private val RecursiveSteps = 8
 
+// **The step of an address further from what a walk follows than any question tells apart** (`Track.ptrs`): what
+// is read through it is asked of a callee as everything it reads (`CycleStep`), and what is read out of it may be
+// at any step at all (`read_further`). `x = &x` and what comes to the same through a callee -- `all =
+// copy_of(all.view())`, whose view is the address of slots holding what `all` held -- hands a local an address a
+// step further out each time it is gathered, so without a furthest step the gathering would have no end.
+private endless_step(t: &Track) -> int = t.steps - CycleStep
+
+private is_endless(t: &Track, s: int) -> bool = s <= t.steps - CycleStep
+
+// The step of an address of a place holding a pointer at step `s`.
+private step_out(t: &Track, s: int) -> int = if is_endless(t, s) then endless_step(t) else s - 1
+
+// **The step a local holds an address at**, `s` itself where questions tell it apart: within `RecursiveSteps` of
+// what is followed, or within the depth of the local's own type, since a type of finite depth asks exact questions
+// down to it (`reads_past`). So each local has finitely many steps, and gathering them ends.
+private held_step(t: &Track, name: string, s: int) -> int
+    val far = t.steps - s
+
+    if far <= RecursiveSteps then return s
+    if far >= CycleStep || far > MostSteps then return endless_step(t)
+
+    for item in t.decls
+        if item.0 == name then return if far <= type_steps(t.cx, texpr_type(item.1)) then s else endless_step(t)
+
+    for item in t.func.params
+        if item.0 == name then return if far <= type_steps(t.cx, item.1) then s else endless_step(t)
+
+    s
+end held_step
+
+// The deepest a type of finite depth goes: `read_depth` gives up past 32 nested steps.
+private val MostSteps = 34
+
+private type_steps(cx: &KeepsCx, ty: Type) -> int
+    var seen: Buf[string] = buf()
+
+    read_depth(cx, ty, &seen, 0)
+end type_steps
+
+// **What is read `k` steps further in than step `s`, short of what is followed.** Out of an address no question
+// tells apart, that is the same again, which any distance is asked as, or an address at any nearer step.
+private read_further(t: &Track, s: int, k: int, out: *Buf[int])
+    if !is_endless(t, s)
+        if s + k < t.steps then push_step(out, s + k)
+
+        return
+    end if
+
+    push_step(out, endless_step(t))
+
+    for m in t.steps - RecursiveSteps..<t.steps
+        push_step(out, m)
+end read_further
+
 // **How many pointers deep a value of this type can hold another pointer** -- a step for each pointer,
 // view or box on the way, the deepest field deciding -- or -1 where it is unbounded: a struct or an
 // enum reaching itself, an object, a closure's captures. Counted generously, so a walk never steps
@@ -4619,7 +4673,7 @@ private object_over_field(t: &Track, arg: TExpr, s: int) -> bool
                 var field = false
 
                 for item in t.addressed
-                    if item.0 != n || item.2 != s + 1 then continue
+                    if item.0 != n || step_out(t, item.2) != s then continue
                     if item.1 == "" then return false
 
                     field = true
@@ -4950,7 +5004,7 @@ private steps_afresh(t: &Track, e: TExpr, out: *Buf[int], depth: int)
             gather_steps(t, place, &inner, depth + 1)
 
             for s in inner
-                push_step(out, s - 1)
+                push_step(out, step_out(t, s))
 
             // The address of a place behind a pointer on the way (`&m.cores[k]`) is at that pointer's step alone.
             // What is read through that pointer carries what is tracked at any step, so asking it would say one
@@ -5136,7 +5190,7 @@ private held_slots(t: &Track, name: string, args: Buf[TExpr], out: *Buf[int], de
 
     for s in inner
         push_step(out, s)
-        push_step(out, s - 1)
+        push_step(out, step_out(t, s))
 end held_slots
 
 // An element of a literal is held one step through it, as a place is through its address.
@@ -5146,7 +5200,7 @@ private element_steps(t: &Track, v: TExpr, out: *Buf[int], depth: int)
     gather_steps(t, v, &inner, depth + 1)
 
     for s in inner
-        push_step(out, s - 1)
+        push_step(out, step_out(t, s))
 
     if carries(t, v) then push_step(out, t.steps - 1)
 end element_steps
@@ -5162,7 +5216,7 @@ private steps_on(t: &Track, x: TExpr, out: *Buf[int], depth: int)
     gather_steps(t, x, &inner, depth + 1)
 
     for s in inner
-        if s + 1 < t.steps then push_step(out, s + 1)
+        read_further(t, s, 1, out)
 end steps_on
 
 // **What a call answers, read through a pointer on the way**: the pointer itself where the answer is
@@ -5184,9 +5238,15 @@ private call_steps(t: &Track, name: string, args: Buf[TExpr], ty: Type, out: *Bu
 
             if !asks_through(t.cx, texpr_type(args[i])) then continue
 
-            var k = 1
-
             val paths = hand_paths(t, args[i], t.steps - s)
+
+            if is_endless(t, s)
+                if answers_along(t.cx, name, i, CycleStep, paths) then read_further(t, s, 1, out)
+
+                continue
+            end if
+
+            var k = 1
 
             while s + k < t.steps
                 if answers_along(t.cx, name, i, k, paths)
@@ -5214,8 +5274,14 @@ private any_steps(t: &Track, args: Buf[TExpr], out: *Buf[int], depth: int)
         gather_steps(t, a, &inner, depth + 1)
 
         for s in inner
-            for m in s..<t.steps
-                push_step(out, m)
+            push_step(out, s)
+
+            if is_endless(t, s)
+                read_further(t, s, 1, out)
+            else
+                for m in s..<t.steps
+                    push_step(out, m)
+            end if
     end for
 end any_steps
 
@@ -5424,7 +5490,7 @@ private left_of(t: &Track, v: TExpr, depth: int) -> int
 
         val steps = ptr_steps(t, v)
 
-        return if steps.len() == 1 && steps[0] < t.steps then t.steps - steps[0] else 0
+        return if steps.len() == 1 && steps[0] < t.steps && !is_endless(t, steps[0]) then t.steps - steps[0] else 0
     end if
 
     *v.kind match
@@ -5962,7 +6028,8 @@ private[compiler] whole_place(place: TExpr) -> Span
 end whole_place
 
 // Which locals hold what is tracked. A fixpoint, because a body may pass it along a chain of locals
-// before letting it go; nothing shrinks, so it settles.
+// before letting it go. It settles because nothing shrinks and there is an end to what can be added: the
+// body's locals, the fields of their types, and the steps a local is held at (`held_step`).
 private track_locals(t: &Track, body: TBlock)
     walk_block_stmts(body, stmt_walk(false, s -> s match
         TRefDecl(n, _, place) -> t.refs.push((n, place))
@@ -6336,7 +6403,7 @@ private element_steps(t: &Track, seq: TExpr) -> Buf[int]
     var out: Buf[int] = buf()
 
     for s in steps
-        if s + 1 < t.steps then push_step(&out, s + 1)
+        read_further(t, s, 1, &out)
 
     out
 end element_steps
@@ -6360,7 +6427,7 @@ private bind_pattern(t: &Track, p: TPattern, steps: Buf[int], direct: bool)
             var on: Buf[int] = buf()
 
             for s in steps
-                if s + 1 < t.steps then push_step(&on, s + 1)
+                read_further(t, s, 1, &on)
 
             bind_pattern(t, *inner, on, direct)
         TAtPattern(n, inner) ->
@@ -6441,7 +6508,9 @@ private bind_steps(t: &Track, name: string, steps: Buf[int])
         if s < 0 then bind_address(t, name, "", s) else bind_step(t, name, s)
 end bind_steps
 
-private bind_step(t: &Track, name: string, s: int)
+private bind_step(t: &Track, name: string, at: int)
+    val s = held_step(t, name, at)
+
     if t.noting
         note_bound(t, name)
     else if !has_step(t, name, s)
@@ -6451,7 +6520,9 @@ private bind_step(t: &Track, name: string, s: int)
 end bind_step
 
 // An address of a copy of what is tracked, held in one field of a local (`Track.addressed`).
-private bind_address(t: &Track, name: string, field: string, s: int)
+private bind_address(t: &Track, name: string, field: string, at: int)
+    val s = held_step(t, name, at)
+
     bind_step(t, name, s)
 
     if t.noting then return
