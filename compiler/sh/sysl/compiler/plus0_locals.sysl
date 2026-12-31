@@ -1357,6 +1357,10 @@ private table_event(e: *Emit, sink: &EventSink, recv: TExpr, slot: int, what: st
 
 private event_node(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string], params: Set[string],
                    tops: Set[string], x: TExpr)
+    if sync_point(x)
+        sink.events.push(Event(elsewhere_writes(&e.untouched), "", false, "", "another thread, at an atomic operation",
+                               x.span, ""))
+
     if sink.drops.runs(texpr_type(x)) then
         hidden_event(sink, s"a destructor of '${type_show(texpr_type(x))}'", x.span)
 
@@ -2219,6 +2223,27 @@ private note_argument(e: *Emit, x: TExpr, name: string, why: string)
     pzl_seen.add(head)
     pzl_notes.push(LocalNote(src.name, x.span.start, text))
 end note_argument
+
+// The report's line for a loop over a sequence of a counted type: its variable is lent each element, or
+// takes a count of each, and why.
+note_loop(e: *Emit, seq: TExpr, name: string, elem: Type, why: string)
+    if !explaining_borrows() || e.body_func.is_none() then return
+
+    val f = e.body_func.unwrap()
+
+    if f.src.is_none() || std_module(f.declared_in) then return
+
+    val src = f.src.unwrap()
+    val at = src.locate(seq.span.start)
+    val head = s"${src.name}:${at.line}:${at.col + literate_shift(src)}: loop variable '${shown(name)}', a '${type_show(elem)}'"
+    val text = if why == "" then s"$head, needs no count: nothing the body runs writes over an element"
+               else s"$head, takes a count: $why"
+
+    if pzl_seen.has(head) then return
+
+    pzl_seen.add(head)
+    pzl_notes.push(LocalNote(src.name, seq.span.start, text))
+end note_loop
 
 // An argument as the report shows it: the names and fields it reads, `[_]` for an element.
 private arg_text(x: TExpr) -> string = *x.kind match

@@ -2055,6 +2055,15 @@ look.sysl:20:46: argument 'n.next' of 'w.look' takes a count: 'w.look' may write
 
 An argument that is a local, a parameter or a call's answer gets no line: it needs no count anyway.
 
+And it reports **each loop over a sequence whose elements hold a count**: either that its variable needs
+none, or that it takes one, with the first thing in the body that could let go of the element — a call
+that may overwrite one, or one that waits where another thread's write may come to be seen:
+
+```
+walk.sysl:21:14: loop variable 'n', a '&Node', needs no count: nothing the body runs writes over an element
+walk.sysl:33:14: loop variable 'n', a '&Node', takes a count: 'replace' may write a '&Node' through a pointer
+```
+
 ### `--explain-checks`
 
 Reports on stderr which of the program's run-time checks are still there once the optimizer has

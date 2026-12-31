@@ -1,0 +1,529 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.cstring
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A loop over a `Buf` lends its element only where no other thread's write of an element's slot could
+// come to be seen in its body** (`borrowing.sysl`'s `sync_point` and `elsewhere_writes`). A thread's
+// body is a function C can call, and the program's entry is the other thread to it: a body that waits --
+// at an atomic operation that orders memory, or in a foreign call that is not output's -- may find
+// written whatever either writes.
+//
+// What keeps the count, each freeing the element under the variable: a spawned body's write, told of
+// by an atomic, by a condition variable, by a join, or by a fence beside `Relaxed` words; the main thread's,
+// under a spawned body's walk; a scoped thread's; a closure's held in a field; and a function's C is
+// handed and calls at once. So does a held argument across a call that waits.
+//
+// What lends, in a program that has such a thread: a walk that formats and prints, which ends in the
+// library's output and nowhere C could call from; one that counts in a `Relaxed` word; one that starts a
+// thread and joins it, or waits for one, where no thread writes a slot of the type. And one at an atomic
+// operation in a program with no second thread.
+//
+// Cells not written: a library's build, where a place that waits refuses; a fiber switch, which is
+// opaque already (`tests_fsw_fiber_switch.sysl`).
+
+private extern "setenv" wsw_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" wsw_c_unsetenv(name: *u8) -> int
+
+private struct WswRun
+    ok: bool
+    out: string
+    err: string
+    hooks: usize
+
+private wsw_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end wsw_ready
+
+private wsw_run(text: string, level: string, asan: bool) -> WswRun
+    val root = make_temp_dir("sysl-wsw").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val n = cstring("SYSL_EXTRA_CFLAGS")
+    val v = cstring("-fsanitize=address -g")
+
+    if asan then wsw_c_setenv(n.ptr, v.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    if asan then wsw_c_unsetenv(n.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return WswRun(false, failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> WswRun(false, "could not be started", "", 0)
+        Ok(o) -> WswRun(o.status.ok(), o.text, o.err.unwrap_or(""), hooks)
+end wsw_run
+
+// Printed exactly `expected` under AddressSanitizer with the instrumentation in the binary, and optimized.
+private wsw_prints(text: string, expected: string)
+    if !wsw_ready() then return
+
+    val asan = wsw_run(text, "0", true)
+
+    assert(asan.ok, s"asan: ${asan.out}${asan.err}")
+    assert(asan.hooks > 0, "the AddressSanitizer build carries no instrumentation")
+    assert_eq(asan.out, expected)
+
+    val run = wsw_run(text, "2", false)
+
+    assert(run.ok, s"-O2: ${run.out}${run.err}")
+    assert_eq(run.out, expected)
+end wsw_prints
+
+// The `--explain-borrows` lines about loops.
+private wsw_explain(text: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    val root = make_temp_dir("sysl-wsw").unwrap()
+    val file = s"$root/main.sysl"
+
+    write_text(file, text).unwrap()
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    var notes: Buf[string] = buf()
+    val noted = &notes
+    var args: Buf[string] = buf()
+
+    args.push("sysl")
+    args.push("emit-llvm")
+    args.push("--explain-borrows")
+    args.push(file)
+    run_cli_noted(args.view(), (line) -> sink.push(line), (line) -> noted.push(line))
+    remove_dir_all(root).unwrap_or(())
+
+    for item in notes
+        if item.contains(": loop variable '") || item.contains("error") then out.push(item)
+
+    for item in lines
+        if item.contains("error") then out.push(item)
+
+    out
+end wsw_explain
+
+private wsw_line(lines: Buf[string], name: string) -> string
+    for item in lines
+        if item.contains(s": loop variable '$name', ") then return item
+
+    s"no line for '$name' in: $lines"
+end wsw_line
+
+// The loop over `x` keeps the count, for a reason holding `why`, and the program is clean.
+private wsw_counted(text: string, why: string, expected: string)
+    if !wsw_ready() then return
+
+    val line = wsw_line(wsw_explain(text), "x")
+
+    assert(line.contains(", takes a count: ") && line.contains(why), line)
+    wsw_prints(text, expected)
+end wsw_counted
+
+private wsw_lent(text: string, expected: string)
+    if !wsw_ready() then return
+
+    val line = wsw_line(wsw_explain(text), "x")
+
+    assert(line.contains(", needs no count: "), line)
+    wsw_prints(text, expected)
+end wsw_lent
+
+private wsw_head() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.sync.{AcqRel, Acquire, Atomic, Relaxed, Release}
+    import sysl.threads.{Condvar, Mutex, scope, spawn}
+
+    struct Node
+        n: int
+
+    struct Other
+        n: int
+
+    var items: Buf[&Node] = buf()
+    var others: Buf[&Other] = buf()
+    var flag: Atomic[u32] = Atomic(0)
+    var z = 0
+
+    await_flag(n: u32)
+        while flag.load(Acquire) != n
+            ()
+
+    filled()
+        items.push(Node(1))
+        items.push(Node(2))
+        others.push(Other(5))
+
+    """
+
+// -- another thread's write -------------------------------------------------------------------------
+
+private wsw_spawned(asks: string) -> string = wsw_head() + raw"""
+    work(p: *int) -> unit
+        await_flag(1)
+        items[0] = Node(9)
+        flag.store(2, Release)
+
+    """ + asks
+
+@test("a spawned body's write, told of by an atomic in a function the loop calls, keeps the count")
+wsw_a_spawned_body() = wsw_counted(wsw_spawned(raw"""
+    ask()
+        if flag.load(Acquire) == 0
+            flag.store(1, Release)
+            await_flag(2)
+
+    main()
+        filled()
+
+        val t = spawn(&work, &z).unwrap()
+        var sum = 0
+
+        for x in items
+            ask()
+            sum = sum * 10 + x.n
+
+        t.join()
+        println(sum)
+    """), "may write a '&Node'", "12\n")
+
+private wsw_relaxed_ask() -> string = raw"""
+    relaxed_word() -> u32 = atomic_load(&flag.v, Relaxed)
+
+    ask()
+        if relaxed_word() == 0
+            atomic_store(&flag.v, 1, Relaxed)
+
+            while relaxed_word() != 2
+                ()
+
+    fences() = atomic_fence(AcqRel)
+
+    """
+
+@test("one told of by a fence beside relaxed words, in a function of its own, keeps the count")
+wsw_fences() = wsw_counted(wsw_spawned(wsw_relaxed_ask() + raw"""
+    main()
+        filled()
+
+        val t = spawn(&work, &z).unwrap()
+        var sum = 0
+
+        for x in items
+            fences()
+            ask()
+            fences()
+            sum = sum * 10 + x.n
+
+        t.join()
+        println(sum)
+    """), "'fences' ", "12\n")
+
+@test("one told of by a fence in the loop's own body keeps the count")
+wsw_a_fence_in_the_body() = wsw_counted(wsw_spawned(wsw_relaxed_ask() + raw"""
+    main()
+        filled()
+
+        val t = spawn(&work, &z).unwrap()
+        var sum = 0
+
+        for x in items
+            atomic_fence(AcqRel)
+            ask()
+            atomic_fence(AcqRel)
+            sum = sum * 10 + x.n
+
+        t.join()
+        println(sum)
+    """), "takes a count", "12\n")
+
+@test("a body started and joined inside the loop keeps the count")
+wsw_joined_in_the_loop() = wsw_counted(wsw_head() + raw"""
+    work(p: *int) -> unit
+        items[0] = Node(9)
+
+    ask()
+        if z == 0
+            z = 1
+            spawn(&work, &z).unwrap().join()
+
+    main()
+        filled()
+
+        var sum = 0
+
+        for x in items
+            ask()
+            sum = sum * 10 + x.n
+
+        println(sum)
+    """, "may write a '&Node'", "12\n")
+
+@test("a scoped thread's write keeps the count")
+wsw_a_scoped_thread() = wsw_counted(wsw_head() + raw"""
+    @noinline
+    ask(b: *Buf[&Node])
+        if z == 0
+            z = 1
+            scope(s -> s.spawn(() -> b[0] = Node(9)).join())
+
+    main()
+        filled()
+
+        var sum = 0
+
+        for x in items
+            ask(&items)
+            sum = sum * 10 + x.n
+
+        println(sum)
+    """, "may write a '&Node'", "12\n")
+
+// The walk is the thread's and the write the main thread's, which no address C was given leads to.
+@test("the main thread's write keeps the count under a spawned body's walk")
+wsw_the_main_thread() = wsw_counted(wsw_head() + raw"""
+    var held: Mutex[Buf[&Node]] = Mutex.new(buf())
+    var told: Condvar = Condvar.new()
+    var stage = 0
+
+    hand_over()
+        if stage == 0
+            stage = 1
+            told.notify_all()
+
+            while stage == 1
+                told.wait(&held)
+
+    walk()
+        val p = held.lock_raw()
+        var sum = 0
+
+        for x in *p
+            hand_over()
+            sum = sum * 10 + x.n
+
+        held.unlock_raw()
+        println(sum)
+    end walk
+
+    main()
+        held.with(b -> b.push(Node(1)))
+        held.with(b -> b.push(Node(2)))
+
+        scope(s ->
+            s.spawn(() -> walk())
+
+            val p = held.lock_raw()
+
+            while stage == 0
+                told.wait(&held)
+
+            p[0] = Node(9)
+            stage = 2
+            told.notify_all()
+            held.unlock_raw())
+    """, "may write a '&Node'", "12\n")
+
+// -- the same thread, by way of code no call names --------------------------------------------------
+
+@test("a closure held in a field and run later keeps the count")
+wsw_a_stored_closure() = wsw_counted(wsw_head() + raw"""
+    struct Later
+        run: &Fn() -> unit
+
+    runs(l: Later) = (l.run)()
+
+    main()
+        filled()
+
+        val later = Later(() -> items[0] = Node(9))
+        var sum = 0
+
+        for x in items
+            runs(later)
+            sum = sum * 10 + x.n
+
+        println(sum)
+    """, "may write a '&Node'", "12\n")
+
+@test("a function C is handed and calls at once keeps the count")
+wsw_a_function_c_calls() = wsw_counted(wsw_head() + raw"""
+    extern "bsearch" c_bsearch(key: *const u8, base: *const u8, n: usize, size: usize,
+                               compare: *extern(*const u8, *const u8) -> int) -> *u8
+
+    var key: u8 = 0
+
+    replaces(a: *const u8, b: *const u8) -> int
+        items[0] = Node(9)
+        0
+
+    main()
+        filled()
+
+        var sum = 0
+
+        for x in items
+            _ = c_bsearch(&key, &key, 1, 1, &replaces)
+            sum = sum * 10 + x.n
+
+        println(sum)
+    """, "may write a '&Node'", "12\n")
+
+// By way of a function lowered before the loop is: what C can call is read while every body is there.
+@test("one C is handed by another function keeps the count")
+wsw_a_function_c_calls_elsewhere() = wsw_counted(wsw_head() + raw"""
+    extern "bsearch" c_bsearch(key: *const u8, base: *const u8, n: usize, size: usize,
+                               compare: *extern(*const u8, *const u8) -> int) -> *u8
+
+    var key: u8 = 0
+
+    replaces(a: *const u8, b: *const u8) -> int
+        items[0] = Node(9)
+        0
+
+    ask()
+        _ = c_bsearch(&key, &key, 1, 1, &replaces)
+
+    main()
+        filled()
+
+        var sum = 0
+
+        for x in items
+            ask()
+            sum = sum * 10 + x.n
+
+        println(sum)
+    """, "may write a '&Node'", "12\n")
+
+// -- an argument held across a wait -----------------------------------------------------------------
+
+// The object is a parameter's, since what is read out of module storage is counted whatever is called.
+@test("an argument read out of a field keeps its count across a call that waits")
+wsw_a_held_argument() = wsw_prints(wsw_head() + raw"""
+    struct Holder
+        node: &Node
+
+    var place: *&Node = null
+
+    work(p: *int) -> unit
+        await_flag(1)
+        *place = Node(9)
+        flag.store(2, Release)
+
+    @noinline
+    asks(x: &Node) -> int
+        flag.store(1, Release)
+        await_flag(2)
+        x.n
+
+    @noinline
+    first(h: &Holder) -> int = asks(h.node)
+
+    main()
+        val h: &Holder = Holder(Node(1))
+
+        place = &h.node
+
+        val t = spawn(&work, &z).unwrap()
+
+        println(first(h))
+        t.join()
+    """, "1\n")
+
+// -- what is lent -----------------------------------------------------------------------------------
+
+@test("an element is lent to a walk that formats and prints, whatever the program's threads write")
+wsw_printing() = wsw_lent(wsw_spawned(raw"""
+    main()
+        filled()
+        flag.store(1, Release)
+
+        val t = spawn(&work, &z).unwrap()
+
+        t.join()
+
+        for x in items
+            println(s"n ${x.n}", x.n)
+    """), "n 9 9\nn 2 2\n")
+
+@test("an element is lent across a relaxed count and a thread started, waited for and joined that writes no slot of its type")
+wsw_a_harmless_thread() = wsw_lent(wsw_head() + raw"""
+    work(p: *int) -> unit
+        others[0] = Other(others[0].n + 1)
+        flag.store(1, Release)
+
+    ask()
+        atomic_store(&flag.v, 0, Relaxed)
+
+        val t = spawn(&work, &z).unwrap()
+
+        await_flag(1)
+        t.join()
+
+    main()
+        filled()
+
+        var sum = 0
+
+        for x in items
+            ask()
+            sum = sum * 10 + x.n
+
+        println(sum, others[0].n)
+    """, "12 7\n")
+
+@test("a relaxed count alone lets nobody else's write be seen")
+wsw_a_relaxed_count() = wsw_lent(wsw_spawned(raw"""
+    count()
+        _ = atomic_add(&flag.v, 1, Relaxed)
+
+    main()
+        filled()
+        flag.store(1, Release)
+        spawn(&work, &z).unwrap().join()
+
+        var sum = 0
+
+        for x in items
+            count()
+            sum = sum * 10 + x.n
+
+        println(sum)
+    """), "92\n")
+
+@test("an element is lent across an atomic operation in a program with no second thread")
+wsw_one_thread() = wsw_lent(wsw_head() + raw"""
+    main()
+        filled()
+        items[0] = Node(3)
+
+        var sum = 0
+
+        for x in items
+            flag.store(1, Release)
+            await_flag(1)
+            sum = sum * 10 + x.n
+
+        println(sum)
+    """, "32\n")

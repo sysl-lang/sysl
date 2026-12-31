@@ -6498,7 +6498,8 @@ that reads it, which a loop coming round or an argument handed on keeps alive th
 statement ends with is not such a cut: `self.current = current.run_task()` reads `current` in the call,
 and the store comes after, so `current` holds no count. The cuts are: a write to a field it was read along (through any reference), a call to a function that may
 write one — however deep — or may read a count of it, a release that may run a destructor, a call
-through a C function pointer, a foreign call the program cannot trust, an `await`, and a write to the
+through a C function pointer, a foreign call the program cannot trust, an `await`, an atomic operation or
+a foreign call at which another thread's write of such a field may come to be seen, and a write to the
 root itself, or a use of an owned root that could hand its count away. **A program sees every closure
 and every trait object it makes**, so a call through a closure or a trait object's table is judged as
 a call to each function the program put at that type — the closures made at that `&Fn` type, the
