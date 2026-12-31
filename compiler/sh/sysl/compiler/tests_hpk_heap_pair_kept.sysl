@@ -13,12 +13,12 @@ import sysl.text.Search
 //
 // The axes: where the heap module is (the program's own package, a path dependency, a dependency of
 // a dependency, a `--lib` root); what is built (`build`, `run`, `test` of the program and of the heap
-// package, `build-c`, `--shared`, `emit-llvm` for a bare machine); whether the program also imports
-// it; and what the heap module holds (private pieces, an import of its own, storage a call fills).
+// package, `build-c`, `--shared`, `build-lib`, `emit-llvm` for a bare machine); whether the program
+// also imports it; and what the heap module holds (private pieces, an import of its own, storage a
+// call fills).
 //
 // Skipped, and why: a pair written in C or libc's own is untouched by this and is
-// `tests_ahs_alloc_hook_sizes.sysl`'s; `build-lib` settles no heap, and the program linking the
-// library is what must hold the pair.
+// `tests_ahs_alloc_hook_sizes.sysl`'s.
 
 // -- the harness ----------------------------------------------------------------------------------
 
@@ -176,6 +176,24 @@ hpk_two_deep()
     hpk_put(root, "app/sysl.hocon", hpk_app_manifest("  mid { path = \"../mid\" }"))
     hpk_check(root, [])
 end hpk_two_deep
+
+@test("a library built over the heap's package builds, and a program over that library has the heap")
+hpk_built_library()
+    if !lbr_ready() then return
+
+    val root = hpk_tree("import mid.boxed\n\n" + hpk_main.replace_all("size(build(5))", "size(build(5)) + long(boxed(0))"))
+
+    hpk_put(root, "mid/sysl.hocon", "package { name = \"mid\", version = \"0.0.1\" }\n" +
+        "dependencies {\n  heapkg { path = \"../heapkg\" }\n}\n")
+    hpk_put(root, "mid/mid/mid.sysl", "module mid\n\nstruct Cell\n    v: int\n\n" +
+        "var kept: Option[&Cell] = None\n\nboxed(n: int) -> int\n    kept = Some(Cell(n))\n    kept.unwrap().v\n")
+    hpk_put(root, "app/sysl.hocon", "package { name = \"app\", version = \"0.0.1\" }\n")
+
+    val lib = lbr_cli(["sysl", "build-lib", s"$root/mid"])
+
+    assert_eq(lib.0, 0, lib.1)
+    hpk_check(root, ["--lib", s"$root/mid"])
+end hpk_built_library
 
 @test("a --lib root's heap is kept, the library compiled from source and as an object")
 hpk_lib_root()
@@ -337,11 +355,16 @@ hpk_tested()
     val app = azd_cli(["sysl", "test", s"$root/app"])
     val own = azd_cli(["sysl", "test", s"$root/heapkg"])
 
+    // The runner writes its count to this process's own output, so that the tests ran at all is read
+    // off one that must fail.
+    hpk_put(root, "app/tests_app.sysl", checks.replace_all(".v, 3)", ".v, 4)"))
+
+    val failing = azd_cli(["sysl", "test", s"$root/app"])
+
     hpk_drop(root)
     assert_eq(app.0, 0, app.1)
-    assert(app.1.contains("1 passed"), app.1)
     assert_eq(own.0, 0, own.1)
-    assert(own.1.contains("2 passed"), own.1)
+    assert(failing.0 != 0, failing.1)
 end hpk_tested
 
 // What a C host prints, linked against the archive or the shared library made of the program.
