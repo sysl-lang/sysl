@@ -5,12 +5,14 @@ import sysl.container.{Map, map}
 
 // **A pointer that is certain to be to storage no one else can reach**, for the refusals of a raw pointer into an array
 // literal that is stored through one (`note_view_links`). The field-path analysis has no order, so it says of a pointer
-// all that it is ever given. Two that hold module storage at some time are told here from one that does at the store:
+// all that it is ever given. Three that hold module storage at some time are told here from one that does at the store:
 //
-// - a local, or a field of one held in place, whose last value before the store is the address of a local
-//   (`last_ours`): `p.far = &near`, or `*pq = &near` where `pq` is only ever `&q`;
+// - a local, or a field of one held in place or of an object, whose last value before the store is the address of a local,
+//   or one of several where branches give it (`last_aims`): `p.far = &near`, or `*pq = &near` where `pq` is only ever `&q`;
 // - what a function the body is handed answers, where every function any caller hands it answers a node it has just
-//   allocated and has shown no one, and the body shows no one either (`fresh_node`).
+//   allocated and has shown no one, and the body shows no one either (`fresh_node`);
+// - one whose last value is the address of a module variable that the body gives `null` before it leaves
+//   (`keeps_undone.sysl`).
 //
 // **Each is an answer that holds however the program runs.** The first says only where the store lands, so the analysis is
 // asked again with that known, and the refusal goes only where nothing of the array is then let out of the body anywhere:
@@ -21,7 +23,7 @@ still_let_out(cx: &KeepsCx, whole: &Fpa, f: TFunc, ls: Buf[ViewLink]) -> Buf[Vie
     // An `asm` block may write any of it, and a task may be left between two of its statements.
     if ls.is_empty() || f.marks.is_async() || has_asm(f) then return ls
 
-    val ours: Map[usize, TExpr] = map()
+    val ours: Map[usize, Buf[TExpr]] = map()
     var asked: Buf[ViewLink] = buf()
     var out: Buf[ViewLink] = buf()
 
@@ -35,11 +37,13 @@ still_let_out(cx: &KeepsCx, whole: &Fpa, f: TFunc, ls: Buf[ViewLink]) -> Buf[Vie
 
         if fresh_node(cx, whole, f, l.by.unwrap()) then continue
 
-        last_ours(cx, f, steps_to(f, node_id(l.by.unwrap())), into.unwrap(), 0) match
-            Some(target) ->
-                ours.put(node_id(into.unwrap()), target)
-                asked.push(l)
-            None -> out.push(l)
+        val steps = steps_to(f, node_id(l.by.unwrap()))
+        val aims = last_aims(cx, f, steps, into.unwrap(), 0)
+
+        if all_local(aims)
+            ours.put(node_id(into.unwrap()), aims)
+            asked.push(l)
+        else if !undone(cx, f, steps, l, aims) then out.push(l)
     end for
 
     if asked.is_empty() then return out
@@ -70,28 +74,72 @@ end has_asm
 
 // -- what a local was last given --
 
-// The address of a local's own storage that a pointer is certain to be where it is read, as it was written.
-private last_ours(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: int) -> Option[TExpr]
-    if depth > 8 then return None
+// The addresses that a pointer is certain to be one of where it is read, as they were written: of a local's own storage, or
+// of module storage. None where it may be any other.
+last_aims(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], e: TExpr, depth: int) -> Buf[TExpr]
+    val untold: Buf[TExpr] = buf()
+
+    if depth > 8 then return untold
 
     *e.kind match
-        TAddrOf(place, _) -> if in_local(place) then Some(e) else None
-        TLoad(name, _) -> put_last(cx, f, steps, name, -1, depth)
-        TField(r, i, _) if pointee(texpr_type(r)).is_none() -> *r.kind match
-            TLoad(name, _) -> put_last(cx, f, steps, name, i, depth)
-            _ -> None
+        TAddrOf(place, _) -> if in_local(place) || in_module(place) then one_texpr(e) else untold
+        TLoad(name, _) -> aims_of_all(cx, f, put_last(cx, f, steps, name, -1), depth)
+        TField(r, i, _) ->
+            if led_through(r) is Some(p) then return aims_of_all(cx, f, field_values(cx, f, steps, p, i), depth)
+
+            *r.kind match
+                TLoad(name, _) -> aims_of_all(cx, f, put_last(cx, f, steps, name, i), depth)
+                _ -> untold
         TDeref(op, _) -> *op.kind match
             TLoad(a, _) -> settled_vals(cx, f).get(a) match
                 Some(init) -> names_whole(init) match
-                    Some(name) -> put_last(cx, f, steps, name, -1, depth)
-                    None -> None
-                None -> None
-            _ -> None
-        _ -> None
-end last_ours
+                    Some(name) -> aims_of_all(cx, f, put_last(cx, f, steps, name, -1), depth)
+                    None -> untold
+                None -> untold
+            _ -> untold
+        TIf(_, yes, no, _) ->
+            if no.is_none() then return untold
+
+            val both: Buf[PlacedValue] = buf()
+
+            for b in [yes, no.unwrap()]
+                if !b.stmts.is_empty() || b.result.is_none() then return untold
+
+                both.push(PlacedValue(b.result.unwrap(), steps))
+            end for
+
+            aims_of_all(cx, f, both, depth)
+        TBlockExpr(b) ->
+            if !b.stmts.is_empty() || b.result.is_none() then untold else last_aims(cx, f, steps, b.result.unwrap(), depth + 1)
+        _ -> untold
+end last_aims
+
+private aims_of_all(cx: &KeepsCx, f: TFunc, vs: Buf[PlacedValue], depth: int) -> Buf[TExpr]
+    var out: Buf[TExpr] = buf()
+
+    for v in vs
+        val aims = last_aims(cx, f, v.at, v.e, depth + 1)
+
+        if aims.is_empty() then return aims
+
+        for a in aims
+            out.push(a)
+    end for
+
+    out
+end aims_of_all
+
+private all_local(aims: Buf[TExpr]) -> bool
+    for a in aims
+        *a.kind match
+            TAddrOf(place, _) -> if !in_local(place) then return false
+            _ -> return false
+
+    !aims.is_empty()
+end all_local
 
 // Whether a place is in what a local holds in place.
-private in_local(place: TExpr) -> bool = *place.kind match
+in_local(place: TExpr) -> bool = *place.kind match
     TLoad(_, _) -> true
     TField(r, _, _) -> pointee(texpr_type(r)).is_none() && in_local(r)
     TIndex(r, _, _) -> is_array_type(texpr_type(r)) && in_local(r)
@@ -104,60 +152,39 @@ private names_whole(e: TExpr) -> Option[string] = *e.kind match
         _ -> None
     _ -> None
 
-// The same of a local, or of its field `field` where that is not -1: what gives it its value is a statement of its own
-// that is run whenever the place is come to, with nothing between that may give it another.
-private put_last(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], name: string, field: int, depth: int) -> Option[TExpr]
+// Every value the local may have been given last, or its field `field` where that is not -1; none where that is not told,
+// which it is only where nothing can give it one by any other name.
+private put_last(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], name: string, field: int) -> Buf[PlacedValue]
     val others = other_names(cx, f, name)
 
-    if others.is_none() then return None
+    if others.is_none() then return buf()
 
     val names = others.unwrap()
-    var level = steps.len()
 
-    while level > 0
-        level -= 1
+    last_put(Sought(s -> puts_in(s, name, field, names), (s, at) ->
+        if s is TVarDecl(n, _, init, _) && n == name then return Some(field_given(init, field, at))
 
-        val s = steps[level]
+        if !puts_in(s, name, field, names) then return None
 
-        // The statement the place is in: a branch, a loop's body or a condition in it may give the local another value,
-        // and what is held back until the frame leaves runs after all that follows it.
-        if puts_in(s.items[s.at], name, field, names) then return None
+        as_store(s) match
+            Some(st) ->
+                val whole = is_named(st.0, name, -1, names)
 
-        if level + 1 < steps.len() && s.items[s.at] is TDefer(_, _) then return None
+                if !whole && !is_named(st.0, name, field, names) then return None
 
-        var i = s.at
-
-        while i > 0
-            i -= 1
-
-            val item = s.items[i]
-
-            if item is TVarDecl(n, _, init, _) && n == name
-                return if field < 0 then last_ours(cx, f, up_to(steps, level, i), init, depth + 1)
-                else field_ours(cx, f, up_to(steps, level, i), init, field, depth)
-
-            if !puts_in(item, name, field, names) then continue
-
-            if as_store(item) is Some(st)
                 // The value may itself give the local another before it is stored.
-                if puts_in(TExprStmt(st.1), name, field, names) then return None
-
-                if is_named(st.0, name, field, names) then return last_ours(cx, f, up_to(steps, level, i), st.1, depth + 1)
-
-                if field >= 0 && is_named(st.0, name, -1, names)
-                    return field_ours(cx, f, up_to(steps, level, i), st.1, field, depth)
-            end if
-
-            return None
-        end while
-    end while
-
-    None
+                Some(if puts_in(TExprStmt(st.1), name, field, names) then buf() else field_given(st.1, if whole then field else -1, at))
+            None -> None), steps)
 end put_last
 
-private field_ours(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], v: TExpr, field: int, depth: int) -> Option[TExpr] = *v.kind match
-    TStructNew(_, args) -> if usize(field) < args.len() then last_ours(cx, f, steps, args[usize(field)], depth + 1) else None
-    _ -> None
+// A value given, or what its field is, where that is written out.
+private field_given(v: TExpr, field: int, at: Buf[BodyStep]) -> Buf[PlacedValue]
+    if field < 0 then return one_value(v, at)
+
+    *v.kind match
+        TStructNew(_, args) -> if usize(field) < args.len() then one_value(args[usize(field)], at) else buf()
+        _ -> buf()
+end field_given
 
 // Whether a place is the local, or its field, by its own name or through a local that is its address.
 private is_named(place: TExpr, name: string, field: int, others: Buf[string]) -> bool =

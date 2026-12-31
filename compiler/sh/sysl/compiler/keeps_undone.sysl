@@ -1,0 +1,252 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **A store in a module variable that the body is certain to take back before it leaves** (`still_let_out`):
+// `l.far.next = &home[0]` where `l.far` is certain to be `&pooled`, and then `pooled.next = null`, here, in a callee, or in
+// a statement held back until the frame leaves.
+//
+// The address must have gone nowhere else in between. So nothing that runs after the store may do more with a pointer to
+// such storage, or with what is there, than read a field out of it, compare it, or store through it (`quiet`). That is
+// asked of every body it calls too, whatever the pointer is to: which storage it reads is not told.
+
+// Whether the store that `l` is of, to which `steps` lead, is taken back. `aims` is what it stores through.
+undone(cx: &KeepsCx, f: TFunc, steps: Buf[BodyStep], l: ViewLink, aims: Buf[TExpr]) -> bool
+    if aims.len() != 1 then return false
+
+    val at = l.by.unwrap()
+    val symbol = module_whole(aims[0])
+    val field = own_field(at)
+
+    if symbol == "" || field.is_none() then return false
+
+    val of = field.unwrap().0
+    val u = unshown(cx)
+
+    if u.recast.has(of) || u.lent.has(written_key(field_of_place(at).unwrap())) || !u.outside.is_empty() then return false
+
+    val way: &Quiet = Quiet(cx, of, map(), map())
+
+    // The value stored may be stored there again.
+    walk_texpr(l.value, expr_walk(false, x -> way.stored.put(node_id(x), true)))
+
+    // An operator, a conversion or a destructor runs with nothing to say so.
+    for (name, _) in u.hidden
+        if name == "" || !quiet_body(way, name, 0) then return false
+
+    // What is held back may run before what takes it back does.
+    val held: &Held = Held(buf())
+
+    walk_block_stmts(f.body, stmt_walk(false, s -> if s is TDefer(stmts, _) then held.items.push(stmts)))
+
+    var later = true
+
+    for stmts in held.items
+        if !quiet(way, stmts, 0) then later = false
+
+    var moved = false
+    var level = steps.len()
+
+    // The field the store goes through, by which a statement held back may name the storage again.
+    val through = field_of_place(base_pointer(at, false).unwrap())
+    val moves = (s: TStmt) -> if through is Some(place) then stmt_writes(cx, s, keys_of(place)) else false
+
+    for stmts in held.items
+        for s in stmts
+            if moves(s) then moved = true
+
+    var left = false
+    var deferred: Buf[TStmt] = buf()
+
+    while level > 0
+        level -= 1
+
+        val s = steps[level]
+
+        if level + 1 < steps.len() && s.items[s.at] is TDefer(_, _) then return false
+
+        for i in 0..<s.at
+            if s.items[i] is TDefer(stmts, TEveryExit)
+                for d in stmts
+                    deferred.push(d)
+
+        // What the store's own statement does beside it, and on the turns after this one all of a loop is run.
+        if level + 1 == steps.len() || steps[level + 1].looped
+            if !quiet_one(way, s.items[s.at]) then return false
+            if moves(s.items[s.at]) then moved = true
+        end if
+
+        for i in s.at + 1..<s.items.len()
+            val item = s.items[i]
+
+            if !quiet_one(way, item) then return false
+            if later && !left && takes_back(cx, item, symbol, field.unwrap().1, 0) then return true
+            if may_leave(item) then left = true
+            if moves(item) then moved = true
+        end for
+    end while
+
+    if !later then return false
+
+    for d in deferred
+        if takes_back(cx, d, symbol, field.unwrap().1, 0) then return true
+
+        if !moved && as_store(d) is Some(st)
+            val same = same_pointer(st.0, at) >= 0 && settled_root(cx, f, st.0)
+
+            if same && *st.1.kind is TNullLit(_) then return true
+        end if
+    end for
+
+    false
+end undone
+
+private struct Held
+    items: Buf[Buf[TStmt]]
+
+// The module variable that an address is of all of; `""` where it is of no such thing.
+private module_whole(e: TExpr) -> string = *e.kind match
+    TAddrOf(place, _) -> *place.kind match
+        TGlobal(symbol, _, _) -> symbol
+        _ -> ""
+    _ -> ""
+
+// The type of the storage a store is in, and which field of it is stored in, where that is a pointer.
+private own_field(at: TExpr) -> Option[(string, int)]
+    val place = field_of_place(at)
+
+    if place.is_none() || place.unwrap().1.len() != 1 || !is_plain_pointer(texpr_type(at)) then return None
+
+    Some((place.unwrap().0, int(place.unwrap().1[0])))
+end own_field
+
+// Whether a place is reached from a local that is never given another value.
+private settled_root(cx: &KeepsCx, f: TFunc, place: TExpr) -> bool = *place.kind match
+    TField(r, _, _) -> settled_root(cx, f, r)
+    TDeref(r, _) -> settled_root(cx, f, r)
+    TLoad(name, _) -> first_settled(cx, f, name)
+    _ -> false
+
+// Whether a statement that is run gives the variable's field `null` whatever else it does.
+private takes_back(cx: &KeepsCx, s: TStmt, symbol: string, field: int, depth: int) -> bool
+    if depth > 2 then return false
+
+    if as_store(s) is Some(st)
+        if *st.1.kind is TNullLit(_) && *st.0.kind is TField(r, k, _) && *r.kind is TGlobal(name, _, _)
+            return name == symbol && k == field
+
+        return false
+    end if
+
+    s match
+        TExprStmt(x) -> *x.kind match
+            TCall(name, _, _, _) ->
+                if cx.find(name) is Some(g)
+                    if g.marks.is_async() then return false
+
+                    for t in with_result(g.body.stmts, g.body.result)
+                        if takes_back(cx, t, symbol, field, depth + 1) then return true
+                        if may_leave(t) then return false
+                end if
+
+                false
+            _ -> false
+        _ -> false
+end takes_back
+
+// -- what does nothing more with it --
+
+// What is read for the storage of one type, and the bodies that were read.
+private struct Quiet
+    cx: &KeepsCx
+    of: string
+    known: Map[string, bool]
+    stored: Map[usize, bool]
+end Quiet
+
+private struct Seen
+    nodes: Map[usize, bool]
+    fine: Map[usize, bool]
+    calls: Buf[TExpr]
+    lost: bool
+end Seen
+
+private quiet_one(way: &Quiet, s: TStmt) -> bool
+    var one: Buf[TStmt] = buf()
+
+    one.push(s)
+    quiet(way, one, 0)
+end quiet_one
+
+private quiet(way: &Quiet, stmts: Buf[TStmt], depth: int) -> bool
+    if depth > 24 then return false
+
+    val seen: &Seen = Seen(map(), map(), buf(), false)
+    val fine = (e: TExpr) -> seen.fine.put(node_id(e), true)
+
+    walk_stmts(stmts, TWalk(false, x ->
+        if *x.kind is TNullLit(_) then fine(x)
+        if is_of(way, texpr_type(x)) then seen.nodes.put(node_id(x), true)
+
+        *x.kind match
+            TField(r, _, _) -> fine(r)
+            TDeref(op, _) -> fine(op)
+            TStore(place, _, _, yields) ->
+                fine(place)
+                if !yields then fine(x)
+            TCompare(operands, _) ->
+                for e in operands
+                    fine(e)
+            TCall(_, _, _, _) | TVCall(_, _, _, _, _) | TCallPtr(_, _, _, _) -> seen.calls.push(x)
+            TAwait(_, _) | TBlockOn(_, _) | TStep(_, _) -> seen.lost = true
+            _ -> (), w -> fine(w.place), s -> s match
+                // One that is handed nothing, as a pause is, has nothing to read it through.
+                TAsm(_, operands, _, _) -> if !operands.is_empty() then seen.lost = true
+                TRefDecl(_, _, place) -> if is_of(way, texpr_type(place)) then seen.lost = true
+                _ -> ()))
+
+    if seen.lost then return false
+
+    for (id, _) in seen.nodes
+        if !seen.fine.has(id) && !way.stored.has(id) then return false
+
+    for c in seen.calls
+        *c.kind match
+            TCall(name, _, _, _) -> if !quiet_body(way, name, depth) then return false
+            TVCall(recv, slot, _, _, _) ->
+                val bodies = landing(way.cx, recv, slot)
+
+                // None where nothing is ever made such an object, so far as the program is all in sight.
+                if bodies.is_empty() && !way.cx.an.closed then return false
+
+                for name in bodies
+                    if !quiet_body(way, name, depth) then return false
+            TCallPtr(_, _, _, _) ->
+                if !way.cx.an.closed then return false
+
+                for (name, _) in unshown(way.cx).addressed
+                    if !quiet_body(way, name, depth) then return false
+            _ -> ()
+
+    true
+end quiet
+
+private quiet_body(way: &Quiet, name: string, depth: int) -> bool
+    if way.known.get(name) is Some(known) then return known
+
+    // One that comes back to itself is asked what is left of it.
+    way.known.put(name, true)
+
+    val out = way.cx.find(name) match
+        Some(g) -> quiet(way, with_result(g.body.stmts, g.body.result), depth + 1)
+        None -> true
+
+    way.known.put(name, out)
+    out
+end quiet_body
+
+// Whether a value is such storage, or leads straight to it.
+private is_of(way: &Quiet, t: Type) -> bool = type_key(t) == way.of || (pointee(t) match
+    Some(p) -> type_key(p) == way.of
+    None -> false)

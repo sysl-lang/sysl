@@ -1,0 +1,746 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **What a field of an object holds where a body reads it**, for the pointer a raw pointer into an array literal is stored
+// through (`last_aims`): `s.l = other`, then `s.set()`, whose body says `self.l.far = &pooled`, leaves `l.far` as it was.
+//
+// The statements before the read are gone through backwards (`last_put`) to the one that gave the field its value: a
+// store through a name of the object, the statement that made the object, or a call that is certain to point it at module
+// storage (`nested_aims`). What stands between is passed over only where it writes no such field, or writes it in objects
+// that are each certain to be another (`body_writes`): the bodies it runs are read, whatever they do is taken to be done,
+// and an arm or a branch is left out only where what is matched or asked is known.
+//
+// **Two objects are told apart by where they came from** (`apart`): two places that make one, or one that was made here
+// and one the body was handed. Nothing else tells them apart, so an object read out of anywhere else is any object.
+//
+// A field whose address is taken, or whose object is read as another type, may be written with nothing to say so, and
+// neither do an operator, a conversion or a destructor show where they run: where any of the program may write a field
+// that way, nothing is said of it (`exposed`).
+
+// An expression of the body that asks, and the blocks on the way to where it is worked out.
+struct PlacedValue
+    e: TExpr
+    at: Buf[BodyStep]
+end PlacedValue
+
+// Where the storage an address leads to came from.
+enum HeldOrigin
+    OMade(id: usize)
+    OGiven
+    OFrame
+    OModule
+    OUnknown
+end HeldOrigin
+
+// An object, in the terms of the body that asks: the first of its locals that holds it, where one does, what it was made
+// with, where, and by which statement (`stmt_id`), and the type that a table of it is of, where it was erased.
+struct HeldObject
+    name: string
+    origin: HeldOrigin
+    made: Option[TExpr]
+    at: Buf[BodyStep]
+    born: usize
+    own: string
+end HeldObject
+
+// What a name of a callee, or one a pattern gives, stands for.
+private struct HeldBound
+    object: Option[HeldObject]
+    value: Option[PlacedValue]
+    known: Option[bool]
+end HeldBound
+
+// A body that is read for the one that asks: itself, or one it calls from where `at` leads.
+private struct HeldScope
+    cx: &KeepsCx
+    asks: TFunc
+    f: TFunc
+    own: bool
+    at: Buf[BodyStep]
+    binds: Map[string, HeldBound]
+end HeldScope
+
+// The field of one object that is asked about.
+private struct HeldTarget
+    object: HeldObject
+    keys: Buf[string]
+end HeldTarget
+
+private val HeldDeep = 10
+private val HeldCalls: usize = 6
+
+// -- the last value given --
+
+// What is looked for in the statements before a place: which may give it a value, and which are certain to, with the
+// values; none of them where what it is given is not told.
+struct Sought
+    may: &Fn(TStmt) -> bool
+    gives: &Fn(TStmt, Buf[BodyStep]) -> Option[Buf[PlacedValue]]
+end Sought
+
+private enum HeldPut
+    PutNothing
+    PutAlways(vs: Buf[PlacedValue])
+    PutSometimes(vs: Buf[PlacedValue])
+    PutUntold
+end HeldPut
+
+// Every value it may have been given last where `steps` lead; none where that is not told.
+last_put(w: &Sought, steps: Buf[BodyStep]) -> Buf[PlacedValue]
+    val untold: Buf[PlacedValue] = buf()
+    var out: Buf[PlacedValue] = buf()
+    var level = steps.len()
+
+    while level > 0
+        level -= 1
+
+        val s = steps[level]
+
+        // The statement the place is in: a branch, a loop's body or a condition in it may give another value, and what
+        // is held back until the frame leaves runs after all that follows it.
+        if (w.may)(s.items[s.at]) then return untold
+
+        if level + 1 < steps.len() && s.items[s.at] is TDefer(_, _) then return untold
+
+        var i = s.at
+
+        while i > 0
+            i -= 1
+
+            put_by_one(w, up_to(steps, level, i)) match
+                PutNothing -> ()
+                PutUntold -> return untold
+                PutAlways(vs) ->
+                    add_values(&out, vs)
+                    return out
+                PutSometimes(vs) -> add_values(&out, vs)
+        end while
+    end while
+
+    untold
+end last_put
+
+private add_values(out: *Buf[PlacedValue], vs: Buf[PlacedValue]) =
+    for v in vs
+        out.push(v)
+
+// What the statement that `at` leads to gives.
+private put_by_one(w: &Sought, at: Buf[BodyStep]) -> HeldPut
+    val last = at[at.len() - 1]
+    val item = last.items[last.at]
+
+    if (w.gives)(item, at) is Some(vs) then return if vs.is_empty() then PutUntold else PutAlways(vs)
+    if !(w.may)(item) then return PutNothing
+
+    item match
+        TExprStmt(x) -> *x.kind match
+            TIf(cond, yes, no, _) ->
+                val nothing = TBlock(buf(), None, Unit, None)
+
+                if (w.may)(TExprStmt(TExpr(x.span, TIf(cond, nothing, None, Unit)))) then return PutUntold
+
+                val a = put_in_block(w, at, yes)
+                val b = if no is Some(other) then put_in_block(w, at, other) else PutNothing
+
+                either_put(a, b)
+            TBlockExpr(b) -> put_in_block(w, at, b)
+            _ -> PutUntold
+        _ -> PutUntold
+end put_by_one
+
+private either_put(a: HeldPut, b: HeldPut) -> HeldPut
+    var out: Buf[PlacedValue] = buf()
+    var always = true
+
+    a match
+        PutNothing -> always = false
+        PutUntold -> return PutUntold
+        PutAlways(vs) -> add_values(&out, vs)
+        PutSometimes(vs) ->
+            add_values(&out, vs)
+            always = false
+
+    b match
+        PutNothing -> always = false
+        PutUntold -> return PutUntold
+        PutAlways(vs) -> add_values(&out, vs)
+        PutSometimes(vs) ->
+            add_values(&out, vs)
+            always = false
+
+    if always then PutAlways(out) else if out.is_empty() then PutNothing else PutSometimes(out)
+end either_put
+
+private put_in_block(w: &Sought, at: Buf[BodyStep], b: TBlock) -> HeldPut
+    val items = with_result(b.stmts, b.result)
+    var out: Buf[PlacedValue] = buf()
+    var i = items.len()
+
+    while i > 0
+        i -= 1
+
+        val inner = at.copy()
+
+        inner.push(BodyStep(items, i, false))
+
+        put_by_one(w, inner) match
+            PutNothing -> ()
+            PutUntold -> return PutUntold
+            PutAlways(vs) ->
+                add_values(&out, vs)
+                return PutAlways(out)
+            PutSometimes(vs) -> add_values(&out, vs)
+    end while
+
+    if out.is_empty() then PutNothing else PutSometimes(out)
+end put_in_block
+
+private no_values() -> Buf[PlacedValue] = buf()
+
+one_value(e: TExpr, at: Buf[BodyStep]) -> Buf[PlacedValue]
+    var out: Buf[PlacedValue] = buf()
+
+    out.push(PlacedValue(e, at))
+    out
+end one_value
+
+// -- what a field holds --
+
+// The pointer that what a field is taken of is reached through; none where that is held in place.
+led_through(r: TExpr) -> Option[TExpr]
+    if pointee(texpr_type(r)).is_some() then return Some(r)
+
+    *r.kind match
+        TDeref(op, _) -> Some(op)
+        _ -> None
+end led_through
+
+// The object a pointer of a body leads to where `at` leads.
+object_at(cx: &KeepsCx, f: TFunc, at: Buf[BodyStep], e: TExpr) -> Option[HeldObject] = object_in(own_scope(cx, f, at), e, 0)
+
+// Every value that the field `k` of what the pointer `r` points at may have been given last where `at` leads; none where
+// that is not told.
+field_values(cx: &KeepsCx, f: TFunc, at: Buf[BodyStep], r: TExpr, k: int) -> Buf[PlacedValue]
+    val of = pointee(texpr_type(r))
+
+    if of.is_none() then return no_values()
+
+    object_at(cx, f, at, r) match
+        Some(o) -> values_of(cx, f, at, o, type_key(of.unwrap()), k, true, 0)
+        None -> no_values()
+end field_values
+
+// The same of an object, by the type its fields are known by; -1 is all of it. `reads` says whether what a statement
+// between runs is read for which object it writes, or any write of such a field will do.
+private values_of(cx: &KeepsCx, f: TFunc, at: Buf[BodyStep], o: HeldObject, holder: string, k: int, reads: bool, depth: int) -> Buf[PlacedValue]
+    var fields: Buf[usize] = buf()
+
+    if k >= 0 then fields.push(usize(k))
+
+    val keys = keys_of((holder, fields))
+
+    if depth > HeldDeep || exposed(cx, keys, holder) then return no_values()
+
+    val target = HeldTarget(o, keys)
+    val may = (s: TStmt) -> stmt_writes(cx, s, keys) && (!reads || body_writes(own_scope(cx, f, buf()), one_stmt(s), target, buf()))
+
+    // An object that is made in the statement it is read in.
+    if !at.is_empty() && o.born != 0 && stmt_id(at[at.len() - 1].items[at[at.len() - 1].at]) == o.born
+        return if may(at[at.len() - 1].items[at[at.len() - 1].at]) then no_values() else made_with(o, k)
+
+    last_put(Sought(may, (s, here) ->
+        if o.born != 0 && stmt_id(s) == o.born then return Some(made_with(o, k))
+
+        if as_store(s) is Some(st)
+            val is_it = field_of_place(st.0) == Some((holder, fields)) && o.name != "" && (base_pointer(st.0, false) match
+                Some(b) -> object_in(own_scope(cx, f, here), b, depth + 1) match
+                    Some(p) -> p.name == o.name
+                    None -> false
+                None -> false)
+
+            if !is_it then return None
+
+            // The value may itself give the field another before it is stored.
+            return if may(TExprStmt(st.1)) then Some(no_values()) else Some(one_value(st.1, here))
+        end if
+
+        if reads && stmt_writes(cx, s, keys) then aimed_by_call(cx, f, s, here, o, holder, fields) else None), at)
+end values_of
+
+private one_stmt(s: TStmt) -> Buf[TStmt]
+    var out: Buf[TStmt] = buf()
+
+    out.push(s)
+    out
+end one_stmt
+
+// What an object was made with, in its field or as a whole.
+private made_with(o: HeldObject, k: int) -> Buf[PlacedValue]
+    if o.made.is_none() then return no_values()
+    if k < 0 then return one_value(o.made.unwrap(), o.at)
+
+    *o.made.unwrap().kind match
+        TStructNew(_, args) -> if usize(k) < args.len() then one_value(args[usize(k)], o.at) else no_values()
+        _ -> no_values()
+end made_with
+
+// The address of module storage that a call is certain to leave in the field.
+private aimed_by_call(cx: &KeepsCx, f: TFunc, s: TStmt, at: Buf[BodyStep], o: HeldObject, holder: string, fields: Buf[usize]) -> Option[Buf[PlacedValue]]
+    var out: Buf[PlacedValue] = buf()
+
+    if o.name == "" then return None
+
+    for a in nested_aims(cx, f, s, at)
+        if field_of_place(a.place) != Some((holder, fields)) then continue
+
+        for r in a.read
+            if exposed(cx, r.keys, holder_of(r.keys)) then return None
+
+        // What it was handed, by the first name for that.
+        val named = object_in(own_scope(cx, f, at), TExpr(a.place.span, TLoad(a.local, texpr_type(base_pointer(a.place, false).unwrap()))), 0)
+
+        if named.is_none() || named.unwrap().name != o.name then continue
+
+        out.push(PlacedValue(a.value, at))
+    end for
+
+    if out.len() == 1 then Some(out) else None
+end aimed_by_call
+
+// The type a field is of, out of what a write of it is known by.
+private holder_of(keys: Buf[string]) -> string
+    val whole = keys[keys.len() - 1]
+
+    if whole.starts_with("f:") && whole.ends_with(".") then whole[2..<whole.len - 1] else ""
+end holder_of
+
+// -- which object, and which value --
+
+private own_scope(cx: &KeepsCx, f: TFunc, at: Buf[BodyStep]) -> &HeldScope = HeldScope(cx, f, f, true, at, map())
+
+// The same body, where a node of it is.
+private scope_at(sc: &HeldScope, id: usize) -> &HeldScope =
+    if sc.own then HeldScope(sc.cx, sc.asks, sc.f, true, steps_to(sc.f, id), sc.binds) else sc
+
+// The scope in which a value of the body that asks is worked out.
+private scope_of(sc: &HeldScope, at: Buf[BodyStep]) -> &HeldScope = own_scope(sc.cx, sc.asks, at)
+
+// The blocks on the way to a local's declaration, before the place that `at` leads to; none where it is not there.
+private declared_at(at: Buf[BodyStep], name: string) -> Buf[BodyStep]
+    var level = at.len()
+
+    while level > 0
+        level -= 1
+
+        var i = at[level].at
+
+        while i > 0
+            i -= 1
+
+            if at[level].items[i] is TVarDecl(n, _, _, _) && n == name then return up_to(at, level, i)
+        end while
+    end while
+
+    buf()
+end declared_at
+
+// What a settled local was declared with, and the scope that is worked out in.
+private declared(sc: &HeldScope, name: string) -> Option[(&HeldScope, TExpr)]
+    val init = settled_vals(sc.cx, sc.f).get(name)
+
+    if init.is_none() then return None
+    if !sc.own then return Some((sc, init.unwrap()))
+
+    val at = declared_at(sc.at, name)
+
+    if at.is_empty() then None else Some((HeldScope(sc.cx, sc.asks, sc.f, true, at, sc.binds), init.unwrap()))
+end declared
+
+private object_from(sc: &HeldScope, origin: HeldOrigin, made: Option[TExpr]) -> HeldObject
+    if !sc.own || sc.at.is_empty() then return HeldObject("", origin, None, buf(), 0, "")
+
+    val last = sc.at[sc.at.len() - 1]
+
+    HeldObject("", origin, made, sc.at, stmt_id(last.items[last.at]), "")
+end object_from
+
+private object_in(sc: &HeldScope, e: TExpr, depth: int) -> Option[HeldObject]
+    if depth > HeldDeep then return None
+
+    *e.kind match
+        TLoad(name, ty) ->
+            if sc.binds.get(name) is Some(b) then return b.object
+            if pointee(ty).is_none() && erased_trait(ty).is_none() then return None
+
+            if declared(sc, name) is Some(d)
+                val o = object_in(d.0, d.1, depth + 1)
+
+                if !sc.own then return o
+
+                return o match
+                    Some(x) -> if x.name != "" then o else Some(HeldObject(name, x.origin, x.made, x.at, x.born, x.own))
+                    None -> Some(HeldObject(name, OUnknown, None, buf(), 0, ""))
+            end if
+
+            if !sc.own then return None
+
+            for k in 0..<sc.f.params.len()
+                if sc.f.params[k].0 == name && plain_param(sc.f, k) && !closure_assigns(sc.cx, sc.f, name)
+                    return Some(HeldObject(name, OGiven, None, buf(), 0, ""))
+
+            None
+        TBox(v, _) -> Some(object_from(sc, OMade(node_id(e)), Some(v)))
+        TCall(name, _, _, _) -> if answers_new_box(sc.cx, name) then Some(object_from(sc, OMade(node_id(e)), None)) else None
+        TErase(v, _, _) -> object_in(sc, v, depth + 1).map((o) ->
+            HeldObject(o.name, o.origin, o.made, o.at, o.born, if o.own != "" then o.own else erased_from(v).unwrap_or("")))
+        TAddrOf(place, _) ->
+            if *place.kind is TDeref(op, _) then return object_in(sc, op, depth + 1)
+            if in_module(place) then return Some(object_from(sc, OModule, None))
+            if in_local(place) then return Some(object_from(sc, OFrame, None))
+
+            None
+        TField(_, _, _) -> field_read(sc, e, depth) match
+            Some(v) -> object_in(scope_of(sc, v.at), v.e, depth + 1)
+            None -> None
+        _ -> None
+end object_in
+
+// The one value a field was given last, in the terms of the body that asks.
+private field_read(sc: &HeldScope, e: TExpr, depth: int) -> Option[PlacedValue]
+    if depth > HeldDeep then return None
+
+    *e.kind match
+        TField(r, k, _) -> led_through(r) match
+            Some(p) ->
+                val o = object_in(sc, p, depth + 1)
+
+                if o.is_none() then return None
+
+                val vs = values_of(sc.cx, sc.asks, sc.at, o.unwrap(), type_key(pointee(texpr_type(p)).unwrap()), k, false, depth + 1)
+
+                if vs.len() == 1 then Some(vs[0]) else None
+            None -> value_in(sc, r, depth + 1) match
+                Some(v) -> *v.e.kind match
+                    TStructNew(_, args) -> if usize(k) < args.len() then Some(PlacedValue(args[usize(k)], v.at)) else None
+                    _ -> None
+                None -> None
+        _ -> None
+end field_read
+
+// A struct or an enum that is held in place, as it was written out.
+private value_in(sc: &HeldScope, e: TExpr, depth: int) -> Option[PlacedValue]
+    if depth > HeldDeep then return None
+
+    *e.kind match
+        TStructNew(_, _) -> if sc.own then Some(PlacedValue(e, sc.at)) else None
+        TEnumNew(_, _, _) -> if sc.own then Some(PlacedValue(e, sc.at)) else None
+        TLoad(name, ty) ->
+            if sc.binds.get(name) is Some(b) then return b.value
+
+            // A field of a local that is the struct itself may be written with nothing to say so.
+            if !is_enum_type(ty) then return None
+
+            declared(sc, name) match
+                Some(d) -> value_in(d.0, d.1, depth + 1)
+                None -> None
+        TField(_, _, _) -> field_read(sc, e, depth) match
+            Some(v) -> value_in(scope_of(sc, v.at), v.e, depth + 1)
+            None -> None
+        TDeref(op, ty) ->
+            if !is_enum_type(ty) then return None
+
+            val o = object_in(sc, op, depth + 1)
+
+            if o.is_none() then return None
+
+            val vs = values_of(sc.cx, sc.asks, sc.at, o.unwrap(), type_key(ty), -1, false, depth + 1)
+
+            if vs.len() == 1 then value_in(scope_of(sc, vs[0].at), vs[0].e, depth + 1) else None
+        _ -> None
+end value_in
+
+private is_enum_type(t: Type) -> bool = t match
+    Enum(_) -> true
+    _ -> false
+
+private bool_in(sc: &HeldScope, e: TExpr, depth: int) -> Option[bool]
+    if depth > HeldDeep then return None
+
+    *e.kind match
+        TBoolLit(b) -> Some(b)
+        TUnary(op, x, _) -> if op == "!" then bool_in(sc, x, depth + 1).map((b) -> !b) else None
+        TLoad(name, _) ->
+            if sc.binds.get(name) is Some(b) then return b.known
+
+            settled_vals(sc.cx, sc.f).get(name) match
+                Some(init) -> bool_in(sc, init, depth + 1)
+                None -> None
+        _ -> None
+end bool_in
+
+// -- which objects a statement writes --
+
+// Whether two objects are certain not to be one.
+private apart(a: HeldObject, b: HeldObject) -> bool = (a.origin, b.origin) match
+    (OMade(x), OMade(y)) -> x != y
+    (OMade(_), OUnknown) | (OUnknown, OMade(_)) -> false
+    (OMade(_), _) | (_, OMade(_)) -> true
+    (OFrame, OGiven) | (OGiven, OFrame) -> true
+    (OFrame, OModule) | (OModule, OFrame) -> true
+    _ -> false
+
+private struct HeldDone
+    places: Buf[TExpr]
+    calls: Buf[TExpr]
+    lost: bool
+end HeldDone
+
+// Whether statements of a body, or what they call, may write the field of the object: every write of such a field that
+// they come to is taken to be done, and is of another object only where that is certain.
+private body_writes(sc: &HeldScope, stmts: Buf[TStmt], t: HeldTarget, within: Buf[string]) -> bool
+    if within.len() > HeldCalls then return true
+
+    val dead = never_run(sc, stmts)
+    val done: &HeldDone = HeldDone(buf(), buf(), false)
+    val note = (place: TExpr, lent: bool) -> field_of_place(place) match
+        Some(at) -> if !(lent && at.1.is_empty()) && !dead.has(node_id(place)) then done.places.push(place)
+        None -> ()
+
+    walk_stmts(stmts, TWalk(false, x -> *x.kind match
+        TStore(place, _, _, _) -> note(place, false)
+        TUpdate(place, _, _, _, _, _, _) -> note(place, false)
+        TIncDec(place, _, _, _, _) -> note(place, false)
+        TAddrOf(place, _) -> note(place, true)
+        TCall(_, _, _, _) | TVCall(_, _, _, _, _) | TCallPtr(_, _, _, _) -> if !dead.has(node_id(x)) then done.calls.push(x)
+        TAwait(_, _) | TBlockOn(_, _) | TStep(_, _) -> if !dead.has(node_id(x)) then done.calls.push(x)
+        _ -> (), w -> note(w.place, false), s -> s match
+            TRefDecl(_, _, place) -> note(place, true)
+            TAsm(_, _, _, _) -> done.lost = true
+            _ -> ()))
+
+    if done.lost then return true
+
+    for p in done.places
+        if !places_key(p, t.keys) then continue
+
+        val base = base_pointer(p, true)
+
+        if base.is_none() then return true
+
+        object_in(scope_at(sc, node_id(p)), base.unwrap(), 0) match
+            Some(o) -> if !apart(o, t.object) then return true
+            None -> return true
+    end for
+
+    for c in done.calls
+        if call_writes(sc, c, t, within) then return true
+
+    false
+end body_writes
+
+private places_key(p: TExpr, keys: Buf[string]) -> bool = holds_string(keys, written_key(field_of_place(p).unwrap()))
+
+private call_writes(sc: &HeldScope, c: TExpr, t: HeldTarget, within: Buf[string]) -> bool
+    val cx = sc.cx
+
+    *c.kind match
+        TCall(name, args, _, _) -> may_write(cx, name, t.keys) && callee_writes(sc, c, name, args, t, within)
+        TVCall(recv, slot, given, _, _) ->
+            if !unnamed_write(cx, t.keys) then return false
+            if calls_closure(recv) then return true
+
+            val o = object_in(scope_at(sc, node_id(c)), recv, 0)
+            val bodies = landing_as(cx, recv, slot, if o is Some(x) then x.own else "")
+
+            if bodies.is_empty() then return true
+
+            for name in bodies
+                if may_write(cx, name, t.keys) && callee_writes(sc, c, name, with_receiver(recv, given), t, within) then return true
+
+            false
+        _ -> unnamed_write(cx, t.keys)
+end call_writes
+
+private callee_writes(sc: &HeldScope, c: TExpr, name: string, args: Buf[TExpr], t: HeldTarget, within: Buf[string]) -> bool
+    val found = sc.cx.find(name)
+
+    if found.is_none() || holds_string(within, name) then return true
+
+    val g = found.unwrap()
+
+    // The locals of the body that asks are told from a callee's by the body.
+    if g.marks.is_async() || g.name == sc.asks.name then return true
+
+    val here = scope_at(sc, node_id(c))
+    val inner: &HeldScope = HeldScope(sc.cx, sc.asks, g, false, here.at, map())
+
+    for k in 0..<args.len()
+        if k >= g.params.len() then return true
+        if !plain_param(g, k) || closure_assigns(sc.cx, g, g.params[k].0) then continue
+
+        inner.binds.put(g.params[k].0, HeldBound(object_in(here, args[k], 0), value_in(here, args[k], 0), bool_in(here, args[k], 0)))
+    end for
+
+    val more = within.copy()
+
+    more.push(name)
+    body_writes(inner, with_result(g.body.stmts, g.body.result), t, more)
+end callee_writes
+
+// -- what is certain not to run --
+
+// The nodes of the branches and arms that are not taken, for a condition that is plainly one or the other and an enum that
+// was made as another variant. The names a pattern gives what one was made with are put in the scope.
+private never_run(sc: &HeldScope, stmts: Buf[TStmt]) -> Map[usize, bool]
+    val dead: Map[usize, bool] = map()
+
+    walk_stmts(stmts, expr_walk(false, x ->
+        if !dead.has(node_id(x))
+            *x.kind match
+                TIf(cond, yes, no, _) ->
+                    cond_in(sc, x, cond) match
+                        Some(true) -> if no is Some(b) then mark_dead(dead, b)
+                        Some(false) -> mark_dead(dead, yes)
+                        None -> ()
+                TMatch(subject, arms, _) ->
+                    if value_in(scope_at(sc, node_id(x)), subject, 0) is Some(v) && *v.e.kind is TEnumNew(_, variant, args)
+                        for a in arms
+                            if other_variant(a.patterns, variant.name) then mark_dead(dead, a.body)
+                            else if a.patterns.len() == 1 then bind_parts(sc, a.patterns[0], args, v.at)
+                    end if
+                _ -> ()
+        end if))
+
+    dead
+end never_run
+
+// Whether a condition is known: false where any of its terms is, and true where all are.
+private cond_in(sc: &HeldScope, x: TExpr, terms: Buf[TCondTerm]) -> Option[bool]
+    var all = true
+
+    for term in terms
+        val known = term match
+            TCondTest(e) -> bool_in(sc, e, 0)
+            TCondIs(subject, patterns, negated) ->
+                val v = value_in(scope_at(sc, node_id(x)), subject, 0)
+                var out: Option[bool] = None
+
+                if v is Some(p) && *p.e.kind is TEnumNew(_, variant, args)
+                    if other_variant(patterns, variant.name) then out = Some(negated)
+                    else if patterns.len() == 1 then bind_parts(sc, patterns[0], args, p.at)
+                end if
+
+                out
+
+        known match
+            Some(false) -> return Some(false)
+            Some(true) -> ()
+            None -> all = false
+    end for
+
+    if all then Some(true) else None
+end cond_in
+
+private other_variant(patterns: Buf[TPattern], variant: string) -> bool
+    for p in patterns
+        p match
+            TVariantPattern(_, v, _) -> if v.name == variant then return false
+            _ -> return false
+
+    true
+end other_variant
+
+private bind_parts(sc: &HeldScope, p: TPattern, args: Buf[TExpr], at: Buf[BodyStep])
+    val made = scope_of(sc, at)
+
+    p match
+        TVariantPattern(_, _, parts) ->
+            for k in 0..<parts.len()
+                if k < args.len() && parts[k] is TBindPattern(name, _)
+                    sc.binds.put(name, HeldBound(object_in(made, args[k], 0), value_in(made, args[k], 0), bool_in(made, args[k], 0)))
+        _ -> ()
+end bind_parts
+
+private mark_dead(dead: Map[usize, bool], b: TBlock) =
+    walk_stmts(with_result(b.stmts, b.result), TWalk(false, x -> dead.put(node_id(x), true), w -> dead.put(node_id(w.place), true), s -> ()))
+
+// -- what may be written with nothing to say so --
+
+// What the whole program does that no statement shows: the fields whose addresses are taken, the types whose storage is
+// read as another, the bodies an operator, a conversion or a destructor runs, those whose addresses are taken, and those of
+// them that code outside may call.
+struct Unshown
+    lent: Map[string, bool] = map()
+    recast: Map[string, bool] = map()
+    hidden: Map[string, bool] = map()
+    addressed: Map[string, bool] = map()
+    outside: Map[string, bool] = map()
+end Unshown
+
+unshown(cx: &KeepsCx) -> &Unshown
+    if cx.parked.unshown is Some(known) then return known
+
+    val out: &Unshown = Unshown()
+    val fx = cx.an.field_paths.unwrap()
+    val called_out: &Counted = Counted(0)
+    val lend = (place: TExpr) -> if field_of_place(place) is Some(at) && !at.1.is_empty() then out.lent.put(written_key(at), true)
+    val recast = (e: TExpr) -> if pointee(texpr_type(e)) is Some(t) then out.recast.put(type_key(t), true)
+
+    for (_, name) in fx.drops
+        out.hidden.put(name, true)
+
+    for f in cx.funcs
+        walk_block_stmts(f.body, TWalk(false, x ->
+            for h in fpa_hidden_calls(fx, x)
+                if *h.kind is TCall(name, _, _, _) then out.hidden.put(name, true) else out.hidden.put("", true)
+
+            *x.kind match
+                TAddrOf(place, _) -> lend(place)
+                TCast(e, _) -> recast(e)
+                TViewAs(e, _) -> recast(e)
+                TConstView(e, _) -> recast(e)
+                TIndex(e, _, _) -> recast(e)
+                TSlice(e, _, _, _, _) -> recast(e)
+                TFuncAddr(n, _, _) -> out.addressed.put(n, true)
+                TCall(name, args, _, _) ->
+                    if cx.find(name).is_none()
+                        for a in args
+                            recast(a)
+                            if is_function_pointer(texpr_type(a)) then called_out.n = called_out.n + 1
+                    end if
+                _ -> (), w -> if w.dispatch is Some(d) then out.hidden.put(d.name, true), s -> s match
+                    TRefDecl(_, _, place) -> lend(place)
+                    _ -> ()))
+
+    if called_out.n > 0
+        for (n, _) in out.addressed
+            out.outside.put(n, true)
+
+    cx.parked.unshown = Some(out)
+    out
+end unshown
+
+private is_function_pointer(t: Type) -> bool = t match
+    CFn(_, _, _) -> true
+    _ -> false
+
+private exposed(cx: &KeepsCx, keys: Buf[string], holder: string) -> bool
+    val key = s"? ${keys[0]}"
+
+    if cx.parked.told.get(key) is Some(known) then return known
+
+    val u = unshown(cx)
+    var out = u.lent.has(keys[0]) || u.recast.has(holder) || u.hidden.has("") && unnamed_write(cx, keys)
+
+    for (name, _) in u.hidden
+        if !out && may_write(cx, name, keys) then
+            out = true
+
+    for (name, _) in u.outside
+        if !out && may_write(cx, name, keys) then out = true
+
+    cx.parked.told.put(key, out)
+    out
+end exposed

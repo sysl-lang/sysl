@@ -24,6 +24,9 @@ struct ParkedAt
     // What each body writes and calls, by its name, and the answers to `may_write`.
     touches: Map[string, &Touches] = map()
     told: Map[string, bool] = map()
+
+    // What the program writes with nothing to say so (`keeps_held.sysl`).
+    unshown: Option[&Unshown] = None
 end ParkedAt
 
 // A field of the object that `slot`, a module variable or a field of one, holds, and the address it is given.
@@ -50,7 +53,7 @@ end Touches
 
 // -- what is written --
 
-private written_key(at: (string, Buf[usize])) -> string =
+written_key(at: (string, Buf[usize])) -> string =
     if at.1.is_empty() then s"f:${at.0}." else s"f:${at.0}.${at.1[0]}"
 
 private note_place(t: &Touches, place: TExpr, lent: bool)
@@ -105,7 +108,7 @@ private touches_any(cx: &KeepsCx, t: &Touches, keys: Buf[string]) -> bool
     t.unnamed && unnamed_write(cx, keys)
 end touches_any
 
-private unnamed_write(cx: &KeepsCx, keys: Buf[string]) -> bool
+unnamed_write(cx: &KeepsCx, keys: Buf[string]) -> bool
     val key = s"* ${keys[0]}"
 
     if cx.parked.told.get(key) is Some(known) then return known
@@ -119,7 +122,7 @@ private unnamed_write(cx: &KeepsCx, keys: Buf[string]) -> bool
     out
 end unnamed_write
 
-private may_write(cx: &KeepsCx, name: string, keys: Buf[string]) -> bool
+may_write(cx: &KeepsCx, name: string, keys: Buf[string]) -> bool
     val key = s"$name ${keys[0]}"
 
     if cx.parked.told.get(key) is Some(known) then return known
@@ -176,7 +179,7 @@ private symbol_key(symbol: string) -> Buf[string] = one_name(s"g:$symbol")
 // -- what is pointed at module storage in the object a module variable holds --
 
 // The module variable a place is in, reached through no pointer, and the place written out; none for an element.
-private module_slot(place: TExpr) -> Option[(string, string)] = *place.kind match
+module_slot(place: TExpr) -> Option[(string, string)] = *place.kind match
     TGlobal(symbol, _, _) -> Some((symbol, symbol))
     TField(r, k, _) -> if pointee(texpr_type(r)).is_some() then None else module_slot(r).map((at) -> (at.0, s"${at.1}.$k"))
     _ -> None
@@ -217,10 +220,22 @@ address_taken(cx: &KeepsCx, f: TFunc, binds: Map[string, Meant], e: TExpr, depth
             if !answers_module(cx, name, 1) then return None
 
             cx.find(name) match
-                Some(g) -> address_taken(cx, g, map(), ways_answered(g)[0].value, depth + 1)
+                Some(g) -> any_way_taken(cx, g, ways_answered(g), 0, depth + 1)
                 None -> None
         _ -> None
 end address_taken
+
+// The one of each way a function answers, as a choice between them where there are several.
+private any_way_taken(cx: &KeepsCx, g: TFunc, ways: Buf[WayOut], i: usize, depth: int) -> Option[TExpr]
+    val one = address_taken(cx, g, map(), ways[i].value, depth)
+
+    if one.is_none() || i + 1 == ways.len() then return one
+
+    any_way_taken(cx, g, ways, i + 1, depth).map((rest) ->
+        TExpr(rest.span, TIf(buf(), block_of(one.unwrap()), Some(block_of(rest)), texpr_type(rest))))
+end any_way_taken
+
+private block_of(e: TExpr) -> TBlock = TBlock(buf(), Some(e), texpr_type(e), None)
 
 private aims_in(cx: &KeepsCx, f: TFunc, items: Buf[TStmt], binds: Map[string, Meant], depth: int) -> Buf[LedField]
     var out: Buf[LedField] = buf()
@@ -508,7 +523,7 @@ private first_name(cx: &KeepsCx, f: TFunc, name: string) -> string
 end first_name
 
 // Whether a name holds one value for as long as the body runs.
-private first_settled(cx: &KeepsCx, f: TFunc, name: string) -> bool
+first_settled(cx: &KeepsCx, f: TFunc, name: string) -> bool
     if settled_vals(cx, f).has(name) then return true
 
     for k in 0..<f.params.len()
