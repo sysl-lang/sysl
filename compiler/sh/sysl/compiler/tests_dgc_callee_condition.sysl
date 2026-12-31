@@ -1,0 +1,247 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.cstring
+
+private extern "setenv" dgc_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" dgc_c_unsetenv(name: *u8) -> int
+
+// **A raw pointer into an array literal, stored through a pointer that a callee may have left at module storage in an
+// object inside the one it was handed** (`keeps_nested.sysl`): `aim_if(n, c)`, `n.aim_loop(2)`, or `n.m = Mid(l)` before
+// `n.aim()`. `reference/memory.md § A borrowed pointer cannot escape` is the specification.
+//
+// The axes: **what the store in the callee is under** (an 'if', an early 'return', a 'match' on a number, each loop, one in
+// another, a deeper callee, a branch whose other gives a node) x **what the body gave the field on the way** (another
+// object, the same again, one inside it, more than once) x **what makes it no hole** (the call says the condition is false
+// or the loop has no turn; the pointer put back after it, here or in the callee; another object reached; the store in module
+// storage taken back).
+//
+// `l.far` is the frame's own `near` in each before the callee is called, so that only what the callee does is refused.
+
+private val dgc_prelude = raw"""
+    import sysl.raw.ptr_cast
+
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    extern "malloc" c_malloc(n: usize) -> *u8
+
+    var pooled: Head = Head(null, 1)
+
+    node() -> *Head
+        val p = ptr_cast[*Head](c_malloc(16))
+
+        p.next = null
+        p.word = 7
+        p
+
+    apart() -> &Pair = Pair(null, null)
+
+    struct Mid
+        l: &Pair
+
+    struct Nest
+        m: &Mid
+
+        aim(&self) = self.m.l.far = &pooled
+
+        aim_unless(&self, c: bool)
+            if c then return
+
+            self.m.l.far = &pooled
+
+        aim_loop(&self, k: int)
+            for i in 0..<k
+                self.m.l.far = &pooled
+
+        aim_while(&self, k: int)
+            var i = 0
+
+            while i < k
+                i += 1
+                self.m.l.far = &pooled
+
+        aim_forever(&self)
+            loop
+                self.m.l.far = &pooled
+                break
+
+        aim_or_node(&self, c: bool) =
+            if c then self.m.l.far = &pooled else self.m.l.far = node()
+
+        aim_match(&self, k: int) = k match
+            1 -> self.m.l.far = &pooled
+            _ -> ()
+
+        aim_fresh(&self, k: int)
+            for i in 0..<k
+                self.m = Mid(apart())
+                self.m.l.far = &pooled
+
+        aim_deep_if(&self, c: bool)
+            if c
+                for i in 0..<2
+                    if i == 1 then self.aim()
+
+        aim_by_local(&self, c: bool)
+            val l = self.m.l
+
+            if c then l.far = &pooled
+
+    aim_if(n: &Nest, c: bool) =
+        if c then n.m.l.far = &pooled
+
+    aim_two(n: &Nest, c: bool)
+        aim_if(n, c)
+
+    refill(n: &Nest) = n.m = Mid(apart())
+
+    """
+
+private val dgc_pair = "    var home: []Head = [Head(null, 5); 4]\n    var near = Head(null, 2)\n    val l: &Pair = Pair(null, &near)\n"
+private val dgc_nest = "    val n: &Nest = Nest(Mid(l))\n"
+private val dgc_away = "    val n: &Nest = Nest(Mid(apart()))\n"
+
+private struct DgcRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private dgc_run(text: string, level: string) -> DgcRun
+    val root = make_temp_dir("sysl-dgc").unwrap()
+
+    write_text(s"$root/main.sysl", dgc_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    dgc_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    dgc_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return DgcRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> DgcRun(false, "could not be started", hooks)
+        Ok(o) -> DgcRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end dgc_run
+
+// Each is refused in the words of the store.
+private dgc_refused(bodies: []const string)
+    if xvr_no_library() then return
+
+    for body in bodies
+        val text = "run()\n" + dgc_pair + body + "    l.far.next = &home[0]\nmain() = run()\n"
+        val got = dgc_run(text, "0")
+        val said = "'&home[0]' is the address of an array literal in 'run', and it is stored in 'l.far.next', which " +
+            "'run' cannot show is its own storage — store the value itself, or storage that lasts"
+
+        assert(!got.ok && got.out.contains(said), text + got.out)
+    end for
+end dgc_refused
+
+// Each is a correct program: run at both ends of the optimizer under AddressSanitizer, with the instrumentation in the
+// binary. `near` is what the pointer is stored through.
+private dgc_sound(bodies: []const string)
+    if xvr_no_library() then return
+
+    var text = ""
+    var calls = ""
+    var want = ""
+
+    for i in 0..<bodies.len
+        text = text + s"run$i()\n" + dgc_pair + bodies[i] + "    l.far.next = &home[0]\n    println(near.next.word)\n\n"
+        calls = calls + s"    run$i()\n"
+        want = want + "5\n"
+    end for
+
+    for level in ["0", DefaultOptimization]
+        val got = dgc_run(text + "main()\n" + calls + "    println(pooled.next == null)\n", level)
+
+        assert(got.ok, s"-O$level: $text${got.out}")
+        assert_eq(got.out, want + "true\n", s"-O$level: $text")
+        assert(got.hooks > 0, s"-O$level: not instrumented")
+    end for
+end dgc_sound
+
+// -- what is refused --
+
+@test("a pointer a callee may have left at module storage under a condition is stored through no more than one it did")
+dgc_condition() =
+    dgc_refused([dgc_nest + "    aim_if(n, home[0].word == 5)\n", dgc_nest + "    aim_two(n, home[0].word == 5)\n",
+                 dgc_nest + "    n.aim_unless(home[0].word == 9)\n", dgc_nest + "    aim_if(n, true)\n",
+                 dgc_nest + "    n.aim_match(int(home.len) - 3)\n", dgc_nest + "    n.aim_match(1)\n",
+                 dgc_nest + "    n.aim_or_node(home[0].word == 5)\n", dgc_nest + "    n.aim_by_local(home[0].word == 5)\n"])
+
+@test("and so in a loop, whichever it is, and under a condition in one")
+dgc_loop() =
+    dgc_refused([dgc_nest + "    n.aim_loop(2)\n", dgc_nest + "    n.aim_while(2)\n", dgc_nest + "    n.aim_forever()\n",
+                 dgc_nest + "    n.aim_deep_if(home[0].word == 5)\n"])
+
+@test("and so where the body gave a field on the way the object after what holds it was made")
+dgc_given() =
+    dgc_refused([dgc_away + "    n.m = Mid(l)\n    n.aim()\n", dgc_away + "    n.m = Mid(l)\n    n.aim_loop(2)\n",
+                 dgc_nest + "    n.m = Mid(apart())\n    n.m = Mid(l)\n    n.aim()\n",
+                 "    val m: &Mid = Mid(apart())\n    val n: &Nest = Nest(m)\n    m.l = l\n    n.aim()\n",
+                 "    val m: &Mid = Mid(l)\n    val n: &Nest = Nest(m)\n    n.m = m\n    n.aim()\n"])
+
+// -- the neighbours, each a correct program --
+
+@test("a store that the call says is not come to is not taken to be done")
+dgc_not_taken() =
+    dgc_sound([dgc_nest + "    aim_if(n, false)\n", dgc_nest + "    aim_two(n, false)\n", dgc_nest + "    n.aim_unless(true)\n",
+               dgc_nest + "    n.aim_match(2)\n", dgc_nest + "    n.aim_loop(0)\n"])
+
+@test("nor one after which the field is given the frame's own again")
+dgc_put_back() =
+    dgc_sound([dgc_nest + "    aim_if(n, home[0].word == 5)\n    l.far = &near\n",
+               dgc_nest + "    n.aim_loop(2)\n    l.far = &near\n"])
+
+@test("nor one in another object, or in one a callee or the loop put there")
+dgc_other() =
+    dgc_sound([dgc_away + "    aim_if(n, home[0].word == 5)\n    n.aim_loop(2)\n",
+               dgc_nest + "    refill(n)\n    aim_if(n, home[0].word == 5)\n    n.aim_loop(2)\n",
+               dgc_nest + "    n.aim_fresh(2)\n"])
+
+@test("nor one in an object the field no longer holds, does not hold yet, or that another holds")
+dgc_given_other() =
+    dgc_sound([dgc_away + "    n.m = Mid(l)\n    n.m = Mid(apart())\n    n.aim()\n",
+               dgc_away + "    n.aim()\n    n.m = Mid(l)\n",
+               dgc_away + "    val k: &Nest = Nest(Mid(apart()))\n    k.m = Mid(l)\n    n.aim()\n",
+               dgc_away + "    val k = n\n    n.m = Mid(l)\n    k.m = Mid(apart())\n    n.aim()\n",
+               dgc_away + "    n.m = Mid(l)\n    refill(n)\n    n.aim()\n",
+               dgc_away + "    n.m = Mid(l)\n    n.m.l = apart()\n    n.aim()\n"])
+
+@test("nor is the store refused where module storage gives it up before the body leaves")
+dgc_taken_back()
+    if xvr_no_library() then return
+
+    val got = dgc_run("run()\n" + dgc_pair + dgc_nest +
+        "    n.aim_loop(2)\n    l.far.next = &home[0]\n    println(pooled.next.word)\n    pooled.next = null\n\nmain()\n    run()\n" +
+        "    println(pooled.next == null)\n", "0")
+
+    assert(got.ok, got.out)
+    assert_eq(got.out, "5\ntrue\n")
+    assert(got.hooks > 0, "not instrumented")
+end dgc_taken_back
