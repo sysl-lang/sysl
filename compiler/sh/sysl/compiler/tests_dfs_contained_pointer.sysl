@@ -1,0 +1,294 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.cstring
+
+private extern "setenv" dfs_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" dfs_c_unsetenv(name: *u8) -> int
+
+// **A raw pointer into an array literal, stored through a pointer that was read back out of a container**
+// (`keeps_contained.sysl`): `m.put(1, &pooled)`, `m.get(1).unwrap().next = &home[0]`.
+// `reference/memory.md § A borrowed pointer cannot escape` is the specification.
+//
+// The axes: **the container** (a `Map`, a `Buf` in a `Buf`, up to three deep, a channel, a `Map` of `Buf`s) x **what it
+// holds** (the pointer, a struct or an object with one in a field) x **who put it there** (the body, a callee, a closure)
+// x **how it is read** (`unwrap`, `is Some`, a `match`, a loop, by index, through another name of the buffer) x **how the
+// store is made** (here, by a callee) x **what else is about** (another pointer in the container, or in one beside it; the
+// field given back).
+//
+// Each is refused where nothing but module storage's address was ever put there, and accepted where a pointer made in any
+// other way was. So one is let out still from a container that held a node of the program's own as well, though that one
+// had been replaced.
+
+private val dfs_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.{Map, map}
+    import sysl.raw.ptr_cast
+    import sysl.slices.as_mut_ptr
+    import sysl.threads.channel
+
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    extern "malloc" c_malloc(n: usize) -> *u8
+
+    var pooled: Head = Head(null, 1)
+    var lasting: Head = Head(null, 6)
+    var paired: Pair = Pair(null, null)
+    var nodes: [8]Head = [Head(null, 7); 8]
+    var used: usize = 0
+    var by: []Head = []
+
+    node() -> *Head
+        val p = ptr_cast[*Head](c_malloc(16))
+
+        p.next = null
+        p.word = 7
+        p
+
+    cur() -> *Head = &pooled
+    pick(c: bool) -> *Head = if c then &pooled else node()
+    hang(l: &Pair) = l.far = &pooled
+    link(p: *Head, h: *Head) = p.next = h
+
+    fill(m: &Map[int, *Head]) = m.put(1, &pooled)
+    fill_buf(b: Buf[*Head]) = b.push(&pooled)
+    refill(m: *Map[int, *Head]) = m.put(1, node())
+    refill_cast(p: *u8) = ptr_cast[*Map[int, *Head]](p).put(1, node())
+    run_with(f: *Fn(*u8) -> unit, m: *Map[int, *Head]) = f(ptr_cast[*u8](m))
+
+    clear_pooled() = pooled.next = null
+    clear_first(m: &Map[int, *Head]) = m.get(1).unwrap().next = null
+
+    clear_all(m: &Map[int, *Head]) =
+        for (_, q) in m
+            q.next = null
+
+    trait Gives
+        give(&self) -> *Head
+
+    struct Giver
+        n: int
+
+    impl Gives for Giver
+        give(&self) -> *Head = node()
+
+    """
+
+private val dfs_home = "    var home: []Head = [Head(null, 5); 4]\n"
+
+private struct DfsRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private dfs_run(text: string, level: string) -> DfsRun
+    val root = make_temp_dir("sysl-dfs").unwrap()
+
+    write_text(s"$root/main.sysl", dfs_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    dfs_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    dfs_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return DfsRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> DfsRun(false, "could not be started", hooks)
+        Ok(o) -> DfsRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end dfs_run
+
+// Each body is refused, in the words the store is refused in where it is written to module storage's address. The first of
+// a pair is the body, and the second the place it stores to, or none where a callee stores it.
+private dfs_refused(bodies: []const (string, string))
+    if xvr_no_library() then return
+
+    for (body, place) in bodies
+        val text = "run()\n" + dfs_home + body + "main() = run()\n"
+        val got = dfs_run(text, "0")
+        val said = if place == "" then "&home[0]"
+        else s"'&home[0]' is the address of an array literal in 'run', and it is stored in '$place', which " +
+            "'run' cannot show is its own storage — store the value itself, or storage that lasts"
+
+        assert(!got.ok && got.out.contains(said), text + got.out)
+    end for
+end dfs_refused
+
+// Each body is a correct program that prints a 5: run at both ends of the optimizer under AddressSanitizer, with the
+// instrumentation in the binary. What it leaves in module storage is read after every one of them.
+private dfs_sound(bodies: []const string)
+    if xvr_no_library() then return
+
+    var text = ""
+    var calls = ""
+    var want = ""
+
+    for i in 0..<bodies.len
+        text = text + s"run$i()\n" + dfs_home + bodies[i] + "\n"
+        calls = calls + s"    run$i()\n    if pooled.next != null then println(pooled.next.word)\n    pooled.next = null\n"
+        want = want + "5\n"
+    end for
+
+    for level in ["0", DefaultOptimization]
+        val got = dfs_run(text + "main()\n" + calls, level)
+
+        assert(got.ok, s"-O$level: $text${got.out}")
+        assert_eq(got.out, want, s"-O$level: $text")
+        assert(got.hooks > 0, s"-O$level: not instrumented")
+    end for
+end dfs_sound
+
+private val dfs_map = "    val m: Map[int, *Head] = map()\n"
+private val dfs_got = "    m.get(1).unwrap().next = &home[0]\n"
+private val dfs_say = "    println(m.get(1).unwrap().next.word)\n"
+private val dfs_bufs = "    val bs: Buf[Buf[*Head]] = buf()\n    val b: Buf[*Head] = buf()\n"
+private val dfs_chan = "    var slots: [2]*Head = [null; 2]\n    var ch = channel(slots[..])\n"
+private val dfs_near = "    var near: []Head = [Head(null, 2); 2]\n"
+private val dfs_said = "    println(near[0].next.word)\n"
+
+// -- what is refused --
+
+@test("a pointer read back out of a map is module storage's where nothing else was put there, however it is read")
+dfs_map_read() =
+    dfs_refused([(dfs_map + "    m.put(1, cur())\n" + dfs_got, "m.get(1).unwrap().next"),
+                 (dfs_map + "    m.put(1, &pooled)\n    val q = m.get(1).unwrap()\n    q.next = &home[0]\n", "q.next"),
+                 (dfs_map + "    m.put(1, &pooled)\n    if m.get(1) is Some(q) then q.next = &home[0]\n", "q.next"),
+                 (dfs_map + "    m.put(1, &pooled)\n    m.get(1) match\n        Some(q) -> q.next = &home[0]\n        None -> ()\n",
+                  "q.next"),
+                 (dfs_map + "    m.put(1, &pooled)\n    for (_, q) in m\n        q.next = &home[0]\n", "q.next"),
+                 (dfs_map + "    m.put(1, &pooled)\n    m.put(2, &lasting)\n    m.get(2).unwrap().next = &home[0]\n",
+                  "m.get(2).unwrap().next"),
+                 (dfs_map + "    m.put(1, &nodes[used])\n" + dfs_got, "m.get(1).unwrap().next")])
+
+@test("and so one in a field of what a map holds, and one a callee or a closure put there or stores through")
+dfs_map_held() =
+    dfs_refused([("    val m: Map[int, &Pair] = map()\n    val l: &Pair = Pair(null, null)\n    m.put(1, l)\n    hang(l)\n" +
+                  "    m.get(1).unwrap().far.next = &home[0]\n", "m.get(1).unwrap().far.next"),
+                 ("    val m: Map[int, Pair] = map()\n    m.put(1, Pair(null, &pooled))\n" +
+                  "    m.get(1).unwrap().far.next = &home[0]\n", "m.get(1).unwrap().far.next"),
+                 ("    val m: &Map[int, *Head] = map()\n    fill(m)\n" + dfs_got, "m.get(1).unwrap().next"),
+                 ("    val m: &Map[int, *Head] = map()\n    val f = () -> m.put(1, &pooled)\n    f()\n" + dfs_got,
+                  "m.get(1).unwrap().next"),
+                 (dfs_map + "    m.put(1, &pooled)\n    link(m.get(1).unwrap(), &home[0])\n", ""),
+                 ("    val m: Map[int, Buf[*Head]] = map()\n    val b: Buf[*Head] = buf()\n    b.push(&pooled)\n" +
+                  "    m.put(1, b)\n    m.get(1).unwrap()[0].next = &home[0]\n", "m.get(1).unwrap()[0].next")])
+
+@test("and one read out of a buffer that another holds, by either's name")
+dfs_nested_buffers() =
+    dfs_refused([(dfs_bufs + "    bs.push(b)\n    bs[0].push(cur())\n    b[0].next = &home[0]\n", "b[0].next"),
+                 (dfs_bufs + "    b.push(&pooled)\n    bs.push(b)\n    bs[0][0].next = &home[0]\n", "[0].next"),
+                 ("    val bs: Buf[Buf[*Head]] = buf()\n    bs.push(buf())\n    bs[0].push(&pooled)\n" +
+                  "    bs[0][0].next = &home[0]\n", "[0].next"),
+                 ("    val cs: Buf[Buf[Buf[*Head]]] = buf()\n" + dfs_bufs +
+                  "    cs.push(bs)\n    bs.push(b)\n    cs[0][0].push(&pooled)\n    b[0].next = &home[0]\n", "b[0].next"),
+                 (dfs_bufs + "    bs.push(b)\n    fill_buf(bs[0])\n    b[0].next = &home[0]\n", "b[0].next"),
+                 (dfs_bufs + "    b.push(&pooled)\n    bs.push(b)\n    for c in bs\n        for q in c\n" +
+                  "            q.next = &home[0]\n", "q.next")])
+
+@test("and one received from a channel")
+dfs_channel() =
+    dfs_refused([(dfs_chan + "    ch.send(cur())\n    val q = ch.receive().unwrap()\n    q.next = &home[0]\n", "q.next"),
+                 (dfs_chan + "    ch.send(&pooled)\n    ch.receive().unwrap().next = &home[0]\n", "receive().unwrap().next"),
+                 (dfs_chan + "    ch.try_send(&pooled)\n    if ch.try_receive() is Some(q) then q.next = &home[0]\n", "q.next"),
+                 ("    var slots: [2]Pair = [Pair(null, null); 2]\n    var ch = channel(slots[..])\n" +
+                  "    ch.send(Pair(null, &pooled))\n    ch.receive().unwrap().far.next = &home[0]\n",
+                  "receive().unwrap().far.next")])
+
+@test("a node in another container, or a field given back too early, under a condition or on one way out, does not hide it")
+dfs_not_hidden() =
+    dfs_refused([(dfs_map + "    val o: Map[int, *Head] = map()\n    o.put(1, node())\n    m.put(1, &pooled)\n" +
+                  "    println(o.len())\n" + dfs_got, "m.get(1).unwrap().next"),
+                 (dfs_map + "    m.put(1, &pooled)\n    m.get(1).unwrap().next = null\n" + dfs_got, "m.get(1).unwrap().next"),
+                 (dfs_map + "    m.put(1, &pooled)\n" + dfs_got + "    if home.len > 9 then m.get(1).unwrap().next = null\n",
+                  "m.get(1).unwrap().next"),
+                 (dfs_map + "    m.put(1, &pooled)\n" + dfs_got + "    if home.len < 9 then return\n" +
+                  "    m.get(1).unwrap().next = null\n", "m.get(1).unwrap().next")])
+
+// -- the neighbours, each a correct program --
+
+@test("a node the program allocated, or one of the frame's, is its own to store through, whichever container it was in")
+dfs_own_nodes() =
+    dfs_sound([dfs_map + "    m.put(1, node())\n" + dfs_got + dfs_say,
+               dfs_map + "    m.put(1, node())\n    link(m.get(1).unwrap(), &home[0])\n" + dfs_say,
+               dfs_near + dfs_map + "    m.put(1, &near[0])\n" + dfs_got + dfs_said,
+               dfs_bufs + "    bs.push(b)\n    bs[0].push(node())\n    b[0].next = &home[0]\n    println(b[0].next.word)\n",
+               dfs_near + dfs_bufs + "    bs.push(b)\n    bs[0].push(&near[0])\n    b[0].next = &home[0]\n" + dfs_said,
+               dfs_chan + "    ch.send(node())\n    val q = ch.receive().unwrap()\n    q.next = &home[0]\n" +
+               "    println(q.next.word)\n"])
+
+@test("and so where module storage's address is beside it, in the container or in one it was moved from")
+dfs_mixed() =
+    dfs_sound([dfs_map + "    m.put(2, &pooled)\n    m.put(1, node())\n" + dfs_got + dfs_say,
+               dfs_near + dfs_map + "    m.put(2, &pooled)\n    m.put(1, &near[0])\n" + dfs_got + dfs_said,
+               dfs_near + dfs_map + "    m.put(2, &pooled)\n    m.put(1, as_mut_ptr(near))\n" + dfs_got + dfs_said,
+               dfs_map + "    m.put(1, pick(home.len > 9))\n" + dfs_got + dfs_say,
+               dfs_map + "    val o: Map[int, *Head] = map()\n    o.put(1, node())\n    m.put(1, &pooled)\n" +
+               "    m.put(1, o.get(1).unwrap())\n" + dfs_got + dfs_say,
+               dfs_bufs + "    val c: Buf[*Head] = buf()\n    bs.push(b)\n    bs.push(c)\n    bs[0].push(&pooled)\n" +
+               "    bs[1].push(node())\n    c[0].next = &home[0]\n    println(c[0].next.word)\n",
+               dfs_near + "    val b: Buf[Pair] = buf()\n    b.push(Pair(&near[0], &pooled))\n    b[0].near.next = &home[0]\n" +
+               dfs_said,
+               dfs_chan + "    ch.send(&pooled)\n    ch.send(node())\n    ch.receive()\n    val q = ch.receive().unwrap()\n" +
+               "    q.next = &home[0]\n    println(q.next.word)\n"])
+
+@test("and where a callee, a closure, a function pointer, a trait's method or a cast put it there")
+dfs_put_by_another() =
+    dfs_sound(["    var m: Map[int, *Head] = map()\n    m.put(1, &pooled)\n    refill(&m)\n" + dfs_got + dfs_say,
+               "    val m: &Map[int, *Head] = map()\n    val f = () -> m.put(1, node())\n    m.put(1, &pooled)\n    f()\n" +
+               dfs_got + dfs_say,
+               "    var m: Map[int, *Head] = map()\n    m.put(1, &pooled)\n    refill_cast(ptr_cast[*u8](&m))\n" + dfs_got + dfs_say,
+               "    var m: Map[int, *Head] = map()\n    m.put(1, &pooled)\n    run_with(refill_cast, &m)\n" + dfs_got + dfs_say,
+               dfs_map + "    val g: &Gives = Giver(1)\n    m.put(1, &pooled)\n    m.put(1, g.give())\n" + dfs_got + dfs_say])
+
+@test("and one read out of module storage by way of the container, which may be anyone's")
+dfs_read_through() =
+    dfs_sound([dfs_map + "    pooled.next = node()\n    m.put(1, &pooled)\n    m.get(1).unwrap().next.next = &home[0]\n" +
+               "    println(pooled.next.next.word)\n    pooled.next = null\n",
+               dfs_map + "    pooled.next = node()\n    m.put(2, &pooled)\n    m.put(1, pooled.next)\n" + dfs_got + dfs_say +
+               "    pooled.next = null\n",
+               "    val m: Map[int, *Pair] = map()\n    paired.far = node()\n    m.put(1, &paired)\n" +
+               "    m.get(1).unwrap().far.next = &home[0]\n    println(paired.far.next.word)\n"])
+
+@test("what is given back before the body leaves was not let out, by the container's name, a callee's or the storage's own")
+dfs_given_back() =
+    dfs_sound([dfs_map + "    m.put(1, &pooled)\n" + dfs_got + dfs_say + "    m.get(1).unwrap().next = null\n",
+               dfs_map + "    m.put(1, &pooled)\n" + dfs_got + dfs_say + "    pooled.next = null\n",
+               dfs_map + "    m.put(1, &pooled)\n" + dfs_got + dfs_say + "    clear_pooled()\n",
+               dfs_map + "    m.put(1, &pooled)\n" + dfs_got + dfs_say + "    if m.get(1) is Some(q) then q.next = null\n",
+               dfs_map + "    m.put(1, &pooled)\n    defer m.get(1).unwrap().next = null\n" + dfs_got + dfs_say,
+               "    val m: &Map[int, *Head] = map()\n    m.put(1, &pooled)\n" + dfs_got + dfs_say + "    clear_first(m)\n",
+               "    val m: &Map[int, *Head] = map()\n    m.put(1, &pooled)\n" + dfs_got + dfs_say + "    clear_all(m)\n",
+               dfs_bufs + "    bs.push(b)\n    bs[0].push(&pooled)\n    b[0].next = &home[0]\n    println(b[0].next.word)\n" +
+               "    for c in bs\n        for q in c\n            q.next = null\n"])
+
+@test("module storage may be pointed at what lasts, and at what a view kept beside it holds")
+dfs_lasts() =
+    dfs_sound([dfs_map + "    m.put(1, &pooled)\n    m.get(1).unwrap().next = &lasting\n    println(home[0].word)\n" +
+               "    pooled.next = null\n",
+               dfs_chan + "    ch.send(&pooled)\n    ch.receive().unwrap().next = &lasting\n    println(home[1].word)\n" +
+               "    pooled.next = null\n",
+               dfs_map + "    m.put(1, &pooled)\n    by = home\n" + dfs_got])

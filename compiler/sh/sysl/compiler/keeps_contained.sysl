@@ -1,0 +1,464 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **A pointer read back out of a container**, for the raw pointer that is let out through module storage whose address was
+// put in one: `m.put(1, &pooled)`, then `m.get(1).unwrap().next = &home[0]`.
+//
+// The field-path analysis does not tell the elements of a container apart, nor one buffer that another holds from the
+// next, so of a pointer read there it says no more than that it may be any of them. What settles it is what was put in: a
+// container hands back only what it was given, whatever it does with it between. So where every pointer of the type that
+// is made anywhere it can have come from is the address of module storage, the one read is too, in whichever container it
+// was, by whichever way in, and out of whichever way out. One made in any other way is not followed further: it may be the
+// one that is read, and nothing is refused.
+//
+// What it can have come from is what the body does with the locals it is read out of, and with those that share a
+// statement with one of them, and what is called there, followed into every body that is handed or answers such a value.
+
+// What is met on the way, of pointers to values of the type named `key`.
+private struct Pointers
+    cx: &KeepsCx
+    fx: &Fpa
+    key: string
+
+    // The addresses of module storage that are taken, and the types those of any type point at.
+    addresses: Buf[TExpr] = buf()
+    aimed: Map[string, bool] = map()
+
+    // The types of what a pointer of the kind, or something holding one, is read or written through a pointer to.
+    through: Map[string, bool] = map()
+
+    // Whether one is come by in some other way.
+    other: bool = false
+
+    // The nodes that only lead to a place or to a plain value, which hand no such pointer on, and the bodies entered.
+    passed: Map[usize, bool] = map()
+    entered: Map[string, bool] = map()
+end Pointers
+
+// The names of what a statement holds or hands on that can lead to such a pointer.
+private struct Mentioned
+    names: Map[string, bool] = map()
+end Mentioned
+
+private leads(p: &Pointers, t: Type) -> bool = fpa_leads_to(p.fx, t, p.key)
+
+private aims_at(p: &Pointers, t: Type) -> bool = pointee_of_raw(t) match
+    Some(to) -> fpa_type_name(to) == p.key
+    None -> false
+
+// Marks the nodes a place is stepped to by, down to what its first step is taken from.
+private pass_steps(p: &Pointers, e: TExpr)
+    p.passed.put(node_id(e), true)
+
+    *e.kind match
+        TField(r, _, _) -> pass_steps(p, r)
+        TIndex(r, _, _) -> pass_steps(p, r)
+        TDeref(r, _) -> pass_steps(p, r)
+        TLen(r, _) -> pass_steps(p, r)
+        _ -> ()
+end pass_steps
+
+private first_of(e: TExpr) -> TExpr = *e.kind match
+    TField(r, _, _) -> first_of(r)
+    TIndex(r, _, _) -> first_of(r)
+    TDeref(r, _) -> first_of(r)
+    _ -> e
+
+private starts_in_module(e: TExpr) -> bool = *first_of(e).kind match
+    TGlobal(_, _, _) -> true
+    _ -> false
+
+// Notes the type a step is taken through a pointer to.
+private note_step(p: &Pointers, e: TExpr)
+    val from = *e.kind match
+        TField(r, _, _) -> r
+        TDeref(r, _) -> r
+        TIndex(r, _, _) -> r
+        _ -> return
+
+    if pointee(texpr_type(from)) is Some(to) then p.through.put(fpa_type_name(to), true)
+end note_step
+
+// A value put in a place. One that can lead to such a pointer, and is more than one itself, is then whoever's reaches the
+// place.
+private note_put(p: &Pointers, place: TExpr, v: TExpr)
+    val ty = texpr_type(v)
+
+    pass_steps(p, place)
+
+    if !leads(p, ty) then return
+
+    if base_pointer(place, true) is Some(b) && aims_at(p, texpr_type(b)) && aims_at(p, ty)
+        // What such a pointer points at is given another. That one is none of those a container holds, and one read out of
+        // there again is told by what it is read through (`through`).
+        if *v.kind is TAddrOf(_, _) then p.passed.put(node_id(v), true)
+
+        return
+    end if
+
+    if starts_in_module(place) then p.other = true
+
+    note_step(p, place)
+end note_put
+
+private note_address(p: &Pointers, x: TExpr, place: TExpr)
+    val told = p.passed.has(node_id(x))
+
+    if in_module(place)
+        pass_steps(p, place)
+
+        if told then return
+
+        if pointee(texpr_type(x)) is Some(to) then p.aimed.put(fpa_type_name(to), true)
+        if aims_at(p, texpr_type(x)) then p.addresses.push(x)
+
+        return
+    end if
+
+    // What is stepped to is not read. Where the steps lead out of module storage, it is not known what is there.
+    if starts_in_module(place) && leads(p, texpr_type(x)) then p.other = true
+
+    if *place.kind is TDeref(from, _) && aims_at(p, texpr_type(from)) then return
+
+    pass_steps(p, place)
+
+    if !told && aims_at(p, texpr_type(x)) then p.other = true
+end note_address
+
+// Whether a node only hands on, or reads, a pointer that was made elsewhere.
+private hands_on(x: TExpr) -> bool = *x.kind match
+    TNullLit(_) | TZero(_) | TLoad(_, _) | TIndex(_, _, _) | TDeref(_, _) -> true
+    TField(r, _, _) -> texpr_type(r) match
+        Slice(_, _) -> false
+        _ -> true
+    TCall(_, _, _, _) | TTry(_, _, _, _, _, _, _) | TStore(_, _, _, _) | TSlots(_, _, _, _) -> true
+    TIf(_, _, _, _) | TMatch(_, _, _) | TBlockExpr(_) | TSeq(_) | TUnreachable -> true
+    TWhile(_, _, _, _) | TDoWhile(_, _, _, _) | TLoop(_, _) | TFor(_, _, _, _, _, _, _, _) -> true
+    TCFor(_, _, _, _, _, _) | TForEach(_, _, _, _, _, _) | TIterate(_, _, _, _, _, _, _, _) -> true
+    TCheckedLoop(_, _, _) | TConstView(_, _) | TCrossCopy(_, _, _, _) | TAtomic(_, _, _, _, _, _) -> true
+    TAddrOf(_, _) | TGlobal(_, _, _) -> true
+    _ -> false
+
+private note_node(p: &Pointers, x: TExpr, own: bool)
+    val ty = texpr_type(x)
+    val passed = p.passed.has(node_id(x))
+
+    *x.kind match
+        TStore(place, v, _, _) -> note_put(p, place, v)
+        TAddrOf(place, _) ->
+            note_address(p, x, place)
+            return
+        TTempAddr(_, _) -> if aims_at(p, ty) then p.other = true
+        TStructNew(st, _) ->
+            if literal_base(Struct(st)) is Some(b) && p.cx.find(closure_body_name(b)) is Some(g) then enter(p, g)
+        TFuncAddr(name, _, _) -> if p.cx.find(name) is Some(g) then enter(p, g)
+        TCast(from, _) ->
+            // Read as something else, it may be given anything by what it is handed to. The library's own containers do
+            // so with the storage they allocate and free (`own`).
+            if own && !leads(p, ty) && is_plain_pointer(ty) && leads(p, texpr_type(from)) then p.other = true
+        TCall(name, args, _, _) ->
+            if leads(p, ty) || any_leads(p, args)
+                p.cx.find(name) match
+                    Some(g) -> enter(p, g)
+                    None -> p.other = true
+        TCallPtr(_, args, _, _) -> if leads(p, ty) || any_leads(p, args) then p.other = true
+        TVCall(_, _, args, _, _) -> if leads(p, ty) || any_leads(p, args) then p.other = true
+        TErase(from, _, _) ->
+            if !is_closure_literal(texpr_type(from)) && leads(p, texpr_type(from)) && !erases_closure(from) then p.other = true
+        TVaArg(_, _) -> if leads(p, ty) then p.other = true
+        TGlobal(_, _, _) -> if !passed && leads(p, ty) then p.other = true
+        TField(_, _, _) | TIndex(_, _, _) | TDeref(_, _) ->
+            if leads(p, ty)
+                if !passed then note_step(p, x)
+            else pass_steps(p, x)
+        _ -> ()
+
+    if !passed && aims_at(p, ty) && !hands_on(x) then p.other = true
+end note_node
+
+private erases_closure(e: TExpr) -> bool = pointee(texpr_type(e)) match
+    Some(t) -> is_closure_literal(t)
+    None -> false
+
+private any_leads(p: &Pointers, args: Buf[TExpr]) -> bool
+    for a in args
+        if leads(p, texpr_type(a)) then return true
+
+    false
+end any_leads
+
+private enter(p: &Pointers, g: TFunc)
+    if p.other || p.entered.has(g.name) then return
+
+    p.entered.put(g.name, true)
+    walk_block_stmts(g.body, source_walk(p, !std_module(g.declared_in)))
+end enter
+
+private source_walk(p: &Pointers, own: bool) -> &TWalk = TWalk(false, x -> note_node(p, x, own), w ->
+    note_put(p, w.place, w.value), s -> s match
+    TAsm(_, operands, _, _) ->
+        for o in operands
+            if leads(p, o.ty) then p.other = true
+    _ -> ())
+
+// What a statement mentions: each local it reads as more than a step to something else, or puts such a value in, and each
+// it declares.
+private mentioned(p: &Pointers, s: TStmt) -> Map[string, bool]
+    val out: &Mentioned = Mentioned()
+    val steps: &Mentioned = Mentioned()
+    val name_of = (e: TExpr, t: Type) ->
+        if leads(p, t) && *first_of(e).kind is TLoad(n, _) then out.names.put(n, true)
+
+    walk_stmt(s, TWalk(false, x -> *x.kind match
+        TStore(place, v, _, _) -> name_of(place, texpr_type(v))
+        TField(_, _, ty) -> name_of(x, ty)
+        TIndex(_, _, ty) -> name_of(x, ty)
+        TDeref(_, ty) -> name_of(x, ty)
+        TAddrOf(place, ty) -> name_of(place, ty)
+        TSlice(base, _, _, _, ty) -> name_of(base, ty)
+        TLoad(n, ty) -> if leads(p, ty) && !steps.names.has(s"${node_id(x)}") then out.names.put(n, true)
+        TLen(r, _) -> steps.names.put(s"${node_id(r)}", true)
+        _ -> (), w -> name_of(w.place, texpr_type(w.value)), t -> t match
+            TVarDecl(n, ty, _, _) -> if leads(p, ty) then out.names.put(n, true)
+            TRefDecl(n, ty, _) -> if leads(p, ty) then out.names.put(n, true)
+            _ -> ()))
+
+    out.names
+end mentioned
+
+private share_one(a: Map[string, bool], b: Map[string, bool]) -> bool
+    for (n, _) in a
+        if b.has(n) then return true
+
+    false
+end share_one
+
+// The pointer a store goes through, or the one that a call stores the value it is handed through and nowhere else.
+private put_through(fx: &Fpa, at: TExpr, value: TExpr) -> Option[TExpr]
+    *at.kind match
+        TCall(name, args, _, _) ->
+            var to: Option[usize] = None
+
+            for i in 0..<args.len()
+                if args[i].span != value.span then continue
+
+                for w in fpa_written(fx, name, i)
+                    if w.0 >= args.len() || (to.is_some() && to != Some(w.0)) then return None
+
+                    to = Some(w.0)
+                end for
+            end for
+
+            to match
+                Some(k) -> if pointee_of_raw(texpr_type(args[k])).is_some() then Some(args[k]) else None
+                None -> None
+        _ -> base_pointer(at, true)
+end put_through
+
+// **The addresses of module storage a pointer was read back from among**, where what a store or a call puts a value
+// through can be nothing else: none where it may.
+private contained_addresses(cx: &KeepsCx, fx: &Fpa, f: TFunc, at: TExpr, value: TExpr) -> Buf[TExpr]
+    val none: Buf[TExpr] = buf()
+    val base = put_through(fx, at, value)
+
+    if base.is_none() then return none
+
+    val from = base.unwrap()
+    val to = pointee_of_raw(texpr_type(from))
+
+    if to.is_none() || !fpa_told_apart(to.unwrap()) then return none
+
+    val p: &Pointers = Pointers(cx, fx, fpa_type_name(to.unwrap()))
+    val stmts = with_result(f.body.stmts, f.body.result)
+    val names: Buf[Map[string, bool]] = buf()
+    val group = mentioned(p, TExprStmt(from))
+
+    for s in stmts
+        names.push(mentioned(p, s))
+
+    // What shares a statement with one of them may be given what it holds, or give it more.
+    var more = true
+
+    while more
+        more = false
+
+        for ns in names
+            if !share_one(ns, group) then continue
+
+            for (n, _) in ns
+                if !group.has(n)
+                    group.put(n, true)
+                    more = true
+        end for
+    end while
+
+    for at in f.params
+        if group.has(at.0) then return none
+
+    // The value itself is put where it is asked about, and is told of there.
+    p.passed.put(node_id(value), true)
+    walk_stmt(TExprStmt(from), source_walk(p, true))
+
+    for i in 0..<stmts.len()
+        if share_one(names[i], group) then walk_stmt(stmts[i], source_walk(p, true))
+        if p.other then return none
+    end for
+
+    // What module storage holds may have been put there by anyone.
+    for (t, _) in p.through
+        if p.aimed.has(t) then return none
+
+    p.addresses
+end contained_addresses
+
+// **Whether what is let out there is given another value before the body leaves**, through such a pointer again: which of
+// them the container hands back is not told, so any will do, but it has to be done whatever the body does else.
+private given_again(cx: &KeepsCx, ft: &FrameTrack, f: TFunc, l: ViewLink) -> bool
+    val at = l.by.unwrap()
+    val from = *at.kind match
+        TField(r, _, _) -> texpr_type(base_pointer(at, true).unwrap_or(r))
+        _ -> Unit
+    val steps = steps_to(f, node_id(at))
+    var level = steps.len()
+
+    while level > 0
+        level -= 1
+
+        val s = steps[level]
+
+        for i in 0..<s.at
+            if s.items[i] is TDefer(stmts, TEveryExit)
+                for d in stmts
+                    if gives_again(cx, ft, l, from, d, 0) then return true
+            end if
+
+        for i in s.at + 1..<s.items.len()
+            if gives_again(cx, ft, l, from, s.items[i], 0) then return true
+            if may_leave(s.items[i]) then return false
+        end for
+    end while
+
+    false
+end given_again
+
+private gives_again(cx: &KeepsCx, ft: &FrameTrack, l: ViewLink, from: Type, s: TStmt, depth: int) -> bool
+    if as_store(s) is Some(st)
+        val at = l.by.unwrap()
+
+        if *st.0.kind is TField(_, k, _) && base_pointer(st.0, true) is Some(b)
+            // A call puts its value in a field it does not name here: one of the value's own type is taken for it.
+            val same = *at.kind match
+                TField(_, j, _) -> k == j && type_key(texpr_type(b)) == type_key(from)
+                _ -> type_key(texpr_type(st.1)) == type_key(texpr_type(l.value))
+
+            if !same then return false
+            if depth == 0 then return !leads_to_any(ft, st.1, l.reaches)
+
+            // What a callee stores is named by its own locals, so only what plainly is no address of the frame's will do.
+            return *st.1.kind match
+                TNullLit(_) -> true
+                TAddrOf(place, _) -> in_module(place)
+                _ -> false
+        end if
+
+        return false
+    end if
+
+    if depth > 6 then return false
+
+    val within = (b: Buf[TStmt], deeper: int) -> any_gives_again(cx, ft, l, from, b, deeper)
+
+    s match
+        TExprStmt(x) -> *x.kind match
+            TCall(name, _, _, _) -> cx.find(name) match
+                Some(g) -> !g.marks.is_async() && within(with_result(g.body.stmts, g.body.result), depth + 1)
+                None -> false
+            TBlockExpr(b) -> within(with_result(b.stmts, b.result), depth)
+
+            // Under no condition but that the container holds one.
+            TIf(cond, yes, _, _) ->
+                cond.len() == 1 && cond[0] is TCondIs(_, _, false) && within(with_result(yes.stmts, yes.result), depth)
+            TMatch(_, arms, _) ->
+                var any = false
+
+                for a in arms
+                    if a.guard.is_none() && within(with_result(a.body.stmts, a.body.result), depth) then any = true
+
+                any
+            TForEach(_, _, _, body, _, _) -> within(body, depth)
+            TIterate(_, _, _, _, _, body, _, _) -> within(body, depth)
+            TFor(_, _, _, _, _, body, _, _) -> within(body, depth)
+            _ -> false
+        _ -> false
+end gives_again
+
+private any_gives_again(cx: &KeepsCx, ft: &FrameTrack, l: ViewLink, from: Type, stmts: Buf[TStmt], depth: int) -> bool
+    for s in stmts
+        if gives_again(cx, ft, l, from, s, depth) then return true
+        if may_leave(s) then return false
+    end for
+
+    false
+end any_gives_again
+
+// **The refusals of a body that such a pointer bears out**, which nothing else did: not one already met, nor one where a
+// view of the same array is let out as well.
+note_contained(cx: &KeepsCx, whole: &Fpa, ft: &FrameTrack, f: TFunc, met: Buf[ViewLink],
+               unasked: Map[string, Map[usize, bool]], funcs: Buf[TFunc], allocated: *Option[Map[string, bool]],
+               out: *Buf[ViewLink])
+    val known: Map[usize, bool] = map()
+    val led: Map[usize, Buf[(TExpr, TExpr)]] = map()
+    val had = *out
+    val note = (v: TExpr, at: Span, by: TExpr) ->
+        if v.span == at && !known.has(node_id(by))
+            var of: Buf[(TExpr, TExpr)] = buf()
+
+            for a in contained_addresses(cx, whole, f, by, v)
+                of.push((by, a))
+
+            if !of.is_empty()
+                known.put(node_id(by), true)
+                led.put(node_id(by), of)
+            end if
+        end if
+
+    for item in ft.faults.items
+        if has_link(met, item.1) || has_link(had, item.1) then continue
+
+        for c in ft.calls
+            for v in call_args(c)
+                note(v, item.1, c)
+
+        for s in ft.stores
+            note(s.1, item.1, s.0)
+    end for
+
+    if known.is_empty() then return
+
+    val let_out = fpa_let_out_at(fpa_with_links(whole, one_name(f.name), unasked, known), f.name)
+    var more: Buf[ViewLink] = buf()
+
+    for l in links_of(ft, let_out)
+        val id = node_id(l.by.unwrap())
+
+        if !known.has(id) || has_link(met, l.at) || has_link(had, l.at) || any_view_left(ft, f, l.reaches, let_out) then continue
+
+        val at: Map[usize, Buf[(TExpr, TExpr)]] = map()
+
+        at.put(id, led.get(id).unwrap())
+
+        if !taken_back(cx, ft, f, l) && !unlinked(cx, ft, f, at, l) && !given_again(cx, ft, f, l) then more.push(l)
+    end for
+
+    if more.is_empty() then return
+
+    if allocated.is_none() then *allocated = Some(fpa_allocated(cx.an, funcs))
+
+    val foreign = fpa_with_links(whole, one_name(f.name), unasked, known, *allocated)
+
+    for l in dangling_links(cx, whole, ft, f, more, let_out, fpa_let_out_at(foreign, f.name))
+        out.push(l)
+end note_contained

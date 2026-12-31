@@ -33,19 +33,26 @@ end NestedAim
 struct ReadField
     keys: Buf[string]
     home: string
+
+    // The store that gave the whole object another value than it was made as, by `stmt_id`, where one did; or 0.
+    since: usize = 0
 end ReadField
 
-// An object or a value of the body that asks, as it is written there, and the local it was written for.
+// An object or a value of the body that asks, as it is written there, and the local it was written for, with the store
+// that put it there where the local was not made with it (`ReadField.since`).
 private struct AskedValue
     e: TExpr
     home: string
+    since: usize = 0
 end AskedValue
 
-// What names stand for in a body: the asking body's values, and addresses of module storage.
+// What names stand for in a body: the asking body's values, and addresses of module storage. `steps` are those the asking
+// body had taken before the call.
 private struct Names
     f: TFunc
     objects: Map[string, AskedValue]
     modules: Map[string, Meant]
+    steps: Buf[BodyStep]
 end Names
 
 // The body that asks, and what the reading under way has gone through.
@@ -53,6 +60,7 @@ private struct Way
     cx: &KeepsCx
     asks: TFunc
     read: Buf[ReadField]
+    steps: Buf[BodyStep]
 end Way
 
 // How many calls, and how many fields and locals, one answer is followed through.
@@ -66,7 +74,7 @@ nested_aims(cx: &KeepsCx, f: TFunc, s: TStmt, steps: Buf[BodyStep]) -> Buf[Neste
 
     if call.is_none() then return out
 
-    for a in called(cx, f, Names(f, map(), map()), call.unwrap(), 0)
+    for a in called(cx, f, Names(f, map(), map(), steps), call.unwrap(), 0)
         var kept = true
 
         for r in a.read
@@ -106,6 +114,7 @@ private unwritten(cx: &KeepsCx, steps: Buf[BodyStep], r: ReadField) -> bool
             i -= 1
 
             if s.items[i] is TVarDecl(n, _, _, _) && n == r.home then return true
+            if r.since != 0 && stmt_id(s.items[i]) == r.since then return true
             if stmt_writes(cx, s.items[i], r.keys) then return false
         end while
 
@@ -129,7 +138,7 @@ private called(cx: &KeepsCx, asks: TFunc, at: Names, call: TExpr, depth: int) ->
     var args: Buf[TExpr] = buf()
 
     // The object a method is called on says which body it is; reading that is reading the way there.
-    val way: &Way = Way(cx, asks, buf())
+    val way: &Way = Way(cx, asks, buf(), at.steps)
 
     *call.kind match
         TCall(n, given, _, _) ->
@@ -159,7 +168,7 @@ private called(cx: &KeepsCx, asks: TFunc, at: Names, call: TExpr, depth: int) ->
     // The asking body's locals are told from a callee's by the body.
     if g.name == asks.name then return nothing
 
-    val inner = Names(g, map(), map())
+    val inner = Names(g, map(), map(), at.steps)
 
     for k in 0..<args.len()
         if k >= g.params.len() || !plain_param(g, k) then continue
@@ -247,7 +256,7 @@ private aims_of_one(cx: &KeepsCx, asks: TFunc, at: Names, s: TStmt, depth: int) 
 
         if led.is_none() then return nothing
 
-        val way: &Way = Way(cx, asks, buf())
+        val way: &Way = Way(cx, asks, buf(), at.steps)
         val object = asked_value(way, at, base.unwrap(), 0)
 
         if object.is_none() then return nothing
@@ -298,7 +307,7 @@ private is_counted(t: Type) -> bool = t match
 // be taken instead.
 private looked_at(cx: &KeepsCx, asks: TFunc, at: Names, subject: TExpr, arms: Buf[TArm], depth: int) -> Buf[NestedAim]
     val nothing: Buf[NestedAim] = buf()
-    val way: &Way = Way(cx, asks, buf())
+    val way: &Way = Way(cx, asks, buf(), at.steps)
     val made = asked_value(way, at, subject, 0).and_then((h) -> made_as(way, h, 0))
 
     if made.is_none() then return nothing
@@ -307,13 +316,13 @@ private looked_at(cx: &KeepsCx, asks: TFunc, at: Names, subject: TExpr, arms: Bu
 
     *object.e.kind match
         TEnumNew(enum_ty, variant, args) ->
-            way.read.push(ReadField(keys_of((type_key(enum_ty), buf())), object.home))
+            way.read.push(ReadField(keys_of((type_key(enum_ty), buf())), object.home, object.since))
 
             for a in arms
                 if passes_by(a, variant.name) then continue
                 if a.guard.is_some() || a.patterns.len() != 1 then return nothing
 
-                val inner = Names(at.f, map(), at.modules)
+                val inner = Names(at.f, map(), at.modules, at.steps)
 
                 for (n, h) in at.objects
                     inner.objects.put(n, h)
@@ -323,7 +332,7 @@ private looked_at(cx: &KeepsCx, asks: TFunc, at: Names, subject: TExpr, arms: Bu
                     TVariantPattern(_, _, parts) ->
                         for k in 0..<parts.len()
                             parts[k] match
-                                TBindPattern(name, _) -> inner.objects.put(name, AskedValue(args[k], object.home))
+                                TBindPattern(name, _) -> inner.objects.put(name, AskedValue(args[k], object.home, object.since))
                                 TWildPattern(_) -> ()
                                 _ -> return nothing
                     _ -> return nothing
@@ -388,12 +397,37 @@ private field_of_made(way: &Way, made: AskedValue, k: usize, holder: Type) -> Op
             var fields: Buf[usize] = buf()
 
             fields.push(k)
-            way.read.push(ReadField(keys_of((type_key(pointee(holder).unwrap_or(holder)), fields)), made.home))
-            Some(AskedValue(args[k], made.home))
+            way.read.push(ReadField(keys_of((type_key(pointee(holder).unwrap_or(holder)), fields)), made.home, made.since))
+            Some(AskedValue(args[k], made.home, made.since))
         _ -> None
 end field_of_made
 
-// The value an object of the asking body was made as, written out; none where the body does not say.
+// The value that the object a local of the asking body holds was given last as a whole, by its name (`*h = Has(l)`), and the
+// store that gave it, where one did since it was made. Whether another write came after is asked of each field read on
+// the way (`unwritten`).
+private put_over(way: &Way, name: string) -> Option[(TExpr, usize)]
+    var level = way.steps.len()
+
+    while level > 0
+        level -= 1
+
+        val s = way.steps[level]
+        var i = s.at
+
+        while i > 0
+            i -= 1
+
+            if s.items[i] is TVarDecl(n, _, _, _) && n == name then return None
+
+            if as_store(s.items[i]) is Some(st) && *st.0.kind is TDeref(op, _) && *op.kind is TLoad(n, _) && n == name
+                return Some((st.1, stmt_id(s.items[i])))
+        end while
+    end while
+
+    None
+end put_over
+
+// The value an object of the asking body was made as, or given since, written out; none where the body does not say.
 private made_as(way: &Way, h: AskedValue, depth: int) -> Option[AskedValue]
     if depth > ReadsDeep then return None
 
@@ -403,14 +437,16 @@ private made_as(way: &Way, h: AskedValue, depth: int) -> Option[AskedValue]
             if !is_counted(ty) then return None
 
             settled_vals(way.cx, way.asks).get(name) match
-                Some(init) -> made_as(way, AskedValue(init, name), depth + 1)
+                Some(init) -> put_over(way, name) match
+                    Some(st) -> made_as(way, AskedValue(st.0, name, st.1), depth + 1)
+                    None -> made_as(way, AskedValue(init, name), depth + 1)
                 None -> None
-        TErase(v, _, _) -> made_as(way, AskedValue(v, h.home), depth + 1)
-        TBox(v, _) -> made_as(way, AskedValue(v, h.home), depth + 1)
+        TErase(v, _, _) -> made_as(way, AskedValue(v, h.home, h.since), depth + 1)
+        TBox(v, _) -> made_as(way, AskedValue(v, h.home, h.since), depth + 1)
         TStructNew(_, _) -> Some(h)
         TEnumNew(_, _, _) -> Some(h)
         TField(r, k, _) ->
-            val held = made_as(way, AskedValue(r, h.home), depth + 1)
+            val held = made_as(way, AskedValue(r, h.home, h.since), depth + 1)
 
             if held.is_none() then return None
 
