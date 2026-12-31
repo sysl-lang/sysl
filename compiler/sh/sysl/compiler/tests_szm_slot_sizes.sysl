@@ -1,0 +1,300 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{Search, split, str_builder}
+
+// A lifetime marker states the bytes of its slot (`emit_lifetime.sysl`, `slot_bytes`): Apple clang 21's
+// AddressSanitizer passes over a marker that says -1, "the whole slot", so a use past the slot's end
+// went unseen on a Mac at -O0.
+//
+// The size is the one LLVM gives the slot's type on the target, padding included. It is pinned here by
+// name for each shape a slot can take, and then asked of clang itself: every marked slot's type goes
+// into a module of its own under the same triple, as the constant one step over it is, and clang folds
+// that to the number the marker must state.
+//
+// Skipped, with the reason: a slot whose size is known only at run time, which sysl never makes; and a
+// slot of 2 GB or more, whose marker says -1 and which no stack holds.
+
+private val szm_shapes: string = raw"""
+    struct Pad
+        a: u8
+        b: usize
+        c: u8
+
+    struct Long
+        a: u16
+        b: u64
+        c: u8
+
+    @packed
+    struct Tight
+        a: u8
+        b: u32
+        c: u24
+
+    @align(32)
+    struct Line
+        a: u8
+
+    enum Pick
+        One(x: u64, y: u8)
+        Two(p: Pad)
+        Three
+
+    @noinline
+    picked(n: u32, q: usize) -> Pick
+        if n == 1 then return One(u64(n), 2)
+        if n == 2 then return Two(Pad(1, q, 2))
+        Three
+    end picked
+
+    @export("probe")
+    probe(n: u32, q: usize) -> u64
+        if n == 1
+            var pad = Pad(1, q, 3)
+            pad.a = 4
+            u64(pad.b) + u64(pad.a)
+        elif n == 2
+            var wide = Long(1, u64(q), 3)
+            wide.a = 4
+            wide.b + u64(wide.a)
+        elif n == 3
+            var tight = Tight(1, n, 3)
+            tight.a = 4
+            u64(tight.b) + u64(tight.a)
+        elif n == 4
+            var line = Line(1)
+            line.a = 4
+            u64(line.a)
+        elif n == 5
+            var pair = (u8(n), q, u8(n))
+            pair.0 = 4
+            u64(pair.1) + u64(pair.0)
+        elif n == 6
+            var pads = [Pad(1, q, 3); 3]
+            pads[1].a = 4
+            u64(pads[2].b) + u64(pads[1].a)
+        elif n == 7
+            var three: u24 = u24(n)
+            three += 1
+            u64(three)
+        elif n == 8
+            var odd: u136 = u136(n)
+            odd += 1
+            u64(odd)
+        elif n == 9
+            var big: u200 = u200(n)
+            big += 1
+            u64(big)
+        elif n == 10
+            var lanes: <3>f32 = [1.0, 2.0, 3.0]
+            lanes[1] = f32(n)
+            u64(lanes[1])
+        elif n == 11
+            var flag = q > 3
+            flag = !flag
+            if flag then 1 else 2
+        elif n == 12
+            picked(n, q) match
+                One(x, y) -> x + u64(y)
+                Two(p) -> u64(p.b)
+                Three -> 0
+        else
+            0
+    """
+
+// The module's text on `target`, lowered here, so no target needs its own C headers.
+private szm_ir(text: string, target: string) -> string =
+    irp_module_for([("main.sysl", text)], target_named(target).unwrap()) match
+        Err(why) -> s"did not compile: $why"
+        Ok(m) -> ir_print_module(m)
+
+// The body of `probe` itself, which the exported symbol calls.
+private szm_probe(ir: string) -> string
+    val at = ir.index_of("@probe$$sysl(i32 %n").unwrap_or(0)
+    val rest = ir[at..]
+
+    rest[..rest.index_of("\n}\n").unwrap_or(rest.len)]
+end szm_probe
+
+// Asserts that `slot` of `body` starts and ends with the size `bytes`, and no other.
+private szm_is(body: string, slot: string, bytes: int)
+    for which in ["start", "end"]
+        val all = slot_marks(body, which, s"%$slot)").len()
+
+        assert(all > 0, s"%$slot has no $which:\n$body")
+        assert_eq(body.count_of(s"@llvm.lifetime.$which.p0(i64 $bytes, ptr %$slot)"), all,
+                  s"%$slot is not $bytes bytes:\n$body")
+    end for
+end szm_is
+
+private szm_pinned(target: string, pad: int, odd: int)
+    val body = szm_probe(szm_ir(szm_shapes, target))
+
+    szm_is(body, "pad.addr", pad)
+    szm_is(body, "wide.addr", 24)
+    szm_is(body, "tight.addr", 8)
+    szm_is(body, "line.addr", 32)
+    szm_is(body, "pair.addr", pad)
+    szm_is(body, "pads.addr", 3 * pad)
+    szm_is(body, "three.addr", 4)
+    szm_is(body, "odd.addr", odd)
+    szm_is(body, "big.addr", 32)
+    szm_is(body, "lanes.addr", 16)
+    szm_is(body, "flag.addr", 1)
+    assert_eq(body.count_of("(i64 -1, ptr "), 0, body)
+end szm_pinned
+
+@test("szm: a 64-bit target's markers state each slot's size, padding included")
+szm_sixty_four()
+    if xvr_no_library() then return
+
+    szm_pinned("aarch64-macos", 24, 32)
+    szm_pinned("x86_64-linux", 24, 32)
+
+@test("szm: a 32-bit target's markers take their sizes from its own layout")
+szm_thirty_two()
+    if xvr_no_library() then return
+
+    szm_pinned("thumb-freestanding", 12, 24)
+    szm_pinned("riscv32-freestanding", 12, 32)
+
+@test("szm: a slot that takes no bytes gets no marker")
+szm_nothing()
+    if xvr_no_library() then return
+
+    val ir = szm_ir(raw"""
+        struct Nothing
+        end Nothing
+
+        @noinline
+        make(n: u32) -> Nothing = Nothing()
+
+        @export("probe")
+        probe(n: u32) -> u32
+            if n == 1
+                var none = make(n)
+                none = make(n + 1)
+                n
+            else
+                0
+        """, "aarch64-macos")
+
+    assert(ir.contains("@probe$$sysl(i32 %n"), ir)
+    assert_eq(slot_marks(szm_probe(ir), "start", "%none").len(), 0, ir)
+end szm_nothing
+
+// Each marked slot of the module as its type and the size its marker states, once each.
+private szm_marked(ir: string) -> Buf[(string, string)]
+    var made: Buf[(string, string)] = buf()
+    var out: Buf[(string, string)] = buf()
+
+    for line in split(ir, "\n")
+        if line.starts_with("define") then made = buf()
+
+        line.index_of(" = alloca ") match
+            Some(at) ->
+                val rest = line[at + 10..]
+
+                made.push((line[2..<at], rest[..<rest.index_of(", align ").unwrap_or(rest.len)]))
+            None -> ()
+
+        line.index_of("lifetime.start.p0(i64 ") match
+            Some(at) ->
+                val rest = line[at + 22..]
+                val comma = rest.index_of(", ptr ").unwrap()
+                val slot = rest[comma + 6..<rest.len - 1]
+
+                for m in made
+                    if m.0 == slot
+                        var seen = false
+
+                        for o in out
+                            if o.0 == m.1 && o.1 == rest[..<comma] then seen = true
+
+                        if !seen then out.push((m.1, rest[..<comma]))
+            None -> ()
+    end for
+
+    out
+end szm_marked
+
+// Every size the module's markers state is the one clang gives the slot's type on the same target.
+private szm_agrees(text: string, target: string, least: usize)
+    val ir = szm_ir(text, target)
+    val marked = szm_marked(ir)
+
+    assert(marked.len() >= least, s"${marked.len()} marked slots on $target:\n$ir")
+
+    var m = str_builder()
+
+    for line in split(ir, "\n")
+        if line.starts_with("target triple") || line.starts_with("%") && line.contains(" = type ")
+            m.push(line)
+            m.push("\n")
+
+    for i in 0..<marked.len()
+        m.push(s"@size.$i = constant i64 ptrtoint (ptr getelementptr (${marked[i].0}, ptr null, i64 1) to i64)\n")
+
+    val root = make_temp_dir("sysl-szm-cc").unwrap()
+
+    write_text(s"$root/t.ll", m.finish()).unwrap()
+
+    val built = capture("clang", ["-O1", "-S", "-emit-llvm", "-Wno-override-module", s"$root/t.ll", "-o", s"$root/o.ll"],
+                        "", [], true).unwrap()
+
+    assert(built.status.ok(), built.err.unwrap_or(""))
+
+    val folded = read_text(s"$root/o.ll").unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+
+    for i in 0..<marked.len()
+        var found = false
+
+        for line in split(folded, "\n")
+            if line.starts_with(s"@size.$i = ")
+                found = true
+                assert(line.contains(s"constant i64 ${marked[i].1},") || line.ends_with(s"constant i64 ${marked[i].1}"),
+                       s"a slot of ${marked[i].0} on $target is marked ${marked[i].1}: $line")
+
+        assert(found, folded)
+    end for
+end szm_agrees
+
+@test("szm: clang gives every marked slot's type the size its marker states, on each target it builds for")
+szm_clang_agrees()
+    if xvr_no_library() || !clang_available() then return
+
+    for target in ["aarch64-macos", "x86_64-linux", "x86_64-windows", "thumb-freestanding", "thumbv6m-freestanding"]
+        szm_agrees(szm_shapes, target, 12)
+end szm_clang_agrees
+
+// The library's own slots: a builder, a container's answers, a string, an iterator's `Option`.
+private val szm_library: string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.{Map, map}
+    import sysl.text.split
+
+    main()
+        var counts: Map[string, int] = map()
+
+        for word in split("a b a c", " ")
+            counts.get(word) match
+                Some(n) -> counts.put(word, n + 1)
+                None -> counts.put(word, 1)
+
+        for (word, n) in counts
+            println(s"$word: $n")
+    """
+
+@test("szm: and so does it for the slots of a program over the library")
+szm_clang_agrees_on_the_library()
+    if xvr_no_library() || !clang_available() then return
+
+    for target in ["aarch64-macos", "x86_64-linux"]
+        szm_agrees(szm_library, target, 8)
+end szm_clang_agrees_on_the_library

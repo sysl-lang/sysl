@@ -32,42 +32,7 @@ end TslRun
 private extern "setenv" tsl_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
 private extern "unsetenv" tsl_c_unsetenv(name: *u8) -> int
 
-// A clang whose AddressSanitizer reports a read past the end of a slot's life as sysl's markers write
-// it, or `None` where this machine has none. Apple's clang 21 does not at -O0: its AddressSanitizer
-// passes over a marker that says "the whole slot" (-1) in place of a size, so a program it built runs
-// clean whatever the ends are. Asked by building one such read, never by a version.
-private tsl_scope_clang() -> Option[string]
-    val text = "declare void @llvm.lifetime.start.p0(i64, ptr)\ndeclare void @llvm.lifetime.end.p0(i64, ptr)\n\n" +
-        "define i32 @main() sanitize_address {\n  %s = alloca [32 x i64]\n" +
-        "  call void @llvm.lifetime.start.p0(i64 -1, ptr %s)\n  store volatile i64 1, ptr %s\n" +
-        "  call void @llvm.lifetime.end.p0(i64 -1, ptr %s)\n  %v = load volatile i64, ptr %s\n  ret i32 0\n}\n"
-    val root = make_temp_dir("sysl-tsl-cc").unwrap()
-    var found: Option[string] = None
-
-    write_text(s"$root/t.ll", text).unwrap()
-
-    for cc in ["clang", "/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang"]
-        if found.is_some() then continue
-
-        capture(cc, ["-fsanitize=address", "-O0", "-Wno-override-module", s"$root/t.ll", "-o", s"$root/t"], "",
-                [], true) match
-            Ok(built) ->
-                if built.status.ok()
-                    capture(s"$root/t", [], "", [], true) match
-                        Ok(ran) ->
-                            if ran.err.unwrap_or("").contains("stack-use-after-scope") then found = Some(cc)
-                        Err(_) -> ()
-            Err(_) -> ()
-    end for
-
-    remove_dir_all(root).unwrap_or(())
-
-    if found.is_none() then println("no clang here reports a use past a slot's end: AddressSanitizer sees the heap alone")
-
-    found
-end tsl_scope_clang
-
-private tsl_run(text: string, level: string, flags: string, counted: bool, cc: Option[string] = None) -> TslRun
+private tsl_run(text: string, level: string, flags: string, counted: bool) -> TslRun
     val root = make_temp_dir("sysl-tsl").unwrap()
     val exe = s"$root/built"
     val name = cstring("SYSL_EXTRA_CFLAGS")
@@ -79,7 +44,7 @@ private tsl_run(text: string, level: string, flags: string, counted: bool, cc: O
 
     force_alloc_counting(counted)
 
-    val made = build_native_program(s"$root/main.sysl", None, cc, level, Some(exe))
+    val made = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
 
     force_alloc_counting(false)
 
@@ -106,15 +71,13 @@ end tsl_run
 // `text` prints `want` at -O0 and -O3, clean under AddressSanitizer at both, and gives back every
 // block it took.
 private tsl_agrees(text: string, want: string)
-    val cc = tsl_scope_clang()
-
     for level in ["0", "3"]
         val plain = tsl_run(text, level, "", false)
 
         assert_eq(plain.out, want)
         assert(plain.ok, plain.err)
 
-        val checked = tsl_run(text, level, "-fsanitize=address -g", false, cc)
+        val checked = tsl_run(text, level, "-fsanitize=address -g", false)
 
         assert(checked.hooks > 0, s"no AddressSanitizer report in the binary at -O$level")
         assert_eq(checked.out, want)
@@ -207,8 +170,8 @@ tsl_argument_slot_is_bounded()
         val slot = line[2..<at]
 
         slots += 1
-        assert(body.contains(s"lifetime.start.p0(i64 -1, ptr $slot)"), s"$slot has no start:\n$body")
-        assert(body.contains(s"lifetime.end.p0(i64 -1, ptr $slot)"), s"$slot has no end:\n$body")
+        assert(!slot_marks(body, "start", s"$slot)").is_empty(), s"$slot has no start:\n$body")
+        assert(!slot_marks(body, "end", s"$slot)").is_empty(), s"$slot has no end:\n$body")
     end for
 
     assert(slots > 0, body)
@@ -556,11 +519,9 @@ private val tsl_stops: string = raw"""
 tsl_a_stop_inside_the_call()
     if !tsl_ready() then return
 
-    val cc = tsl_scope_clang()
-
     for level in ["0", "3"]
         for flags in ["", "-fsanitize=address -g"]
-            val got = tsl_run(tsl_stops, level, flags, false, if flags != "" then cc else None)
+            val got = tsl_run(tsl_stops, level, flags, false)
 
             assert_eq(got.out, "page 0\n1\n2\npage 3\n4\n5\n")
             assert(!got.ok, got.err)

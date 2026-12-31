@@ -77,12 +77,44 @@ private sll_text(blocks: Buf[IrBlock]) -> string
     out
 end sll_text
 
+// What every slot `sll_slot` makes takes, as the pass is told it.
+private sll_sizes(blocks: Buf[IrBlock]) -> Map[string, int]
+    var out: Map[string, int] = map()
+
+    for i in blocks[0].instrs
+        i match
+            InAlloca(VReg(n), _, _) -> out.put(n, 256)
+            _ -> ()
+
+    out
+end sll_sizes
+
 private sll_run(blocks: Buf[IrBlock], regions: Buf[SlotRegion], made_in: Map[string, int]) -> string =
-    sll_text(place_slot_lives(blocks, regions, made_in).0)
+    sll_text(place_slot_lives(blocks, regions, made_in, sll_sizes(blocks)).0)
 
-private sll_start(s: string) -> string = s"call void @llvm.lifetime.start.p0(i64 -1, ptr %$s)"
+private sll_start(s: string) -> string = s"call void @llvm.lifetime.start.p0(i64 256, ptr %$s)"
 
-private sll_end(s: string) -> string = s"call void @llvm.lifetime.end.p0(i64 -1, ptr %$s)"
+private sll_end(s: string) -> string = s"call void @llvm.lifetime.end.p0(i64 256, ptr %$s)"
+
+// Where `text` marks the start or the end (`which`) of a slot whose name begins with `slot`, whatever
+// size the marker states.
+slot_marks(text: string, which: string, slot: string) -> Buf[usize]
+    val head = s"@llvm.lifetime.$which.p0(i64 "
+    var out: Buf[usize] = buf()
+    var from: usize = 0
+
+    loop
+        text[from..].index_of(head) match
+            None -> return out
+            Some(i) ->
+                val at = from + i
+                val size = at + head.len
+                val comma = text[size..].index_of(", ptr ").unwrap()
+
+                if text[size + comma + 6..].starts_with(slot) then out.push(at)
+
+                from = size
+end slot_marks
 
 // entry -> arm -> done, the arm a region that made `s`, whatever `arm` does with it.
 private sll_arm(arm: Buf[Inst], made: int) -> string
@@ -411,7 +443,7 @@ sll_unclosed_regions()
 
 // A function `main` made of `blocks`, with the two markers declared, built under AddressSanitizer and
 // run: what it said on stderr, or `None` where there is no clang.
-private sll_asan_ran(blocks: Buf[IrBlock]) -> Option[(bool, string)]
+private sll_asan_ran(blocks: Buf[IrBlock], level: string) -> Option[(bool, string)]
     if !clang_available() then return None
 
     val dir = make_temp_dir("sysl-sll-ir").unwrap()
@@ -423,7 +455,7 @@ private sll_asan_ran(blocks: Buf[IrBlock]) -> Option[(bool, string)]
 
     write_text(file, text).unwrap()
 
-    val built = capture("clang", ["-fsanitize=address", "-O1", "-Wno-override-module", file, "-o", exe], "",
+    val built = capture("clang", ["-fsanitize=address", level, "-Wno-override-module", file, "-o", exe], "",
                         [], true).unwrap()
 
     assert(built.status.ok(), s"clang refused:\n${built.err.unwrap_or("")}\n$text")
@@ -454,15 +486,9 @@ sll_a_use_past_the_end_is_caught()
 
     made_in.put("s", 0)
 
-    val placed = place_slot_lives(blocks, regions, made_in)
+    val placed = place_slot_lives(blocks, regions, made_in, sll_sizes(blocks))
 
     assert(placed.1)
-
-    val clean = sll_asan_ran(placed.0) match
-        Some(r) -> r
-        None -> return
-
-    assert(clean.0, clean.1)
 
     // The read a wrong end would leave behind: after the arm, of the slot the arm's end let go of.
     var late: Buf[IrBlock] = buf()
@@ -472,10 +498,19 @@ sll_a_use_past_the_end_is_caught()
     late.push(sll_block("done", sll_one(InLoad(VReg("v"), LInt(64), VReg("s"), AccVolatile, None)),
                         InRet(Some(LInt(32)), Some(VInt(from_int(0))))))
 
-    val caught = sll_asan_ran(late).unwrap()
+    // At -O0 the markers reach AddressSanitizer as the pass wrote them; at -O1 LLVM has rewritten them.
+    for level in ["-O0", "-O1"]
+        val clean = sll_asan_ran(placed.0, level) match
+            Some(r) -> r
+            None -> return
 
-    assert(!caught.0, caught.1)
-    assert(caught.1.contains("stack-use-after-scope"), caught.1)
+        assert(clean.0, clean.1)
+
+        val caught = sll_asan_ran(late, level).unwrap()
+
+        assert(!caught.0, s"$level: ${caught.1}")
+        assert(caught.1.contains("stack-use-after-scope"), s"$level: ${caught.1}")
+    end for
 end sll_a_use_past_the_end_is_caught
 
 // -- the shapes it was written for, built and run -----------------------------------------------------
@@ -582,8 +617,8 @@ sll_frame_is_one_arm_wide()
 
     val ir = xvr_ir([("main.sysl", sll_recursion(20, 800))])
 
-    assert(ir.contains("call void @llvm.lifetime.start.p0(i64 -1, ptr %"), ir)
-    assert(ir.contains("call void @llvm.lifetime.end.p0(i64 -1, ptr %"), ir)
+    assert(!slot_marks(ir, "start", "%").is_empty(), ir)
+    assert(!slot_marks(ir, "end", "%").is_empty(), ir)
     assert(ir.contains("declare void @llvm.lifetime.start.p0(i64, ptr)"), ir)
 
     val one = sll_frame(sll_recursion(1, 800)).unwrap()

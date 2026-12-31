@@ -423,7 +423,8 @@ private natural_shape(e: *Emit, ty: LType) -> Option[(int, int)] = ty match
         Some(s) -> Some((s.bytes, s.align))
         None -> None
     LArr(n, elem) -> natural_shape(e, *elem) match
-        Some(s) -> Some((n * s.0, s.1))
+        // A size past what an `int` holds is not one this pass knows.
+        Some(s) -> if i64(n) * i64(s.0) > i64(int::Max) then None else Some((n * s.0, s.1))
         None -> None
     LInt(bits) -> Some((int(e.layout.int_room(bits)), int(e.layout.int_boundary(bits))))
     LFloat(bits, _) -> Some((bits / 8, bits / 8))
@@ -431,6 +432,15 @@ private natural_shape(e: *Emit, ty: LType) -> Option[(int, int)] = ty match
     LVec(n, elem) -> vector_shape(e, n, *elem)
     LStruct(fields) -> fields_shape(e, fields)
     _ -> None
+
+// The bytes a stack slot of `ty` takes, padding included, where they are known exactly. A slot of a
+// bare integer is one LLVM lays out by itself, on its own boundary; an integer inside anything else is
+// held as the layout has it (`int_storage.sysl`).
+slot_bytes(e: *Emit, ty: LType) -> Option[int] = ty match
+    LInt(bits) -> Some(int(round_up(usize(bits + 7) / 8, e.layout.llvm_int_boundary(bits))))
+    _ -> natural_shape(e, ty) match
+        Some(s) -> if s.0 < 0 then None else Some(s.0)
+        None -> None
 
 // A vector's lanes lie end to end, each its own bits (`TargetLayout.vector_shape`).
 private vector_shape(e: *Emit, n: int, elem: LType) -> Option[(int, int)]
