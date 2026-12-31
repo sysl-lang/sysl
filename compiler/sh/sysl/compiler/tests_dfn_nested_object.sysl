@@ -17,9 +17,8 @@ private extern "unsetenv" dfn_c_unsetenv(name: *u8) -> int
 // of its own, a pattern) x **what happens on the way** (a field replaced by the body, a callee, a closure, a function
 // pointer or a trait's method; the pointer put back; another object).
 //
-// Each is refused where the callee is certain to have left the pointer there, and accepted where it may not have. So these
-// are let out still: a callee that does it under a condition or walks there in a loop, and an object whose field the body
-// gave another value after it was made.
+// Each is refused where the callee is certain to have left the pointer there. One that does so under a condition or in a
+// loop, and an object one field of which the body gave another value after it was made, are `tests_dgc_callee_condition`'s.
 
 private val dfn_prelude = raw"""
     import sysl.raw.ptr_cast
@@ -305,7 +304,25 @@ dfn_nested_beside() =
     dfn_refused([dfn_nest + "    val s: &Ticker = Ticker(l)\n    s.l = apart()\n    n.aim()\n",
                  dfn_nest + "    n.aim()\n    n.m.l.near = null\n"])
 
+private val dfn_cased = "    val c: &Cased = Cased(h)\n"
+
+@test("an object given another value as a whole is what it was given last")
+dfn_overwritten() =
+    dfn_refused(["    val h: &Hold = Also(l)\n" + dfn_cased + "    *h = Has(l)\n    c.aim()\n",
+                 "    val h: &Hold = Has(l)\n" + dfn_cased + "    *h = Also(l)\n    *h = Has(l)\n    c.aim()\n",
+                 "    val h: &Hold = Nope\n" + dfn_cased + "    for i in 0..<2\n        *h = Has(l)\n        c.aim()\n",
+                 "    val m: &Mid = Mid(apart())\n    val n: &Nest = Nest(m)\n    *m = Mid(l)\n    n.aim()\n"])
+
 // -- the neighbours, each a correct program --
+
+@test("and one given another object, or by another name or under a condition or after the call, is not")
+dfn_overwritten_other() =
+    dfn_sound(["    val h: &Hold = Has(l)\n" + dfn_cased + "    *h = Has(apart())\n    c.aim()\n",
+               "    val h: &Hold = Nope\n    val k = h\n" + dfn_cased + "    *h = Has(l)\n    *k = Also(l)\n    c.aim()\n",
+               "    val h: &Hold = Nope\n" + dfn_cased + "    if home[0].word == 9 then *h = Has(l)\n    c.aim()\n",
+               "    val h: &Hold = Nope\n" + dfn_cased + "    c.aim()\n    *h = Has(l)\n",
+               "    val h: &Hold = Nope\n" + dfn_cased + "    *h = Has(l)\n    for i in 0..<2\n        *h = Nope\n        c.aim()\n",
+               "    val m: &Mid = Mid(l)\n    val n: &Nest = Nest(m)\n    *m = Mid(apart())\n    n.aim()\n"])
 
 @test("an object replaced before the call is not the one the callee reached, whoever replaced it")
 dfn_replaced() =
@@ -339,12 +356,12 @@ dfn_other_object() =
                "    val c: &Chain = Chain(Link(Some(Link(None, l)), apart()))\n    c.aim()\n",
                "    val c: &Chain = Chain(Link(Some(Link(None, apart())), l))\n    c.aim_last()\n"])
 
-@test("nor where the pointer was put back, or the callee may not have come to the store")
+@test("nor where the pointer was put back, or the call says that the callee does not come to the store")
 dfn_put_back() =
     dfn_sound([dfn_nest + "    n.aim()\n    l.far = &near\n",
                "    val o: &Sets = Inner(Setter(l))\n    o.set()\n    l.far = &near\n",
-               dfn_nest + "    aim_if(n, home[0].word == 9)\n", dfn_nest + "    n.aim_unless(home[0].word == 5)\n",
-               "    aim_guard(Cased(Has(l)), home[0].word == 9)\n"])
+               dfn_nest + "    aim_if(n, false)\n", dfn_nest + "    n.aim_unless(true)\n",
+               "    aim_guard(Cased(Has(l)), false)\n"])
 
 @test("nor where the enum was another variant, or was given one before the call")
 dfn_other_variant() =

@@ -1,0 +1,530 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Var}
+import sysl.text.{cstring, Search, split, str_builder}
+
+// The slot a by-value argument crosses in is bounded by the region that made it, as any temporary is
+// (`emit_lifetime.sysl`, `value_at_arg`). A call's result of three strings handed to `unwrap` lies in
+// such a slot. With no life laid on it a loop carried the whole result from one round to the next: on
+// arm64 at -O3, sixty bytes loaded at the head of every round and stored again at its end, on rounds
+// that only ran the other arm.
+//
+// The shape is pinned on the IR: every slot of the result's type in the loop has a start. The rest is
+// what a wrong end would break, printed as the compiler printed it before the slots were bounded, at
+// -O0 and -O3 and under AddressSanitizer with use-after-scope detection, and on the counted heap:
+// `return`, `break`, `continue` and `?` out of the arm holding the temporary, one moved out of it and
+// one whose field outlives it, nested matches, a stop inside the call; an argument through a trait
+// object, a function value, a callee that changes, captures or suspends over its parameter; and a
+// temporary read while another thread writes the storage it was read from.
+
+// The program built at `level`, with `flags` handed to clang and the heap counted where asked, and
+// run: what it printed, what it said on stderr, whether it finished, and how many AddressSanitizer
+// reports the binary can make.
+private struct TslRun
+    out: string
+    err: string
+    ok: bool
+    hooks: usize
+end TslRun
+
+private extern "setenv" tsl_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" tsl_c_unsetenv(name: *u8) -> int
+
+private tsl_run(text: string, level: string, flags: string, counted: bool) -> TslRun
+    val root = make_temp_dir("sysl-tsl").unwrap()
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val value = cstring(flags)
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    if flags != "" then tsl_c_setenv(name.ptr, value.ptr, 1)
+
+    force_alloc_counting(counted)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    force_alloc_counting(false)
+
+    if flags != "" then tsl_c_unsetenv(name.ptr)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return TslRun(failure_text(why), "", false, 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val ran = capture(exe, [], "", [Var("ASAN_OPTIONS", "detect_stack_use_after_scope=1")], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> TslRun("could not be started", "", false, hooks)
+        Ok(o) -> TslRun(o.text, o.err.unwrap_or(""), o.status.ok(), hooks)
+end tsl_run
+
+// `text` prints `want` at -O0 and -O3, clean under AddressSanitizer at both, and gives back every
+// block it took.
+private tsl_agrees(text: string, want: string)
+    for level in ["0", "3"]
+        val plain = tsl_run(text, level, "", false)
+
+        assert_eq(plain.out, want)
+        assert(plain.ok, plain.err)
+
+        val checked = tsl_run(text, level, "-fsanitize=address -g", false)
+
+        assert(checked.hooks > 0, s"no AddressSanitizer report in the binary at -O$level")
+        assert(!checked.err.contains("AddressSanitizer"), checked.err)
+        assert_eq(checked.out, want)
+    end for
+
+    val counted = tsl_run(text, "3", "", true)
+
+    assert_eq(counted.out, want)
+    assert_eq(alloc_count_reported(counted.err), 0)
+end tsl_agrees
+
+private tsl_ready() -> bool = !xvr_no_library() && clang_available()
+
+// The function whose `define` line names `name`, through its closing brace.
+private tsl_body_of(ir: string, name: string) -> string
+    var b = str_builder()
+    var inside = false
+
+    for line in split(ir, "\n")
+        if line.starts_with("define") && line.contains(name) then inside = true
+
+        if inside
+            b.push(line)
+            b.push("\n")
+
+            if line == "}" then return b.finish()
+    end for
+
+    b.finish()
+end tsl_body_of
+
+// -- the shape ----------------------------------------------------------------------------------------
+
+private val tsl_cursor: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Failure
+        code: string
+        message: string
+        detail: string
+
+    struct Reader
+        at: usize
+        pages: u64
+        bytes: Buf[u8]
+
+        @noinline
+        step(*self) -> Option[[]const u8]
+            if self.at == self.bytes.len() then return None
+            self.at += 1
+            Some(self.bytes.view()[self.at - 1..])
+
+        @noinline
+        next_page(*self) -> Result[bool, Failure]
+            if self.pages > 1000000 then return Err(Failure("a", "b", "c"))
+            if self.pages == 0 then return Ok(false)
+            self.pages -= 1
+            self.at = 0
+            Ok(true)
+
+    @noinline
+    total(bytes: Buf[u8], pages: u64) -> u64
+        var r = Reader(0, pages, bytes)
+        var sum = 0u64
+        loop
+            r.step() match
+                Some(v) -> sum += u64(v.len)
+                None -> if !r.next_page().unwrap() then return sum
+
+    main()
+        val b = buf[u8]()
+        for i in 0..<500
+            b.push(u8(i & 0xFF))
+        println(total(b, 10))
+    """
+
+@test("every slot a result crosses to its callee in starts and ends with the arm that made it")
+tsl_argument_slot_is_bounded()
+    if !tsl_ready() then return
+
+    val body = tsl_body_of(xvr_ir([("main.sysl", tsl_cursor)]), "@total")
+    var slots = 0
+
+    for line in split(body, "\n")
+        val at = line.index_of(" = alloca %enum.sysl$Result.bool.Failure").unwrap_or(0)
+
+        if at == 0 then continue
+
+        val slot = line[2..<at]
+
+        slots += 1
+        assert(!slot_marks(body, "start", s"$slot)").is_empty(), s"$slot has no start:\n$body")
+        assert(!slot_marks(body, "end", s"$slot)").is_empty(), s"$slot has no end:\n$body")
+    end for
+
+    assert(slots > 0, body)
+end tsl_argument_slot_is_bounded
+
+@test("the note a by-value argument carries between the passes is not written in the LLVM text")
+tsl_note_is_not_written()
+    assert_eq(arg_render(value_at_arg(VReg("s"))), "ptr %s")
+
+@test("the cursor's loop answers the same with its result's slot bounded")
+tsl_cursor_runs()
+    if !tsl_ready() then return
+
+    tsl_agrees(tsl_cursor, "1377750\n")
+
+// -- what a wrong end would break -----------------------------------------------------------------------
+
+private val tsl_exits: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Tag
+        id: int
+
+    impl Drop for Tag
+        drop(self) = println("drop", self.id)
+
+    struct Failure
+        code: string
+        message: string
+        tag: &Tag
+
+    struct Wide
+        cells: [24]u64
+        name: string
+        tag: &Tag
+
+    fail(n: int) -> Failure = Failure(s"code $n", s"message $n", Tag(n))
+
+    wide(n: int) -> Wide
+        var w = Wide([0; 24], s"wide $n", Tag(n))
+
+        w.cells[3] = u64(n)
+        w
+    end wide
+
+    @noinline
+    small(n: int) -> Result[int, Failure] = if n % 4 == 3 then Err(fail(n)) else Ok(n)
+
+    @noinline
+    large(n: int) -> Result[Wide, Failure] = if n % 4 == 3 then Err(fail(n)) else Ok(wide(n))
+
+    @noinline
+    code_of(f: Failure) -> string = f.code
+
+    @noinline
+    tag_of(w: Wide) -> &Tag = w.tag
+
+    @noinline
+    same(w: Wide) -> Wide = w
+
+    @noinline
+    worth(w: Wide) -> u64 = w.cells[3] + u64(w.name.len)
+
+    @noinline
+    next(n: int) -> Option[int] = if n % 3 == 0 then None else Some(n)
+
+    early(n: int) -> string
+        for i in 0..<4
+            next(i + n) match
+                Some(_) -> println("some", i + n)
+                None ->
+                    println("held", code_of(fail(i + n)))
+
+                    if worth(wide(i + n)) % 2 == 0 then return code_of(fail(100 + n))
+
+        "none"
+    end early
+
+    leaves(n: int) -> int
+        var sum = 0
+
+        for i in 0..<8
+            next(i) match
+                Some(v) -> sum += v
+                None ->
+                    if small(n).is_err() then break
+                    if worth(wide(i)) > 9 then continue
+
+                    sum += int(worth(large(n).unwrap()))
+
+        sum
+    end leaves
+
+    tries(n: int) -> Result[u64, Failure]
+        var sum: u64 = 0
+
+        for i in 0..<4
+            next(i) match
+                Some(v) -> sum += u64(small(v + n)?)
+                None -> sum += worth(large(i + n)?)
+
+        Ok(sum)
+    end tries
+
+    moved(n: int) -> u64
+        var kept: Buf[&Tag] = buf()
+        var last = wide(0)
+        var words: Buf[string] = buf()
+
+        for i in 1..<n
+            next(i) match
+                Some(v) -> words.push(code_of(fail(v)))
+                None ->
+                    kept.push(tag_of(wide(i)))
+                    last = same(wide(i + 50))
+
+        println("kept", kept.len(), kept[0].id, last.name, words[words.len() - 1])
+        worth(last)
+    end moved
+
+    nested(n: int) -> u64
+        var sum: u64 = 0
+
+        for i in 0..<n
+            next(i) match
+                None ->
+                    large(i) match
+                        Ok(w) ->
+                            next(i + 1) match
+                                Some(_) -> sum += worth(same(w)) + worth(same(wide(i + 20)))
+                                None -> sum += worth(w)
+                        Err(f) -> println("nested", code_of(f), f.message)
+                Some(v) -> if v % 2 == 0 then sum += worth(if v > 4 then wide(v) else same(wide(v + 1)))
+
+        sum
+    end nested
+
+    main()
+        println(early(0))
+        println(early(1))
+        println(leaves(1))
+        println(leaves(3))
+
+        for n in 0..<3
+            tries(n) match
+                Ok(v) -> println("ok", v)
+                Err(f) -> println("err", f.code, f.message)
+
+        println(moved(8))
+        println(nested(8))
+    end main
+    """
+
+// What 0.26.1 printed, the order of the drops with it.
+private val tsl_exits_out: string = "held code 0\ndrop 0\ndrop 0\ndrop 100\ncode 100\nsome 1\nsome 2\nheld code 3\n" +
+    "drop 3\ndrop 3\nsome 4\nnone\ndrop 0\ndrop 1\ndrop 3\ndrop 1\ndrop 6\n33\ndrop 3\n0\ndrop 0\n" +
+    "err code 3 message 3\ndrop 3\ndrop 1\nerr code 3 message 3\ndrop 3\ndrop 2\nerr code 3 message 3\n" +
+    "drop 3\ndrop 1\ndrop 2\ndrop 0\ndrop 4\ndrop 5\ndrop 53\ndrop 7\nkept 2 3 wide 56 code 7\ndrop 56\n" +
+    "drop 3\ndrop 6\n63\ndrop 20\ndrop 0\ndrop 3\nnested code 3 message 3\ndrop 3\ndrop 5\ndrop 26\ndrop 6\n98\n"
+
+@test("`return`, `break`, `continue` and `?` out of the arm, a moved temporary and nested matches drop as they did")
+tsl_ways_out_of_the_arm()
+    if !tsl_ready() then return
+
+    tsl_agrees(tsl_exits, tsl_exits_out)
+
+private val tsl_calls: string = raw"""
+    struct Wide
+        cells: [24]u64
+        name: string
+
+    trait Judge
+        judge(self, w: Wide) -> u64
+
+    struct Plus
+        by: u64
+
+    impl Judge for Plus
+        @noinline
+        judge(self, w: Wide) -> u64 = w.cells[3] + self.by
+
+    struct Times
+        by: u64
+
+    impl Judge for Times
+        @noinline
+        judge(self, w: Wide) -> u64 = w.cells[3] * self.by
+
+    wide(n: int) -> Wide
+        var w = Wide([0; 24], s"wide $n")
+
+        w.cells[3] = u64(n)
+        w
+    end wide
+
+    @noinline
+    next(n: int) -> Option[int] = if n % 3 == 0 then None else Some(n)
+
+    @noinline
+    plain(w: Wide) -> u64 = w.cells[3] + u64(w.name.len)
+
+    @noinline
+    changed(w: Wide) -> u64
+        var mine = w
+
+        mine.cells[3] += 1
+        mine.cells[3]
+    end changed
+
+    @noinline
+    captured(w: Wide) -> &Fn() -> u64 = () -> w.cells[3] + u64(w.name.len)
+
+    async one() -> u64 = 1
+
+    async waited(w: Wide) -> u64
+        val n = await one()
+
+        n + w.cells[3] + u64(w.name.len)
+    end waited
+
+    async rounds(n: int) -> u64
+        var sum: u64 = 0
+
+        for i in 0..<n
+            next(i) match
+                Some(v) -> sum += u64(v)
+                None -> sum += await waited(wide(i))
+
+        sum
+    end rounds
+
+    main()
+        val judges: [2]&Judge = [Plus(5), Times(7)]
+        val f: &Fn(Wide) -> u64 = plain
+        var sum: u64 = 0
+        var late: Option[&Fn() -> u64] = None
+
+        for i in 0..<9
+            next(i) match
+                Some(v) -> sum += judges[v % 2].judge(wide(v))
+                None ->
+                    sum += f(wide(i)) + changed(wide(i))
+                    late = Some(captured(wide(i + 40)))
+
+                    val task = waited(wide(i))
+
+                    sum += plain(wide(i + 9)) + block_on(task)
+
+        println(sum, late.unwrap()())
+        println(block_on(rounds(7)))
+    end main
+    """
+
+@test("an argument through a trait object, a function value and callees that change, capture and suspend over it")
+tsl_kinds_of_callee()
+    if !tsl_ready() then return
+
+    tsl_agrees(tsl_calls, "245 53\n42\n")
+
+private val tsl_shared: string = raw"""
+    import sysl.threads.{Mutex, scope}
+
+    struct Word
+        text: string
+        n: int
+
+    struct Shared
+        cells: [20]u64
+        word: &sync Word
+
+    fresh(n: int) -> Shared
+        var s = Shared([0; 20], Word(s"word $n", n))
+
+        s.cells[7] = u64(n)
+        s
+    end fresh
+
+    @noinline
+    agrees(s: Shared) -> bool = s.word.text == s"word ${s.word.n}" && s.cells[7] == u64(s.word.n)
+
+    @noinline
+    peek(at: &sync Mutex[Shared]) -> Result[Shared, string] = Ok(at.with((p) -> *p))
+
+    @noinline
+    next(n: int) -> Option[int] = if n % 3 == 0 then None else Some(n)
+
+    check(at: &sync Mutex[Shared], rounds: int) -> int
+        var good = 0
+
+        for i in 0..<rounds
+            next(i) match
+                Some(_) -> good += 1
+                None -> if agrees(peek(at).unwrap()) then good += 1
+
+        good
+    end check
+
+    write(at: &sync Mutex[Shared], rounds: int) -> int
+        for i in 0..<rounds
+            at.with((p) ->
+                *p = fresh(i))
+
+        rounds
+    end write
+
+    main()
+        val at: &sync Mutex[Shared] = Mutex.new(fresh(0))
+        val seen = scope((s) ->
+            val w = s.spawn(() -> write(at, 20000))
+            val r = s.spawn(() -> check(at, 30000))
+            val mine = check(at, 30000)
+
+            w.join() + r.join() + mine)
+
+        println(seen)
+    end main
+    """
+
+@test("a temporary read out of storage another thread is writing keeps what it read for the length of its call")
+tsl_another_thread_writing()
+    if !tsl_ready() then return
+
+    tsl_agrees(tsl_shared, "80000\n")
+
+private val tsl_stops: string = raw"""
+    struct Failure
+        code: string
+        message: string
+        detail: string
+
+    @noinline
+    next(n: int) -> Option[int] = if n % 3 == 0 then None else Some(n)
+
+    @noinline
+    page(n: int) -> Result[bool, Failure] = if n == 6 then Err(Failure(s"code $n", " at ", s"page $n")) else Ok(true)
+
+    main()
+        for i in 0..<9
+            next(i) match
+                Some(v) -> println(v)
+                None -> if page(i).unwrap() then println("page", i)
+    """
+
+@test("an `unwrap` that stops inside the arm reports the failure it was handed")
+tsl_a_stop_inside_the_call()
+    if !tsl_ready() then return
+
+    for level in ["0", "3"]
+        for flags in ["", "-fsanitize=address -g"]
+            val got = tsl_run(tsl_stops, level, flags, false)
+
+            assert_eq(got.out, "page 0\n1\n2\npage 3\n4\n5\n")
+            assert(!got.ok, got.err)
+            assert(!got.err.contains("AddressSanitizer: stack-use") && !got.err.contains("AddressSanitizer: heap-use"),
+                   got.err)
+end tsl_a_stop_inside_the_call

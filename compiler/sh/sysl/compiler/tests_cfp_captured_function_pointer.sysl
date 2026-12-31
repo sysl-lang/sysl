@@ -1,0 +1,77 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A function pointer a closure or a nested function captured is called through its capture**
+// (`expr_call.sysl`'s `call_through`): the call read the enclosing body's own slot, which the closure's
+// body does not have, and clang refused the module.
+//
+// Captured: a parameter, a local beside a counted value, one through two closures, and one a nested
+// function reads.
+
+private cfp_prints(text: string, expected: string)
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return
+    end if
+
+    val root = make_temp_dir("sysl-cfp").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, "0", Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            panic(failure_text(why))
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said.unwrap().text, expected)
+end cfp_prints
+
+private cfp_head() -> string = raw"""
+    doubled(n: int) -> int = n * 2
+
+    tripled(n: int) -> int = n * 3
+
+    """
+
+@test("a closure calls a function pointer it captured from a parameter")
+cfp_a_parameter() = cfp_prints(cfp_head() + raw"""
+    makes(f: *extern(int) -> int) -> &Fn(int) -> int = n -> f(n)
+
+    main() = println(makes(&doubled)(4))
+    """, "8\n")
+
+@test("one it captured from a local, beside a counted value")
+cfp_a_local() = cfp_prints(cfp_head() + raw"""
+    main()
+        val f: *extern(int) -> int = &tripled
+        val name = "three times ".copy()
+        val says: &Fn(int) -> string = n -> s"$name$n is ${f(n)}"
+
+        println(says(5))
+    """, "three times 5 is 15\n")
+
+@test("one captured through two closures")
+cfp_two_closures() = cfp_prints(cfp_head() + raw"""
+    makes(f: *extern(int) -> int) -> &Fn(int) -> &Fn(int) -> int = a -> b -> f(a) + f(b)
+
+    main() = println(makes(&doubled)(1)(2))
+    """, "6\n")
+
+@test("one a nested function reads")
+cfp_a_nested_function() = cfp_prints(cfp_head() + raw"""
+    runs(f: *extern(int) -> int) -> int
+        twice(n: int) -> int = f(f(n))
+
+        twice(5)
+
+    main() = println(runs(&doubled))
+    """, "20\n")

@@ -1,0 +1,365 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.cstring
+
+private extern "setenv" dfh_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" dfh_c_unsetenv(name: *u8) -> int
+
+// **A raw pointer into an array literal, stored through a field of an object that held module storage at some time and is
+// certain to hold the body's own, or to have it taken back** (`keeps_held.sysl`, `keeps_undone.sysl`).
+// `reference/memory.md § A borrowed pointer cannot escape` is the specification.
+//
+// The axes: **why the field is the body's own** (the callee wrote another object, its other field, or another variant's;
+// it did so under a condition that is plainly false; the body put the field back, on one way or on each of two; the store
+// is undone in module storage) x **what may make that untrue** (the order of the two, a branch, a loop, another name for
+// the object, a pointer to the field, a closure, a destructor, an operator, a callee) x **what becomes of the array after**.
+// Each correct program runs under AddressSanitizer, and stands beside one that differs in one thing and dangles.
+//
+// These are refused still, though correct: a condition that is not plain from the call, and an object that a call through a
+// trait object was handed, or can reach, whatever that call does with it.
+
+private val dfh_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.raw.ptr_cast
+
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    var pooled: Head = Head(null, 1)
+    var lasting: Head = Head(null, 5)
+
+    apart() -> &Pair = Pair(null, null)
+
+    hang_r(l: &Pair) = l.far = &pooled
+    hang_l(l: &Pair) = l.far = &lasting
+
+    hang_if(l: &Pair, c: bool) =
+        if c then l.far = &pooled
+
+    hang_else(l: &Pair, c: bool)
+        if !c
+            l.near = null
+        else
+            l.far = &pooled
+
+    hang_twice(l: &Pair, c: bool) = hang_if(l, c)
+
+    hang_changed(l: &Pair, c: bool)
+        var d = c
+
+        d = !d
+        if d then l.far = &pooled
+
+    first(c: bool) -> *Head
+        if c then return &pooled
+        &lasting
+
+    hang_first(l: &Pair, c: bool) = l.far = first(c)
+
+    put_there(p: **Head) = *p = &pooled
+
+    struct Setter
+        l: &Pair
+
+        set(&self) = hang_r(self.l)
+
+    struct Two
+        a: &Pair
+        b: &Pair
+
+        aim(&self) = self.a.far = &pooled
+
+    aim_second(t: &Two) = t.b.far = &pooled
+
+    aim_either(t: &Two, c: bool)
+        val l = if c then t.b else t.a
+
+        l.far = &pooled
+
+    enum Hold
+        Has(l: &Pair)
+        Also(l: &Pair)
+        Nope
+
+    struct Placed
+        h: Hold
+
+        aim(&self) = self.h match
+            Has(l) -> l.far = &pooled
+            _ -> ()
+
+    aim_also(c: &Placed) = c.h match
+        Also(l) -> l.far = &pooled
+        _ -> ()
+
+    aim_both(c: &Placed) = c.h match
+        Has(l) | Also(l) -> l.far = &pooled
+        Nope -> ()
+
+    clear() = pooled.next = null
+    keep_on() = lasting.next = pooled.next
+
+    keep_and_clear()
+        keep_on()
+        clear()
+
+    """
+
+private val dfh_home = "    var home: []Head = [Head(null, 5); 4]\n    var near = Head(null, 2)\n    var near2 = Head(null, 3)\n" +
+    "    val b = home[0].word == 5\n    val l: &Pair = Pair(null, &near)\n"
+private val dfh_store = "    l.far.next = &home[0]\n"
+
+struct DfhRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private dfh_run(text: string, level: string) -> DfhRun
+    val root = make_temp_dir("sysl-dfh").unwrap()
+
+    write_text(s"$root/main.sysl", dfh_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    dfh_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    dfh_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return DfhRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> DfhRun(false, "could not be started", hooks)
+        Ok(o) -> DfhRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end dfh_run
+
+// Each is a correct program, what comes before the store and what comes after it: run at both ends of the optimizer under
+// AddressSanitizer, with the instrumentation in the binary, and nothing left in module storage.
+private dfh_sound(bodies: []const (string, string))
+    if xvr_no_library() then return
+
+    var text = ""
+    var calls = ""
+    var want = ""
+
+    for i in 0..<bodies.len
+        text = text + s"run$i()\n" + dfh_home + bodies[i].0 + dfh_store + "    println(l.far.next.word)\n" + bodies[i].1 + "\n"
+        calls = calls + s"    run$i()\n"
+        want = want + "5\n"
+    end for
+
+    for level in ["0", DefaultOptimization]
+        val got = dfh_run(text + "main()\n" + calls + "    println(pooled.next == null && lasting.next == null)\n", level)
+
+        assert(got.ok, s"-O$level: $text${got.out}")
+        assert_eq(got.out, want + "true\n", s"-O$level: $text")
+        assert(got.hooks > 0, s"-O$level: not instrumented")
+    end for
+end dfh_sound
+
+// Each is refused, in the words of the store itself.
+private dfh_refused(bodies: []const (string, string), before: string = "")
+    if xvr_no_library() then return
+
+    for body in bodies
+        val text = before + "run()\n" + dfh_home + body.0 + dfh_store + body.1 + "main() = run()\n"
+        val got = dfh_run(text, "0")
+        val said = "'&home[0]' is the address of an array literal in 'run', and it is stored in 'l.far.next', which " +
+            "'run' cannot show is its own storage — store the value itself, or storage that lasts"
+
+        assert(!got.ok && got.out.contains(said), text + got.out)
+    end for
+end dfh_refused
+
+private val dfh_setter = "    val s: &Setter = Setter(l)\n"
+private val dfh_hung = "    hang_r(l)\n"
+private val dfh_near = "    l.far = &near\n"
+
+// -- the callee wrote another object --
+
+@test("a callee that was given another object to write says nothing of the first")
+dfh_other_object() =
+    dfh_sound([(dfh_setter + "    s.l = Pair(null, null)\n    s.set()\n", ""),
+               (dfh_setter + "    val o: &Pair = Pair(null, null)\n    s.l = o\n    s.set()\n", ""),
+               (dfh_setter + "    s.l = apart()\n    s.set()\n", ""),
+               (dfh_setter + "    val t = s\n    t.l = Pair(null, null)\n    s.set()\n", "")])
+
+@test("and is refused where it may still have been the first, by any name or on any turn")
+dfh_other_object_back() =
+    dfh_refused([(dfh_setter + "    s.set()\n    s.l = Pair(null, null)\n", ""),
+                 (dfh_setter + "    s.l = Pair(null, null)\n    s.l = l\n    s.set()\n", ""),
+                 (dfh_setter + "    val o = l\n    s.l = o\n    s.set()\n", ""),
+                 (dfh_setter + "    if !b then s.l = Pair(null, null)\n    s.set()\n", ""),
+                 (dfh_setter + "    val ps = &s.l\n    s.l = Pair(null, null)\n    *ps = l\n    s.set()\n", ""),
+                 (dfh_setter + "    s.l = Pair(null, null)\n    *s = Setter(l)\n    s.set()\n", ""),
+                 (dfh_setter + "    s.l = Pair(null, null)\n    val f: &Fn() -> unit = () -> s.l = l\n    f()\n    s.set()\n", ""),
+                 ("    val s: &Setter = Setter(apart())\n    for i in 0..<2\n        s.set()\n        s.l = l\n", ""),
+                 ("    var k: &Pair = apart()\n    k = l\n    hang_r(k)\n", "")])
+
+@test("nor one that writes the other of two fields")
+dfh_other_field() =
+    dfh_sound([("    val t: &Two = Two(Pair(null, null), l)\n    t.aim()\n", ""),
+               ("    val o: &Pair = Pair(null, null)\n    val t: &Two = Two(o, l)\n    t.aim()\n", ""),
+               ("    val t: &Two = Two(l, apart())\n    aim_second(t)\n", "")])
+
+@test("and is refused for the one it writes, or may")
+dfh_other_field_back() =
+    dfh_refused([("    val t: &Two = Two(l, Pair(null, null))\n    t.aim()\n", ""), ("    val t: &Two = Two(l, l)\n    t.aim()\n", ""),
+                 ("    val t: &Two = Two(Pair(null, null), l)\n    aim_second(t)\n", ""),
+                 ("    val t: &Two = Two(Pair(null, null), l)\n    t.a = t.b\n    t.aim()\n", ""),
+                 ("    val t: &Two = Two(Pair(null, null), l)\n    aim_either(t, b)\n", "")])
+
+@test("nor one that looks at an enum held in place for another variant")
+dfh_other_variant() =
+    dfh_sound([("    val c: &Placed = Placed(Also(l))\n    c.aim()\n", ""),
+               ("    val c: &Placed = Placed(Has(l))\n    c.h = Nope\n    c.aim()\n", ""),
+               ("    val c: &Placed = Placed(Has(Pair(null, null)))\n    c.aim()\n", "")])
+
+@test("and is refused for the variant it holds, or was given")
+dfh_other_variant_back() =
+    dfh_refused([("    val c: &Placed = Placed(Has(l))\n    c.aim()\n", ""), ("    val c: &Placed = Placed(Also(l))\n    aim_also(c)\n", ""),
+                 ("    val c: &Placed = Placed(Also(l))\n    aim_both(c)\n", ""),
+                 ("    val c: &Placed = Placed(Also(l))\n    c.h = Has(l)\n    c.aim()\n", ""),
+                 ("    val c: &Placed = Placed(Also(l))\n    val d = c\n    d.h = Has(l)\n    c.aim()\n", "")])
+
+// -- under a condition --
+
+@test("nor one that writes under a condition its caller says is false")
+dfh_false_condition() =
+    dfh_sound([("    hang_if(l, false)\n", ""), ("    hang_if(l, !true)\n", ""), ("    val no = false\n    hang_if(l, no)\n", ""),
+               ("    hang_else(l, false)\n", ""), ("    hang_twice(l, false)\n", "")])
+
+@test("and is refused where the condition is true, or is not told")
+dfh_true_condition() =
+    dfh_refused([("    hang_if(l, true)\n", ""), ("    hang_if(l, b)\n", ""), ("    hang_else(l, true)\n", ""),
+                 ("    hang_twice(l, true)\n", ""), ("    hang_changed(l, false)\n", ""),
+                 ("    var no = false\n    no = b\n    hang_if(l, no)\n", "")])
+
+// -- the body put it back --
+
+@test("a field that was given the address of a local after the callee wrote it is stored through")
+dfh_put_back() =
+    dfh_sound([(dfh_setter + "    s.set()\n" + dfh_near, ""), (dfh_hung + "    val k = l\n    k.far = &near2\n", ""),
+               (dfh_hung + dfh_near + "    l.near = &pooled\n", ""),
+               ("    for i in 0..<2\n" + "        hang_r(l)\n        l.far = &near\n        l.far.next = &home[0]\n" + dfh_near, "")])
+
+@test("and is refused where that came first, was of another field or object, or may not have been")
+dfh_put_back_early() =
+    dfh_refused([(dfh_near + dfh_hung, ""), (dfh_hung + "    val o: &Pair = apart()\n    o.far = &near\n", ""),
+                 (dfh_hung + "    l.near = &near\n", ""), (dfh_hung + "    if !b then l.far = &near\n", ""),
+                 (dfh_hung + dfh_near + "    for i in 0..<2\n        l.far.next = &home[0]\n        hang_r(l)\n", "")])
+
+@test("nor where another name for the object or the field, a closure or a function pointer may have written it since")
+dfh_put_back_lent() =
+    dfh_refused([("    val pf = &l.far\n" + dfh_hung + dfh_near + "    *pf = &pooled\n", ""),
+                 (dfh_hung + "    val pf = &l.far\n" + dfh_near + "    put_there(pf)\n", ""),
+                 ("    val q: *Pair = &*l\n" + dfh_hung + dfh_near + "    q.far = &pooled\n", ""),
+                 ("    val q = ptr_cast[*Two2](&*l)\n" + dfh_hung + dfh_near + "    q.b = &pooled\n", ""),
+                 ("    var k = l\n" + dfh_hung + dfh_near + "    k.far = &pooled\n", ""),
+                 ("    val o: Option[&Pair] = Some(l)\n" + dfh_hung + dfh_near + "    if o is Some(k) then k.far = &pooled\n", ""),
+                 ("    val f: &Fn() -> unit = () -> l.far = &pooled\n" + dfh_hung + dfh_near + "    f()\n", ""),
+                 ("    val f: *Fn(&Pair) -> unit = hang_r\n" + dfh_hung + dfh_near + "    f(l)\n", "")],
+                "struct Two2\n    a: *Head\n    b: *Head\n\n")
+
+@test("nor where a destructor or an operator may have")
+dfh_put_back_unshown()
+    dfh_refused([("    var c: &Closer = Closer(l)\n" + dfh_hung + dfh_near + "    c = Closer(apart())\n", "")],
+                "struct Closer\n    l: &Pair\n\nimpl Drop for Closer\n    drop(*self) = self.l.far = &pooled\n\n")
+    dfh_refused([("    val c = Nosy(l)\n" + dfh_hung + dfh_near + "    if c == c then println(\"same\")\n", "")],
+                "struct Nosy\n    l: &Pair\n\nimpl Eq for Nosy\n    eq(self, other: Self) -> bool\n        self.l.far = &pooled\n" +
+                "        true\n\n")
+end dfh_put_back_unshown
+
+@test("nor where the local's own lets the array out after")
+dfh_put_back_out() =
+    dfh_refused([(dfh_hung + dfh_near, "    pooled.next = near.next\n"), (dfh_hung + dfh_near, "    pooled.next = l.far.next\n")])
+
+// -- one of two --
+
+private val dfh_two = "    if b\n        l.far = &near\n    else\n        l.far = &near2\n"
+
+@test("a field that was given one local on one way and another on the other is stored through")
+dfh_one_of_two()
+    dfh_sound([(dfh_hung + dfh_two, ""), (dfh_hung + "    l.far = if b then &near else &near2\n", ""),
+               (dfh_hung + dfh_near + "    if b then l.far = &near2\n", ""),
+               (dfh_hung + "    if !b\n        l.far = &near\n    else if home[1].word == 5\n        l.far = &near2\n" +
+                    "    else\n        l.far = &near\n", ""),
+               (dfh_hung + "    if b\n        if !b then l.far = &near2 else l.far = &near\n    else\n        l.far = &near2\n", "")])
+
+    // A field of a local held in place, and a local.
+    dfh_sound([("    var q = Pair(null, &pooled)\n    if b then q.far = &near else q.far = &near2\n    q.far.next = &home[0]\n", ""),
+               ("    var p: *Head = &pooled\n    if b then p = &near else p = &near2\n    p.next = &home[0]\n", "")])
+end dfh_one_of_two
+
+@test("and is refused where one of the ways gives it module storage, or nothing")
+dfh_one_of_two_back() =
+    dfh_refused([(dfh_hung + "    if !b\n        l.far = &near\n    else\n        l.far = &pooled\n", ""),
+                 (dfh_hung + "    l.far = if !b then &near else &pooled\n", ""), (dfh_two + dfh_hung, ""),
+                 ("    if b\n        l.far = &near\n        hang_r(l)\n    else\n        l.far = &near2\n", ""),
+                 (dfh_hung + "    if !b\n        l.far = &near\n    else if home[1].word == 6\n        l.far = &near2\n", ""),
+                 (dfh_hung + "    if b\n        if !b then l.far = &near2\n    else\n        l.far = &near\n", ""),
+                 (dfh_hung + dfh_two, "    pooled.next = near.next\n")])
+
+// -- taken back --
+
+@test("a store in module storage that is taken back before the body leaves is no refusal")
+dfh_taken_back()
+    dfh_sound([(dfh_hung, "    pooled.next = null\n"), (dfh_hung, "    clear()\n"), (dfh_hung + "    defer pooled.next = null\n", ""),
+               (dfh_hung + "    defer l.far.next = null\n", ""), (dfh_setter + "    s.set()\n", "    pooled.next = null\n")])
+
+    if xvr_no_library() then return
+
+    // After a loop that stores it, on every turn.
+    val got = dfh_run("run()\n" + dfh_home + dfh_hung + "    for i in 0..<2\n        l.far.next = &home[i]\n    clear()\n    println(b)\n" +
+        "main()\n    run()\n    println(pooled.next == null)\n", "0")
+
+    assert(got.ok, got.out)
+    assert_eq(got.out, "true\ntrue\n")
+end dfh_taken_back
+
+@test("and is refused where what is taken back is another's, or was taken back first, or may not be")
+dfh_not_taken_back() =
+    dfh_refused([(dfh_hung, "    lasting.next = null\n"), (dfh_hung + "    pooled.next = null\n", ""),
+                 (dfh_hung, "    if !b then pooled.next = null\n"), (dfh_hung, "    if b then return\n    pooled.next = null\n"),
+                 (dfh_hung + "    hang_l(l)\n", "    pooled.next = null\n"),
+                 ("    hang_first(l, !b)\n", "    pooled.next = null\n"), ("    hang_first(l, b)\n", "    lasting.next = null\n"),
+                 (dfh_hung + "    defer l.far.next = null\n", "    l.far = &near\n"),
+                 (dfh_hung + "    defer l.far.next = null\n", "    hang_l(l)\n")])
+
+@test("nor where it was copied out before that, here, in a callee or in a statement held back")
+dfh_copied_out() =
+    dfh_refused([(dfh_hung, "    lasting.next = pooled.next\n    pooled.next = null\n"),
+                 (dfh_hung, "    val q = pooled.next\n    pooled.next = null\n    lasting.next = q\n"),
+                 (dfh_hung, "    lasting = pooled\n    pooled.next = null\n"), (dfh_hung, "    keep_on()\n    pooled.next = null\n"),
+                 (dfh_hung, "    keep_and_clear()\n"), (dfh_hung + "    defer pooled.next = null\n    defer keep_on()\n", ""),
+                 (dfh_hung + "    for i in 0..<2\n        keep_on()\n        l.far.next = &home[0]\n", "    clear()\n")])
+
+@test("nor where a destructor or an operator copied it out")
+dfh_copied_unshown()
+    dfh_refused([("    var c: &Keeper = Keeper(1)\n" + dfh_hung, "    c = Keeper(2)\n    pooled.next = null\n")],
+                "struct Keeper\n    n: int\n\nimpl Drop for Keeper\n    drop(*self) = keep_on()\n\n")
+    dfh_refused([("    val c = Nosy(1)\n" + dfh_hung, "    if c == c then println(\"same\")\n    pooled.next = null\n")],
+                "struct Nosy\n    n: int\n\nimpl Eq for Nosy\n    eq(self, other: Self) -> bool\n        keep_on()\n        true\n\n")
+end dfh_copied_unshown
