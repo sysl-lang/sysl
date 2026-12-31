@@ -173,6 +173,10 @@ struct Fpa
     // here (`keeps_ours.sysl`). Then what is handed to a body that is not in sight is held to be let out (`lend`).
     ours: Map[usize, TExpr] = map()
 
+    // What a statement, by `stmt_id`, points at module storage by way of a module variable: the place, through a local
+    // that holds the same object, and the address (`keeps_parked.sysl`).
+    parked: Map[usize, Buf[(TExpr, TExpr)]] = map()
+
     // **Whether an address the program was given by something with no body here is followed as well** (`Foreign`), so
     // that one of module storage is told from one that may be either. `allocated` are the types a pointer is made to
     // out of such an address anywhere in the program, by what they are of: one read out of module storage may be to
@@ -270,7 +274,8 @@ struct FApplied
 // again until none does.
 fpa_analyze(a: &Analysis, funcs: Buf[TFunc], links: bool = false, module_calls: Map[usize, bool] = map(),
             allocated: Option[Map[string, bool]] = None, ran: Map[string, bool] = map(),
-            landed: Map[usize, Buf[string]] = map(), ours: Map[usize, TExpr] = map()) -> &Fpa
+            landed: Map[usize, Buf[string]] = map(), parked: Map[usize, Buf[(TExpr, TExpr)]] = map(),
+            ours: Map[usize, TExpr] = map()) -> &Fpa
     var index: Map[string, usize] = map()
 
     for i in 0..<funcs.len()
@@ -283,6 +288,7 @@ fpa_analyze(a: &Analysis, funcs: Buf[TFunc], links: bool = false, module_calls: 
     fx.module_calls = module_calls
     fx.ran = ran
     fx.landed = landed
+    fx.parked = parked
     fx.ours = ours
 
     if allocated is Some(types)
@@ -2443,6 +2449,10 @@ private eval_stmt(fb: &FBody, s: TStmt)
             eval_stmts(fb, stmts)
         TAsm(_, operands, effects, _) -> eval_asm(fb, operands, effects)
         TContinue(_) -> ()
+
+    if !fb.fx().parked.is_empty()
+        for led in fb.fx().parked.get(stmt_id(s)).unwrap_or(buf())
+            store(fb, led.0, eval(fb, led.1))
 end eval_stmt
 
 // **An `asm` block's outputs may be anything it was handed** (`node_effects.sysl`'s `asm_moves`, whose
@@ -4386,7 +4396,7 @@ end fpa_written
 // and the stores and calls known to store through one.
 //
 // `ran` are the closures known to be run where they are written or kept, whose module storage is followed, and `landed`
-// the calls through an object that are read as the bodies they may run (`Fpa.landed`).
+// the calls through an object that are read as the bodies they may run (`Fpa.landed`). `parked` is `Fpa.parked`.
 //
 // `ours` are the pointers stored through that are known to be the address of a local's storage (`Fpa.ours`).
 //
@@ -4397,6 +4407,7 @@ end fpa_written
 fpa_with_links(fx: &Fpa, names: Buf[string], unasked: Map[string, Map[usize, bool]] = map(),
                module_calls: Map[usize, bool] = map(), allocated: Option[Map[string, bool]] = None,
                ran: Map[string, bool] = map(), landed: Map[usize, Buf[string]] = map(),
+               parked: Map[usize, Buf[(TExpr, TExpr)]] = map(),
                ours: Map[usize, TExpr] = map()) -> &Fpa
     var taken: Buf[bool] = buf()
     var work: Buf[usize] = buf()
@@ -4442,7 +4453,7 @@ fpa_with_links(fx: &Fpa, names: Buf[string], unasked: Map[string, Map[usize, boo
     end for
 
     fx.landed = map()
-    fpa_analyze(fx.an(), funcs, true, module_calls, allocated, ran, landed, ours)
+    fpa_analyze(fx.an(), funcs, true, module_calls, allocated, ran, landed, parked, ours)
 end fpa_with_links
 
 // **The types the program makes a pointer to out of something else**, an address of another type, a number or an

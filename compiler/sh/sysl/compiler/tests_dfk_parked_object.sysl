@@ -1,0 +1,428 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.cstring
+
+private extern "setenv" dfk_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" dfk_c_unsetenv(name: *u8) -> int
+
+// **A raw pointer into an array literal, stored through a field of an object that a module variable holds as well, where
+// a function that is handed nothing pointed that field at module storage** (`keeps_parked.sysl`).
+// `reference/memory.md § A borrowed pointer cannot escape` is the specification.
+//
+// The axes: **who put the object in the variable** (the callee that made it, one inside another, one it was handed to, the
+// body itself) x **what the variable is** (an `Option`, a plain reference, a field of a struct) x **how the function
+// points the field** (a pattern, a `match`, `unwrap`, a callee of its own, in place of a call) x **how the pointer is
+// then stored** (through the local, another name for it, the field read first, a callee) x **what else happens there**
+// (taken out again, another object, another field, the field given back, a condition, the store undone).
+//
+// Where the function may not have run, or may have reached another object, the program is accepted. Not refused yet
+// (`dfk_not_seen`): what is told only past an early `return`, and a buffer that a module variable holds.
+
+private val dfk_prelude = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.raw.ptr_cast
+
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    impl Pair
+        renew(*self) = self.far = node()
+
+    struct Desk
+        n: int
+        p: Option[&Pair]
+
+    extern "malloc" c_malloc(n: usize) -> *u8
+
+    var pooled: Head = Head(null, 1)
+    var lasting: Head = Head(null, 5)
+    var pool: [2]Head = [Head(null, 1); 2]
+    var by: []Head = []
+    var on: bool = false
+
+    var gp: Option[&Pair] = None
+    var gq: &Pair = Pair(null, null)
+    var gd: Desk = Desk(1, None)
+
+    node() -> *Head
+        val p = ptr_cast[*Head](c_malloc(16))
+
+        p.next = null
+        p.word = 7
+        p
+
+    hang_r(l: &Pair) = l.far = &pooled
+    aim(l: &Pair, h: *Head) = l.far = h
+    tick(l: &Pair) = l.near = null
+    cur() -> *Head = &pooled
+    link(o: *Head, p: *Head) = o.next = p
+    set_it(p: **Head) = *p = node()
+    reset(l: &Pair) = l.far = node()
+    park(l: &Pair) = gp = Some(l)
+    clear() = gp = None
+
+    made() -> &Pair
+        val l: &Pair = Pair(null, null)
+        gp = Some(l)
+        l
+
+    made2() -> &Pair = made()
+
+    keep(l: &Pair) -> &Pair
+        gp = Some(l)
+        l
+
+    made_plain() -> &Pair
+        val l: &Pair = Pair(null, null)
+        gq = l
+        l
+
+    made_desk() -> &Pair
+        val l: &Pair = Pair(null, null)
+        gd.p = Some(l)
+        l
+
+    made_one_way(b: bool) -> &Pair
+        val l: &Pair = Pair(null, null)
+        if b then gp = Some(l)
+        l
+
+    made_other() -> &Pair
+        val l: &Pair = Pair(null, null)
+        gp = Some(Pair(null, null))
+        l
+
+    hg()
+        if gp is Some(p) then p.far = &pooled
+
+    hg2() = hg()
+
+    hg_call()
+        if gp is Some(p) then hang_r(p)
+
+    hg_aim()
+        if gp is Some(p) then aim(p, &pooled)
+
+    hg_unwrap() = gp.unwrap().far = &pooled
+
+    hg_val()
+        val p = gp.unwrap()
+        p.far = &pooled
+
+    hg_cur()
+        if gp is Some(p) then p.far = cur()
+
+    hg_match()
+        gp match
+            Some(p) -> p.far = &pooled
+            None -> ()
+
+    hg_tick()
+        if gp is Some(p)
+            p.far = &pooled
+            tick(p)
+
+    hg_elem()
+        if gp is Some(p) then p.far = &pool[1]
+
+    hg_plain() = gq.far = &pooled
+
+    hg_desk()
+        if gd.p is Some(p) then p.far = &pooled
+
+    hg_near()
+        if gp is Some(p) then p.near = &pooled
+
+    hg_on()
+        if on
+            if gp is Some(p) then p.far = &pooled
+
+    hg_and()
+        if gp is Some(p) && on then p.far = &pooled
+
+    hg_back()
+        if gp is Some(p)
+            p.far = &pooled
+            p.far.word = 3
+            p.far = node()
+
+    hg_swap()
+        gp = Some(Pair(null, null))
+        if gp is Some(p) then p.far = &pooled
+
+    hg_early()
+        if !on then return
+        gp.unwrap().far = &pooled
+
+    unhg()
+        if gp is Some(p) then p.far = node()
+
+    unhg_whole()
+        if gp is Some(p) then *p = Pair(null, node())
+
+    clean() = pooled.next = null
+    clean_elem() = pool[1].next = null
+
+    """
+
+private val dfk_home = "    var home: []Head = [Head(null, 5); 4]\n"
+private val dfk_made = "    val l = made()\n"
+private val dfk_store = "    l.far.next = &home[0]\n"
+
+struct DfkRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private dfk_run(text: string, level: string) -> DfkRun
+    val root = make_temp_dir("sysl-dfk").unwrap()
+
+    write_text(s"$root/main.sysl", dfk_prelude + text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    dfk_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    dfk_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return DfkRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> DfkRun(false, "could not be started", hooks)
+        Ok(o) -> DfkRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end dfk_run
+
+// Each body accepted, and prints `want` at both ends of the optimizer under AddressSanitizer, with the instrumentation in
+// the binary. A body is a function of its own; what module storage was left pointing at is read after each.
+private dfk_sound(bodies: []const string, want: string)
+    if xvr_no_library() then return
+
+    for body in bodies
+        val text = "run()\n" + dfk_home + body +
+                   "\nmain()\n    run()\n    if pooled.next != null then println(pooled.next.word)\n"
+
+        for level in ["0", DefaultOptimization]
+            val got = dfk_run(text, level)
+
+            assert(got.ok, s"-O$level: $text${got.out}")
+            assert_eq(got.out, want, s"-O$level: $text")
+            assert(got.hooks > 0, s"-O$level: not instrumented")
+        end for
+    end for
+end dfk_sound
+
+private dfk_said(place: string, element: int = 0) -> string =
+    s"'&home[$element]' is the address of an array literal in 'run', and it is stored in '$place', which 'run' " +
+        "cannot show is its own storage — store the value itself, or storage that lasts"
+
+// Each body refused, in the words the same store is refused in where it is written to module storage's address.
+private dfk_refused(cells: []const (string, string))
+    if xvr_no_library() then return
+
+    for (body, place) in cells
+        val text = "run()\n" + dfk_home + body + "main() = run()\n"
+        val got = dfk_run(text, "0")
+
+        assert(!got.ok && got.out.contains(dfk_said(place)), text + got.out)
+    end for
+end dfk_refused
+
+// -- who put it there --
+
+@test("an object its maker left in a module variable is stored through no more than the module storage it was pointed at")
+dfk_maker() =
+    dfk_refused([(dfk_made + "    hg()\n" + dfk_store, "l.far.next"),
+                 ("    val l = made2()\n    hg()\n" + dfk_store, "l.far.next"),
+                 ("    var l = made()\n    hg()\n" + dfk_store, "l.far.next"),
+                 ("    val l = keep(Pair(null, null))\n    hg()\n" + dfk_store, "l.far.next"),
+                 ("    val l = made_plain()\n    hg_plain()\n" + dfk_store, "l.far.next"),
+                 ("    val l = made_desk()\n    hg_desk()\n" + dfk_store, "l.far.next")])
+
+@test("and one the body put there itself, or handed to a function that did, whatever the store is made through")
+dfk_self()
+    val l = "    val l: &Pair = Pair(null, null)\n"
+
+    dfk_refused([(l + "    gp = Some(l)\n    hg()\n    val q = l\n    q.far.next = &home[0]\n", "q.far.next"),
+                 (l + "    gp = Some(l)\n    hg()\n    val q = l.far\n    q.next = &home[0]\n", "q.next"),
+                 (l + "    park(l)\n    hg()\n    val q = l.far\n    q.next = &home[0]\n", "q.next"),
+                 (l + "    gd.p = Some(l)\n    hg_desk()\n    val q = l.far\n    q.next = &home[0]\n", "q.next")])
+
+    if xvr_no_library() then return
+
+    // Stored through the local itself, the object is one that holds the pointer and is put in a module variable, which is
+    // refused where it is put there, as it was.
+    val held = "holds a raw pointer into an array literal and is"
+
+    for body in [l + "    gp = Some(l)\n    hg()\n" + dfk_store, l + "    val q = l\n    gp = Some(q)\n    hg()\n" + dfk_store,
+                 l + "    park(l)\n    hg()\n" + dfk_store]
+        val got = dfk_run("run()\n" + dfk_home + body + "main() = run()\n", "0")
+
+        assert(!got.ok && got.out.contains(held), body + got.out)
+    end for
+end dfk_self
+
+// -- how it was pointed there --
+
+@test("whatever way the function reaches the object, and where the body does it in place of a call")
+dfk_ways() =
+    dfk_refused([(dfk_made + "    hg2()\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    hg_call()\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    hg_aim()\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    hg_unwrap()\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    hg_val()\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    hg_cur()\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    hg_match()\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    hg_tick()\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    hg_elem()\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    if gp is Some(p) then p.far = &pooled\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    gp.unwrap().far = &pooled\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    hang_r(gp.unwrap())\n" + dfk_store, "l.far.next")])
+
+// -- how it is stored, and what else happens there --
+
+@test("through another name, the field read first, or a callee, and with other things done between")
+dfk_stored()
+    dfk_refused([(dfk_made + "    val q = l\n    hg()\n    q.far.next = &home[0]\n", "q.far.next"),
+                 (dfk_made + "    hg()\n    val q = l\n    q.far.next = &home[0]\n", "q.far.next"),
+                 (dfk_made + "    hg()\n    val q = l.far\n    q.next = &home[0]\n", "q.next"),
+                 (dfk_made + "    println(1)\n    hg()\n    println(2)\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    hg()\n    gp = None\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    hg()\n    l.near = &home[0]\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    val o: &Pair = Pair(null, null)\n    hg()\n    o.far = node()\n" + dfk_store, "l.far.next"),
+                 (dfk_made + "    hg()\n    if home[0].word == 5 then l.far.next = &home[0]\n", "l.far.next"),
+                 (dfk_made + "    for i in 0..<2\n        hg()\n        l.far.next = &home[0]\n", "l.far.next"),
+                 ("    if home[0].word == 5\n        val l = made()\n        hg()\n        l.far.next = &home[0]\n", "l.far.next")])
+
+    if xvr_no_library() then return
+
+    val handed = dfk_run("run()\n" + dfk_home + dfk_made + "    hg()\n    link(l.far, &home[0])\nmain() = run()\n", "0")
+
+    assert(!handed.ok && handed.out.contains("'link' keeps its parameter 'p' (it is stored in 'o.next'), and '&home[0]' " +
+                                             "is the address of an array literal in 'run'"), handed.out)
+end dfk_stored
+
+@test("a later store that does not take the pointer out of module storage leaves it refused")
+dfk_not_undone()
+    dfk_refused([(dfk_made + "    hg()\n" + dfk_store + "    pooled.word = 9\n", "l.far.next"),
+                 (dfk_made + "    hg()\n" + dfk_store + "    lasting.next = null\n", "l.far.next"),
+                 (dfk_made + "    hg()\n" + dfk_store + "    if home[0].word == 6 then pooled.next = null\n", "l.far.next"),
+                 (dfk_made + "    hg()\n    defer pooled.word = 3\n" + dfk_store, "l.far.next")])
+
+    if xvr_no_library() then return
+
+    // Another pointer into the array put there by name is refused in the words of that store, which comes first.
+    val again = dfk_run("run()\n" + dfk_home + dfk_made + "    hg()\n" + dfk_store + "    pooled.next = &home[1]\nmain() = run()\n", "0")
+
+    assert(!again.ok && again.out.contains("this value holds a raw pointer into an array literal and is stored somewhere"), again.out)
+end dfk_not_undone
+
+// -- neighbours --
+
+@test("the object taken out of the variable first, or never the one in it")
+dfk_other_object() =
+    dfk_sound([dfk_made + "    l.far = node()\n    gp = None\n    hg()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    l.far = node()\n    clear()\n    hg()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    l.far = node()\n    gp = Some(Pair(null, null))\n    hg()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    l.far = node()\n    val m = made2()\n    hg()\n" + dfk_store + "    println(l.far.next.word)\n    m.near = null\n",
+               dfk_made + "    val o: &Pair = Pair(null, node())\n    hg()\n    o.far.next = &home[0]\n    println(o.far.next.word)\n",
+               dfk_made + "    l.far = node()\n    hg_swap()\n" + dfk_store + "    println(l.far.next.word)\n",
+               "    var l = made()\n    l = Pair(null, node())\n    hg()\n" + dfk_store + "    println(l.far.next.word)\n",
+               "    var l = made()\n    hg()\n    l = Pair(null, node())\n" + dfk_store + "    println(l.far.next.word)\n",
+               "    val l = made_other()\n    l.far = node()\n    hg()\n" + dfk_store + "    println(l.far.next.word)\n",
+               "    val l = made_one_way(home[0].word == 6)\n    l.far = node()\n    hg()\n" + dfk_store +
+                   "    println(l.far.next.word)\n"], "5\n")
+
+@test("the field given a pointer of its own after it, wherever that is written")
+dfk_given_back() =
+    dfk_sound([dfk_made + "    hg()\n    l.far = node()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    var near: []Head = [Head(null, 2); 4]\n    hg()\n    l.far = &near[0]\n" + dfk_store +
+                   "    println(l.far.next.word)\n    l.far = null\n",
+               dfk_made + "    hg()\n    val q = l\n    q.far = node()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    hg()\n    gp.unwrap().far = node()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    hg()\n    unhg()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    hg()\n    unhg()\n    val q = l\n    q.far.next = &home[0]\n    println(l.far.next.word)\n",
+               dfk_made + "    hg()\n    unhg_whole()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    hg()\n    reset(l)\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    hg()\n    set_it(&l.far)\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    hg()\n    l.renew()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    hg()\n    val f = () -> l.far = node()\n    f()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    hg()\n    l.near, l.far = null, node()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    hg()\n    *l = Pair(null, node())\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    hg_back()\n" + dfk_store + "    println(l.far.next.word)\n"], "5\n")
+
+@test("another field pointed there, a store before it, and a function that may not have done it")
+dfk_not_told() =
+    dfk_sound([dfk_made + "    l.far = node()\n    hg_near()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    hg()\n    val q = l\n    q.near = node()\n    q.near.next = &home[0]\n    println(q.near.next.word)\n    q.near = null\n",
+               dfk_made + "    l.far = node()\n" + dfk_store + "    println(l.far.next.word)\n    hg()\n",
+               dfk_made + "    l.far = node()\n    if home[0].word == 6 then hg()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    l.far = node()\n    hg_on()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    l.far = node()\n    hg_and()\n" + dfk_store + "    println(l.far.next.word)\n",
+               dfk_made + "    l.far = node()\n    hg_early()\n" + dfk_store + "    println(l.far.next.word)\n"], "5\n")
+
+@test("a view of the array kept, and the store undone before the body leaves")
+dfk_lasts()
+    dfk_sound(["    by = home\n" + dfk_made + "    hg()\n" + dfk_store], "5\n")
+    dfk_sound([dfk_made + "    hg()\n    l.far.next = &lasting\n"], "5\n")
+    dfk_sound([dfk_made + "    hg()\n" + dfk_store + "    pooled.next = &lasting\n"], "5\n")
+
+    dfk_sound([dfk_made + "    hg()\n" + dfk_store + "    println(pooled.next.word)\n    l.far.next = null\n",
+               dfk_made + "    hg()\n" + dfk_store + "    println(pooled.next.word)\n    pooled.next = null\n",
+               dfk_made + "    hg()\n" + dfk_store + "    println(pooled.next.word)\n    clean()\n",
+               dfk_made + "    hg()\n    defer l.far.next = null\n" + dfk_store + "    println(pooled.next.word)\n",
+               dfk_made + "    hg()\n    defer clean()\n" + dfk_store + "    println(pooled.next.word)\n",
+               dfk_made + "    hg()\n    link(l.far, &home[0])\n    println(pooled.next.word)\n    pooled.next = null\n",
+               dfk_made + "    hg_elem()\n" + dfk_store + "    println(pool[1].next.word)\n    clean_elem()\n"], "5\n")
+end dfk_lasts
+
+// TODO: un-ignore when a field pointed there past an early `return` is told, and a buffer a module variable holds is followed
+@test("and where it is told only past an early 'return', or is in a buffer", ignore: "neither is followed yet")
+dfk_not_seen()
+    if xvr_no_library() then return
+
+    val early = raw"""
+    hg_past()
+        if gp.is_none() then return
+        gp.unwrap().far = &pooled
+
+    """
+    val buffer = raw"""
+    var gb: Buf[*Head] = buf()
+
+    made_buffer() -> Buf[*Head]
+        val b: Buf[*Head] = buf()
+        gb = b
+        b
+
+    hg_push() = gb.push(&pooled)
+
+    """
+    val a = dfk_run(early + "run()\n" + dfk_home + dfk_made + "    hg_past()\n" + dfk_store + "main() = run()\n", "0")
+    val b = dfk_run(buffer + "run()\n" + dfk_home + "    val b = made_buffer()\n    hg_push()\n    b[0].next = &home[0]\nmain() = run()\n", "0")
+
+    assert(!a.ok && a.out.contains(dfk_said("l.far.next")), a.out)
+    assert(!b.ok && b.out.contains(dfk_said("b[0].next")), b.out)
+end dfk_not_seen
