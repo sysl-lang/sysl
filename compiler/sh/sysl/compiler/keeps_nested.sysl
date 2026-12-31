@@ -66,10 +66,15 @@ end Names
 
 // Which of the values that a field may have been given last is followed: the one numbered `turn`, or the last. `several` is
 // whether any had more than one, and `more` whether one is left that no turn has followed.
+//
+// **`met` is what each body was found to do, by what it was handed and how many calls in it was reached** (`handed_key`):
+// nothing else a turn reads changes while it is followed. Read afresh at every call, a body that calls another several
+// times, which calls a third several times, costs that many times more with every call on the way.
 private struct Pick
     turn: usize
     several: bool = false
     more: bool = false
+    met: Map[string, (Buf[TExpr], Buf[NestedAim])] = map()
 end Pick
 
 // The body that asks, and what the reading under way has gone through.
@@ -222,7 +227,7 @@ private called(cx: &KeepsCx, asks: TFunc, at: Names, call: TExpr, depth: int) ->
 
     var out: Buf[NestedAim] = buf()
 
-    for a in aims_met(cx, asks, inner, with_result(g.body.stmts, g.body.result), depth + 1)
+    for a in body_aims(cx, asks, inner, depth + 1)
         val all = joined_reads(way.read, a.read)
         var kept = true
 
@@ -235,6 +240,50 @@ private called(cx: &KeepsCx, asks: TFunc, at: Names, call: TExpr, depth: int) ->
 
     out
 end called
+
+// What a body does with what `inner` says it is handed, worked out once a turn (`Pick.met`).
+private body_aims(cx: &KeepsCx, asks: TFunc, inner: Names, depth: int) -> Buf[NestedAim]
+    // Held with the answer, so that no other node is given the address that the key names one of these by.
+    val nodes: Buf[TExpr] = buf()
+    val key = handed_key(inner, depth, nodes)
+
+    if inner.pick.met.get(key) is Some(known) then return known.1
+
+    worked_bodies += 1
+
+    val out = aims_met(cx, asks, inner, with_result(inner.f.body.stmts, inner.f.body.result), depth)
+
+    inner.pick.met.put(key, (nodes, out))
+    out
+end body_aims
+
+private handed_key(at: Names, depth: int, nodes: Buf[TExpr]) -> string
+    var key = s"$depth|${at.f.name}"
+
+    for p in at.f.params
+        if at.objects.get(p.0) is Some(h)
+            key = key + s"|${p.0} o ${node_id(h.e)} ${h.home} ${h.since}"
+            nodes.push(h.e)
+        end if
+
+        if at.modules.get(p.0) is Some(MeantModule(v))
+            key = key + s"|${p.0} m ${node_id(v)}"
+            nodes.push(v)
+        end if
+
+        if at.known.get(p.0) is Some(v)
+            key = key + s"|${p.0} k ${node_id(v)}"
+            nodes.push(v)
+        end if
+    end for
+
+    key
+end handed_key
+
+// How many bodies have been read rather than found read. Read by the test that holds the reading to a cost.
+private var worked_bodies: usize = 0
+
+nested_bodies_read() -> usize = worked_bodies
 
 private joined_reads(a: Buf[ReadField], b: Buf[ReadField]) -> Buf[ReadField]
     var out: Buf[ReadField] = buf()

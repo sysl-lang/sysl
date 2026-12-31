@@ -384,3 +384,81 @@ kcq_arm_moves()
     kcq_refused(kcq_two(moved, kcq_y + kcq_back, kcq_after), "'&x'")
     kcq_prints(kcq_two(moved, kcq_y, kcq_after + "    vm.low = &spare\n"), "7 7\n")
 end kcq_arm_moves
+
+// -- callees that call others many times ---------------------------------------------------------
+
+private const kcq_nest: string = raw"""
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    struct Nest
+        inner: &Pair
+
+    var pooled: Head = Head(null, 1)
+
+    aim0(n: &Nest) = n.inner.far = &pooled
+
+    """
+
+// Five functions, each making `times` calls of the one before, and a store through what the first leaves.
+private kcq_aims(times: int) -> string
+    var text = kcq_nest
+
+    for k in 1..5
+        text = text + s"aim$k(n: &Nest)\n"
+
+        for i in 0..<times
+            text = text + s"    aim${k - 1}(n)\n"
+
+        text = text + "\n"
+    end for
+
+    text + "run()\n    var home: []Head = [Head(null, 3)]\n    val l: &Pair = Pair(null, null)\n" +
+        "    val n: &Nest = Nest(l)\n\n    aim5(n)\n    l.far.next = &home[0]\n\nrun()\n"
+end kcq_aims
+
+@test("kcq: a body is read once for what it is handed, however many times it is called on the way")
+kcq_aims_cost()
+    if xvr_no_library() then return
+
+    val before = nested_bodies_read()
+
+    kcq_refused(kcq_aims(2), "'&home[0]'")
+
+    val two = nested_bodies_read() - before
+
+    kcq_refused(kcq_aims(12), "'&home[0]'")
+
+    val twelve = nested_bodies_read() - before - two
+
+    assert(two > 0)
+    assert_eq(twelve, two)
+end kcq_aims_cost
+
+// `run` hands two objects to `each`, which does `body` with them, and stores through the second.
+private kcq_each(body: string) -> string = kcq_nest + "each(a: &Nest, b: &Nest)\n" + body + raw"""
+
+    run()
+        var home: []Head = [Head(null, 3)]
+        var near = Head(null, 7)
+        val l: &Pair = Pair(null, &near)
+        val m: &Pair = Pair(null, &near)
+
+        each(Nest(l), Nest(m))
+        m.far.next = &home[0]
+        println(m.far.word, near.next.word)
+
+    run()
+    """
+
+@test("kcq: one body called with two objects is read for each")
+kcq_aims_each()
+    kcq_refused(kcq_each("    aim0(a)\n    aim0(b)\n"), "'&home[0]'")
+    kcq_refused(kcq_each("    aim0(b)\n    aim0(a)\n"), "'&home[0]'")
+    kcq_prints(kcq_each("    aim0(a)\n    aim0(a)\n"), "7 3\n")
+end kcq_aims_each
