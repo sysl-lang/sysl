@@ -594,15 +594,22 @@ end c_entered
 // library declares is one: the program may declare a symbol of its own.
 c_sink(x: TExtern) -> bool = std_module(module_of(x.name)) && sink_symbol(x.symbol)
 
-private sink_symbol(symbol: string) -> bool = symbol match
+// **The sinks that only put bytes out**: no thread learns from one that another has finished writing, as
+// it does from a join or from a wait or wake on a word.
+private output_only(x: TExtern) -> bool = c_sink(x) && output_symbol(x.symbol)
+
+private output_symbol(symbol: string) -> bool = symbol match
     "write" -> true
     "putchar" -> true
     "sysl_stdout_write" -> true
     "sysl_write_waits" -> true
+    _ -> false
+
+private sink_symbol(symbol: string) -> bool = symbol match
     "sysl_thread_join" -> true
     "sysl_futex_wait" -> true
     "sysl_futex_wake" -> true
-    _ -> false
+    _ -> output_symbol(symbol)
 
 // Whether a module is the standard library's.
 std_module(name: string) -> bool = name == "sysl" || name.starts_with("sysl.")
@@ -1038,6 +1045,10 @@ inert_leaf(x: TExpr) -> bool = *x.kind match
 // (`edge_writes`, `element_disturbed`): the third is what clears a callee that makes and lets go of values
 // of the element's type, or pushes onto a buffer of them, and leaves the walked ones where they are.
 //
+// **A place in the body where another thread's writes may be seen** (`sync_point`, a foreign call that
+// is not output's), in it or in what it calls, **is judged by what any other thread may write**
+// (`others_disturb`), whichever of the three clears the call that reaches it.
+//
 // **Keeping the variable is no reason to refuse.** A variable that holds no count is what a borrowed
 // parameter is, and everything that keeps one -- a store, a `push`, a `return`, a `break` with it, a
 // copy into a `var` -- takes the count there (`retain_moving` finds no slot of the frame's to take it
@@ -1091,6 +1102,9 @@ lent_element(e: *Emit, name: string, elem_ty: Type, seq: TExpr, body: Buf[TStmt]
 
     val walked = types.types
 
+    val waits = name_sink()
+
+    walk_stmts(body, TWalk(true, x -> if sync_point(x) then waits.add(OPAQUE), w -> (), s -> ()))
     walk_stmts(body, TWalk(true, x -> lent_node(e, v, calls, q, b, roots, walked, x),
                            w -> lent_write(e, v, calls, locals, walked, w),
                            s -> lent_stmt(e, v, calls, parts, s)))
@@ -1099,23 +1113,51 @@ lent_element(e: *Emit, name: string, elem_ty: Type, seq: TExpr, body: Buf[TStmt]
         note_loop(e, seq, name, elem_ty, "the body itself keeps or writes what the element may be reached by, or runs code no call names")
         return None
 
-    // The summary is asked only where the coarser question fails, so a loop that one clears needs none.
     val stored = walks_buffer(seq)
 
     for callee in calls.names
-        if e.inert.has(callee) || untouched_by_all(e, callee, types.types) then continue
-
-        val why = if stored then element_disturbed(edge_writes(&e.untouched, callee), elem_ty)
-                  else "may let go of an element, and what the loop walks is not a 'Buf' of its own"
+        val why = callee_disturbs(e, callee, elem_ty, types.types, stored)
 
         if why != ""
             note_loop(e, seq, name, elem_ty, s"'${qualified_name(callee)}' $why")
             return None
     end for
 
+    if waits.names.has(OPAQUE)
+        val why = others_disturb(e, elem_ty, stored)
+
+        if why != ""
+            note_loop(e, seq, name, elem_ty, s"an atomic operation in the body $why")
+            return None
+    end if
+
     note_loop(e, seq, name, elem_ty, "")
     Some(parts)
 end lent_element
+
+// What a call to `callee` may do to the elements a loop walks, in the words the report quotes after its
+// name, and empty where it leaves them. **What the callee's own code does is asked the coarser way
+// first, and what another thread may do meanwhile is asked of every callee that `waits`**: a callee that
+// writes nothing at all may still be where this thread learns another has overwritten the element.
+private callee_disturbs(e: *Emit, callee: string, elem: Type, types: Buf[Type], stored: bool) -> string
+    if e.inert.has(callee) || untouched_by_all(e, callee, types)
+        return if edge_writes(&e.untouched, callee).waits then others_disturb(e, elem, stored) else ""
+
+    if stored then element_disturbed(edge_writes(&e.untouched, callee), elem)
+    else "may let go of an element, and what the loop walks is not a 'Buf' of its own"
+end callee_disturbs
+
+// The same of a place that waits, by what may be written there (`elsewhere_writes`).
+private others_disturb(e: *Emit, elem: Type, stored: bool) -> string
+    val w = elsewhere_writes(&e.untouched)
+
+    if w.opaque == "" && w.keys.is_empty() && w.within.is_empty() && w.counts.is_empty() then return ""
+
+    val why = if stored then element_disturbed(w, elem)
+              else "writes, and what the loop walks is not a 'Buf' of its own"
+
+    if why == "" then "" else s"waits while another thread $why"
+end others_disturb
 
 // Whether `callee` can reach no storage a value of any of `types` could be in.
 private untouched_by_all(e: *Emit, callee: string, types: Buf[Type]) -> bool
@@ -1414,6 +1456,12 @@ struct Untouched
     edge_fix: Buf[EdgeWrites]
     edge_index: Map[string, usize]
     edge_foreign: Map[string, EdgeWrites]
+    edge_elsewhere: EdgeWrites
+
+    // What C can call (`c_entered`), **read while the program is whole**: the lowering lets go of each
+    // body once it is lowered, and the fixed point is first asked for in the middle of it, when a body
+    // that took a function's address may be gone.
+    edge_entered: Buf[string]
 
     // In a program that sees every table (`untouched_summary`'s `closed`), the tables -- what a call
     // through one can run, and what an object behind one can hold -- and each type's answer to `drops`.
@@ -1442,7 +1490,7 @@ end Untouched
 // An empty summary, for an emitter that has not read a program yet.
 untouched_none() -> Untouched =
     Untouched(buf(), buf(), buf(), buf(), buf(), no_casts(), buf(), map(), buf(), buf(), buf(), buf(), buf(), buf(),
-              buf(), map(), 0, 0, buf(), no_store_casts(), None, false, buf(), map(), map(), None, map(), None, buf(), map(),
+              buf(), map(), 0, 0, buf(), no_store_casts(), None, false, buf(), map(), map(), edge_writes_none(), buf(), None, map(), None, buf(), map(),
               buf(), buf())
 
 // The functions one question to `untouched_by` cleared, as one bit a name over the summary's numbering.
@@ -1821,6 +1869,7 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
     u.laundered = laundered.c
     u.edge_casts = store_casts(wlaundered.found)
     u.edge_program = Some(p)
+    u.edge_entered = c_entered(p)
     u.edge_closed = tables.is_some()
     u
 end untouched_summary
@@ -3606,6 +3655,11 @@ edge_text(k: EdgeKey) -> string =
 // **Opaque is the top, and it absorbs**: an opaque summary may write every edge and read every count,
 // so it keeps no list -- they are let go of when it becomes opaque, and nothing is added after.
 //
+// **`waits` says it may reach a place where another thread's writes come to be seen** (`sync_point`, or
+// a foreign call that is not output's), whatever else it does. What those writes are is already joined
+// into the answer (`edge_solve`'s `elsewhere`); the flag is for a caller that clears a callee by a
+// coarser question about its own body alone (`lent_element`), and it is kept by an opaque answer too.
+//
 // **An answer is never widened for its size**: it is a set per kind -- edges by owner type and field,
 // types written through, types whose count is read -- each found by its spelling, so a body reaching
 // most of the program (a call through a closure the compiler's own walks make many of) still answers
@@ -3621,6 +3675,7 @@ struct EdgeWrites
     opaque_in: string
     within_at: TypeIndex
     counts_at: TypeIndex
+    waits: bool
 
     key(*self, k: EdgeKey) -> bool
         if self.opaque != "" || self.named.has(k.text) then return false
@@ -3681,6 +3736,8 @@ struct EdgeWrites
 
     // Adds what `other` may write; whether anything was new.
     join(*self, other: EdgeWrites) -> bool
+        self.waits = self.waits || other.waits
+
         if self.opaque != "" then return false
         if other.opaque != "" then return self.hide(other.opaque, other.opaque_in)
 
@@ -3698,7 +3755,7 @@ struct EdgeWrites
         grew
 end EdgeWrites
 
-edge_writes_none() -> EdgeWrites = EdgeWrites(buf(), set(), buf(), buf(), "", "", type_index(), type_index())
+edge_writes_none() -> EdgeWrites = EdgeWrites(buf(), set(), buf(), buf(), "", "", type_index(), type_index(), false)
 
 // **A list of types found by spelling**: each item's `mangle` is its bucket, and a bucket is a chain
 // through the items that share it, each compared whole (`==`) -- a spelling is shared by types the
@@ -3777,6 +3834,9 @@ struct EdgeSink
 
     hide(*self, why: string)
         self.w.hide(why, "")
+
+    wait(*self)
+        self.w.waits = true
 end EdgeSink
 
 edge_sink() -> &EdgeSink = EdgeSink(edge_writes_none())
@@ -3849,7 +3909,33 @@ asm_writes_what(effects: AsmEffects) -> string =
 // sees every table (`closed`): `slot_callees` names the `call` in that slot of each table, and the
 // summary joins theirs as it joins any callee's. A library, which can be handed a closure whose table
 // it never saw, finds it opaque.
-private edge_node(reach: &ReachSink, aliases: Set[string], fills: Fills, closed: bool, x: TExpr) = *x.kind match
+private edge_node(reach: &ReachSink, aliases: Set[string], fills: Fills, closed: bool, x: TExpr)
+    if sync_point(x) then reach.writes.wait()
+
+    edge_node_writes(reach, aliases, fills, closed, x)
+end edge_node
+
+// **Whether another thread's writes may come to be seen at `x`**: an atomic operation or a fence that
+// orders memory, and the two questions about an atomic count -- whether a `&sync` is the only one, and
+// whether a weak one still reaches its object -- since the last holder's writes are seen by whoever
+// learns it has let go. A `Relaxed` operation orders nothing.
+//
+// **A program's threads meet nowhere else but in foreign calls**: an element another thread overwrites
+// was read by this one before it said so and is used after it was told so, or the two race whatever
+// the compiler does. So a stretch of code with none of these keeps what it read, and one with any may
+// find written what any other thread can write (`elsewhere_writes`).
+sync_point(x: TExpr) -> bool = *x.kind match
+    TAtomic(_, _, _, ordering, _, _) -> ordering != "Relaxed"
+    TFence(_) -> true
+    TIsUnique(value) -> atomic_count(texpr_type(value))
+    TUpgrade(_, _, _, _) -> true
+    _ -> false
+
+private atomic_count(t: Type) -> bool = underlying(t) match
+    Ref(_, sync, _) -> sync
+    _ -> true
+
+private edge_node_writes(reach: &ReachSink, aliases: Set[string], fills: Fills, closed: bool, x: TExpr) = *x.kind match
     TStore(place, value, _, _) -> if !relocation(fills, place, value) then note_store(reach.writes, aliases, place)
     TIncDec(place, _, _, _, _) -> note_store(reach.writes, aliases, place)
     TUpdate(place, _, _, _, _, _, _) -> note_store(reach.writes, aliases, place)
@@ -4258,6 +4344,8 @@ edge_finish(own: EdgeWrites, casts: StoreCasts) -> EdgeWrites
     var out = edge_writes_none()
     val sink = edge_sink()
 
+    out.waits = own.waits
+
     if own.opaque != "" then out.hide(own.opaque, own.opaque_in)
 
     for item in own.keys
@@ -4290,26 +4378,56 @@ end edge_finish
 // **A call on a path that ends the program is not followed**: no frame the caller lent anything down
 // runs again. One to an `@abandons` function is, since the program goes on in an earlier frame.
 edge_writes(u: *Untouched, name: string) -> EdgeWrites
-    if u.edge_fix.is_empty() && !u.names.is_empty() && u.edge_program.is_some() then edge_fixpoint(u)
+    edge_solved(u)
 
     u.edge_index.get(name) match
         Some(i) -> u.edge_fix[i]
-        None -> u.edge_foreign.get(name).unwrap_or(unseen_edges(name))
+        None ->
+            var w = u.edge_foreign.get(name).unwrap_or(unseen_edges(name))
+
+            if !w.waits then return w
+
+            var out = edge_writes_none()
+
+            out.join(w)
+            out.join(u.edge_elsewhere)
+            out
 end edge_writes
+
+// **What may be written while a body is at a `sync_point`, or in a foreign call that is not output's**:
+// everything C can call back into writes, and everything the program's own thread does -- a thread's
+// body is one C calls, and to it the program's entry is the other thread. Nothing, in a program C can
+// call nowhere into but at its entry, which has the one thread; anything, in a library, which cannot
+// see what else the program runs.
+elsewhere_writes(u: *Untouched) -> EdgeWrites
+    edge_solved(u)
+    u.edge_elsewhere
+end elsewhere_writes
+
+private edge_solved(u: *Untouched)
+    if u.edge_fix.is_empty() && !u.names.is_empty() && u.edge_program.is_some() then edge_fixpoint(u)
 
 private unseen_edges(name: string) -> EdgeWrites
     var w = edge_writes_none()
 
     w.hide(s"a call to '${qualified_name(name)}', whose body is not in this build", "")
+    w.waits = true
     w
 end unseen_edges
 
-// **A foreign call in a program writes what it is handed, and what C can call back into**: every sysl
-// function C can call (`c_entered`) is reached from every foreign call, through one node that calls
-// them all (`edge_solve`'s `back`) -- so a program whose callbacks write nothing trusts every foreign
+// **A foreign call in a program writes what it is handed, what C can call back into, and what another
+// thread may write while it waits**: every sysl function C can call (`c_entered`) -- a thread's body and
+// a fiber's among them, whose addresses are what starts one -- is reached from every foreign call,
+// through one node that calls them all (`edge_solve`'s `back`), and with them the program's entry, which
+// is the other thread to any of them. The same node is reached from every `sync_point`. So a program
+// whose callbacks write nothing trusts every foreign
 // call, and one whose callbacks write some edges finds exactly those behind each one, not everything. A
 // library cannot see what C calls, since the program it is linked into may hand C anything: there every
 // foreign call is opaque.
+//
+// **The library's output calls reach none of it** (`output_only`): they run no code but their own, and
+// nobody learns from one that another thread is done writing. Every formatting helper can end in one, so
+// following C from there made each of them write whatever the program's threads do.
 //
 // **The runtime buffer's own definitions are not C's**: they are bodies of the summary
 // (`runtime_buffer_body`), so in a library as in a program each writes only the buffer, and none
@@ -4330,14 +4448,20 @@ private edge_fixpoint(u: *Untouched)
 
     if !p.entry_point
         u.edge_foreign = foreign_edges(p, u.edge_casts, "a library cannot see what C calls")
+        u.edge_elsewhere.hide("what another thread may write, which a library cannot see", "")
+        u.edge_elsewhere.waits = true
         u.edge_fix = edge_solve(u, abandoning, None)
         return
     end if
 
     var back: Buf[usize] = buf()
-
-    for item in c_entered(p)
+    for item in u.edge_entered
         u.edge_index.get(item) match
+            Some(i) -> back.push(i)
+            None -> ()
+
+    if !back.is_empty() && p.entry.is_some()
+        u.edge_index.get(p.entry.unwrap().func) match
             Some(i) -> back.push(i)
             None -> ()
 
@@ -4346,7 +4470,7 @@ private edge_fixpoint(u: *Untouched)
 end edge_fixpoint
 
 private edge_quiet(w: EdgeWrites) -> bool =
-    w.opaque == "" && w.keys.is_empty() && w.within.is_empty() && w.counts.is_empty()
+    w.opaque == "" && !w.waits && w.keys.is_empty() && w.within.is_empty() && w.counts.is_empty()
 
 // What each foreign function may write. `distrust` says why none is trusted, where none is. A trusted
 // one writes what it is handed a writable pointer or view to -- a value with no count in it, or it is
@@ -4354,9 +4478,15 @@ private edge_quiet(w: EdgeWrites) -> bool =
 // else that holds an address or a count.
 private foreign_edges(p: TProgram, casts: StoreCasts, distrust: string) -> Map[string, EdgeWrites]
     var out: Map[string, EdgeWrites] = map()
+    var answered: Set[string] = set()
+
+    for f in p.funcs
+        if f.exported.is_some() && !std_module(f.declared_in) then answered.add(f.exported.unwrap())
 
     for x in p.externs
         val sink = edge_sink()
+
+        if distrust != "" || !output_only(x) || answered.has(x.symbol) then sink.wait()
 
         if distrust != ""
             sink.hide(s"a foreign call to '${qualified_name(x.name)}' ($distrust)")
@@ -4375,7 +4505,14 @@ end foreign_edges
 private foreign_param(sink: &EdgeSink, name: string, t: Type) = repr(t) match
     Ptr(inner, read_only, _) -> foreign_into(sink, name, *inner, read_only)
     Slice(elem, read_only) -> foreign_into(sink, name, *elem, read_only)
-    _ -> sink.hide(s"a foreign call to '${qualified_name(name)}', handed a '${type_show(t)}'")
+
+    // **A function C is handed is one C can call** (`c_entered`), at once, later or on a thread it
+    // starts, so what it may write is what every foreign call that waits does already.
+    CFn(_, _, marks) -> if marks_abandon(marks) then foreign_unread(sink, name, t)
+    _ -> foreign_unread(sink, name, t)
+
+private foreign_unread(sink: &EdgeSink, name: string, t: Type) =
+    sink.hide(s"a foreign call to '${qualified_name(name)}', handed a '${type_show(t)}'")
 
 private foreign_into(sink: &EdgeSink, name: string, elem: Type, read_only: bool)
     if !lends_nothing(elem)
@@ -4392,7 +4529,8 @@ private foreign_into(sink: &EdgeSink, name: string, elem: Type, read_only: bool)
 // into its callers again each time it grew joined the program's largest answers thousands of times.
 //
 // **`back`, where given, is what C can call**: one node past the bodies calls each of them, and every
-// call to a foreign function calls that node too. The runtime buffer's definitions are bodies of the
+// call to a foreign function that is not output's calls that node too, as every body with a
+// `sync_point` does; its answer is kept as `edge_elsewhere`. The runtime buffer's definitions are bodies of the
 // summary (`runtime_buffer_body`), not foreign calls, so a call to one does not reach it.
 private edge_solve(u: *Untouched, abandoning: Set[string], back: Option[Buf[usize]]) -> Buf[EdgeWrites]
     var fix: Buf[EdgeWrites] = buf()
@@ -4402,6 +4540,7 @@ private edge_solve(u: *Untouched, abandoning: Set[string], back: Option[Buf[usiz
     for i in 0..<u.names.len()
         var w = edge_finish(u.edge_own[i], u.edge_casts)
 
+        if w.waits && back.is_none() then w.join(u.edge_elsewhere)
         if w.opaque != "" && w.opaque_in == "" then w.opaque_in = u.names[i]
 
         fix.push(w)
@@ -4431,27 +4570,26 @@ private edge_solve(u: *Untouched, abandoning: Set[string], back: Option[Buf[usiz
                 named.add(item)
                 called.push(item)
 
-        var foreign = false
+        var waits = fix[i].waits
 
         for item in called
             u.edge_index.get(item) match
                 Some(j) -> if j != i then callees[i].push(j)
                 None ->
                     var w = fix[i]
-                    val known = u.edge_foreign.get(item)
-                    var other = known.unwrap_or(unseen_edges(item))
+                    var other = u.edge_foreign.get(item).unwrap_or(unseen_edges(item))
 
                     if other.opaque != "" && other.opaque_in == "" then other.opaque_in = u.names[i]
 
                     w.join(other)
                     fix[i] = w
-                    foreign = foreign || known.is_some()
+                    waits = waits || other.waits
 
-        if foreign && back.is_some() then callees[i].push(hub)
+        if waits && back.is_some() then callees[i].push(hub)
 
     edge_scc(&fix, callees)
 
-    if back.is_some() then fix.pop()
+    if back.is_some() then u.edge_elsewhere = fix.pop().unwrap()
 
     fix
 end edge_solve
@@ -4567,5 +4705,11 @@ private edge_component(fix: *Buf[EdgeWrites], callees: Buf[Buf[usize]], comp: Bu
 
     // The bodies of one cycle share one answer -- but one opaque for a reason of its own keeps it.
     for f in members
-        if (*fix)[f].opaque == "" then (*fix)[f] = all
+        if (*fix)[f].opaque == ""
+            (*fix)[f] = all
+        else
+            var own = (*fix)[f]
+
+            own.waits = own.waits || all.waits
+            (*fix)[f] = own
 end edge_component

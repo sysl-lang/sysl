@@ -197,12 +197,21 @@ own body holds it (`opaque_in`) — the words `--explain-borrows` will quote. A 
   destructor bodies' summaries). A counted trait object or closure says nothing of what it holds, so
   until BI5 a body that holds one is opaque by this rule (`a destructor of '&m.Step'`) whatever it
   calls through it; a table call through a `*Step` is resolved by `slot_callees`;
-- **a foreign call**: trusted (contributes only a `within` write of what it is handed a writable
-  pointer or view to) when the program is a closed program's build, the function is not variadic,
-  `@abandons` or returns-twice, every parameter is a plain value or a pointer/view to one, and every
-  sysl function C can call (`c_entered`) has an empty, non-opaque summary — otherwise the summary is
-  solved again with every foreign call opaque, as `quiet_callees` does. A thread spawn is opaque by
-  this rule (`pthread_create` is handed a function pointer);
+- **a foreign call**: in a closed program's build, where the function is not variadic, `@abandons` or
+  returns-twice and every parameter is a plain value, a pointer or view to one, or a C function pointer,
+  it writes what it is handed a writable pointer or view to, **and what `elsewhere` writes** (below);
+  otherwise it is opaque. **The library's output calls** (`output_only`: `write`, `putchar` and the
+  runtime's two) write nothing: they run no code but their own, and no thread learns from one that
+  another is done writing;
+- **a place that waits** (`sync_point`: an atomic operation or a fence that is not `Relaxed`, `is_unique`
+  of a `&sync`, `upgrade`): what `elsewhere` writes. **`elsewhere` is every sysl function C can call**
+  (`c_entered`) **and, where there is one, the program's entry**. A thread's body and a fiber's entry are
+  functions C can call, since their addresses are what starts one; the entry is the other thread to
+  each. This is all another thread can do to an element a frame holds uncounted: the element was read before
+  the other thread was told so and is used after this one was told back, or the two race whatever the
+  count, so a write by another thread is seen only at one of these places. In a program C calls only at
+  its entry `elsewhere` is empty; in a library it is opaque. `c_entered` is read with the summary's walk,
+  while every body is there, and the fixpoint later: the lowering lets go of each body as it goes;
 - every callee's summary, for the calls on paths that come back; **a call on a path that ends the
   program is not followed** (no frame that lent anything runs again), except an `@abandons` callee,
   after which the program goes on in an earlier frame.
