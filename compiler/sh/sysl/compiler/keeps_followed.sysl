@@ -80,6 +80,7 @@ end Choice
 private struct Reader
     cx: &KeepsCx
     drops: Map[string, string]
+    writers: &Writers
     modules: Map[string, usize] = map()
     next: usize = 1
     depth: int = 0
@@ -93,9 +94,6 @@ private struct Reader
     under: Buf[Choice] = buf()
     work: Buf[Buf[Choice]] = buf()
     seen: Map[string, bool] = map()
-
-    // What a field may be written by with nothing to say so.
-    unseen: Map[string, bool] = map()
 end Reader
 
 // How many nodes of a body, and of all it calls, are followed, in how many readings, and through how many calls.
@@ -109,16 +107,19 @@ private val DeepestCall = 6
 refuse_read_back(cx: &KeepsCx, faults: &KeepFaults, funcs: Buf[TFunc])
     if cx.an.field_paths.is_none() then return
 
+    var writers: Option[&Writers] = None
+
     for f in funcs
         if module_bare(f.name) == "entry file" then continue
         if f.marks.is_async() || !puts_own(f) || holds_asm(f) then continue
+        if writers.is_none() then writers = Some(writers_from(cx))
 
-        read_body(cx, faults, f)
+        read_body(cx, faults, f, writers.unwrap())
     end for
 end refuse_read_back
 
-private read_body(cx: &KeepsCx, faults: &KeepFaults, f: TFunc)
-    val r: &Reader = Reader(cx, cx.an.field_paths.unwrap().drops)
+private read_body(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, writers: &Writers)
+    val r: &Reader = Reader(cx, cx.an.field_paths.unwrap().drops, writers)
     val said: Map[string, bool] = map()
     var readings = 0
     var done: usize = 0
@@ -381,7 +382,7 @@ end has_element
 
 // Gives a place a value: `place` as it is written, `spot` where it is known to be.
 private give(r: &Reader, m: &Mem, place: TExpr, spot: Option[Spot], v: Seen)
-    if !r.drops.is_empty() then unfollow_drops(r, m)
+    if !r.drops.is_empty() && may_own(texpr_type(place)) then unfollow_drops(r, m)
 
     val keys = place_keys(place)
     val root = type_key(texpr_type(place))
@@ -440,7 +441,7 @@ private forget(m: &Mem, hit: &Fn(string) -> bool, of: &Fn(Thing) -> bool, root: 
     var ids: Buf[usize] = buf()
 
     for (id, t) in m.things
-        if id != but && of(t) && !(t.value is SeenAny) then ids.push(id)
+        if id != but && tells(t.value) && of(t) then ids.push(id)
 
     for id in ids
         val t = m.things.get(id).unwrap()
@@ -455,7 +456,7 @@ private forget(m: &Mem, hit: &Fn(string) -> bool, of: &Fn(Thing) -> bool, root: 
 end forget
 
 private forgotten(m: &Mem, ty: Type, v: Seen, hit: &Fn(string) -> bool) -> Seen
-    if v is SeenAny then return v
+    if !tells(v) then return v
 
     val key = type_key(ty)
 
@@ -468,8 +469,8 @@ private forgotten(m: &Mem, ty: Type, v: Seen, hit: &Fn(string) -> bool) -> Seen
             var out: Buf[Seen] = buf()
 
             for k in 0..<parts.len()
-                if parts[k] is SeenAny
-                    out.push(SeenAny)
+                if !tells(parts[k])
+                    out.push(parts[k])
                 else if field_type(ty, int(k)) is Some(of) && !hit(s"f:$key.$k")
                     out.push(forgotten(m, of, parts[k], hit))
                 else
@@ -495,6 +496,21 @@ private let_away(m: &Mem, v: Seen)
         _ -> ()
 end let_away
 
+// Whether a value is known to hold anything a refusal or a branch could turn on. One that holds no address refuses nothing,
+// so it may stay what it was where it could have been written.
+private tells(v: Seen) -> bool
+    v match
+        SeenAny | SeenPlain -> return false
+        SeenMade(parts) ->
+            for p in parts
+                if tells(p) then return true
+
+            return false
+        _ -> ()
+
+    true
+end tells
+
 private leads_anywhere(v: Seen) -> bool
     v match
         SeenAt(_, _, _, _) -> return true
@@ -508,24 +524,6 @@ end leads_anywhere
 
 // -- what is not followed -------------------------------------------------------------------------
 
-// Whether a field may be written by something no statement shows.
-private unseen_write(r: &Reader, key: string, holder: string) -> bool
-    if r.unseen.get(key) is Some(known) then return known
-
-    val u = unshown(r.cx)
-    val keys = one_name(key)
-    var out = u.reread.has(holder)
-
-    for (name, _) in u.hidden
-        if !out && may_write(r.cx, name, keys) then out = true
-
-    for (name, _) in u.outside
-        if !out && may_write(r.cx, name, keys) then out = true
-
-    r.unseen.put(key, out)
-    out
-end unseen_write
-
 // The type a key (`written_key`) is of a field of.
 private holder_of(key: string) -> string
     var end_at = key.bytes.len
@@ -538,15 +536,10 @@ end holder_of
 
 // Makes unknown whatever running `s` may write, and notes what it may keep.
 private unfollow(r: &Reader, m: &Mem, s: TStmt)
-    val asked: Map[string, bool] = map()
+    val touched: &Touches = Touches(map(), map(), false)
 
-    forget(m, k ->
-        if asked.get(k) is Some(known) then known
-        else
-            val out = stmt_writes(r.cx, s, one_name(k)) || unseen_write(r, k, holder_of(k))
-
-            asked.put(k, out)
-            out, t -> true)
+    walk_stmt(s, touches_walk(touched))
+    forget(m, k -> written_unseen(r.writers, k, holder_of(k)) || touched_writes(r.writers, touched, k), t -> true)
 
     val put: Map[string, bool] = map()
     val read_only: Map[usize, bool] = map()
@@ -587,15 +580,7 @@ private named_root(place: TExpr) -> Option[string] = *place.kind match
 private passed(m: &Mem) =
     if m.chosen then m.unsure = true
 
-private unfollow_drops(r: &Reader, m: &Mem)
-    forget(m, k ->
-        var out = false
-
-        for (_, name) in r.drops
-            if !out && may_write(r.cx, name, one_name(k)) then out = true
-
-        out, t -> true)
-end unfollow_drops
+private unfollow_drops(r: &Reader, m: &Mem) = forget(m, k -> written_by_drop(r.writers, r.drops, k), t -> true)
 
 private untold(r: &Reader, m: &Mem, e: TExpr) -> Seen
     unfollow(r, m, TExprStmt(e))

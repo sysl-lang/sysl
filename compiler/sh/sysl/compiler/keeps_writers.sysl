@@ -1,0 +1,131 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **Which bodies may write a field, whatever they call to do it**, worked out a field at a time for the whole program: back
+// from the bodies that write it to those that call them. `may_write` answers the same of one body by walking all that it
+// calls, which is the better bargain for a few questions; a reading that asks of many fields at many statements
+// (`keeps_followed.sysl`) asks here.
+
+struct Writers
+    cx: &KeepsCx
+
+    // Each body by its place in `cx.funcs`; one past the last stands for whatever a call that names no body may run.
+    callers: Buf[Buf[usize]]
+    direct: Map[string, Buf[usize]]
+    index: Map[string, usize]
+
+    // For each field asked about, the bodies that may write it; and whether one is written with nothing to say so, or by a
+    // destructor.
+    reached: Map[string, Buf[bool]] = map()
+    unseen: Map[string, bool] = map()
+    dropped: Map[string, bool] = map()
+end Writers
+
+writers_from(cx: &KeepsCx) -> &Writers
+    val index: Map[string, usize] = map()
+    val direct: Map[string, Buf[usize]] = map()
+    var callers: Buf[Buf[usize]] = buf()
+    val unnamed = cx.funcs.len()
+
+    for i in 0..<unnamed
+        if !index.has(cx.funcs[i].name) then index.put(cx.funcs[i].name, i)
+
+    for _ in 0..unnamed
+        callers.push(buf())
+
+    for i in 0..<unnamed
+        val t = touches_of(cx, cx.funcs[i])
+
+        for (key, _) in t.writes
+            var there = direct.get(key).unwrap_or(buf())
+
+            there.push(i)
+            direct.put(key, there)
+        end for
+
+        for (name, _) in t.calls
+            if index.get(name) is Some(c) then callers[c].push(i)
+
+        if t.unnamed then callers[unnamed].push(i)
+        if called_unnamed(cx, cx.funcs[i].name) then callers[i].push(unnamed)
+    end for
+
+    Writers(cx, callers, direct, index)
+end writers_from
+
+private reached_from(w: &Writers, key: string) -> Buf[bool]
+    if w.reached.get(key) is Some(known) then return known
+
+    var out: Buf[bool] = buf()
+    var work: Buf[usize] = buf()
+
+    for _ in 0..w.cx.funcs.len()
+        out.push(false)
+
+    if w.direct.get(key) is Some(there)
+        for i in there
+            work.push(i)
+
+    while !work.is_empty()
+        val at = work[work.len() - 1]
+
+        work.truncate(work.len() - 1)
+
+        if out[at] then continue
+
+        out[at] = true
+
+        for c in w.callers[at]
+            if !out[c] then work.push(c)
+    end while
+
+    w.reached.put(key, out)
+    out
+end reached_from
+
+// Whether the body of that name may write the field.
+body_writes(w: &Writers, name: string, key: string) -> bool = w.index.get(name) match
+    Some(i) -> reached_from(w, key)[i]
+    None -> false
+
+// Whether what a statement does itself (`t`), or anything it calls, may.
+touched_writes(w: &Writers, t: &Touches, key: string) -> bool
+    if t.writes.has(key) then return true
+
+    for (name, _) in t.calls
+        if body_writes(w, name, key) then return true
+
+    t.unnamed && reached_from(w, key)[w.cx.funcs.len()]
+end touched_writes
+
+// Whether a field of `holder` may be written by something no statement shows.
+written_unseen(w: &Writers, key: string, holder: string) -> bool
+    if w.unseen.get(key) is Some(known) then return known
+
+    val u = unshown(w.cx)
+    var out = u.reread.has(holder)
+
+    for (name, _) in u.hidden
+        if !out && body_writes(w, name, key) then out = true
+
+    for (name, _) in u.outside
+        if !out && body_writes(w, name, key) then out = true
+
+    w.unseen.put(key, out)
+    out
+end written_unseen
+
+// Whether a destructor may write it, `drops` being the program's.
+written_by_drop(w: &Writers, drops: Map[string, string], key: string) -> bool
+    if w.dropped.get(key) is Some(known) then return known
+
+    var out = false
+
+    for (_, name) in drops
+        if !out && body_writes(w, name, key) then out = true
+
+    w.dropped.put(key, out)
+    out
+end written_by_drop
