@@ -1,0 +1,304 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.container.map
+import sysl.text.{str_builder, StrBuilder}
+
+// Three questions the front end asks of the same few types over and over, held by counts rather than by
+// time, and by what they answer:
+//
+// - whether a type holds a destructor (`TypeDrops`): each type's insides are read once however many types
+//   lead to it (`drop_types_opened`), and an answer kept from one walk is the one a walk of its own gives.
+//   The cell that matters is a cycle entered at the type that comes to a destructor *after* its loop: the
+//   other member finds nothing on that walk, having met the first one half read, and holds one all the same;
+// - what a question to `untouched_by` reads of each root and given type (`ObjectReach`): read once for the
+//   summary, so a second question reads the parts of its own type alone (`value_parts_read`);
+// - which traits declare an associated type (`traits_declaring`): one index over the type table, built again
+//   only where the table was written since (`assoc_indexes_built`).
+//
+// Whether a program's memory comes out right under these answers is what the lending and edge-summary files
+// run (`tests_utp_untouched_plan`, `tests_fle_for_lend`, `tests_bls_borrow_edge_summary`).
+
+private tdm_typed(text: string) -> TypedBodies
+    val done = typed_of(text)
+
+    assert(done.reported.is_empty(), if done.reported.is_empty() then "" else done.reported[0].diag.message)
+    done
+end tdm_typed
+
+private tdm_struct(p: TProgram, name: string) -> Type
+    for item in p.structs
+        item match
+            Struct(d) -> if module_bare(d.base) == name then return item
+            _ -> ()
+
+    assert(false, s"the program makes no '$name'")
+    Unknown
+end tdm_struct
+
+// The summary of `text`'s program, `Loud` being its one type with a destructor; `opened` gives it the
+// program's tables, as a build that sees every table has them.
+private tdm_summary(p: TProgram, opened: bool) -> Untouched
+    var dropping: Buf[Type] = buf()
+
+    dropping.push(tdm_struct(p, "Loud"))
+
+    var u = untouched_summary(p, dropping)
+
+    if opened then u.edge_tables = Some(tables_by_trait(p.vtables))
+
+    // **Making the summary asks about the program's types itself**, in the order its bodies come, so what
+    // it settled is let go of: the first question here is the first one of all.
+    u.type_drops = TypeDrops(dropping, map(), map(), map())
+    u.drop_answers = map()
+    u
+end tdm_summary
+
+private tdm_program(text: string) -> TProgram
+    val done = tdm_typed(text)
+
+    program_of(done, done.main_module)
+end tdm_program
+
+// -- what a type holds --------------------------------------------------------------------------
+
+// `n` structs, each holding the one before it twice, by reference; `last` is the first one's field.
+private tdm_chain(n: int, last: string) -> string
+    var out = str_builder()
+
+    out.push(s"struct Loud\n    n: int\n\nstruct L0\n    x: $last\n\n")
+
+    for i in 1..<n
+        out.push(s"struct L$i\n    a: &L${i - 1}\n    b: &L${i - 1}\n\n")
+
+    out.push(s"use_it(x: &L${n - 1}, l: &Loud) -> int = l.n\n")
+    out.finish()
+end tdm_chain
+
+private tdm_chain_opened(n: int, last: string, opened: bool, want: bool) -> usize
+    val p = tdm_program(tdm_chain(n, last))
+    var u = tdm_summary(p, opened)
+    val before = drop_types_opened()
+
+    // From the longest down: each shorter one was only ever met inside another's walk, so its answer is
+    // there only where that walk kept it.
+    for i in 0..<n
+        val name = s"L${n - 1 - i}"
+
+        assert_eq(drops(&u, tdm_struct(p, name)), want, name)
+
+    drop_types_opened() - before
+end tdm_chain_opened
+
+@test("tdm: each type of a chain is opened once, whichever of them is asked about")
+tdm_chain_is_linear()
+    for opened in [false, true]
+        for last in ["int", "&Loud"]
+            val work = tdm_chain_opened(40, last, opened, last != "int")
+
+            // Each of the forty is read at most once by each of the two walks.
+            assert(work <= 80, s"$work types opened for 40, holding '$last'")
+end tdm_chain_is_linear
+
+private const tdm_shapes: string = raw"""
+    struct Loud
+        n: int
+
+    struct Quiet
+        n: int
+
+    struct First
+        other: &Second
+        loud: &Loud
+
+    struct Second
+        other: &First
+
+    struct Third
+        other: &Fourth
+        quiet: &Quiet
+
+    struct Fourth
+        other: &Third
+
+    struct Beside
+        first: &Second
+        quiet: &Quiet
+
+    enum Either
+        Left(x: &Second)
+        Right(x: &Quiet)
+
+    struct Chosen
+        e: Either
+
+    trait Step
+        step(&self) -> int
+
+    impl Step for Quiet
+        step(&self) -> int = self.n
+
+    trait Hop
+        hop(&self) -> int
+
+    impl Hop for Beside
+        hop(&self) -> int = self.quiet.n
+
+    struct Steps
+        s: &Step
+
+    struct Hops
+        h: &Hop
+
+    steps(q: &Quiet) -> &Step = q
+
+    hops(b: &Beside) -> &Hop = b
+
+    touch(a: &First, b: &Third, c: &Beside, d: &Chosen, e: &Steps, f: &Hops) -> int = a.loud.n
+    """
+
+private tdm_cells() -> Buf[(string, bool)]
+    var out: Buf[(string, bool)] = buf()
+
+    out.push(("First", true))
+    out.push(("Second", true))
+    out.push(("Third", false))
+    out.push(("Fourth", false))
+    out.push(("Beside", true))
+    out.push(("Chosen", true))
+    out.push(("Quiet", false))
+    out.push(("Steps", false))
+    out.push(("Hops", true))
+    out
+end tdm_cells
+
+@test("tdm: a kept answer is the one a walk of its own gives, in a cycle, an enum and a trait object")
+tdm_answers_do_not_depend_on_order()
+    val p = tdm_program(tdm_shapes)
+    val cells = tdm_cells()
+    val n = cells.len()
+
+    // Every starting point over one memo, each then asked about all the others.
+    for start in 0..<n
+        var u = tdm_summary(p, true)
+
+        for i in 0..<n
+            val cell = cells[(start + i) % n]
+
+            assert_eq(drops(&u, tdm_struct(p, cell.0)), cell.1, s"${cell.0}, from ${cells[start].0}")
+
+    // And backwards, which enters each cycle from its other side.
+    var u = tdm_summary(p, true)
+
+    for i in 0..<n
+        val cell = cells[n - 1 - i]
+
+        assert_eq(drops(&u, tdm_struct(p, cell.0)), cell.1, s"${cell.0}, backwards")
+end tdm_answers_do_not_depend_on_order
+
+@test("tdm: where the tables are not all seen, an object behind a trait may hold anything")
+tdm_open_world()
+    val p = tdm_program(tdm_shapes)
+    var u = tdm_summary(p, false)
+
+    assert(drops(&u, tdm_struct(p, "Steps")), "a Step may be anything")
+    assert(drops(&u, tdm_struct(p, "Second")), "and a cycle is read as it was")
+    assert(!drops(&u, tdm_struct(p, "Fourth")), "either way")
+end tdm_open_world
+
+// -- what a question reads ----------------------------------------------------------------------
+
+// `n` bodies, each writing a struct of its own through a pointer, and one writing a `Wide` that holds a
+// `Cell`.
+private tdm_writers(n: int) -> string
+    var out = str_builder()
+
+    out.push("struct Loud\n    n: int\n\nstruct Cell\n    n: int\n\nstruct Other\n    n: int\n\n")
+    out.push("struct Wide\n    c: Cell\n    n: int\n\nwrite_wide(w: *Wide)\n    w.n = 1\n\n")
+    out.push("read_cell(c: *const Cell, o: *const Other, l: *const Loud) -> int = c.n + o.n + l.n\n\n")
+
+    for i in 0..<n
+        out.push(s"struct W$i\n    a: int\n    b: u8\n\nwrite$i(w: *W$i)\n    w.a = $i\n\n")
+
+    out.finish()
+end tdm_writers
+
+@test("tdm: a second question reads its own type's parts, not every root's again")
+tdm_second_question()
+    val p = tdm_program(tdm_writers(50))
+    var u = tdm_summary(p, false)
+    val first = untouched_by(&u, tdm_struct(p, "Cell"))
+    val before = value_parts_read()
+    val second = untouched_by(&u, tdm_struct(p, "Other"))
+    val work = value_parts_read() - before
+
+    // `Other` and its `int`.
+    assert(work <= 2, s"$work parts read")
+
+    var wide = ""
+    var plain = ""
+
+    for item in u.names
+        if names_as_written(item, "write_wide") then wide = item
+        if names_as_written(item, "write7") then plain = item
+
+    assert(wide != "" && plain != "", "both are in the summary")
+    assert(!first.has(wide), "a write of a Wide may write the Cell it holds")
+    assert(second.has(wide), "and not an Other")
+    assert(first.has(plain) && second.has(plain), "a write of a W7 writes neither")
+end tdm_second_question
+
+// -- the traits declaring an associated type ----------------------------------------------------
+
+private tdm_projections(n: int) -> string
+    var out = str_builder()
+
+    out.push("trait Holds\n    type Item\n\n    get(self) -> Self::Item\n\n")
+    out.push("first[H: Holds](h: H) -> H::Item = h.get()\n\n")
+
+    // A type each, so that every call projects its own `Item` rather than reading one instance's.
+    for i in 0..<n
+        out.push(s"struct Cell$i\n    n: int\n\nimpl Holds for Cell$i\n    type Item = int\n\n")
+        out.push(s"    get(self) -> int = self.n\n\nuse$i(c: Cell$i) -> int = first(c) + $i\n\n")
+
+    out.finish()
+end tdm_projections
+
+private tdm_indexes(n: int) -> usize
+    val before = assoc_indexes_built()
+    val _ = tdm_typed(tdm_projections(n))
+
+    assoc_indexes_built() - before
+end tdm_indexes
+
+@test("tdm: sixty projections read the index two built")
+tdm_projections_share_an_index()
+    val few = tdm_indexes(2)
+
+    assert(few > 0, "a projection reads the index")
+    assert_eq(tdm_indexes(60), few)
+end tdm_projections_share_an_index
+
+@test("tdm: the index follows the type table, in the order the traits were declared")
+tdm_index_follows_the_table()
+    val done = tdm_typed(tdm_projections(1))
+    val a = done.an
+    val had = traits_declaring(a, "Item")
+
+    assert_eq(had.len(), 1, "one trait declares an Item")
+    assert(traits_declaring(a, "Key").is_empty(), "and none a Key")
+
+    val decl = a.tables.types.get(had[0]).unwrap()
+
+    a.tables.types.put("zz.Again", decl)
+
+    val both = traits_declaring(a, "Item")
+
+    assert_eq(both.len(), 2, "a trait declared since is found")
+    assert_eq(both[0], had[0])
+    assert_eq(both[1], "zz.Again")
+
+    a.tables.types.remove("zz.Again")
+    assert_eq(traits_declaring(a, "Item").len(), 1, "and one taken back out is not")
+end tdm_index_follows_the_table

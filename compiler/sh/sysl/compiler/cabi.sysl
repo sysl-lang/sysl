@@ -209,7 +209,7 @@ c_result(l: TargetLayout, t: Type, target: Target) -> CResult
     c_hollow(l, t, target) match
         Some(size) -> return c_windows(size) match
             CsRegisters(returned, _) -> CrCoerced(returned)
-            _ -> CrSret(LArr(size, LInt(8)), 1)
+            _ -> CrSret(byte_run_lty(size), 1)
         None -> ()
 
     c_int_form(t, target) match
@@ -305,12 +305,12 @@ private c_sysv_param(l: TargetLayout, t: Type, free: CParam, target: Target, lef
     // A scalar takes the stack without being told, and C's nullable pointer is one.
     if !c_aggregate(l, t) || option_of_nonnull_pointer(t) then return free
 
-    val size = int(l.size(t))
+    val size = l.size(t)
     val align = max_int(int(l.align(t)), 8)
 
     // **With no integer register left, an aggregate of one word or less is named as the integer it is**,
     // which goes to the stack as itself and saves clang the copy; the bytes land where a copy's would.
-    if left.ints == 0 && align == 8 && size <= 8 then return CpCoerced(c_one_param(LInt(size * 8)))
+    if left.ints == 0 && align == 8 && size <= 8 then return CpCoerced(c_one_param(LInt(int(size) * 8)))
 
     CpIndirect(c_lty(l, t), align, true)
 end c_sysv_param
@@ -318,7 +318,7 @@ end c_sysv_param
 // One parameter of a RISC-V signature, `free` being how it is passed while registers last.
 private c_riscv_param(l: TargetLayout, t: Type, free: CParam, target: Target, left: *Registers) -> CParam
     val xlen = if target.cpu == Riscv64 then 8 else 4
-    val size = int(l.size(t))
+    val size = l.size(t)
     var ints = 0
     var floats = 0
 
@@ -340,7 +340,7 @@ private c_riscv_param(l: TargetLayout, t: Type, free: CParam, target: Target, le
 
     // Everything else is integers: two registers past one word, one for an address, and the last register
     // where two are wanted and one is left -- the convention, unlike System V, does split one there.
-    val wanted = if size > xlen && size <= xlen * 2 then 2 else 1
+    val wanted = if size > usize(xlen) && size <= usize(xlen * 2) then 2 else 1
 
     left.ints -= min_int(wanted, left.ints)
 
@@ -366,7 +366,7 @@ c_param(l: TargetLayout, t: Type, target: Target) -> CParam
     c_hollow(l, t, target) match
         Some(size) -> return c_windows(size) match
             CsRegisters(_, passed) -> CpCoerced(passed)
-            _ -> CpIndirect(LArr(size, LInt(8)), 1, false)
+            _ -> CpIndirect(byte_run_lty(size), 1, false)
         None -> ()
 
     c_int_form(t, target) match
@@ -418,8 +418,10 @@ end c_eightbytes
 // aligns an argument passed in memory to eight whatever the aggregate is made of; WebAssembly states
 // the type's own alignment and nothing more. CRAFT states the type's own for wasm's reason and not
 // System V's: there is no convention here declaring a floor, so the only honest number is what the
-// type itself needs.
+// type itself needs. AAPCS32, which asks for one only past `Aapcs32Words`, states four or eight and
+// nothing else.
 private c_stack_copy(l: TargetLayout, t: Type, target: Target) -> Option[int]
+    if target.cpu == Thumb then return Some(if l.align(t) >= 8 then 8 else 4)
     if target.cpu == X86_64 && target.os != Windows then return Some(max_int(int(l.align(t)), 8))
     if target.cpu == Wasm32 then return Some(int(l.align(t)))
     if target.cpu == Craft then return Some(int(l.align(t)))
@@ -427,8 +429,12 @@ private c_stack_copy(l: TargetLayout, t: Type, target: Target) -> Option[int]
     None
 end c_stack_copy
 
+// **No convention looks at every element of a large array.** Where a size settles the answer, the size
+// is asked first, in the layout's own width: a count of bytes past what an `int` holds would otherwise
+// wrap to a small struct's. Where it does not -- RISC-V's flattening and the single scalar of wasm and
+// CRAFT, which padding can make any size -- the walk stops at the member that settles it.
 private c_shape(l: TargetLayout, t: Type, target: Target) -> CShape
-    val size = int(l.size(t))
+    val size = l.size(t)
 
     target.cpu match
         Aarch64 -> c_aapcs64(l, t, size, target.os == MacOS)
@@ -474,8 +480,11 @@ end c_one_param
 // surplus bits the convention leaves unspecified. And an argument every one of whose members is an
 // address is named in addresses, so that what a pointer carries beyond its bits survives being
 // handed over.
-private c_aapcs64(l: TargetLayout, t: Type, size: int, mac_os: bool) -> CShape
-    val ls = c_leaf_types(l, t)
+private c_aapcs64(l: TargetLayout, t: Type, bytes: usize, mac_os: bool) -> CShape
+    if bytes > HfaBytes then return CsMemory
+
+    val size = int(bytes)
+    val ls = c_leaf_types(l, t, usize::Max)
     val addresses = !ls.is_empty() && c_all_addresses(ls)
 
     c_hfa(l, t, ls) match
@@ -506,6 +515,10 @@ private c_aapcs64(l: TargetLayout, t: Type, size: int, mac_os: bool) -> CShape
 
     CsMemory
 end c_aapcs64
+
+// The most bytes a homogeneous floating aggregate takes: four members of the widest floating type,
+// binary128, with no padding between them.
+private const HfaBytes: usize = 64
 
 // The floating type and count of a homogeneous floating aggregate, or nothing. Four is the limit
 // because that is how many registers the convention sets aside for one; a fifth member makes the
@@ -559,17 +572,23 @@ private c_has_union(t: Type) -> bool = underlying(t) match
 // shape every other convention here has, because **its two directions disagree about memory itself**
 // rather than merely about how to name the same registers.
 //
-// A result wider than one register goes through storage, at any size. An argument **never** does:
-// whatever its size, it is named as whole words and the back end puts the surplus on the stack
-// itself. The word an argument is counted in follows the aggregate's **alignment**, not its size,
-// and a result of four bytes or fewer is named by a whole power-of-two width.
+// A result wider than one register goes through storage, at any size. An argument up to sixty-four
+// bytes is named as whole words and the back end puts the surplus on the stack itself. The word an
+// argument is counted in follows the aggregate's **alignment**, not its size, and a result of four
+// bytes or fewer is named by a whole power-of-two width.
+//
+// **A larger argument is the caller's copy, `byval`**, as clang writes it. It travels in the same
+// registers and the same stack as the words would, and it is one parameter however large it is, where
+// each word of an array is a value the back end carries by itself.
 //
 // **The HFA rule is the hard-float variant's and belongs to it alone.** Under `softfp` there are no
 // floating registers for an aggregate to travel in, so a struct of floats is an ordinary aggregate
 // of its size and takes the rules below.
-private c_aapcs32(l: TargetLayout, t: Type, size: int, hard_float: bool) -> CShape
-    val ls = c_leaf_types(l, t)
-    val floats = if hard_float then c_hfa(l, t, ls) else None
+private c_aapcs32(l: TargetLayout, t: Type, bytes: usize, hard_float: bool) -> CShape
+    if bytes > Aapcs32Words then return CsMemory
+
+    val size = int(bytes)
+    val floats = if hard_float then c_hfa(l, t, c_leaf_types(l, t, usize::Max)) else None
 
     floats match
         // An HFA crosses as the struct type itself in both directions: one VFP register per member
@@ -586,15 +605,19 @@ private c_aapcs32(l: TargetLayout, t: Type, size: int, hard_float: bool) -> CSha
     CsSplit(words)
 end c_aapcs32
 
+// The most bytes an AAPCS32 argument is named in words for.
+private const Aapcs32Words: usize = 64
+
 // -- System V x86-64 -------------------------------------------------------------------------------
 
 // System V, which classifies the aggregate **one eightbyte at a time**: a chunk whose every byte
 // belongs to a floating member travels in a floating register, anything else in an integer one. Past
 // two eightbytes there are no registers left for it and the whole thing goes in memory.
-private c_sysv(l: TargetLayout, t: Type, size: int) -> CShape
-    if size > 16 || c_misaligned(l, t, 0) then return CsMemory
+private c_sysv(l: TargetLayout, t: Type, bytes: usize) -> CShape
+    if bytes > 16 || c_misaligned(l, t, 0) then return CsMemory
 
-    val ls = c_leaves(l, t, BvNamed)
+    val size = int(bytes)
+    val ls = c_leaves(l, t, BvNamed, usize::Max)
     var reach: Buf[(int, int)] = buf()
 
     c_bit_reach(l, t, 0, &reach)
@@ -801,8 +824,9 @@ end c_integer_chunk
 // Two registers are named by the aggregate's **alignment**: a two-word span aligned to two words is
 // one double-width integer, and otherwise it is an array of two. One register is named by the
 // aggregate's own **width**, which is what clang writes and what sysl follows.
-private c_riscv(l: TargetLayout, t: Type, size: int, hard_float: bool, xlen: int) -> CShape
-    val ls = c_leaf_types(l, t)
+private c_riscv(l: TargetLayout, t: Type, bytes: usize, hard_float: bool, xlen: int) -> CShape
+    // A third member ends the flattening, so no more are asked for.
+    val ls = c_leaf_types(l, t, 3)
     var fps = 0
     var ints = 0
 
@@ -828,6 +852,10 @@ private c_riscv(l: TargetLayout, t: Type, size: int, hard_float: bool, xlen: int
 
         return c_alike(pieces)
 
+    if bytes > usize(xlen * 2) then return CsMemory
+
+    val size = int(bytes)
+
     if size <= xlen then return c_alike(l_one(LInt(size * 8)))
 
     if size <= xlen * 2
@@ -843,8 +871,8 @@ end c_riscv
 // The Microsoft convention, the simplest of them: an aggregate whose size is exactly one register's
 // worth travels in one register as an integer of that width, and everything else -- a three-byte
 // struct as much as a thirty-byte one -- goes by address.
-private c_windows(size: int) -> CShape =
-    if size == 1 || size == 2 || size == 4 || size == 8 then c_alike(l_one(LInt(size * 8)))
+private c_windows(size: usize) -> CShape =
+    if size == 1 || size == 2 || size == 4 || size == 8 then c_alike(l_one(LInt(int(size) * 8)))
     else CsMemory
 
 // **Microsoft's C gives an empty struct four bytes**, where every other convention here gives it none
@@ -858,7 +886,7 @@ private c_windows(size: int) -> CShape =
 // four bytes of its own: `struct { struct E x, y; }` is 8), a union's the largest, an array's its
 // length times its element's, and never less than four for a struct, because the rule is about the
 // struct and not about what it holds (`struct { int z[0]; }` is 4 as well).
-c_hollow(l: TargetLayout, t: Type, target: Target) -> Option[int]
+c_hollow(l: TargetLayout, t: Type, target: Target) -> Option[usize]
     if !c_sizes_empty(target) then return None
 
     underlying(t) match
@@ -873,18 +901,18 @@ c_crosses(l: TargetLayout, t: Type, target: Target) -> bool =
     !zero_sized(t) || c_hollow(l, t, target).is_some()
 
 // The MSVC C size of a type that occupies nothing in sysl, so every member is empty too.
-private c_hollow_size(t: Type) -> int = underlying(t) match
+private c_hollow_size(t: Type) -> usize = underlying(t) match
     Struct(d) ->
-        var held = 0
+        var held: usize = 0
 
         for f in d.fields
             val n = c_hollow_size(f.1)
 
-            held = if d.union_layout then max_int(held, n) else held + n
+            held = if d.union_layout then max_usize_c(held, n) else held + n
 
-        max_int(held, 4)
+        max_usize_c(held, 4)
 
-    Array(n, elem, _) -> n * c_hollow_size(*elem)
+    Array(n, elem, _) -> usize(n) * c_hollow_size(*elem)
     _ -> 0
 
 // Whether the target's C gives an empty struct bytes of its own: Microsoft's does, four.
@@ -933,7 +961,7 @@ end empty_struct_in
 // WebAssembly's convention, which is the only one that asks nothing about **size**. An aggregate that
 // is one scalar with structs and one-element arrays wrapped round it travels as that scalar;
 // everything else goes in memory, at any size at all.
-private c_wasm(l: TargetLayout, t: Type, size: int) -> CShape = c_only_scalar(l, t, size) match
+private c_wasm(l: TargetLayout, t: Type, size: usize) -> CShape = c_only_scalar(l, t, size) match
     Some(scalar) -> c_alike(l_one(c_lty(l, scalar)))
     None -> CsMemory
 
@@ -943,7 +971,7 @@ private c_wasm(l: TargetLayout, t: Type, size: int) -> CShape = c_only_scalar(l,
 // nothing because the machine has no registers for an aggregate to be flattened *into*. CRAFT has
 // eight of them and they are **two bytes each**, so a rule that put an aggregate in registers would
 // be spending the whole register file on a struct of four fields.
-private c_craft(l: TargetLayout, t: Type, size: int) -> CShape = c_only_scalar(l, t, size) match
+private c_craft(l: TargetLayout, t: Type, size: usize) -> CShape = c_only_scalar(l, t, size) match
     Some(scalar) -> c_alike(l_one(c_lty(l, scalar)))
     None -> CsMemory
 
@@ -955,12 +983,12 @@ private c_craft(l: TargetLayout, t: Type, size: int) -> CShape = c_only_scalar(l
 // **The size check is what stops an over-aligned wrapper from being unwrapped.** A struct of one
 // `i32` declared to align to eight is eight bytes with one member, and clang passes it in memory
 // rather than as an `i32`.
-private c_only_scalar(l: TargetLayout, t: Type, size: int) -> Option[Type]
-    val ls = c_leaves(l, t, BvDeclared)
+private c_only_scalar(l: TargetLayout, t: Type, size: usize) -> Option[Type]
+    val ls = c_leaves(l, t, BvDeclared, 2)
 
     if ls.len() != 1 then return None
-    if int(ls[0].0) != 0 then return None
-    if int(l.size(ls[0].1)) != size then return None
+    if ls[0].0 != 0 then return None
+    if l.size(ls[0].1) != size then return None
 
     Some(ls[0].1)
 end c_only_scalar
@@ -989,18 +1017,31 @@ end CBitView
 // the byte it starts at. This is what the homogeneity question, the flattening question and the
 // eightbyte question are all asked of, and it walks the layout the emitted module actually has
 // rather than the one a program wrote.
-private c_leaves(l: TargetLayout, t: Type, view: CBitView) -> Buf[(usize, Type)]
+//
+// **`most` is how many settle the question**: the walk starts on no further member once it has that
+// many, so an answer may run a few past it and is never cut short of it. A caller that has already
+// bounded the aggregate's size, and so its members, passes `usize::Max`.
+private c_leaves(l: TargetLayout, t: Type, view: CBitView, most: usize) -> Buf[(usize, Type)]
     var acc: Buf[(usize, Type)] = buf()
 
-    c_walk(l, t, 0, &acc, view)
+    c_walk(l, t, 0, &acc, view, most)
     acc
 end c_leaves
 
-private c_walk(l: TargetLayout, t: Type, at: usize, acc: *Buf[(usize, Type)], view: CBitView)
+// How many types the walks over an aggregate's members have looked at, which a test holds to a bound.
+private var walked_members: usize = 0
+
+c_members_walked() -> usize = walked_members
+
+private c_walk(l: TargetLayout, t: Type, at: usize, acc: *Buf[(usize, Type)], view: CBitView, most: usize)
+    if acc.len() >= most then return
+
+    walked_members += 1
+
     underlying(t) match
         // A struct with C bitfields is walked by the target's C layout, and each bitfield is a
         // member as `view` says.
-        Struct(d) if !d.c_bits.is_empty() -> c_walk_bits(l, d, at, acc, view)
+        Struct(d) if !d.c_bits.is_empty() -> c_walk_bits(l, d, at, acc, view, most)
 
         // A bitfield struct has one member however many fields were written -- the container its
         // ranges are cut from -- so that is the one leaf. Walking the written fields instead would
@@ -1012,7 +1053,7 @@ private c_walk(l: TargetLayout, t: Type, at: usize, acc: *Buf[(usize, Type)], vi
             // eightbyte floating?" counts a float and an integer over the same bytes as INTEGER.
             None if d.union_layout ->
                 for field in d.stored()
-                    c_walk(l, field.1, at, acc, view)
+                    c_walk(l, field.1, at, acc, view, most)
             None ->
                 var off = at
                 val fields = d.stored()
@@ -1022,14 +1063,19 @@ private c_walk(l: TargetLayout, t: Type, at: usize, acc: *Buf[(usize, Type)], vi
 
                     if !d.packed then off = round_up(off, l.align(f))
 
-                    c_walk(l, f, off, acc, view)
+                    c_walk(l, f, off, acc, view, most)
                     off += l.size(f)
 
         Array(n, elem, _) ->
             val stride = l.size(*elem)
+            val before = acc.len()
 
             for i in 0..<n
-                c_walk(l, *elem, at + usize(i) * stride, acc, view)
+                // An element with no member to count -- a struct of unnamed bitfields alone -- is
+                // followed by others like it.
+                if acc.len() >= most || i == 1 && acc.len() == before then return
+
+                c_walk(l, *elem, at + usize(i) * stride, acc, view, most)
 
         // A data enum is the tag and the payload region, and the region is a union -- there is no
         // member to name inside it, so it counts as the integers it is emitted as. That makes an
@@ -1045,8 +1091,10 @@ private c_walk(l: TargetLayout, t: Type, at: usize, acc: *Buf[(usize, Type)], vi
 
                 acc.push((at, Integer(32, true, false, None)))
 
-                for i in 0..<int((l.payload_size(d) + unit - 1) / unit)
-                    acc.push((start + usize(i) * unit, Integer(int(unit) * 8, false, false, None)))
+                for i in 0..<(l.payload_size(d) + unit - 1) / unit
+                    if acc.len() >= most then return
+
+                    acc.push((start + i * unit, Integer(int(unit) * 8, false, false, None)))
 
         // A view is the owner, the first element, and the count; a trait object is the table and the
         // value. Both are addresses and, for the view, a number -- which is all the ABI needs of
@@ -1069,7 +1117,8 @@ end c_walk
 // walked as it would be anywhere; a bitfield is a member only as `view` counts it, and a zero-width
 // one (`_: in S`) never is -- it holds nothing, and what it does to a call is RISC-V's alone
 // (`c_zero_blocks`).
-private c_walk_bits(l: TargetLayout, d: &StructType, at: usize, acc: *Buf[(usize, Type)], view: CBitView)
+private c_walk_bits(l: TargetLayout, d: &StructType, at: usize, acc: *Buf[(usize, Type)], view: CBitView,
+                    most: usize)
     val c = c_bitfield_layout(l, d)
 
     for i in 0..<d.fields.len()
@@ -1077,7 +1126,7 @@ private c_walk_bits(l: TargetLayout, d: &StructType, at: usize, acc: *Buf[(usize
         val f = d.fields[i]
 
         d.c_bit(i) match
-            None -> if l.size(f.1) > 0 then c_walk(l, f.1, at + p.unit, acc, view)
+            None -> if l.size(f.1) > 0 then c_walk(l, f.1, at + p.unit, acc, view, most)
             Some(b) ->
                 if b.width == 0 then continue
                 if f.0 == "_" && view != BvEvery then continue
@@ -1104,6 +1153,8 @@ end c_bit_member
 // is its declared type's whole size from the bit it begins at (the size from where it begins, not the
 // unit it lies in), so `{ double d; unsigned a:3; }` travels as `(double, i64)`, not `(double, i8)`.
 private c_bit_reach(l: TargetLayout, t: Type, at: int, acc: *Buf[(int, int)])
+    walked_members += 1
+
     underlying(t) match
         Struct(d) if !d.c_bits.is_empty() ->
             val c = c_bitfield_layout(l, d)
@@ -1128,8 +1179,11 @@ private c_bit_reach(l: TargetLayout, t: Type, at: int, acc: *Buf[(int, int)])
 
                 if !d.union_layout then off += l.size(f)
         Array(n, elem, _) ->
-            for i in 0..<n
-                c_bit_reach(l, *elem, at + int(usize(i) * l.size(*elem)) * 8, acc)
+            val stride = l.size(*elem)
+
+            // Elements that occupy nothing are all the one place.
+            for i in 0..<(if stride == 0 then min_int(n, 1) else n)
+                c_bit_reach(l, *elem, at + int(usize(i) * stride) * 8, acc)
         _ -> ()
 end c_bit_reach
 
@@ -1179,7 +1233,7 @@ private c_zero_blocks(l: TargetLayout, t: Type, seen: *int) -> bool
 
             false
         _ ->
-            *seen += int(c_leaves(l, t, BvEvery).len())
+            *seen += int(c_leaves(l, t, BvEvery, 3).len())
             false
 end c_zero_blocks
 
@@ -1229,8 +1283,8 @@ private c_all_floating_pairs(here: Buf[(usize, Type)]) -> bool
     true
 end c_all_floating_pairs
 
-private c_leaf_types(l: TargetLayout, t: Type) -> Buf[Type]
-    val ls = c_leaves(l, t, BvEvery)
+private c_leaf_types(l: TargetLayout, t: Type, most: usize) -> Buf[Type]
+    val ls = c_leaves(l, t, BvEvery, most)
     var out: Buf[Type] = buf()
 
     for item in ls

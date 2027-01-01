@@ -193,13 +193,26 @@ private thunk_argument(e: *Emit, t: Type, crossing: CParam, incoming: Buf[Val]) 
         // Already in storage, and it is storage this function may hand on: `byval` is C's promise
         // that the copy is the callee's, and an indirect parameter without it is one the caller made
         // for this call. Sysl's own indirect lowering copies at entry, exactly as the definition's
-        // prologue does for any other caller, so nothing here has to copy first.
+        // prologue does for any other caller, so nothing here has to copy first -- but for a type on a
+        // wider boundary than the convention puts the copy on (AAPCS32 stops at eight), whose sysl
+        // code would take the storage to be where it is not.
         CpIndirect(coerced, align, _) ->
-            if e.layout.indirect(t) then ir_arg(LPtr, incoming[0])
-            else ir_arg(lty(e, t), c_loaded(e, t, coerced, incoming[0], align))
+            val short = c_int_bits(t).is_none() && e.layout.align(t) > usize(align)
+            val from = if short then thunk_moved(e, t, incoming[0]) else incoming[0]
+
+            if e.layout.indirect(t) then ir_arg(LPtr, from)
+            else ir_arg(lty(e, t), c_loaded(e, t, coerced, from, align))
 
         CpCoerced(pieces) -> thunk_gather(e, t, pieces, incoming)
 end thunk_argument
+
+// A parameter's bytes, moved to storage on the boundary its type asks for.
+private thunk_moved(e: *Emit, t: Type, from: Val) -> Val
+    val slot = alloca(e, fresh_reg(e), lty(e, t))
+
+    emit_memcpy(e, slot, from, i64(e.layout.size(t)), 1)
+    slot
+end thunk_moved
 
 private thunk_gather(e: *Emit, t: Type, pieces: Buf[IrParam], incoming: Buf[Val]) -> IrArg
     val holder = if pieces.len() == 1 then pieces[0].ty else LStruct(piece_types(pieces))

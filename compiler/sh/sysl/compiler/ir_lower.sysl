@@ -445,7 +445,23 @@ private gap_before(g: Gaps, k: usize) -> usize
     if start > end_of_previous then start - end_of_previous else 0
 end gap_before
 
-private gap_lty(bytes: usize) -> LType = LArr(int(bytes), LInt(8))
+private gap_lty(bytes: usize) -> LType = byte_run_lty(bytes)
+
+// `bytes` bytes of no type of their own, on any boundary. **An LLVM array type's length is an `int`
+// here**, so a run past that is its whole gibibytes followed by what is left over.
+byte_run_lty(bytes: usize) -> LType = run_lty(bytes, LInt(8))
+
+// `count` of `unit`, one after another, split as `byte_run_lty`'s bytes are.
+run_lty(count: usize, unit: LType) -> LType
+    if count <= usize(int::Max) then return LArr(int(count), unit)
+
+    val each: usize = 1073741824
+    var parts: Buf[LType] = buf()
+
+    parts.push(LArr(int(count / each), LArr(int(each), unit)))
+    parts.push(LArr(int(count % each), unit))
+    LStruct(parts)
+end run_lty
 
 // **The one answer to "where is stored field `k` in LLVM's numbering"**: its position, plus one for
 // each gap in front of it and in front of any field before it.
@@ -564,7 +580,7 @@ enum_type_defs(d: &EnumType, l: TargetLayout) -> Buf[IrTypeDef]
 
     if !null_niche(d) then body.push(LInt(32))
 
-    body.push(LArr(area.1, area.0))
+    body.push(run_lty(area.1, area.0))
 
     val laid = enum_gaps(l, d) match
         Some(g) -> gapped_fields(body, g)
@@ -576,9 +592,9 @@ end enum_type_defs
 
 // The payload region: a unit as wide as the strictest alignment any variant needs, and as many of
 // them as the widest payload takes.
-payload_area(d: &EnumType, l: TargetLayout) -> (LType, int)
+payload_area(d: &EnumType, l: TargetLayout) -> (LType, usize)
     val align = l.payload_align(d)
     val unit = if align > 1 then align else 1
 
-    (LInt(int(unit) * 8), int(round_up(l.payload_size(d), unit) / unit))
+    (LInt(int(unit) * 8), round_up(l.payload_size(d), unit) / unit)
 end payload_area

@@ -2,6 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
+import sysl.container.{map, Map}
 import sysl.text.{str_builder, StrBuilder}
 
 // `T::Item` -- the associated types, and the three different things a projection can be read off.
@@ -14,20 +15,44 @@ import sysl.text.{str_builder, StrBuilder}
 // Every trait declaring an associated type of this name. It is what makes `T::Item` writable without
 // naming the trait: a type implements at most one trait declaring an `Item`, and a program where
 // that is not so is told where it asked rather than made to qualify everywhere it is.
+//
+// **Every projection and every `for` asks this**, so it is an index over the `types` table, rebuilt
+// whenever the table has been written since, as `enums_declaring` is. The list handed out is the
+// index's own: a caller reads it and never pushes into it.
 traits_declaring(a: &Analysis, member: string) -> Buf[string]
-    var out: Buf[string] = buf()
+    val types = a.tables.types
 
-    for i in 0..<a.tables.types.len()
-        val d = trait_decl_at(a, a.tables.types.key_at(i))
+    if a.tables.assoc_index_for != types.changes + 1
+        var index: Map[string, Buf[string]] = map()
 
-        if d.is_some()
-            val assocs = d.unwrap().assocs
+        indexed_assocs += 1
 
-            for assoc in assocs
-                if assoc.name == member then out.push(a.tables.types.key_at(i))
+        for i in 0..<types.len()
+            val key = types.key_at(i)
 
-    out
+            types.at(i).kind match
+                TraitOf(d) ->
+                    for assoc in d.assocs
+                        index.get(assoc.name) match
+                            Some(keys) -> keys.push(key)
+                            None ->
+                                var keys: Buf[string] = buf()
+
+                                keys.push(key)
+                                index.put(assoc.name, keys)
+                _ -> ()
+
+        a.tables.assoc_index = index
+        a.tables.assoc_index_for = types.changes + 1
+    end if
+
+    a.tables.assoc_index.get(member).unwrap_or(buf())
 end traits_declaring
+
+private var indexed_assocs: usize = 0
+
+// How many times the index `traits_declaring` reads has been built, for a test of what it costs.
+assoc_indexes_built() -> usize = indexed_assocs
 
 // The associated type an implementation supplies for a member, with the subject's own arguments put
 // in for the block's parameters -- the same substitution a supplied bound makes over what the block
