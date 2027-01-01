@@ -1,0 +1,1240 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **An address read back out of where it was put** (`reference/memory.md § A borrowed pointer cannot escape`).
+//
+// The other refusals ask where a pointer goes at the store that puts it somewhere. One put in a local goes nowhere, and
+// neither does one put in storage a caller lent and taken back; but the local may be copied out whole, or the address read
+// out of it, here or in what is called, long after. `l.far.next = &home[0]` and then `pooled = near`, where `l.far` is
+// `&near`; or `q.word = &here`, `w = link0(&b)`, where `b.next` is `q`, and then `w` answered.
+//
+// So a body that puts such an address anywhere is read from top to bottom with what each place holds (`Mem`), the bodies it
+// calls read in their turn with what they are handed, and what is asked is what the storage that outlives the frame, or the
+// answer, holds once the frame has left.
+//
+// **What is not known is `SeenAny`, and refuses nothing.** A statement that is not followed makes unknown every field it, or
+// anything it may run, could write (`unfollow`), so an address that may have been taken back is not one that is refused.
+//
+// **Of what depends on a condition, one branch at a time is taken** (`branching`): where a body has several, each is taken
+// in a reading of its own, and the others are joined, since two conditions may never hold together. A loop is a condition
+// too, its body being read as any one turn of it. A reading that took a branch and then passed a way out of the body is not
+// one that is certain to be possible, and refuses nothing (`Mem.unsure`).
+
+// What a value is known to be. `SeenAt` is an address: of a place in a thing, whether it keeps that alive, and where the
+// body that is asked about took it. `SeenMade` is a struct's fields; one past the end is not known.
+private enum Seen
+    SeenAny
+    SeenPlain
+    SeenAt(thing: usize, way: Buf[int], owns: bool, from: Option[TExpr])
+    SeenMade(parts: Buf[Seen])
+
+// Whose storage a thing is. A given one is what something the body was handed points at: which, is not told from any other.
+private enum Whose
+    WhoseLocal
+    WhoseArray
+    WhoseBox
+    WhoseModule(symbol: string)
+    WhoseGiven(param: string)
+
+// Storage, by the calls it is down from the body that is asked about, its type, and what it holds.
+private struct Thing
+    whose: Whose
+    depth: int
+    ty: Type
+    value: Seen
+    shown: Option[TExpr]
+end Thing
+
+private struct Spot
+    thing: usize
+    way: Buf[int]
+end Spot
+
+// What is so at one point of one reading. `names` and `scope` are those of the body being read, and `held` its deferred
+// statements. `away` are the things that something not followed may keep alive.
+private struct Mem
+    things: Map[usize, Thing] = map()
+    names: Map[string, Spot] = map()
+    scope: Buf[usize] = buf()
+    held: Buf[Buf[TStmt]] = buf()
+    away: Map[usize, bool] = map()
+
+    // How the body was left, where it was: by an answer, or by a `break` or a `continue` of the loop being read.
+    answer: Option[(Seen, Option[TExpr])] = None
+    broke: bool = false
+
+    // Whether a branch was taken by choice, and whether the reading may be of no run there is.
+    chosen: bool = false
+    unsure: bool = false
+end Mem
+
+private struct Choice
+    at: string
+    branch: int
+end Choice
+
+private struct Reader
+    cx: &KeepsCx
+    drops: Map[string, string]
+    modules: Map[string, usize] = map()
+    next: usize = 1
+    depth: int = 0
+
+    // The calls on the way to the body being read, which with a node names a choice, and how many nodes may still be read.
+    at: string = ""
+    left: int = MostNodes
+
+    // The branches this reading takes, those it is inside, and the readings still to be made.
+    script: Map[string, int] = map()
+    under: Buf[Choice] = buf()
+    work: Buf[Buf[Choice]] = buf()
+    seen: Map[string, bool] = map()
+
+    // What a field may be written by with nothing to say so.
+    unseen: Map[string, bool] = map()
+end Reader
+
+// How many nodes of a body, and of all it calls, are followed, in how many readings, and through how many calls.
+private val MostNodes = 6000
+private val MostReadings = 40
+private val DeepestCall = 6
+
+// -- asking ---------------------------------------------------------------------------------------
+
+// Refuses each address of a body's own storage that something which outlives the body still holds when it leaves.
+refuse_read_back(cx: &KeepsCx, faults: &KeepFaults, funcs: Buf[TFunc])
+    if cx.an.field_paths.is_none() then return
+
+    for f in funcs
+        if module_bare(f.name) == "entry file" then continue
+        if f.marks.is_async() || !puts_own(f) || holds_asm(f) then continue
+
+        read_body(cx, faults, f)
+    end for
+end refuse_read_back
+
+private read_body(cx: &KeepsCx, faults: &KeepFaults, f: TFunc)
+    val r: &Reader = Reader(cx, cx.an.field_paths.unwrap().drops)
+    val said: Map[string, bool] = map()
+    var readings = 0
+    var done: usize = 0
+
+    r.work.push(buf())
+
+    while done < r.work.len() && readings < MostReadings
+        r.script = map()
+
+        for c in r.work[done]
+            r.script.put(c.at, c.branch)
+
+        done += 1
+        readings += 1
+        r.next = 1
+        r.modules = map()
+        r.under = buf()
+
+        val m: &Mem = Mem()
+
+        for p in f.params
+            val id = add_thing(r, m, WhoseLocal, p.1, SeenAny, None)
+
+            m.names.put(p.0, Spot(id, buf()))
+            m.scope.push(id)
+
+            if pointee(p.1) is Some(to)
+                val given = add_thing(r, m, WhoseGiven(p.0), to, SeenAny, None)
+
+                set_value(m, id, SeenAt(given, buf(), !is_plain_pointer(p.1), None))
+        end for
+
+        run_body(r, m, f)
+        println(s"DBG ${f.name} unsure ${m.unsure} left ${r.left} ans ${if m.answer is Some(a) then dbg(a.0) else "-"}")
+        for (id, t) in m.things
+            println(s"DBG   $id ${type_show(t.ty)} d${t.depth} ${dbg(t.value)}")
+
+        if !m.unsure then told(r, m, faults, f, said)
+    end while
+end read_body
+
+private dbg(v: Seen) -> string = v match
+    SeenAny -> "?"
+    SeenPlain -> "."
+    SeenAt(t, way, owns, _) -> s"@$t+${way.len()}${if owns then "!" else ""}"
+    SeenMade(parts) ->
+        var out = "("
+
+        for p in parts
+            out = out + dbg(p) + " "
+
+        out + ")"
+
+// Whether a body puts the address of something in its own storage, or in an array that it holds a view of, in a place, a
+// value it makes, or a local.
+private puts_own(f: TFunc) -> bool
+    val found: &Counted = Counted(0)
+    val note = (v: TExpr) -> if own_address(v) then found.n = found.n + 1
+
+    walk_block_stmts(f.body, TWalk(false, x -> *x.kind match
+        TStore(_, v, _, _) -> note(v)
+        TStructNew(st, args) ->
+            if !is_closure_literal(Struct(st))
+                for a in args
+                    note(a)
+        _ -> (), w -> note(w.value), s -> s match
+            TVarDecl(_, _, init, _) -> note(init)
+            _ -> ()))
+
+    found.n > 0
+end puts_own
+
+private own_address(v: TExpr) -> bool = *v.kind match
+    TAddrOf(place, ty) -> is_plain_pointer(ty) && own_rooted(place)
+    _ -> false
+
+private own_rooted(place: TExpr) -> bool = *place.kind match
+    TLoad(_, _) -> true
+    TField(r, _, _) -> pointee(texpr_type(r)).is_none() && own_rooted(r)
+    TIndex(r, _, _) -> pointee(texpr_type(r)).is_none() && own_rooted(r)
+    _ -> false
+
+private holds_asm(f: TFunc) -> bool
+    val found: &Counted = Counted(0)
+
+    walk_block_stmts(f.body, stmt_walk(false, s -> if s is TAsm(_, _, _, _) then found.n = found.n + 1))
+    found.n > 0
+end holds_asm
+
+// -- telling --------------------------------------------------------------------------------------
+
+private told(r: &Reader, m: &Mem, faults: &KeepFaults, f: TFunc, said: Map[string, bool])
+    val scope = func_home(r.cx.an, f.name)
+    val shown = shown_name(r.cx.an, f.name)
+
+    for (_, t) in m.things
+        val holder = t.whose match
+            WhoseModule(symbol) -> if t.shown is Some(e) then s"'${value_text(scope, e)}'" else s"'$symbol'"
+            WhoseGiven(p) -> s"what '$p' leads to"
+            _ -> continue
+
+        for o in own_within(m, t.value)
+            val from = o.1
+            val span = if from is Some(e) then e.span else f.span
+            val key = s"${span}"
+
+            if said.has(key) then continue
+
+            said.put(key, true)
+
+            // The store that took the address may be one another rule has words for.
+            if noted_link(r.cx, f, span) is Some(how)
+                faults.items.push((scope, span, how))
+                continue
+
+            val what = if from is Some(e) then s"'${value_text(scope, e)}'" else "a pointer"
+
+            faults.items.push((scope, span, s"$what is the address of ${o.0} '$shown', and $holder still holds it when " +
+                s"'$shown' returns, which ends that storage — store the value itself, or storage that lasts, or take the " +
+                "address back out first"))
+        end for
+    end for
+
+    if m.answer is Some(a) && a.1 is Some(e)
+        for o in own_within(m, a.0)
+            val key = s"${e.span}"
+
+            if said.has(key) then return
+
+            said.put(key, true)
+            faults.items.push((scope, e.span, s"'${value_text(scope, e)}' is returned, but it holds the address of ${o.0} " +
+                s"'$shown', whose storage ends when '$shown' returns — return the value itself, or take the storage from " +
+                "the caller as a '*T' parameter"))
+            return
+        end for
+    end if
+end told
+
+private noted_link(cx: &KeepsCx, f: TFunc, at: Span) -> Option[string]
+    if cx.an.view_links.get(f.name) is Some(links)
+        for l in links
+            if l.at == at && l.closure.is_none() then return Some(l.how)
+
+    None
+end noted_link
+
+// The addresses of storage that ends with the body asked about, in a value and in the boxes it keeps, each with what it is
+// of and where it was taken.
+private own_within(m: &Mem, v: Seen) -> Buf[(string, Option[TExpr])]
+    var out: Buf[(string, Option[TExpr])] = buf()
+    val seen: Map[usize, bool] = map()
+    var work: Buf[Seen] = buf()
+
+    work.push(v)
+
+    while !work.is_empty()
+        val at = work[work.len() - 1]
+
+        work.truncate(work.len() - 1)
+
+        at match
+            SeenMade(parts) ->
+                for p in parts
+                    work.push(p)
+            SeenAt(id, _, owns, from) ->
+                val t = m.things.get(id)
+
+                if t.is_none() then continue
+
+                t.unwrap().whose match
+                    WhoseBox ->
+                        if owns && !seen.has(id)
+                            seen.put(id, true)
+                            work.push(t.unwrap().value)
+                    WhoseLocal -> if !owns && t.unwrap().depth == 0 then out.push(("a local of", from))
+                    WhoseArray ->
+                        if !owns && t.unwrap().depth == 0 && !m.away.has(id) then out.push(("an array literal in", from))
+                    _ -> ()
+            _ -> ()
+    end while
+
+    out
+end own_within
+
+// -- what things hold -----------------------------------------------------------------------------
+
+private add_thing(r: &Reader, m: &Mem, whose: Whose, ty: Type, value: Seen, shown: Option[TExpr]) -> usize
+    val id = r.next
+
+    r.next += 1
+    m.things.put(id, Thing(whose, r.depth, ty, value, shown))
+    id
+end add_thing
+
+private set_value(m: &Mem, id: usize, v: Seen)
+    if m.things.get(id) is Some(t) then m.things.put(id, Thing(t.whose, t.depth, t.ty, v, t.shown))
+
+private is_outside(t: Thing) -> bool = t.whose match
+    WhoseModule(_) | WhoseGiven(_) -> true
+    _ -> false
+
+private is_given(t: Thing) -> bool = t.whose match
+    WhoseGiven(_) -> true
+    _ -> false
+
+// The type of a struct's field; none in a union, whose fields are one storage.
+private field_type(t: Type, k: int) -> Option[Type] = underlying(t) match
+    Struct(d) -> if d.union_layout || k < 0 || usize(k) >= d.fields.len() then None else Some(d.fields[usize(k)].1)
+    _ -> None
+
+private stepped(way: Buf[int], k: int) -> Buf[int]
+    var out = way.copy()
+
+    out.push(k)
+    out
+end stepped
+
+// An element, whichever: nothing is known of what one holds.
+private val Element = -1
+
+private part_at(v: Seen, way: Buf[int]) -> Seen
+    var at = v
+
+    for k in way
+        at = at match
+            SeenMade(parts) -> if k >= 0 && usize(k) < parts.len() then parts[usize(k)] else SeenAny
+            _ -> SeenAny
+
+    at
+end part_at
+
+private with_part(v: Seen, way: Buf[int], n: usize, to: Seen) -> Seen
+    if n == way.len() then return to
+
+    val k = way[n]
+
+    if k < 0 then return v
+
+    var parts: Buf[Seen] = buf()
+
+    if v is SeenMade(was) then parts = was.copy()
+
+    while parts.len() <= usize(k)
+        parts.push(SeenAny)
+
+    parts[usize(k)] = with_part(parts[usize(k)], way, n + 1, to)
+    SeenMade(parts)
+end with_part
+
+// What a place holds. A pointer not known that is read out of what outlives the body is given something to point at, so that
+// what is put there can be read back.
+private read_spot(r: &Reader, m: &Mem, at: Spot, ty: Type) -> Seen
+    val t = m.things.get(at.thing)
+
+    if t.is_none() then return SeenAny
+
+    val v = part_at(t.unwrap().value, at.way)
+
+    if v is SeenAny && is_given(t.unwrap()) && !has_element(at.way) && pointee(ty) is Some(to)
+        val made = SeenAt(add_thing(r, m, t.unwrap().whose, to, SeenAny, None), buf(), !is_plain_pointer(ty), None)
+
+        set_value(m, at.thing, with_part(m.things.get(at.thing).unwrap().value, at.way, 0, made))
+        return made
+    end if
+
+    v
+end read_spot
+
+private has_element(way: Buf[int]) -> bool
+    for k in way
+        if k < 0 then return true
+
+    false
+end has_element
+
+// Gives a place a value: `place` as it is written, `spot` where it is known to be.
+private give(r: &Reader, m: &Mem, place: TExpr, spot: Option[Spot], v: Seen)
+    if !r.drops.is_empty() then unfollow_drops(r, m)
+
+    val keys = place_keys(place)
+    val root = type_key(texpr_type(place))
+
+    if spot.is_none()
+        let_away(m, v)
+        forget(m, k -> keys.has(k), t -> true, root)
+        return
+    end if
+
+    val at = spot.unwrap()
+    val t = m.things.get(at.thing).unwrap()
+
+    // The same storage may be known by another name where either is something the body was given.
+    if is_given(t) then forget(m, k -> keys.has(k), o -> true, root, at.thing)
+    else forget(m, k -> keys.has(k), o -> is_given(o), root, at.thing)
+
+    if is_outside(t) || m.away.has(at.thing) || has_element(at.way) then let_away(m, v)
+
+    set_value(m, at.thing, with_part(m.things.get(at.thing).unwrap().value, at.way, 0, v))
+end give
+
+// Every name a write of a place may be known by: each field on the way to it, of the type it is a field of, and the whole of
+// what a pointer points at.
+private place_keys(place: TExpr) -> Map[string, bool]
+    val out: Map[string, bool] = map()
+    var at = place
+
+    loop
+        *at.kind match
+            TField(r, k, _) ->
+                val ty = texpr_type(r)
+                val to = pointee(ty)
+
+                out.put(s"f:${type_key(to.unwrap_or(ty))}.$k", true)
+
+                if to.is_some() then return out
+
+                at = r
+            TIndex(r, _, ty) ->
+                out.put(s"f:${type_key(ty)}.", true)
+                at = r
+            TDeref(_, ty) ->
+                out.put(s"f:${type_key(ty)}.", true)
+                return out
+            _ -> return out
+    end loop
+
+    out
+end place_keys
+
+// Makes unknown what `hit` says may be written, in the things `of` takes; one of type `root` altogether, but not `but`.
+private forget(m: &Mem, hit: &Fn(string) -> bool, of: &Fn(Thing) -> bool, root: string = "", but: usize = 0)
+    var ids: Buf[usize] = buf()
+
+    for (id, t) in m.things
+        if id != but && of(t) && !(t.value is SeenAny) then ids.push(id)
+
+    for id in ids
+        val t = m.things.get(id).unwrap()
+        val whole = root != "" && is_outside(t) && type_key(t.ty) == root || (t.whose match
+            WhoseModule(symbol) -> hit(s"g:$symbol")
+            _ -> false)
+
+        if whole then let_away(m, t.value)
+
+        set_value(m, id, if whole then SeenAny else forgotten(m, t.ty, t.value, hit))
+    end for
+end forget
+
+private forgotten(m: &Mem, ty: Type, v: Seen, hit: &Fn(string) -> bool) -> Seen
+    if v is SeenAny then return v
+
+    val key = type_key(ty)
+
+    if hit(s"f:$key.")
+        let_away(m, v)
+        return SeenAny
+
+    v match
+        SeenMade(parts) ->
+            var out: Buf[Seen] = buf()
+
+            for k in 0..<parts.len()
+                if parts[k] is SeenAny
+                    out.push(SeenAny)
+                else if field_type(ty, int(k)) is Some(of) && !hit(s"f:$key.$k")
+                    out.push(forgotten(m, of, parts[k], hit))
+                else
+                    let_away(m, parts[k])
+                    out.push(SeenAny)
+            end for
+
+            SeenMade(out)
+        _ -> v
+end forgotten
+
+// Notes that what a value keeps alive may be kept by something that is not followed.
+private let_away(m: &Mem, v: Seen)
+    v match
+        SeenMade(parts) ->
+            for p in parts
+                let_away(m, p)
+        SeenAt(id, _, owns, _) ->
+            if owns && !m.away.has(id)
+                m.away.put(id, true)
+
+                if m.things.get(id) is Some(t) then let_away(m, t.value)
+        _ -> ()
+end let_away
+
+private leads_anywhere(v: Seen) -> bool
+    v match
+        SeenAt(_, _, _, _) -> return true
+        SeenMade(parts) ->
+            for p in parts
+                if leads_anywhere(p) then return true
+        _ -> ()
+
+    false
+end leads_anywhere
+
+// -- what is not followed -------------------------------------------------------------------------
+
+// Whether a field may be written by something no statement shows.
+private unseen_write(r: &Reader, key: string, holder: string) -> bool
+    if r.unseen.get(key) is Some(known) then return known
+
+    val u = unshown(r.cx)
+    val keys = one_name(key)
+    var out = u.recast.has(holder)
+
+    for (name, _) in u.hidden
+        if !out && may_write(r.cx, name, keys) then out = true
+
+    for (name, _) in u.outside
+        if !out && may_write(r.cx, name, keys) then out = true
+
+    r.unseen.put(key, out)
+    out
+end unseen_write
+
+// The type a key (`written_key`) is of a field of.
+private holder_of(key: string) -> string
+    var end_at = key.bytes.len
+
+    while end_at > 2 && key.bytes[end_at - 1] != '.'
+        end_at -= 1
+
+    if end_at <= 3 then "" else key[2..<end_at - 1]
+end holder_of
+
+// Makes unknown whatever running `s` may write, and notes what it may keep.
+private unfollow(r: &Reader, m: &Mem, s: TStmt)
+    val asked: Map[string, bool] = map()
+
+    forget(m, k ->
+        if asked.get(k) is Some(known) then known
+        else
+            val out = stmt_writes(r.cx, s, one_name(k)) || unseen_write(r, k, holder_of(k))
+
+            asked.put(k, out)
+            out, t -> true)
+
+    val put: Map[string, bool] = map()
+    val read_only: Map[usize, bool] = map()
+    val loads: Map[string, bool] = map()
+    val assigned = (place: TExpr) -> if named_root(place) is Some(n) then put.put(n, true)
+    val through = (x: TExpr) -> read_only.put(node_id(x), true)
+
+    walk_stmt(s, TWalk(false, x -> *x.kind match
+        TStore(place, _, _, _) -> assigned(place)
+        TUpdate(place, _, _, _, _, _, _) -> assigned(place)
+        TIncDec(place, _, _, _, _) -> assigned(place)
+        TField(e, _, _) -> through(e)
+        TIndex(e, _, _) -> through(e)
+        TDeref(e, _) -> through(e)
+        TLen(e, _) -> through(e)
+        TLoad(n, _) -> if !read_only.has(node_id(x)) then loads.put(n, true)
+        _ -> (), w -> assigned(w.place), t -> ()))
+
+    for (n, _) in loads
+        if m.names.get(n) is Some(at) && m.things.get(at.thing) is Some(t) then let_away(m, part_at(t.value, at.way))
+
+    for (n, _) in put
+        if m.names.get(n) is Some(at) && m.things.get(at.thing) is Some(t)
+            let_away(m, t.value)
+            set_value(m, at.thing, SeenAny)
+
+    if may_leave(s) then passed(m)
+end unfollow
+
+// The local a place is in, reached through no pointer.
+private named_root(place: TExpr) -> Option[string] = *place.kind match
+    TLoad(n, _) -> Some(n)
+    TField(r, _, _) -> if pointee(texpr_type(r)).is_some() then None else named_root(r)
+    TIndex(r, _, _) -> named_root(r)
+    _ -> None
+
+// A way out of the body that this reading did not take.
+private passed(m: &Mem) =
+    if m.chosen then m.unsure = true
+
+private unfollow_drops(r: &Reader, m: &Mem)
+    forget(m, k ->
+        var out = false
+
+        for (_, name) in r.drops
+            if !out && may_write(r.cx, name, one_name(k)) then out = true
+
+        out, t -> true)
+end unfollow_drops
+
+private untold(r: &Reader, m: &Mem, e: TExpr) -> Seen
+    unfollow(r, m, TExprStmt(e))
+    SeenAny
+end untold
+
+// -- branches -------------------------------------------------------------------------------------
+
+private copy_of(m: &Mem) -> &Mem
+    val out: &Mem = Mem()
+
+    adopt(out, m)
+    out
+end copy_of
+
+private adopt(m: &Mem, o: &Mem)
+    m.things = copied(o.things)
+    m.names = copied(o.names)
+    m.scope = o.scope.copy()
+    m.held = o.held.copy()
+    m.away = copied(o.away)
+    m.answer = o.answer
+    m.broke = o.broke
+    m.chosen = o.chosen
+    m.unsure = o.unsure
+end adopt
+
+private copied[K: Hash + Eq, V](from: Map[K, V]) -> Map[K, V]
+    val out: Map[K, V] = map()
+
+    for (k, v) in from
+        out.put(k, v)
+
+    out
+end copied
+
+private gone(m: &Mem) -> bool = m.answer.is_some() || m.broke
+
+// Reads the `n` ways on from `at`, of which one is run: the one this reading takes, or all of them joined.
+private branching(r: &Reader, m: &Mem, at: TExpr, n: int, way: &Fn(&Mem, int) -> Seen) -> Seen
+    val key = s"${r.at}/${node_id(at)}"
+
+    if r.script.get(key) is Some(b)
+        m.chosen = true
+        r.under.push(Choice(key, b))
+
+        val out = way(m, b)
+
+        r.under.truncate(r.under.len() - 1)
+        return out
+    end if
+
+    var ends: Buf[(&Mem, Seen)] = buf()
+
+    for b in 0..<n
+        r.under.push(Choice(key, b))
+
+        val steps = r.under.copy()
+        val name = s"$key $b"
+
+        if !r.seen.has(name)
+            r.seen.put(name, true)
+            r.work.push(steps)
+
+        val o = copy_of(m)
+        val v = way(o, b)
+
+        r.under.truncate(r.under.len() - 1)
+        ends.push((o, v))
+    end for
+
+    var on: Buf[(&Mem, Seen)] = buf()
+
+    for e in ends
+        if !gone(e.0) then on.push(e)
+
+    val some_left = on.len() < ends.len()
+
+    if on.is_empty() then on = ends
+
+    var out = on[0].1
+
+    adopt(m, on[0].0)
+
+    for i in 1..<on.len()
+        out = joined(m, out, on[i].1)
+        join_into_mem(m, on[i].0)
+
+    if some_left && !gone(m) then passed(m)
+
+    out
+end branching
+
+private join_into_mem(m: &Mem, o: &Mem)
+    for (id, _) in o.away
+        m.away.put(id, true)
+
+    for (id, t) in o.things
+        m.things.get(id) match
+            Some(mine) -> set_value(m, id, joined(m, mine.value, t.value))
+            None -> m.things.put(id, t)
+
+    if o.held.len() != m.held.len() || o.broke != m.broke || o.answer.is_some() != m.answer.is_some() then m.unsure = true
+    if o.unsure then m.unsure = true
+
+    if m.answer is Some(a) && o.answer is Some(b) then
+        m.answer = Some((joined(m, a.0, b.0), if a.1.is_some() then a.1 else b.1))
+end join_into_mem
+
+private joined(m: &Mem, a: Seen, b: Seen) -> Seen
+    a match
+        SeenPlain -> if b is SeenPlain then return a
+        SeenAt(t, way, owns, _) ->
+            if b is SeenAt(u, other, owned, _) && t == u && owns == owned && same_way(way, other) then return a
+        SeenMade(parts) ->
+            if b is SeenMade(others)
+                var out: Buf[Seen] = buf()
+
+                for k in 0..<parts.len()
+                    out.push(joined(m, parts[k], if k < others.len() then others[k] else SeenAny))
+
+                for k in parts.len()..<others.len()
+                    let_away(m, others[k])
+
+                return SeenMade(out)
+            end if
+        _ -> ()
+
+    let_away(m, a)
+    let_away(m, b)
+    SeenAny
+end joined
+
+private same_way(a: Buf[int], b: Buf[int]) -> bool
+    if a.len() != b.len() then return false
+
+    for i in 0..<a.len()
+        if a[i] != b[i] then return false
+
+    true
+end same_way
+
+// A loop: its body any one turn of it, in a reading that takes it, and nothing it may write known after it.
+private looping(r: &Reader, m: &Mem, e: TExpr, body: Buf[TStmt], bound: Buf[(string, Type)]) -> Seen
+    val leaves = answers_within(e)
+
+    unfollow_loop(r, m, e)
+
+    val v = branching(r, m, e, 2, (o, b) ->
+        if b == 1
+            val names = o.names
+            val from = o.scope.len()
+
+            o.names = copied(names)
+
+            for n in bound
+                declare(r, o, n.0, n.1, SeenAny)
+
+            run_stmts(r, o, body)
+            leave_scope(r, o, from, SeenPlain)
+            o.names = names
+            o.broke = false
+
+            if o.answer.is_none() then unfollow_loop(r, o, e)
+        end if
+
+        SeenAny)
+
+    if leaves && !gone(m) then passed(m)
+
+    v
+end looping
+
+// What a loop writes, without what it may leave by, which the reading of its body says.
+private unfollow_loop(r: &Reader, m: &Mem, e: TExpr)
+    val was = m.unsure
+
+    unfollow(r, m, TExprStmt(e))
+    m.unsure = was
+end unfollow_loop
+
+private answers_within(e: TExpr) -> bool
+    val found: &Counted = Counted(0)
+
+    walk_texpr(e, TWalk(false, x -> *x.kind match
+        TTry(_, _, _, _, _, _, _) -> found.n = found.n + 1
+        _ -> (), w -> (), t -> t match
+            TReturn(_) | TBecome(_) -> found.n = found.n + 1
+            _ -> ()))
+
+    found.n > 0
+end answers_within
+
+// -- bodies ---------------------------------------------------------------------------------------
+
+private declare(r: &Reader, m: &Mem, name: string, ty: Type, v: Seen)
+    val id = add_thing(r, m, WhoseLocal, ty, v, None)
+
+    m.names.put(name, Spot(id, buf()))
+    m.scope.push(id)
+end declare
+
+// A body from its first statement to where it has left: what it deferred, and what its locals were the last to keep.
+private run_body(r: &Reader, m: &Mem, f: TFunc)
+    val from = m.scope.len()
+
+    run_stmts(r, m, f.body.stmts)
+
+    if !gone(m) && f.body.result is Some(e)
+        val v = value_of(r, m, e)
+
+        if !gone(m) then m.answer = Some((v, Some(e)))
+    end if
+
+    if m.answer.is_none() then m.answer = Some((SeenPlain, None))
+
+    val answer = m.answer
+    val held = m.held
+
+    m.held = buf()
+
+    for i in 0..<held.len()
+        m.answer = None
+        run_stmts(r, m, held[held.len() - 1 - i])
+
+    m.answer = answer
+    leave_scope(r, m, from, answer.unwrap().0)
+end run_body
+
+private run_block(r: &Reader, m: &Mem, b: TBlock) -> Seen
+    val names = m.names
+    val from = m.scope.len()
+
+    m.names = copied(names)
+    run_stmts(r, m, b.stmts)
+
+    val v = if !gone(m) && b.result is Some(e) then value_of(r, m, e) else SeenPlain
+
+    leave_scope(r, m, from, if m.answer is Some(a) then a.0 else v)
+    m.names = names
+    v
+end run_block
+
+// Lets go of what the locals declared since `from` keep, the last declared first. What `kept` leads to is not let go of.
+private leave_scope(r: &Reader, m: &Mem, from: usize, kept: Seen)
+    while m.scope.len() > from
+        val id = m.scope[m.scope.len() - 1]
+
+        m.scope.truncate(m.scope.len() - 1)
+
+        if !r.drops.is_empty() && m.things.get(id) is Some(t)
+            let_go(r, m, t.value, kept)
+
+            if is_address(t.ty) then set_value(m, id, SeenAny)
+    end while
+end leave_scope
+
+private is_address(t: Type) -> bool = pointee(t).is_some() || erased_trait(t).is_some()
+
+private let_go(r: &Reader, m: &Mem, v: Seen, kept: Seen)
+    v match
+        SeenMade(parts) ->
+            for p in parts
+                let_go(r, m, p, kept)
+        SeenAny -> unfollow_drops(r, m)
+        SeenAt(id, _, true, _) ->
+            val t = m.things.get(id)
+
+            if t.is_none() || !(t.unwrap().whose is WhoseBox) then return
+
+            if m.away.has(id) || keeps_thing(kept, id)
+                unfollow_drops(r, m)
+                return
+
+            var held = 0
+
+            for (_, o) in m.things
+                if keeps_thing(o.value, id) then held += 1
+
+            if held > 1 then return
+
+            r.drops.get(mangle(t.unwrap().ty)).and_then(name -> r.cx.find(name)) match
+                Some(f) ->
+                    var args: Buf[Seen] = buf()
+
+                    args.push(SeenAt(id, buf(), false, None))
+
+                    if call_body(r, m, f, args, id).is_none() then unfollow_drops(r, m)
+                None -> ()
+
+            let_go(r, m, m.things.get(id).unwrap().value, kept)
+        _ -> ()
+end let_go
+
+private keeps_thing(v: Seen, id: usize) -> bool
+    v match
+        SeenAt(t, _, owns, _) -> return owns && t == id
+        SeenMade(parts) ->
+            for p in parts
+                if keeps_thing(p, id) then return true
+        _ -> ()
+
+    false
+end keeps_thing
+
+private run_stmts(r: &Reader, m: &Mem, items: Buf[TStmt])
+    for s in items
+        if gone(m) then return
+
+        run_stmt(r, m, s)
+end run_stmts
+
+private run_stmt(r: &Reader, m: &Mem, s: TStmt)
+    s match
+        TVarDecl(name, ty, init, _) -> declare(r, m, name, ty, value_of(r, m, init))
+        TRefDecl(name, ty, place) ->
+            val at = spot_of(r, m, place)
+
+            m.names.put(name, if at is Some(x) then x else Spot(add_thing(r, m, WhoseGiven(name), ty, SeenAny, None), buf()))
+        TExprStmt(e) -> value_of(r, m, e)
+        TWriteStmt(w) ->
+            if w.dispatch.is_some() || w.op != "=" then unfollow(r, m, s)
+            else put_value(r, m, w.place, w.value)
+        TMultiAssign(ws) ->
+            var vs: Buf[Seen] = buf()
+
+            for w in ws
+                if w.dispatch.is_some() || w.op != "="
+                    unfollow(r, m, s)
+                    return
+
+                vs.push(value_of(r, m, w.value))
+            end for
+
+            for i in 0..<ws.len()
+                give(r, m, ws[i].place, spot_of(r, m, ws[i].place), vs[i])
+        TReturn(v) ->
+            val out = if v is Some(e) then value_of(r, m, e) else SeenPlain
+
+            if !gone(m) then m.answer = Some((out, v))
+        TBecome(call) ->
+            val out = value_of(r, m, call)
+
+            if !gone(m) then m.answer = Some((out, Some(call)))
+        TBreak(_, _) | TContinue(_) -> m.broke = true
+        TDefer(stmts, TEveryExit) -> m.held.push(stmts)
+        TDefer(_, _) | TInvariant(_, _) | TVariantCheck(_, _, _) -> ()
+        TAsm(_, _, _, _) -> m.unsure = true
+end run_stmt
+
+private put_value(r: &Reader, m: &Mem, place: TExpr, value: TExpr)
+    val v = value_of(r, m, value)
+
+    if !gone(m) then give(r, m, place, spot_of(r, m, place), v)
+end put_value
+
+// Reads a body that is called, and answers what it does; none where it is not followed.
+private call_body(r: &Reader, m: &Mem, f: TFunc, args: Buf[Seen], at: usize) -> Option[Seen]
+    if r.depth >= DeepestCall || r.left <= 0 || f.marks.is_async() || f.params.len() != args.len() || holds_asm(f) then return None
+
+    val names = m.names
+    val scope = m.scope
+    val held = m.held
+    val path_on = r.at
+
+    r.depth += 1
+    r.at = s"$path_on/$at"
+    m.names = map()
+    m.scope = buf()
+    m.held = buf()
+
+    for i in 0..<args.len()
+        declare(r, m, f.params[i].0, f.params[i].1, args[i])
+
+    run_body(r, m, f)
+
+    // What is left in the callee's own parameters is no one's any more.
+    val out = if m.answer is Some(a) then a.0 else SeenAny
+
+    for (_, s) in m.names
+        if m.things.get(s.thing) is Some(t) && t.depth == r.depth && is_address(t.ty) then set_value(m, s.thing, SeenAny)
+
+    r.depth -= 1
+    r.at = path_on
+    m.names = names
+    m.scope = scope
+    m.held = held
+    m.answer = None
+    m.broke = false
+    Some(out)
+end call_body
+
+// -- places and values ----------------------------------------------------------------------------
+
+private behind(v: Seen) -> Option[Spot] = v match
+    SeenAt(id, way, _, _) -> Some(Spot(id, way))
+    _ -> None
+
+// Where a place is, where that is known; what is on the way to it is run.
+private spot_of(r: &Reader, m: &Mem, e: TExpr) -> Option[Spot]
+    *e.kind match
+        TLoad(name, _) -> m.names.get(name)
+        TGlobal(symbol, ty, _) ->
+            val id = r.modules.get(symbol) match
+                Some(known) -> known
+                None ->
+                    val made = add_thing(r, m, WhoseModule(symbol), ty, SeenAny, Some(e))
+
+                    r.modules.put(symbol, made)
+                    made
+
+            // Met first in a branch that was read apart.
+            if !m.things.has(id) then m.things.put(id, Thing(WhoseModule(symbol), 0, ty, SeenAny, Some(e)))
+
+            Some(Spot(id, buf()))
+        TField(of, k, _) ->
+            val ty = texpr_type(of)
+            val to = pointee(ty)
+            val at = if to.is_some() then behind(value_of(r, m, of)) else spot_of(r, m, of)
+
+            if at.is_none() || field_type(to.unwrap_or(ty), k).is_none() then None
+            else Some(Spot(at.unwrap().thing, stepped(at.unwrap().way, k)))
+        TDeref(op, _) -> behind(value_of(r, m, op))
+        TIndex(of, i, _) ->
+            val at = underlying(texpr_type(of)) match
+                Array(_, _, _) -> spot_of(r, m, of)
+                Slice(_, _) -> behind(value_of(r, m, of))
+                _ ->
+                    value_of(r, m, of)
+                    None
+
+            value_of(r, m, i)
+            at.map(x -> Spot(x.thing, stepped(x.way, Element)))
+        _ ->
+            val v = value_of(r, m, e)
+
+            Some(Spot(add_thing(r, m, WhoseBox, texpr_type(e), v, None), buf()))
+end spot_of
+
+// What an expression is, with what running it does done.
+private value_of(r: &Reader, m: &Mem, e: TExpr) -> Seen
+    r.left -= 1
+
+    if r.left <= 0 then return untold(r, m, e)
+    if gone(m) then return SeenAny
+
+    *e.kind match
+        TIntLit(_, _) | TBoolLit(_) | TUnitLit | TNullLit(_) | TStrLit(_) | TFloatLit(_, _) -> SeenPlain
+        TLoad(_, ty) -> read_at(r, m, e, ty)
+        TGlobal(_, ty, _) -> read_at(r, m, e, ty)
+        TField(_, _, ty) -> read_at(r, m, e, ty)
+        TDeref(_, ty) -> read_at(r, m, e, ty)
+        TIndex(_, _, ty) -> read_at(r, m, e, ty)
+        TAddrOf(place, ty) ->
+            val at = spot_of(r, m, place)
+
+            if at is Some(x) && is_plain_pointer(ty) then
+                SeenAt(x.thing, x.way, false, if r.depth == 0 then Some(e) else None)
+            else SeenAny
+        TBox(v, ty) ->
+            val of = value_of(r, m, v)
+
+            SeenAt(add_thing(r, m, WhoseBox, pointee(ty).unwrap_or(texpr_type(v)), of, None), buf(), true, None)
+        TStructNew(d, args) ->
+            val vs = values_of(r, m, args)
+
+            if d.union_layout
+                for v in vs
+                    let_away(m, v)
+
+                SeenAny
+            else SeenMade(vs)
+        TBufLit(elems, ty) ->
+            for v in values_of(r, m, elems)
+                let_away(m, v)
+
+            SeenAt(add_thing(r, m, WhoseArray, ty, SeenAny, None), buf(), true, None)
+        TBufFill(v, n, ty) ->
+            let_away(m, value_of(r, m, v))
+            value_of(r, m, n)
+            SeenAt(add_thing(r, m, WhoseArray, ty, SeenAny, None), buf(), true, None)
+        TConstView(v, _) -> value_of(r, m, v)
+        TErase(v, _, _) -> value_of(r, m, v)
+        TCast(v, ty) ->
+            val was = pointee_of_raw(texpr_type(v))
+            val to = pointee_of_raw(ty)
+            val of = value_of(r, m, v)
+
+            if was.is_some() && to.is_some() && type_key(was.unwrap()) == type_key(to.unwrap()) then of
+            else
+                let_away(m, of)
+                SeenAny
+        TStore(place, v, _, _) ->
+            put_value(r, m, place, v)
+            SeenAny
+        TSeq(es) ->
+            var out = SeenPlain
+
+            for x in es
+                out = value_of(r, m, x)
+
+            out
+        TBlockExpr(b) -> run_block(r, m, b)
+        TIf(cond, yes, no, _) ->
+            for c in cond
+                c match
+                    TCondTest(x) -> value_of(r, m, x)
+                    TCondIs(x, _, _) -> value_of(r, m, x)
+
+            branching(r, m, e, 2, (o, b) ->
+                if b == 0 then run_arm(r, o, yes, bound_in_cond(cond))
+                else if no is Some(x) then run_block(r, o, x)
+                else SeenPlain)
+        TMatch(of, arms, _) ->
+            value_of(r, m, of)
+            branching(r, m, e, int(arms.len()), (o, b) ->
+                if arms[usize(b)].guard is Some(g) then value_of(r, o, g)
+
+                run_arm(r, o, arms[usize(b)].body, bound_in(arms[usize(b)].patterns)))
+        TWhile(_, body, _, _) -> looping(r, m, e, body, buf())
+        TDoWhile(body, _, _, _) -> looping(r, m, e, body, buf())
+        TLoop(body, _) -> looping(r, m, e, body, buf())
+        TFor(name, ty, _, _, _, body, _, _) -> looping(r, m, e, body, one_bound(name, ty))
+        TForEach(name, ty, _, body, _, _) -> looping(r, m, e, body, one_bound(name, ty))
+        TCall(name, args, _, _) ->
+            val vs = values_of(r, m, args)
+
+            if gone(m) then return SeenAny
+
+            called_with(r, m, e, r.cx.find(name), vs)
+        TVCall(recv, slot, args, _, _) ->
+            val object = value_of(r, m, recv)
+            var vs: Buf[Seen] = buf()
+
+            vs.push(object)
+
+            for v in values_of(r, m, args)
+                vs.push(v)
+
+            if gone(m) then return SeenAny
+
+            called_with(r, m, e, body_of(r, m, recv, slot, object), vs)
+        TUnreachable ->
+            m.broke = true
+            SeenAny
+        _ -> untold(r, m, e)
+end value_of
+
+private read_at(r: &Reader, m: &Mem, e: TExpr, ty: Type) -> Seen = spot_of(r, m, e) match
+    Some(at) -> read_spot(r, m, at, ty)
+    None -> SeenAny
+
+private values_of(r: &Reader, m: &Mem, es: Buf[TExpr]) -> Buf[Seen]
+    var out: Buf[Seen] = buf()
+
+    for x in es
+        out.push(value_of(r, m, x))
+
+    out
+end values_of
+
+// The body that a call through an object runs, where the object is known.
+private body_of(r: &Reader, m: &Mem, recv: TExpr, slot: int, object: Seen) -> Option[TFunc]
+    if calls_closure(recv) then return None
+
+    object match
+        SeenAt(id, way, _, _) ->
+            if !way.is_empty() || m.things.get(id).is_none() then return None
+
+            val names = landing_as(r.cx, recv, slot, type_show(m.things.get(id).unwrap().ty))
+
+            if names.len() == 1 then r.cx.find(names[0]) else None
+        _ -> None
+end body_of
+
+// A call, read where it is handed something that is followed.
+private called_with(r: &Reader, m: &Mem, e: TExpr, body: Option[TFunc], args: Buf[Seen]) -> Seen
+    var follows = false
+
+    for a in args
+        if leads_anywhere(a) then follows = true
+
+    if follows && body is Some(f) && call_body(r, m, f, args, node_id(e)) is Some(out) then return out
+
+    for a in args
+        let_away(m, a)
+
+    untold(r, m, e)
+end called_with
+
+private run_arm(r: &Reader, m: &Mem, b: TBlock, bound: Buf[(string, Type)]) -> Seen
+    val names = m.names
+
+    m.names = copied(names)
+
+    for n in bound
+        declare(r, m, n.0, n.1, SeenAny)
+
+    val out = run_block(r, m, b)
+
+    m.names = names
+    out
+end run_arm
+
+private one_bound(name: string, ty: Type) -> Buf[(string, Type)]
+    var out: Buf[(string, Type)] = buf()
+
+    out.push((name, ty))
+    out
+end one_bound
+
+private bound_in_cond(cond: Buf[TCondTerm]) -> Buf[(string, Type)]
+    var out: Buf[(string, Type)] = buf()
+
+    for c in cond
+        if c is TCondIs(_, ps, _)
+            for b in bound_in(ps)
+                out.push(b)
+
+    out
+end bound_in_cond
+
+private bound_in(ps: Buf[TPattern]) -> Buf[(string, Type)]
+    var out: Buf[(string, Type)] = buf()
+
+    for p in ps
+        pattern_bindings(p, &out)
+
+    out
+end bound_in
