@@ -163,11 +163,11 @@ end lay_large_zeros
 
 // What a store of a large zero writes: where, how many bytes, and the boundary they may be written at,
 // which is the store's own where it states one.
-private large_zero(e: *Emit, inst: Inst) -> Option[(Val, int, int)] = inst match
+private large_zero(e: *Emit, inst: Inst) -> Option[(Val, i64, int)] = inst match
     InStore(ty, VZero, dst, acc, stated) ->
         if !is_plain_access(acc) then None
         else natural_shape(e, ty) match
-            Some(s) -> if s.0 > int(DirectBytes) then Some((dst, s.0, stated.unwrap_or(s.1))) else None
+            Some(s) -> if s.0 > i64(DirectBytes) then Some((dst, s.0, stated.unwrap_or(s.1))) else None
             None -> None
     _ -> None
 
@@ -177,14 +177,14 @@ private const ZeroChunk: int = 64
 // Zeros laid by a loop, which ends the block being written and answers the label of the block that goes
 // on after it. The bytes past the last whole chunk are one store more. The function has no `phi` to
 // update, since nothing here writes one: the offset lives in a slot, as every loop's counter does.
-private zero_loop(e: *Emit, dst: Val, bytes: int, align: int, label: string, instrs: *Buf[Inst],
+private zero_loop(e: *Emit, dst: Val, bytes: i64, align: int, label: string, instrs: *Buf[Inst],
                   slots: *Buf[Inst], out: *Buf[IrBlock]) -> string
     val word = word_lty(e)
     val step = fresh_label(e, "zero.step")
     val done = fresh_label(e, "zero.done")
     val at = fresh_reg(e)
     val claim = Some(if align < ZeroChunk then align else ZeroChunk)
-    val whole = bytes / ZeroChunk * ZeroChunk
+    val whole = bytes / i64(ZeroChunk) * i64(ZeroChunk)
 
     slots.push(InAlloca(at, word, None))
     instrs.push(InStore(word, VInt(from_int(0)), at, AccPlain, None))
@@ -210,7 +210,7 @@ private zero_loop(e: *Emit, dst: Val, bytes: int, align: int, label: string, ins
         val tail = fresh_reg(e)
 
         rest.push(InGep(tail, LInt(8), dst, byte_step(e, VInt(from_int(long(whole))))))
-        rest.push(InStore(LArr(bytes - whole, LInt(8)), VZero, tail, AccPlain, claim))
+        rest.push(InStore(LArr(int(bytes - whole), LInt(8)), VZero, tail, AccPlain, claim))
 
     *instrs = rest
     done
@@ -313,7 +313,7 @@ private struct LargeLoad
     name: string
     ty: LType
     src: Val
-    bytes: int
+    bytes: i64
     align: int
     block: usize
     at: usize
@@ -401,13 +401,13 @@ private rewritten_use(e: *Emit, inst: Inst, n: string) -> bool = inst match
     _ -> false
 
 // The size and the boundary of a large type, where the type is large and both are known exactly.
-private large_shape(e: *Emit, ty: LType) -> Option[(int, int)] = shape_of(e, ty) match
-    Some(s) -> if s.0 > int(DirectBytes) then Some(s) else None
+private large_shape(e: *Emit, ty: LType) -> Option[(i64, int)] = shape_of(e, ty) match
+    Some(s) -> if s.0 > i64(DirectBytes) then Some(s) else None
     None -> None
 
 // The size and the boundary of a value of `ty`, where they are known exactly. A boundary of one is
 // claimed for a scalar element, which is always true; a named type has the layout's own.
-private shape_of(e: *Emit, ty: LType) -> Option[(int, int)] = natural_shape(e, ty) match
+private shape_of(e: *Emit, ty: LType) -> Option[(i64, int)] = natural_shape(e, ty) match
     Some(s) -> Some((s.0, claimed_boundary(ty, s.1)))
     None -> None
 
@@ -418,17 +418,17 @@ private claimed_boundary(ty: LType, natural: int) -> int = ty match
 
 // The room a value of `ty` takes in storage and the boundary it sits on, as the layout has them
 // (`layout.sysl`): the boundary a plain load or store of the type assumes where it states none.
-private natural_shape(e: *Emit, ty: LType) -> Option[(int, int)] = ty match
+private natural_shape(e: *Emit, ty: LType) -> Option[(i64, int)] = ty match
     LNamed(_) -> e.shapes.get(l_render(ty)) match
         Some(s) -> Some((s.bytes, s.align))
         None -> None
     LArr(n, elem) -> natural_shape(e, *elem) match
-        // A size past what an `int` holds is not one this pass knows.
-        Some(s) -> if i64(n) * i64(s.0) > i64(int::Max) then None else Some((n * s.0, s.1))
+        // A size past what 64 bits hold is not one this pass knows.
+        Some(s) -> if s.0 > 0 && i64(n) > i64::Max / s.0 then None else Some((i64(n) * s.0, s.1))
         None -> None
-    LInt(bits) -> Some((int(e.layout.int_room(bits)), int(e.layout.int_boundary(bits))))
-    LFloat(bits, _) -> Some((bits / 8, bits / 8))
-    LPtr -> Some((e.word_bits / 8, e.word_bits / 8))
+    LInt(bits) -> Some((i64(e.layout.int_room(bits)), int(e.layout.int_boundary(bits))))
+    LFloat(bits, _) -> Some((i64(bits / 8), bits / 8))
+    LPtr -> Some((i64(e.word_bits / 8), e.word_bits / 8))
     LVec(n, elem) -> vector_shape(e, n, *elem)
     LStruct(fields) -> fields_shape(e, fields)
     _ -> None
@@ -436,28 +436,28 @@ private natural_shape(e: *Emit, ty: LType) -> Option[(int, int)] = ty match
 // The bytes a stack slot of `ty` takes, padding included, where they are known exactly. A slot of a
 // bare integer is one LLVM lays out by itself, on its own boundary; an integer inside anything else is
 // held as the layout has it (`int_storage.sysl`).
-slot_bytes(e: *Emit, ty: LType) -> Option[int] = ty match
-    LInt(bits) -> Some(int(round_up(usize(bits + 7) / 8, e.layout.llvm_int_boundary(bits))))
+slot_bytes(e: *Emit, ty: LType) -> Option[i64] = ty match
+    LInt(bits) -> Some(i64(round_up(usize(bits + 7) / 8, e.layout.llvm_int_boundary(bits))))
     _ -> natural_shape(e, ty) match
         Some(s) -> if s.0 < 0 then None else Some(s.0)
         None -> None
 
 // A vector's lanes lie end to end, each its own bits (`TargetLayout.vector_shape`).
-private vector_shape(e: *Emit, n: int, elem: LType) -> Option[(int, int)]
+private vector_shape(e: *Emit, n: int, elem: LType) -> Option[(i64, int)]
     val lane = elem match
         LInt(bits) -> bits
         _ -> natural_shape(e, elem) match
-            Some(s) -> s.0 * 8
+            Some(s) -> int(s.0) * 8
             None -> return None
 
     val both = e.layout.vector_shape(n * lane)
 
-    Some((int(both.0), int(both.1)))
+    Some((i64(both.0), int(both.1)))
 end vector_shape
 
 // An anonymous aggregate's members, each on its own boundary, rounded up to the widest of them.
-private fields_shape(e: *Emit, fields: Buf[LType]) -> Option[(int, int)]
-    var at = 0
+private fields_shape(e: *Emit, fields: Buf[LType]) -> Option[(i64, int)]
+    var at: i64 = 0
     var widest = 1
 
     for f in fields
@@ -465,10 +465,10 @@ private fields_shape(e: *Emit, fields: Buf[LType]) -> Option[(int, int)]
             Some(s) ->
                 if s.1 > widest then widest = s.1
 
-                at = (at + s.1 - 1) / s.1 * s.1 + s.0
+                at = (at + i64(s.1) - 1) / i64(s.1) * i64(s.1) + s.0
             None -> return None
 
-    Some(((at + widest - 1) / widest * widest, widest))
+    Some(((at + i64(widest) - 1) / i64(widest) * i64(widest), widest))
 end fields_shape
 
 // The member of `ty` an `extractvalue` with these indices reads.
@@ -654,7 +654,7 @@ note_type_shapes(e: *Emit, p: TProgram)
                 struct_type_def(d, e.layout) match
                     Some(def) ->
                         e.shapes.put(l_render(struct_lty(d)),
-                                     TypeShape(int(e.layout.size(item)), int(e.layout.align(item)), def.fields))
+                                     TypeShape(i64(e.layout.size(item)), int(e.layout.align(item)), def.fields))
                     None -> ()
             _ -> ()
 
@@ -665,7 +665,7 @@ note_type_shapes(e: *Emit, p: TProgram)
                     val defs = enum_type_defs(d, e.layout)
 
                     e.shapes.put(l_render(enum_lty(d)),
-                                 TypeShape(int(e.layout.size(item)), int(e.layout.align(item)),
+                                 TypeShape(i64(e.layout.size(item)), int(e.layout.align(item)),
                                            defs[defs.len() - 1].fields))
 
                     // Each variant's payload is a named type of its own, read out of the region
@@ -677,13 +677,13 @@ note_type_shapes(e: *Emit, p: TProgram)
 
                             for def in defs
                                 if def.name == name
-                                    e.shapes.put(name, TypeShape(int(both.0), int(both.1), def.fields))
+                                    e.shapes.put(name, TypeShape(i64(both.0), int(both.1), def.fields))
             _ -> ()
 end note_type_shapes
 
 // What a named LLVM type is: its size and boundary as the layout computes them, and the members an
 // `extractvalue` indexes.
 struct TypeShape
-    bytes: int
+    bytes: i64
     align: int
     fields: Buf[LType]

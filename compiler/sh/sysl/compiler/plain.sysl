@@ -215,7 +215,7 @@ gen_decode(e: *Emit, bytes: TExpr, subject: Type, opt_ty: Type, some: EnumVarian
 
     val (data, len) = view_data(e, gen_expr(e, bytes), texpr_type(bytes))
 
-    val size = int(e.layout.size(subject))
+    val size = i64(e.layout.size(subject))
     val wl = word_lty(e)
     val long_enough = fresh_reg(e)
 
@@ -408,7 +408,7 @@ gen_encode(e: *Emit, value: TExpr, out: TExpr) -> Val
 
     val (data, len) = view_data(e, gen_expr(e, out), texpr_type(out))
 
-    val size = int(e.layout.size(ty))
+    val size = i64(e.layout.size(ty))
     val wl = word_lty(e)
     val long_enough = fresh_reg(e)
 
@@ -423,7 +423,10 @@ gen_encode(e: *Emit, value: TExpr, out: TExpr) -> Val
     emit_label(e, write_l)
 
     if size > 0
-        if padded(e, ty) then emit(e, InStore(LArr(size, LInt(8)), VZero, data, AccPlain, None))
+        // An LLVM array type's length here is an `int`, so a wider run of zeros is a fill.
+        if padded(e, ty)
+            if size > i64(int::Max) then emit_memset(e, data, 0, VInt(from_int(long(size))), 1)
+            else emit(e, InStore(LArr(int(size), LInt(8)), VZero, data, AccPlain, None))
 
         copy_dense(e, slot, data, ty)
     end if
@@ -443,7 +446,7 @@ end gen_encode
 // with no gap anywhere is one copy.
 private copy_dense(e: *Emit, src: Val, dst: Val, t: Type)
     if !padded(e, t)
-        emit_memcpy(e, dst, src, int(e.layout.size(t)), 1)
+        emit_memcpy(e, dst, src, i64(e.layout.size(t)), 1)
         return
     end if
 
@@ -465,7 +468,7 @@ private copy_dense(e: *Emit, src: Val, dst: Val, t: Type)
         Array(n, elem, _) ->
             each_element_pair(e, src, dst, n, *elem)
         // A scalar narrower than its storage -- a `u24` in four bytes -- is its own bytes and no more.
-        _ -> emit_memcpy(e, dst, src, own_bytes(t), 1)
+        _ -> emit_memcpy(e, dst, src, i64(own_bytes(t)), 1)
 end copy_dense
 
 private field_address(e: *Emit, d: &StructType, base: Val, at: int) -> Val
@@ -528,21 +531,21 @@ end each_element_pair
 private padded(e: *Emit, t: Type) -> bool
     underlying(t) match
         Struct(d) ->
-            if bitfield_ranges(d).is_some() then return int(e.layout.size(t)) != own_bytes(t)
+            if bitfield_ranges(d).is_some() then return e.layout.size(t) != usize(own_bytes(t))
 
             // The bits between C bitfields are padding, so their fields are copied one by one.
             if !d.c_bits.is_empty() then return true
 
-            var used = 0
+            var used: usize = 0
 
             for item in d.fields
                 if padded(e, item.1) then return true
 
-                used += int(e.layout.size(item.1))
+                used += e.layout.size(item.1)
 
-            used != int(e.layout.size(t))
+            used != e.layout.size(t)
         Array(_, elem, _) -> padded(e, *elem)
-        _ -> own_bytes(t) != int(e.layout.size(t))
+        _ -> usize(own_bytes(t)) != e.layout.size(t)
 end padded
 
 // How many bytes of its storage a scalar's value occupies: its width in whole bytes, which is what a
