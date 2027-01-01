@@ -191,16 +191,23 @@ moved_events(m: &HeldMoves, walk: &Fn(&TWalk) -> unit, evs: &EvBuf)
 
         if stays_put(m, p) then continue
 
-        // What the piece has put at one place itself, it moves on from there alike.
         if !m.steady || is_box_mark(p)
             put_on(m, movers_of(m, ops, p, by), p, by, evs, held, seen)
             continue
         end if
 
+        // What the piece has put at one place itself, it moves on from there alike.
         val key = s"$by|${place_key(p)}"
-        val movers = worked.get(key).unwrap_or_else(() -> movers_of(m, ops, p, by))
 
-        worked.put(key, movers)
+        if worked.get(key) is Some(movers)
+            put_on(m, movers, p, by, evs, held, seen)
+            continue
+        end if
+
+        val movers = movers_of(m, ops, p, by)
+
+        if !read_through(m, p) then worked.put(key, movers)
+
         put_on(m, movers, p, by, evs, held, seen)
     end while
 
@@ -232,7 +239,8 @@ private stays_put(m: &HeldMoves, p: KeptAt) -> bool =
 // alone tell. They are the same for as long as the way holds what it did (`PathState.held_stamp`).
 //
 // Two addresses at one place in a box may be held together with different holders of it (`PathState.together`), and
-// are one question only where they are not. Each mark is asked about by itself.
+// are one question only where they are not. Each mark is asked about by itself, and so is an address read through
+// whatever holds its box (`read_through`).
 struct PlacesHeld
     stamp: usize
     met: usize
@@ -240,6 +248,10 @@ struct PlacesHeld
     movable: Buf[bool]
     place: Buf[usize]
 end PlacesHeld
+
+// Whether `p` is an address in a box that another box holds (`addresses_through`). What a piece does with one read
+// that way is told by whether that address is held there too, which its place does not say.
+private read_through(m: &HeldMoves, p: KeptAt) -> bool = m.boxes && !addresses_through(m, p, true).is_empty()
 
 // The places looked through one by one before they are looked up by name.
 private val FewPlaces: usize = 16
@@ -274,8 +286,9 @@ private places_held(m: &HeldMoves) -> &PlacesHeld
     val marks = if m.boxes then m.way.and_then(st -> met_marks(st)) else None
     var at: Map[string, usize] = map()
 
-    // The marks each of `firsts` is together with.
+    // The marks each of `firsts` is together with, and whether it is asked about by itself.
     var with_marks: Buf[u64] = buf()
+    var single: Buf[bool] = buf()
 
     for i in 0..<m.now.len()
         val p = m.now[i]
@@ -293,6 +306,8 @@ private places_held(m: &HeldMoves) -> &PlacesHeld
                 key = s"$bits|${place_key(p)}"
                 k = at.get(key).unwrap_or(k)
             end if
+
+            if k < out.firsts.len() && single[k] then k = out.firsts.len()
         end if
 
         if k == out.firsts.len()
@@ -301,6 +316,7 @@ private places_held(m: &HeldMoves) -> &PlacesHeld
             out.firsts.push(p)
             out.movable.push(false)
             with_marks.push(bits)
+            single.push(alone || read_through(m, p))
         end if
 
         out.place.push(k)

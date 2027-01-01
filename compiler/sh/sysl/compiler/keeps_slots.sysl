@@ -135,12 +135,15 @@ private is_array(t: Type) -> bool = underlying(t) match
 
 // **Whether a body, or anything it calls, may store an address anywhere but in a local of its own or a module variable
 // that is one pointer**: what it reads through a pointer afterwards is then not what was there when it was called. A
-// call it does not see the body of may.
+// call it does not see the body of may, and so may one that reads an address as something else (`recasts`), whose
+// answer may be an address no summary follows.
 stores_behind(cx: &KeepsCx, name: string) -> bool
     if cx.behind.get(name) is Some(known) then return known
 
-    var asked: Buf[string] = [name]
+    var asked: Buf[string] = buf()
     var at: usize = 0
+
+    asked.push(name)
 
     while at < asked.len()
         val body = cx.find(asked[at])
@@ -171,8 +174,8 @@ private stores_itself(cx: &KeepsCx, f: TFunc, calls: *Buf[string]) -> bool
     walk_block_stmts(f.body, with_effects(cx.drops, true, TWalk(false, e -> *e.kind match
         TStore(place, v, _, _) -> if !kept_apart(cx, place, v) then found.any = true
         TCall(n, _, _, _) -> names.push(n)
-        _ -> if may_store(e) then found.any = true, w -> if !kept_apart(cx, w.place, w.value) then found.any = true,
-            s -> s match
+        _ -> if may_store(e) || recasts(e) then found.any = true,
+            w -> if !kept_apart(cx, w.place, w.value) then found.any = true, s -> s match
                 TAsm(_, _, _, _) -> found.any = true
                 _ -> ())))
 
@@ -192,9 +195,12 @@ private stores_itself(cx: &KeepsCx, f: TFunc, calls: *Buf[string]) -> bool
 end stores_itself
 
 // What may store something, or run somebody else's code, without saying where.
-private may_store(e: TExpr) -> bool = *e.kind match
+private may_store(e: TExpr) -> bool = may_write_apart(e) || (*e.kind match
     TVCall(_, _, _, _, _) -> true
     TCallPtr(_, _, _, _) -> true
+    _ -> false)
+
+private may_write_apart(e: TExpr) -> bool = *e.kind match
     TAtomic(_, _, _, _, _, _) -> true
     TSlots(_, _, _, _) -> true
     TVecStore(_, _, _) -> true
@@ -246,7 +252,7 @@ slots_holding(ft: &FrameTrack, name: string, arg: TExpr, core: string) -> string
     for p in first
         if p.0 != "?" && !declared_as(ft, p.0, pointee) then return ""
 
-    val all = reach(ft, first)
+    var all = reach(ft, first)
 
     for p in first
         push_point(&all, p)
@@ -346,18 +352,29 @@ private declared_as(ft: &FrameTrack, n: string, t: Type) -> bool = declared_type
     Some(d) -> type_eq(underlying(d), underlying(t))
     None -> false
 
-// **Whether an address of this frame's may be somewhere no point says**: in storage it did not make, put there by a store
-// or by a call, be it only until something overwrites it.
+// **Whether an address of this frame's may be somewhere no point says**:
+//
+// - in storage the frame did not make, put there by a store, be it only until something overwrites it;
+// - anywhere a call that is handed one may store it, since a callee is known only by what it lets out: not by what a
+//   closure it runs stores, nor by what it copies byte by byte;
+// - wherever the frame itself writes through an address read as another type's (`FrameTrack.recast`).
 private parked_outside(ft: &FrameTrack) -> bool
     if ft.parks is Some(known) then return known
 
     settle_points(ft)
 
-    val out = stores_outside(ft) || calls_park(ft)
+    val out = ft.recast || stores_outside(ft) || calls_park(ft)
 
     ft.parks = Some(out)
     out
 end parked_outside
+
+// Whether `e` reads an address as something else, or stores something at a place no point could name.
+recasts(e: TExpr) -> bool = may_write_apart(e) || (*e.kind match
+    TCast(x, ty) -> is_plain_pointer(underlying(ty)) || is_plain_pointer(underlying(texpr_type(x)))
+    TViewAs(_, _) -> true
+    TFromRaw(_, _) -> true
+    _ -> false)
 
 private stores_outside(ft: &FrameTrack) -> bool
     for s in ft.stores
@@ -394,8 +411,7 @@ private calls_park(ft: &FrameTrack) -> bool
             _ -> ()
 
         if !hands_own(ft, args) then continue
-        if name == "" || !ft.cx.has_body(name) then return true
-        if stores_behind(ft.cx, name) && !stays_in_own(ft, name, args) then return true
+        if name == "" || stores_behind(ft.cx, name) then return true
     end for
 
     false
@@ -412,40 +428,6 @@ private hands_own(ft: &FrameTrack, args: Buf[TExpr]) -> bool
 
     false
 end hands_own
-
-// Whether everything a callee stores of what it is handed goes in a field of what an argument points at, which is this
-// frame's: `join(&a, &b)`.
-private stays_in_own(ft: &FrameTrack, name: string, args: Buf[TExpr]) -> bool
-    for j in 0..<args.len()
-        if !may_hold_pointer(ft.cx, texpr_type(args[j])) then continue
-
-        for item in keeps_of(ft.cx, name, j).locs
-            if !in_own_field(ft, item.loc, args) then return false
-
-        for item in deep_of(ft.cx, name, j).locs
-            if !in_own_field(ft, item.loc, args) then return false
-    end for
-
-    true
-end stays_in_own
-
-private in_own_field(ft: &FrameTrack, loc: string, args: Buf[TExpr]) -> bool
-    val j = param_of_loc(loc)
-
-    if j < 0 || usize(j) >= args.len() || !loc.starts_with(s"p$j:.") then return false
-
-    for b in loc.bytes
-        if b == u8('>') || b == u8('?') || b == u8('[') || b == u8('{') || b == u8('#') then return false
-
-    var at: Buf[(string, string)] = buf()
-
-    addrs(ft, args[usize(j)], &at, 0)
-
-    for p in at
-        if !own_point(p.0) then return false
-
-    !at.is_empty()
-end in_own_field
 
 private any_own(ps: Buf[(string, string)]) -> bool
     for p in ps

@@ -1084,7 +1084,7 @@ read_answers_of(cx: &KeepsCx, name: string, i: usize, steps: int, failing: bool 
 // takes it): a closure body answering what it reads along one capture's field of its environment
 // answers that capture, and not the others (`captures_answered`).
 read_answers_path_of(cx: &KeepsCx, name: string, i: usize, steps: int, path: string) -> bool =
-    if reads_past(cx, name, i, steps) then through_answers_of(cx, name, i)
+    if reads_past(cx, name, i, steps) then summary(cx, name, i, through_answers_asked(slots_of(path))).kept
     else if path == "" then read_answers_of(cx, name, i, steps)
     else summary(cx, name, i, s"$ReadAnswersQ$steps<$path>").kept
 
@@ -7730,9 +7730,11 @@ struct FrameTrack
     // Where each call lands, by its node (`call_landing`).
     landings: Map[usize, &CallLanding] = map()
 
-    // Every parameter and local with the type it is declared with, and whether an address of this frame's may be in
-    // storage it did not make, once asked (`keeps_slots.sysl`).
+    // Every parameter and local with the type it is declared with, whether the body reads an address as something else
+    // (`recasts`), and whether an address of this frame's may be in storage no point names, once asked
+    // (`keeps_slots.sysl`).
     kinds: Buf[(string, Type)] = buf()
+    recast: bool = false
     parks: Option[bool] = None
 
     // Whether a closure that borrows its views is read as holding them (`lent_core`): not where it is handed
@@ -7960,6 +7962,7 @@ frame_track(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool, viewed: bo
         val points = TWalk(false, e -> note_point_expr(ft, e), w -> note_point_store(ft, w.place, w.value), s -> s match
             TVarDecl(n, ty, init, _) ->
                 if holds_address(ft, ty) then note_value(ft, n, "", init) else ft.flat.push(n)
+            TAsm(_, _, _, _) -> ft.recast = true
             _ -> ())
 
         walk_block_stmts(f.body, with_effects(cx.drops, true, points))
@@ -10717,6 +10720,8 @@ element_step(path: string) -> string = if path.ends_with("#") then path else s"$
 // names, a loop's, and storage made in place -- a value whose address is taken, a box, a view's
 // elements -- named by where it is written (`made_point`).
 private note_point_expr(ft: &FrameTrack, e: TExpr)
+    if recasts(e) then ft.recast = true
+
     *e.kind match
         TStore(place, v, _, _) -> note_point_store(ft, place, v)
         TCall(_, _, _, _) -> ft.calls.push(e)
