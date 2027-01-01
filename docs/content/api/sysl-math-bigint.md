@@ -321,9 +321,10 @@ The `n`th root of `x`, rounded toward zero: `iroot(9, 3)` is `2` and `iroot(-9, 
 truncation toward zero as `div` truncates. For `x >= 0` it is the greatest integer whose `n`th power
 is at most `x`.
 
-It is Newton's method on the integers, as `isqrt` is: it starts from two raised to
-`bit_length(x) / n`, rounded up, which is never below the root, and stops at the first step that
-fails to decrease.
+It is Newton's method on the integers, as `isqrt` is, stopping at the first step that fails to
+decrease. It starts just above the root, from the root of `x`'s upper bits shifted back into
+place, so the number of steps stays small however large `n` is. A root with few bits beside those of
+`n` is found one bit at a time instead.
 
 **`n` of zero traps, and so does a negative `x` with an even `n`**, there being no integer answer.
 

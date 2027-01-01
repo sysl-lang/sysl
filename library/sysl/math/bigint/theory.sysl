@@ -458,9 +458,10 @@ end isqrt
  * truncation toward zero as `div` truncates. For `x >= 0` it is the greatest integer whose `n`th power
  * is at most `x`.
  *
- * It is Newton's method on the integers, as `isqrt` is: it starts from two raised to
- * `bit_length(x) / n`, rounded up, which is never below the root, and stops at the first step that
- * fails to decrease.
+ * It is Newton's method on the integers, as `isqrt` is, stopping at the first step that fails to
+ * decrease. It starts just above the root, from the root of `x`'s upper bits shifted back into
+ * place, so the number of steps stays small however large `n` is. A root with few bits beside those of
+ * `n` is found one bit at a time instead.
  *
  * **`n` of zero traps, and so does a negative `x` with an even `n`**, there being no integer answer.
  */
@@ -506,15 +507,77 @@ private root_mag(x: BigInt, n: u64) -> (BigInt, bool)
         return (r, cmp(square(r), x) == 0)
 
     // `n` is below `bits` from here, so it fits every type it is converted to.
-    val k = usize(n)
-    var g = shl(one(), (bits + k - 1) / k)
+    root_above_two(x, usize(n))
+end root_mag
+
+// `root_mag` for `3 <= n < bit_length(x)`.
+//
+// The root `r` has exactly `m = ceil(bit_length(x) / n)` bits, and `n` itself has `size`.
+//
+// Where `m >= size + 2`, the floor of the root of `x >> (n * h)` is `r >> h`, so one more than it,
+// shifted back up by `h`, is above the real root and at most `d = 2^h` above it. A Newton step from
+// `d` above lands less than `n * d^2 / 2^m` above, which is less than one because `h` is at most
+// `(m - size) / 2`. So every level takes at most three steps, and the recursion halves `m - size`.
+//
+// Where `m` is smaller there is no such `h`, and the root has few enough bits to be found one at a
+// time: at most `size` trials.
+private root_above_two(x: BigInt, n: usize) -> (BigInt, bool)
+    val bits = bit_length(x)
+    val m = (bits - 1) / n + 1
+    val size = 64 - usize(u64(n).leading_zeros())
+
+    if m < size + 2 then return root_by_bits(x, n, m)
+
+    // `n * h` is below `bits`, since `h < m` and `(m - 1) * n < bits` with `2 * h < m`.
+    val h = (m - size) / 2
+    val (top, _) = root_above_two(shr(x, n * h), n)
+    var g = shl(add(top, one()), h)
 
     loop
-        val (q, left) = div_rem(x, pow(g, k - 1))
+        val (q, left) = div_rem(x, pow(g, n - 1))
         val next = div_rem_long(add(mul_long(g, long(n - 1)), q), long(n)).0
 
         // At the root, `x` is `g^n` exactly when dividing it by `g^(n - 1)` gives back `g` and nothing.
         if cmp(next, g) >= 0 then return (g, left.is_zero() && cmp(q, g) == 0)
 
         g = next
-end root_mag
+end root_above_two
+
+// The floor of the `n`th root of `x`, known to have exactly `m` bits, settled from the top bit down.
+private root_by_bits(x: BigInt, n: usize, m: usize) -> (BigInt, bool)
+    var r = shl(one(), m - 1)
+
+    // The top bit alone is the root exactly when `x` is the one power of two it raises to.
+    var exact = bit_length(x) == (m - 1) * n + 1 && trailing_zeros(x) == (m - 1) * n
+    var bit = m - 1
+
+    while bit > 0
+        bit -= 1
+
+        val trial = add(r, shl(one(), bit))
+        val order = cmp_power(trial, n, x)
+
+        if order <= 0
+            r = trial
+            exact = order == 0
+
+    (r, exact)
+end root_by_bits
+
+// `cmp(pow(c, n), x)` for `c >= 1` and `n >= 1`, stopping as soon as the power is known to be past `x`
+// rather than building the whole of it.
+private cmp_power(c: BigInt, n: usize, x: BigInt) -> int
+    var p = c
+    var bit = 63 - usize(u64(n).leading_zeros())
+
+    while bit > 0
+        bit -= 1
+        p = square(p)
+
+        if (n >> bit) & 1 == 1 then p = mul(p, c)
+
+        // Every partial power is at most `c^n`.
+        if cmp(p, x) > 0 then return 1
+
+    cmp(p, x)
+end cmp_power
