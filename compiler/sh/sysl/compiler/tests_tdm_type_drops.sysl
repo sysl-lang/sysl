@@ -2,6 +2,7 @@ module sh.sysl.compiler
 @tests
 
 import sysl.buf.{Buf, buf}
+import sysl.container.map
 import sysl.text.{str_builder, StrBuilder}
 
 // Three questions the front end asks of the same few types over and over, held by counts rather than by
@@ -47,6 +48,10 @@ private tdm_summary(p: TProgram, opened: bool) -> Untouched
 
     if opened then u.edge_tables = Some(tables_by_trait(p.vtables))
 
+    // **Making the summary asks about the program's types itself**, in the order its bodies come, so what
+    // it settled is let go of: the first question here is the first one of all.
+    u.type_drops = TypeDrops(dropping, map(), map(), map())
+    u.drop_answers = map()
     u
 end tdm_summary
 
@@ -76,9 +81,12 @@ private tdm_chain_opened(n: int, last: string, opened: bool, want: bool) -> usiz
     var u = tdm_summary(p, opened)
     val before = drop_types_opened()
 
-    // From the far end first, so that no answer is already there when a longer chain asks for it.
+    // From the longest down: each shorter one was only ever met inside another's walk, so its answer is
+    // there only where that walk kept it.
     for i in 0..<n
-        assert_eq(drops(&u, tdm_struct(p, s"L$i")), want, s"L$i")
+        val name = s"L${n - 1 - i}"
+
+        assert_eq(drops(&u, tdm_struct(p, name)), want, name)
 
     drop_types_opened() - before
 end tdm_chain_opened
@@ -247,11 +255,12 @@ private tdm_projections(n: int) -> string
     var out = str_builder()
 
     out.push("trait Holds\n    type Item\n\n    get(self) -> Self::Item\n\n")
-    out.push("struct Cell\n    n: int\n\nimpl Holds for Cell\n    type Item = int\n\n    get(self) -> int = self.n\n\n")
     out.push("first[H: Holds](h: H) -> H::Item = h.get()\n\n")
 
+    // A type each, so that every call projects its own `Item` rather than reading one instance's.
     for i in 0..<n
-        out.push(s"use$i(c: Cell) -> int = first(c) + $i\n\n")
+        out.push(s"struct Cell$i\n    n: int\n\nimpl Holds for Cell$i\n    type Item = int\n\n")
+        out.push(s"    get(self) -> int = self.n\n\nuse$i(c: Cell$i) -> int = first(c) + $i\n\n")
 
     out.finish()
 end tdm_projections
