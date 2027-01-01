@@ -170,7 +170,8 @@ struct Fpa
     landed: Map[usize, Buf[string]] = map()
 
     // The pointers a store goes through, by node, that are certain to be the address there of a local's storage written
-    // here (`keeps_ours.sysl`). Then what is handed to a body that is not in sight is held to be let out (`lend`).
+    // here (`keeps_ours.sysl`). Then what is handed to a body that is not in sight is held to be let out (`lend`), and a
+    // call through a trait object is taken to do all that any of the bodies in `landed` does (`done_by_any`).
     ours: Map[usize, Buf[TExpr]] = map()
 
     // What a statement, by `stmt_id`, points at module storage by way of a module variable: the place, through a local
@@ -4041,7 +4042,12 @@ private vcall(fb: &FBody, e: TExpr, recv: TExpr, slot: int, args: Buf[TExpr], ar
     val task = task_result(ty).is_some()
     var out = anywhere_in(fb, reachable(fb, rv))
 
-    if !fb.fx().ours.is_empty() then lend(fb, rv)
+    // Where all that is let out is asked, each body the call may run says what it lets out, and what is handed to one
+    // that is not in sight is let out.
+    val ours = !fb.fx().ours.is_empty()
+    val any = if ours then done_by_any(fb.fx(), fb.fx().landed.get(node_id(e)).unwrap_or(buf()), argv.len() + 1) else None
+
+    if ours && any.is_none() then lend(fb, rv)
 
     for k in 0..<argv.len()
         val kept = if callable then marks_kept(assocs, k) else task || object_declares_kept(fb.fx().an(), rt, slot, k + 1)
@@ -4049,24 +4055,27 @@ private vcall(fb: &FBody, e: TExpr, recv: TExpr, slot: int, args: Buf[TExpr], ar
         if kept then keep(fb, argv[k])
         else if callable then lend(fb, argv[k])
 
-        if !kept && !callable && !fb.fx().ours.is_empty() then lend(fb, argv[k])
+        if !kept && !callable && ours && any.is_none() then lend(fb, argv[k])
 
         if callable && !kept && marks_lets_out(assocs, k) then keep(fb, reached_through(fb, argv[k]))
 
         join_into(&out, anywhere_in(fb, answered_arg(fb.fx(), ty, args, k, argv[k])))
 
-    // What the bodies it may run all do with what they are handed. What they answer is as it is of any object.
-    if fb.fx().landed.get(node_id(e)) is Some(names)
-        if done_by_all(fb.fx(), names, fb.f.name) is Some(sum)
-            var handed: Buf[Buf[FAtom]] = buf()
+    // What the bodies it may run do with what they are handed: all that any does where what is let out is asked, and else
+    // what they all do, whose answer is as it is of any object.
+    val done = if ours then any else fb.fx().landed.get(node_id(e)).and_then((names) -> done_by_all(fb.fx(), names, fb.f.name))
 
-            handed.push(rv)
+    if done is Some(sum)
+        var handed: Buf[Buf[FAtom]] = buf()
 
-            for v in argv
-                handed.push(v)
+        handed.push(rv)
 
-            apply(fb, e, sum, with_receiver(recv, args), handed)
-        end if
+        for v in argv
+            handed.push(v)
+
+        val answered = apply(fb, e, sum, with_receiver(recv, args), handed)
+
+        if ours then join_into(&out, answered)
     end if
 
     // One known to answer module storage's address answers nothing else.
@@ -4112,6 +4121,72 @@ private done_by_all(fx: &Fpa, names: Buf[string], within: string) -> Option[&Fpa
 
     Some(out)
 end done_by_all
+
+// **All that any of several bodies does with the `count` values it is handed**: one summary that says what each of theirs
+// does. None where a body is not in sight, or runs as a task, which may do it after the call.
+private done_by_any(fx: &Fpa, names: Buf[string], count: usize) -> Option[&FpaSum]
+    var sums: Buf[&FpaSum] = buf()
+
+    for n in names
+        val at = fx.index.get(n)
+
+        if at.is_none() || fx.funcs[at.unwrap()].marks.is_async() then return None
+
+        val s = fx.sums[at.unwrap()]
+
+        if s.kept.len() != count then return None
+
+        sums.push(s)
+    end for
+
+    if sums.is_empty() then return None
+    if sums.len() == 1 then return Some(sums[0])
+
+    val out = empty_sum(count)
+
+    for s in sums
+        // As in `done_by_all`.
+        out.size += s.size
+
+        for k in 0..<count
+            for p in s.kept[k]
+                out.kept[k].push(p)
+
+            for p in s.lent[k]
+                out.lent[k].push(p)
+
+            for p in s.answers[k]
+                out.answers[k].push(p)
+        end for
+
+        for w in s.writes
+            out.writes.push(w)
+
+        for w in s.fresh
+            out.fresh.push(w)
+
+        for w in s.foreign
+            out.foreign.push(w)
+
+        for w in s.outer
+            out.outer.push(w)
+
+        for w in s.outer_at
+            out.outer_at.push(w)
+    end for
+
+    // A promise holds of the call where every body makes it.
+    for k in 0..<count
+        var promise = if k < sums[0].promises.len() then sums[0].promises[k] else Unpromised
+
+        for s in sums
+            if k >= s.promises.len() || s.promises[k] != promise then promise = Unpromised
+
+        out.promises.push(promise)
+    end for
+
+    Some(out)
+end done_by_any
 
 // Whether each body stores what `w` does in a place like it.
 private all_store(sums: Buf[&FpaSum], w: (usize, usize, Buf[FStep], Buf[FStep])) -> bool
