@@ -32,13 +32,14 @@ private enum Seen
     SeenAt(thing: usize, way: Buf[int], owns: bool, from: Option[TExpr])
     SeenMade(parts: Buf[Seen])
 
-// Whose storage a thing is. A given one is what something the body was handed points at: which, is not told from any other.
+// Whose storage a thing is. A given one is what something the body was handed points at: which, is not told from any other. It
+// has the words a message calls it by.
 private enum Whose
     WhoseLocal
     WhoseArray
     WhoseBox
     WhoseModule(symbol: string)
-    WhoseGiven(param: string)
+    WhoseGiven(said: string)
 
 // Storage, by the calls it is down from the body that is asked about, its type, and what it holds.
 private struct Thing
@@ -165,7 +166,7 @@ private read_body(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, writers: &Writers
             m.scope.push(id)
 
             if pointee(p.1) is Some(to)
-                val given = add_thing(r, m, WhoseGiven(p.0), to, SeenAny, None)
+                val given = add_thing(r, m, WhoseGiven(s"what '${p.0}' leads to"), to, SeenAny, None)
 
                 set_value(m, id, SeenAt(given, buf(), !is_plain_pointer(p.1), None))
         end for
@@ -224,7 +225,7 @@ private told(r: &Reader, m: &Mem, faults: &KeepFaults, f: TFunc, said: Map[strin
         val t = known.unwrap()
         val holder = t.whose match
             WhoseModule(symbol) -> if t.shown is Some(e) then s"'${value_text(scope, e)}'" else s"'$symbol'"
-            WhoseGiven(p) -> s"what '$p' leads to"
+            WhoseGiven(words) -> words
             _ -> continue
 
         for o in own_within(m, t.value)
@@ -387,7 +388,7 @@ private read_spot(r: &Reader, m: &Mem, at: Spot, ty: Type) -> Seen
     val v = part_at(t.unwrap().value, at.way)
 
     if v is SeenAny && is_given(t.unwrap()) && !has_element(at.way) && pointee(ty) is Some(to)
-        val made = SeenAt(add_thing(r, m, t.unwrap().whose, to, SeenAny, None), buf(), !is_plain_pointer(ty), None)
+        val made = SeenAt(add_thing(r, m, read_from(t.unwrap(), at.way), to, SeenAny, None), buf(), !is_plain_pointer(ty), None)
 
         set_value(m, at.thing, with_part(m.things.get(at.thing).unwrap().value, at.way, 0, made))
         return made
@@ -395,6 +396,15 @@ private read_spot(r: &Reader, m: &Mem, at: Spot, ty: Type) -> Seen
 
     v
 end read_spot
+
+// What is pointed at by a pointer read out of a given thing. An environment holds the address of each local of the enclosing
+// function that the body names, and the reader wrote that name.
+private read_from(t: &Thing, way: Buf[int]) -> Whose = t.whose match
+    WhoseGiven(words) ->
+        if is_environment(t.ty) && way.len() == 1 then WhoseGiven(s"'${field_label(t.ty, way[0])}'")
+        else if words.starts_with("'") then WhoseGiven(s"what $words leads to")
+        else t.whose
+    _ -> t.whose
 
 private has_element(way: Buf[int]) -> bool
     for k in way
@@ -967,7 +977,7 @@ private run_stmt(r: &Reader, m: &Mem, s: TStmt)
         TRefDecl(name, ty, place) ->
             val at = spot_of(r, m, place)
 
-            m.names.put(name, if at is Some(x) then x else Spot(add_thing(r, m, WhoseGiven(name), ty, SeenAny, None), buf()))
+            m.names.put(name, if at is Some(x) then x else Spot(add_thing(r, m, WhoseGiven(s"what '$name' leads to"), ty, SeenAny, None), buf()))
         TExprStmt(e) -> value_of(r, m, e)
         TWriteStmt(w) ->
             if w.dispatch.is_some() || w.op != "=" then unfollow(r, m, s)
