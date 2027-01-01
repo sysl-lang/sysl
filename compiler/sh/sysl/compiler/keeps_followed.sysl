@@ -20,7 +20,7 @@ import sysl.container.{Map, map}
 //
 // **Of what depends on a condition, one branch at a time is taken** (`branching`): where a body has several, each is taken
 // in a reading of its own, and the others are joined, since two conditions may never hold together. A loop is a condition
-// too, its body being read as any one turn of it. A reading that took a branch and then passed a way out of the body is not
+// too, its body being read as the last turn of it. A reading that took a branch and then passed a way out of the body is not
 // one that is certain to be possible, and refuses nothing (`Mem.unsure`).
 
 // What a value is known to be. `SeenAt` is an address: of a place in a thing, whether it keeps that alive, and where the
@@ -715,11 +715,22 @@ private join_into_mem(m: &Mem, o: &Mem)
     for (id, _) in o.away
         m.away.put(id, true)
 
-    for id in 0..<o.things.items.len()
-        if o.things.items[id] is Some(t)
-            m.things.get(id) match
-                Some(mine) -> if !same_thing(mine, t) then set_value(m, id, joined(m, mine.value, t.value))
-                None -> m.things.put(id, t)
+    val n = if o.things.items.len() > m.things.items.len() then o.things.items.len() else m.things.items.len()
+
+    for id in 0..<n
+        val a = m.things.get(id)
+        val b = o.things.get(id)
+
+        if a is Some(mine) && b is Some(theirs)
+            if !same_thing(mine, theirs) then set_value(m, id, joined(m, mine.value, theirs.value))
+        else if (if a.is_some() then a else b) is Some(t)
+            // Met on one way only. What the other holds in storage that outlives the body is not known, and no name of the
+            // other leads to any other thing.
+            m.things.put(id, t)
+
+            if is_outside(t) then set_value(m, id, joined(m, t.value, SeenAny))
+        end if
+    end for
 
     if o.held.len() != m.held.len() || o.broke != m.broke || o.answer.is_some() != m.answer.is_some() then m.unsure = true
     if o.unsure then m.unsure = true
@@ -762,8 +773,11 @@ private same_way(a: Buf[int], b: Buf[int]) -> bool
     true
 end same_way
 
-// A loop: its body any one turn of it, in a reading that takes it, and nothing it may write known after it.
-private looping(r: &Reader, m: &Mem, e: TExpr, body: Buf[TStmt], bound: Buf[(string, Type)]) -> Seen
+// A loop: its body the last turn of it, in a reading that takes it, and nothing it may write known before that turn. `after`
+// are what may run once the last turn has; none where that is not told apart from the body, and then nothing it may write is
+// known after it either.
+private looping(r: &Reader, m: &Mem, e: TExpr, body: Buf[TStmt], bound: Buf[(string, Type)],
+                after: Option[Buf[TExpr]]) -> Seen
     val leaves = answers_within(e)
 
     unfollow_loop(r, m, e)
@@ -783,7 +797,11 @@ private looping(r: &Reader, m: &Mem, e: TExpr, body: Buf[TStmt], bound: Buf[(str
             o.names = names
             o.broke = false
 
-            if o.answer.is_none() then unfollow_loop(r, o, e)
+            if o.answer.is_none()
+                if after is Some(xs)
+                    for x in xs
+                        untold(r, o, x)
+                else unfollow_loop(r, o, e)
         end if
 
         SeenAny)
@@ -1173,11 +1191,13 @@ private value_of(r: &Reader, m: &Mem, e: TExpr) -> Seen
                 if arms[usize(b)].guard is Some(g) then value_of(r, o, g)
 
                 run_arm(r, o, arms[usize(b)].body, bound_in(arms[usize(b)].patterns)))
-        TWhile(_, body, _, _) -> looping(r, m, e, body, buf())
-        TDoWhile(body, _, _, _) -> looping(r, m, e, body, buf())
-        TLoop(body, _) -> looping(r, m, e, body, buf())
-        TFor(name, ty, _, _, _, body, _, _) -> looping(r, m, e, body, one_bound(name, ty))
-        TForEach(name, ty, _, body, _, _) -> looping(r, m, e, body, one_bound(name, ty))
+        TWhile(cond, body, other, _) -> looping(r, m, e, body, buf(), if other.is_some() then None else tested(cond))
+        TDoWhile(body, cond, other, _) -> looping(r, m, e, body, buf(), if other.is_some() then None else Some(one_expr(cond)))
+        TLoop(body, _) -> looping(r, m, e, body, buf(), Some(buf()))
+        TFor(name, ty, _, _, _, body, other, _) ->
+            looping(r, m, e, body, one_bound(name, ty), if other.is_some() then None else Some(buf()))
+        TForEach(name, ty, _, body, other, _) ->
+            looping(r, m, e, body, one_bound(name, ty), if other.is_some() then None else Some(buf()))
         TCall(name, args, _, _) ->
             val vs = values_of(r, m, args)
 
@@ -1257,6 +1277,25 @@ private run_arm(r: &Reader, m: &Mem, b: TBlock, bound: Buf[(string, Type)]) -> S
     m.names = names
     out
 end run_arm
+
+private one_expr(e: TExpr) -> Buf[TExpr]
+    var out: Buf[TExpr] = buf()
+
+    out.push(e)
+    out
+end one_expr
+
+// What a `while` asks; none where it asks whether something is of a pattern.
+private tested(cond: Buf[TCondTerm]) -> Option[Buf[TExpr]]
+    var out: Buf[TExpr] = buf()
+
+    for c in cond
+        c match
+            TCondTest(x) -> out.push(x)
+            TCondIs(_, _, _) -> return None
+
+    Some(out)
+end tested
 
 private one_bound(name: string, ty: Type) -> Buf[(string, Type)]
     var out: Buf[(string, Type)] = buf()

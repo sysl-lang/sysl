@@ -738,6 +738,38 @@ start() -> *int
 what 'first' answers holds a raw pointer into 'slots', an array of this frame, and is returned, so it would outlive the frame — a pointer takes no count of the storage it points into
 ```
 
+**An address put in one place and read back out of it is the same address.** Where a body puts the address of
+its own storage in a local, or in storage a caller lent, what the program's own storage, a caller's, or the
+answer still holds when the body leaves is asked as well, through the calls and the destructors it runs. It is
+refused where the address is still there on any one way through the body:
+
+```sysl
+struct Entry
+    next: *Entry
+    count: int
+
+struct Cursor
+    at: *Entry
+
+var saved: Entry = Entry(null, 0)
+
+run()
+    val row: []Entry = [Entry(null, 1); 4]
+    var other = Entry(null, 2)
+    val c: &Cursor = Cursor(null)
+
+    c.at = &other
+    c.at.next = &row[0]
+    saved = other
+```
+
+```error
+'&row[0]' is the address of an array literal in 'run', and 'saved' still holds it when 'run' returns, which ends that storage
+```
+
+What a container hands back, what a closure that is called does, and a field that a loop writes in one object while
+it reads the same field of another are not followed for this question.
+
 The array may be one nobody named. A literal handed straight to a call that keeps no view of it is a slot
 of the frame and lives as long as the block it is written in, so `var r = ring([0, 0, 0])` is a ring for
 that block. A filled literal, `[0; n]`, is a buffer, and is freed when its statement ends; so is what any
