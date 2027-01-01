@@ -1,0 +1,372 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **Gathering what a body's locals hold comes to an end** (`keeps.sysl`'s `track_locals`, `held_step`). A view of a
+// buffer is the address of its slots, a step further from what they hold than the buffer is, so a body that puts what a
+// callee made of the view back in the buffer hands it an address a step further out each time round. The steps are told
+// apart only as far as any question tells them apart, and everything past that is one step.
+//
+// The axes: **how what came of the view gets back** (an assignment, a loop, a field, a buffer handed by address, two
+// buffers crossed, a pointer to a struct) x **what made it** (a function, a method, a closure, a generic, the function
+// itself, two functions in a ring, a chain of them) x **where the pointer goes** (answered, or put in module storage).
+// Each shape is run with a pointer that lasts, and refused with one to a local that ends.
+//
+// Every test has a limit of its own, since what went wrong is a compiler that never answers. It leaves room for the
+// first of them to build the standard module.
+
+private kse_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-kse").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end kse_outcome
+
+private const kse_copies: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    copy_of(xs: []const *int) -> Buf[*int]
+        var out: Buf[*int] = buf()
+
+        for x in xs do out.push(x)
+
+        out
+
+    """
+
+private const kse_lasting: string = raw"""
+
+    second(e: *int) -> *int = first([e])
+
+    var n = 3
+
+    println(*second(&n))
+    """
+
+private const kse_answered: string = raw"""
+
+    second() -> *int
+        var here = 4
+
+        first([&here])
+
+    println(*second())
+    """
+
+private const kse_kept: string = raw"""
+
+    var kept: *int = null
+
+    hold(xs: []const *int)
+        kept = first(xs)
+
+    second()
+        var here = 4
+
+        hold([&here])
+
+    second()
+    println(*kept)
+    """
+
+// `body` declares `first(xs: []const *int) -> *int`, answering one of the pointers it is handed: run with one that lasts,
+// and refused with one to a local, answered or kept.
+private kse_follows(body: string)
+    if xvr_no_library() then return
+
+    val ran = kse_outcome(kse_copies + body + kse_lasting)
+
+    assert_eq(ran.0, "3\n")
+    assert_eq(ran.1, 0)
+
+    val answered = kse_outcome(kse_copies + body + kse_answered)
+
+    assert_eq(answered.1, -1, answered.0)
+    assert(answered.0.index_of("holds the address of a local of 'second'").is_some(), answered.0)
+
+    val kept = kse_outcome(kse_copies + body + kse_kept)
+
+    assert_eq(kept.1, -1, kept.0)
+    assert(kept.0.index_of("holds the address of a local of 'second'").is_some(), kept.0)
+end kse_follows
+
+// -- what came of a buffer's view, put back in the buffer ------------------------------------------
+
+@test("kse: a buffer given what a call made of its own view", timeout: 300)
+kse_again() = kse_follows(raw"""
+    first(xs: []const *int) -> *int
+        var all: Buf[*int] = buf()
+
+        all.push(xs[0])
+        all = copy_of(all.view())
+        all[0]
+    """)
+
+@test("kse: a buffer given another that was filled from its own view", timeout: 300)
+kse_filled_across() = kse_follows(raw"""
+    first(xs: []const *int) -> *int
+        var factors: Buf[*int] = buf()
+        var next: Buf[*int] = buf()
+
+        factors.extend(xs)
+        next.extend(factors.view())
+        factors = next
+        factors[0]
+    """)
+
+@test("kse: a buffer given what a callee moved out of its own view into another", timeout: 300)
+kse_moved_across() = kse_follows(raw"""
+    move_one(group: []const *int, out: *Buf[*int]) = out.push(group[0])
+
+    first(xs: []const *int) -> *int
+        var all = copy_of(xs)
+
+        for i in 0..<3
+            var next: Buf[*int] = buf()
+
+            move_one(all.view(), &next)
+            all = next
+        end for
+
+        all[0]
+    """)
+
+@test("kse: the same through a callee that may fail", timeout: 300)
+kse_moved_across_failing() = kse_follows(raw"""
+    move_one(group: []const *int, out: *Buf[*int]) -> Result[int, int]
+        out.push(group[0])
+        Ok(1)
+
+    run(xs: []const *int) -> Result[*int, int]
+        var all = copy_of(xs)
+
+        for i in 0..<3
+            var next: Buf[*int] = buf()
+
+            move_one(all.view()[0..<1], &next)?
+            all = next
+        end for
+
+        Ok(all[0])
+
+    first(xs: []const *int) -> *int = run(xs).unwrap()
+    """)
+
+@test("kse: two buffers each given what came of the other", timeout: 300)
+kse_swapped() = kse_follows(raw"""
+    first(xs: []const *int) -> *int
+        var all = copy_of(xs)
+        var other = copy_of(all.view())
+
+        for i in 0..<3
+            val was = all
+
+            all = copy_of(other.view())
+            other = copy_of(was.view())
+        end for
+
+        all[0]
+    """)
+
+@test("kse: a buffer in a field, and one a method copies", timeout: 300)
+kse_field_and_method() = kse_follows(raw"""
+    struct Bag
+        items: Buf[*int]
+        count: int
+
+        copied(self) -> Bag = Bag(copy_of(self.items.view()), self.count)
+    end Bag
+
+    first(xs: []const *int) -> *int
+        var bag = Bag(copy_of(xs), 1)
+
+        bag.items = copy_of(bag.items.view())
+        bag = bag.copied()
+        bag.items[0]
+    """)
+
+@test("kse: a buffer given what a closure made of its view", timeout: 300)
+kse_closure() = kse_follows(raw"""
+    first(xs: []const *int) -> *int
+        var all = copy_of(xs)
+        val again = (ys: []const *int) -> copy_of(ys)
+
+        all = again(all.view())
+        all[0]
+    """)
+
+@test("kse: the same in a generic function", timeout: 300)
+kse_generic() = kse_follows(raw"""
+    same[T](xs: []const T) -> Buf[T]
+        var out: Buf[T] = buf()
+
+        for x in xs do out.push(x)
+
+        out
+
+    top[T](xs: []const T) -> T
+        var all = same(xs)
+
+        all = same(all.view())
+        all[0]
+
+    first(xs: []const *int) -> *int = top(xs)
+    """)
+
+@test("kse: a struct given what a call made of its own address", timeout: 300)
+kse_struct() = kse_follows(raw"""
+    struct Node
+        word: *int
+        next: *Node
+
+    carry(p: *Node) -> Node = Node(p.word, p.next)
+
+    first(xs: []const *int) -> *int
+        var a = Node(xs[0], null)
+
+        for i in 0..<3 do a = carry(&a)
+
+        a.word
+    """)
+
+@test("kse: two structs that hold each other's address", timeout: 300)
+kse_ring() = kse_follows(raw"""
+    struct Node
+        word: *int
+        next: *Node
+
+    first(xs: []const *int) -> *int
+        var a = Node(xs[0], null)
+        var b = Node(xs[0], &a)
+
+        a.next = &b
+        a.next.next.next.word
+    """)
+
+// -- what is let out, and what is not ----------------------------------------------------------------
+
+@test("kse: such a body that lets out nothing it was handed is accepted", timeout: 300)
+kse_lets_nothing_out()
+    if xvr_no_library() then return
+
+    val out = kse_outcome(kse_copies + raw"""
+        var other = 3
+        var total = 0
+
+        first(xs: []const *int, spare: *int) -> *int
+            var all = copy_of(xs)
+
+            for i in 0..<3 do all = copy_of(all.view())
+
+            total += *all[0]
+            spare
+
+        second() -> *int
+            var here = 1
+
+            first([&here], &other)
+
+        println(*second(), total)
+        """)
+
+    assert_eq(out.0, "3 1\n")
+    assert_eq(out.1, 0)
+end kse_lets_nothing_out
+
+// -- recursion ---------------------------------------------------------------------------------------
+
+@test("kse: a function that does it and calls itself", timeout: 300)
+kse_self_recursion() = kse_follows(raw"""
+    deep(xs: []const *int, k: int) -> *int
+        var all = copy_of(xs)
+
+        all = copy_of(all.view())
+        if k == 0 then all[0] else deep(all.view(), k - 1)
+
+    first(xs: []const *int) -> *int = deep(xs, 3)
+    """)
+
+@test("kse: two functions that do it and call each other", timeout: 300)
+kse_mutual_recursion() = kse_follows(raw"""
+    ping(xs: []const *int, k: int) -> *int
+        var all = copy_of(xs)
+
+        all = copy_of(all.view())
+        if k == 0 then all[0] else pong(all.view(), k - 1)
+
+    pong(xs: []const *int, k: int) -> *int
+        var all = copy_of(xs)
+
+        all = copy_of(all.view())
+        if k == 0 then all[0] else ping(all.view(), k - 1)
+
+    first(xs: []const *int) -> *int = ping(xs, 3)
+    """)
+
+// -- what it costs -----------------------------------------------------------------------------------
+
+// `links` functions, each putting back in a buffer what the one before made of its view.
+private kse_chain(links: int) -> string
+    var text = kse_copies + "link0(xs: []const *int) -> Buf[*int] = copy_of(xs)\n\n"
+
+    for k in 1..links
+        text = text + s"link$k(xs: []const *int) -> Buf[*int]\n    var all = link${k - 1}(xs)\n\n" +
+            s"    all = link${k - 1}(all.view())\n    all\n\n"
+    end for
+
+    text + s"first(xs: []const *int) -> *int = link$links(xs)[0]\n"
+end kse_chain
+
+@test("kse: a chain of five functions that each do it", timeout: 300)
+kse_chain_of_five() = kse_follows(kse_chain(5)[kse_copies.bytes.len..<kse_chain(5).bytes.len])
+
+// The calls worked out to settle every answer of `text`.
+private kse_work(text: string) -> usize
+    val done = typed_of(text)
+
+    assert(done.reported.is_empty(), if done.reported.is_empty() then "" else done.reported[0].diag.message)
+
+    val calls = calls_worked_out()
+    val _ = settled_keeps(done.an, done.funcs, reached_vtables(done.an))
+
+    calls_worked_out() - calls
+end kse_work
+
+// `links` functions, each holding two structs that lead to each other, around what the one before answered.
+private kse_rings(links: int) -> string
+    var text = "struct Node\n    word: *int\n    next: *Node\n\nlink0(xs: []const *int) -> *int = xs[0]\n\n"
+
+    for k in 1..links
+        text = text + s"link$k(xs: []const *int) -> *int\n    var a = Node(link${k - 1}(xs), null)\n" +
+            s"    var b = Node(link${k - 1}([xs[0]]), &a)\n\n    a.next = &b\n    a.next.next.next.word\n\n"
+    end for
+
+    text + s"first(xs: []const *int) -> *int = link$links(xs)\n\nsecond(e: *int) -> *int = first([e])\n\n" +
+        "var n = 3\nval got = *second(&n)\n"
+end kse_rings
+
+@test("kse: the work grows with the length of the chain and no faster", timeout: 300)
+kse_chain_cost()
+    val ten = kse_work(kse_rings(10))
+    val twenty = kse_work(kse_rings(20))
+
+    assert(ten > 0)
+    assert(twenty <= ten * 3, s"$ten calls worked out for a chain of ten, $twenty for one of twenty")
+end kse_chain_cost
