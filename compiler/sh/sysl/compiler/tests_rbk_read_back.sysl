@@ -267,3 +267,84 @@ rbk_named()
         assert(out.0.index_of("and 'pooled' still holds it when 'run' returns").is_some(), out.0)
     end for
 end rbk_named
+
+// A script whose `f` puts the address of its local in `head`, then does `steps`; `decls` stand before it.
+private rbk_script(steps: []const string, decls: string = "") -> (string, int)
+    var body = ""
+
+    for s in steps
+        body = body + "    " + s + "\n"
+
+    rbk_outcome("import sysl.sync.*\n\nvar head: *int = null\nvar tail: *int = null\n\n" + decls +
+        "\n\nf(k: int)\n    var n = 6\n\n    head = &n\n    println(*head)\n" + body + "\nf(2)\nprintln(head == null)\n")
+end rbk_script
+
+@test("an atomic or a slot that takes the address back is a store, in the body, a loop or what it calls")
+rbk_atomics()
+    if xvr_no_library() then return
+
+    val clear = "atomic_store(&head, null, Release)"
+    val clears = "clear(p: **int) = atomic_store(p, null, Release)"
+
+    for out in [rbk_script([clear]), rbk_script(["atomic_swap(&head, null, AcqRel)"]),
+                rbk_script(["for i in 0..k", "    " + clear, clear]), rbk_script(["clear(&head)"], clears),
+                rbk_script(["slot_put(&head, null)"])]
+        assert_eq(out.0, "6\ntrue\n")
+
+    for steps in [["atomic_store(&tail, null, Release)"], ["println(atomic_load(&head, Acquire) == null)"]]
+        val out = rbk_script(steps)
+
+        assert_eq(out.1, -1)
+        assert(out.0.index_of("'&n' is the address of a local of 'f'").is_some(), out.0)
+    end for
+end rbk_atomics
+
+// What a callee does for the number it is handed; `aim` is the address left at module storage.
+private val rbk_numbers = raw"""
+    struct Mid
+        l: &Pair
+
+    struct Nest
+        m: &Mid
+
+    at_one(n: &Nest, k: int) = k match
+        1 -> n.m.l.far = &pooled
+        2 | 3 -> ()
+        _ -> ()
+
+    turns(n: &Nest, k: int)
+        for i in 0..<k
+            n.m.l.far = &pooled
+
+    thru(n: &Nest, k: int)
+        for i in 1..k
+            n.m.l.far = &pooled
+
+    under(n: &Nest, k: int)
+        var i = 0
+
+        while i < k
+            i += 1
+            n.m.l.far = &pooled
+
+    over(n: &Nest, k: int)
+        if k > 3 then n.m.l.far = &pooled
+
+    unequal(n: &Nest, k: int)
+        if k != 0 then n.m.l.far = &pooled
+
+    counted(n: &Nest, k: int)
+        var i = k
+
+        i += 1
+        if i == 1 then n.m.l.far = &pooled
+    """
+
+@test("a number the call is handed says which arm, branch or turn is come to")
+rbk_by_number()
+    for call in ["at_one(n, 2)", "at_one(n, 9)", "turns(n, 0)", "thru(n, 0)", "over(n, 3)", "unequal(n, 0)"]
+        rbk_runs(["val n: &Nest = Nest(Mid(l))", call, rbk_put], rbk_numbers)
+
+    for call in ["at_one(n, 1)", "turns(n, 1)", "thru(n, 1)", "under(n, 1)", "over(n, 4)", "unequal(n, 1)", "counted(n, 0)"]
+        rbk_refused(["val n: &Nest = Nest(Mid(l))", call, rbk_put], rbk_numbers)
+end rbk_by_number

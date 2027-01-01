@@ -29,6 +29,7 @@ private enum Seen
     SeenAny
     SeenPlain
     SeenBool(yes: bool)
+    SeenInt(n: long)
     SeenAt(thing: usize, way: Buf[int], owns: bool, from: Option[TExpr])
     SeenMade(parts: Buf[Seen])
 
@@ -754,6 +755,7 @@ private joined(m: &Mem, a: Seen, b: Seen) -> Seen
     a match
         SeenPlain -> if b is SeenPlain then return a
         SeenBool(x) -> if b is SeenBool(y) && x == y then return a
+        SeenInt(x) -> if b is SeenInt(y) && x == y then return a
         SeenAt(t, way, owns, _) ->
             if b is SeenAt(u, other, owned, _) && t == u && owns == owned && same_way(way, other) then return a
         SeenMade(parts) ->
@@ -1116,7 +1118,16 @@ private value_of(r: &Reader, m: &Mem, e: TExpr) -> Seen
         TUnary("!", x, _) -> value_of(r, m, x) match
             SeenBool(b) -> SeenBool(!b)
             _ -> SeenAny
-        TIntLit(_, _) | TUnitLit | TNullLit(_) | TStrLit(_) | TFloatLit(_, _) -> SeenPlain
+        TIntLit(n, _) -> if n.to_long() is Some(k) then SeenInt(k) else SeenPlain
+        TCompare(operands, cmps) ->
+            if operands.len() != 2 || cmps.len() != 1 || cmps[0].dispatch.is_some() then return untold(r, m, e)
+            if !(underlying(texpr_type(operands[0])) is Integer(_, _, _, _)) then return untold(r, m, e)
+
+            val a = value_of(r, m, operands[0])
+            val b = value_of(r, m, operands[1])
+
+            if a is SeenInt(x) && b is SeenInt(y) then compared(cmps[0].op, x, y) else SeenAny
+        TUnitLit | TNullLit(_) | TStrLit(_) | TFloatLit(_, _) -> SeenPlain
         TLoad(_, ty) -> read_at(r, m, e, ty)
         TGlobal(_, ty, _) -> read_at(r, m, e, ty)
         TField(_, _, ty) -> read_at(r, m, e, ty)
@@ -1173,39 +1184,37 @@ private value_of(r: &Reader, m: &Mem, e: TExpr) -> Seen
             out
         TBlockExpr(b) -> run_block(r, m, b)
         TIf(cond, yes, no, _) ->
-            var all = true
-            var never = false
-
-            for c in cond
-                val of = c match
-                    TCondTest(x) -> value_of(r, m, x)
-                    TCondIs(x, _, _) ->
-                        value_of(r, m, x)
-                        SeenAny
-
-                of match
-                    SeenBool(b) -> if !b then never = true
-                    _ -> all = false
-            end for
+            val holds = known_holds(r, m, cond)
 
             // A condition that is known, as of a flag the caller wrote out, leaves one way on.
-            if never then return if no is Some(x) then run_block(r, m, x) else SeenPlain
-            if all then return run_block(r, m, yes)
+            if holds == Some(false) then return run_other(r, m, no)
+            if holds == Some(true) then return run_block(r, m, yes)
 
             branching(r, m, e, 2, (o, b) ->
                 if b == 0 then run_arm(r, o, yes, bound_in_cond(cond))
                 else if no is Some(x) then run_block(r, o, x)
                 else SeenPlain)
         TMatch(of, arms, _) ->
-            value_of(r, m, of)
+            val met = if value_of(r, m, of) is SeenInt(n) then arm_met(arms, n) else None
+
+            if met is Some(a) then return run_arm(r, m, a.body, bound_in(a.patterns))
+
             branching(r, m, e, int(arms.len()), (o, b) ->
                 if arms[usize(b)].guard is Some(g) then value_of(r, o, g)
 
                 run_arm(r, o, arms[usize(b)].body, bound_in(arms[usize(b)].patterns)))
-        TWhile(cond, body, other, _) -> looping(r, m, e, body, buf(), if other.is_some() then None else tested(cond))
+        TWhile(cond, body, other, _) ->
+            if known_holds(r, m, cond) == Some(false) then return run_other(r, m, other)
+
+            looping(r, m, e, body, buf(), if other.is_some() then None else tested(cond))
         TDoWhile(body, cond, other, _) -> looping(r, m, e, body, buf(), if other.is_some() then None else Some(one_expr(cond)))
         TLoop(body, _) -> looping(r, m, e, body, buf(), Some(buf()))
-        TFor(name, ty, _, _, _, body, other, _) ->
+        TFor(name, ty, lo, hi, inclusive, body, other, _) ->
+            val from = value_of(r, m, lo)
+            val to = value_of(r, m, hi)
+
+            if from is SeenInt(a) && to is SeenInt(b) && (a > b || a == b && !inclusive) then return run_other(r, m, other)
+
             looping(r, m, e, body, one_bound(name, ty), if other.is_some() then None else Some(buf()))
         TForEach(name, ty, _, body, other, _) ->
             looping(r, m, e, body, one_bound(name, ty), if other.is_some() then None else Some(buf()))
@@ -1227,11 +1236,76 @@ private value_of(r: &Reader, m: &Mem, e: TExpr) -> Seen
             if gone(m) then return SeenAny
 
             called_with(r, m, e, body_of(r, m, recv, slot, object), vs)
+        TAtomic(op, addr, ops, _, at, _) ->
+            if op == "atomic_load" then return untold(r, m, e)
+
+            // What an atomic puts there another thread may take back, so it is followed only in what it clears.
+            val to = behind(value_of(r, m, addr))
+            val vs = values_of(r, m, ops)
+
+            for v in vs
+                let_away(m, v)
+
+            give(r, m, place_at(addr, at), to, if op == "atomic_store" && !tells(vs[0]) then vs[0] else SeenAny)
+            SeenAny
+        TSlots(_, args, elem, _) ->
+            for x in args
+                if behind(value_of(r, m, x)) is Some(to) then give(r, m, place_at(x, elem), Some(to), SeenAny)
+
+            untold(r, m, e)
         TUnreachable ->
             m.broke = true
             SeenAny
         _ -> untold(r, m, e)
 end value_of
+
+// Whether a condition holds, where what its tests read is known: false where any test is, and true where all are.
+private known_holds(r: &Reader, m: &Mem, cond: Buf[TCondTerm]) -> Option[bool]
+    var all = true
+    var never = false
+
+    for c in cond
+        val of = c match
+            TCondTest(x) -> value_of(r, m, x)
+            TCondIs(x, _, _) ->
+                value_of(r, m, x)
+                SeenAny
+
+        of match
+            SeenBool(b) -> if !b then never = true
+            _ -> all = false
+    end for
+
+    if never then Some(false) else if all then Some(true) else None
+end known_holds
+
+private run_other(r: &Reader, m: &Mem, b: Option[TBlock]) -> Seen = b match
+    Some(x) -> run_block(r, m, x)
+    None -> SeenPlain
+
+private compared(op: string, a: long, b: long) -> Seen = op match
+    "==" -> SeenBool(a == b)
+    "!=" -> SeenBool(a != b)
+    "<" -> SeenBool(a < b)
+    "<=" -> SeenBool(a <= b)
+    ">" -> SeenBool(a > b)
+    ">=" -> SeenBool(a >= b)
+    _ -> SeenAny
+
+// The arm a number comes to, where the arms before it are told not to take it.
+private arm_met(arms: Buf[TArm], n: long) -> Option[TArm]
+    for a in arms
+        if a.guard.is_some() then return None
+
+        for p in a.patterns
+            meets_int(p, n) match
+                Some(true) -> return Some(a)
+                Some(false) -> ()
+                None -> return None
+    end for
+
+    None
+end arm_met
 
 private read_at(r: &Reader, m: &Mem, e: TExpr, ty: Type) -> Seen = spot_of(r, m, e) match
     Some(at) -> read_spot(r, m, at, ty)
