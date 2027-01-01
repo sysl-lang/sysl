@@ -1,0 +1,220 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.buf
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// An address that is put in a local, or in storage a caller lent, and read back out of it before the frame leaves
+// (`keeps_followed.sysl`). Each refused form stands beside its correct neighbour.
+
+private rbk_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-rbk").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end rbk_outcome
+
+// `run` points `l.far` at its local `near`, does `steps`, and leaves; `decls` stand beside it.
+private rbk_program(steps: []const string, decls: string) -> string
+    var body = ""
+
+    for s in steps
+        body = body + "    " + s + "\n"
+
+    "struct Head\n    next: *Head\n    word: usize\n\nstruct Pair\n    near: *Head\n    far: *Head\n\n" +
+        "var pooled: Head = Head(null, 1)\nvar lasting: Head = Head(null, 5)\nvar shelf: [4]Head = [Head(null, 6); 4]\n\n" +
+        decls + "\n\nrun()\n    var home: []Head = [Head(null, 9); 4]\n    var near = Head(null, 2)\n" +
+        "    var second = Head(null, 3)\n    val l: &Pair = Pair(null, null)\n\n    l.far = &near\n" + body +
+        "\nmain()\n    run()\n    println(\"end\")\n"
+end rbk_program
+
+private rbk_refused(steps: []const string, decls: string = "")
+    if xvr_no_library() then return
+
+    val text = rbk_program(steps, decls)
+    val out = rbk_outcome(text)
+
+    assert_eq(out.1, -1, text)
+    assert(out.0.index_of("'&home[0]' is the address of an array literal in 'run'").is_some(), out.0)
+end rbk_refused
+
+private rbk_runs(steps: []const string, decls: string = "")
+    if xvr_no_library() then return
+
+    val text = rbk_program(steps, decls)
+    val out = rbk_outcome(text)
+
+    assert(out.0.ends_with("end\n"), text + out.0)
+    assert_eq(out.1, 0, text)
+end rbk_runs
+
+private const rbk_put: string = "l.far.next = &home[0]"
+
+// -- copied out in the body itself ------------------------------------------------------------------------
+
+@test("rbk: a local that was given an address through a pointer may not be copied out whole")
+rbk_whole()
+    rbk_refused([rbk_put, "pooled = near"])
+    rbk_refused([rbk_put, "pooled = *l.far"])
+    rbk_refused([rbk_put, "var other = near", "pooled = other"])
+    rbk_refused([rbk_put, "l.far = &second", "pooled = near"])
+    rbk_refused([rbk_put, "near.next = null", rbk_put, "pooled = near"])
+    rbk_refused([rbk_put, "println(near.word)", "near.word = 7", "pooled = near"])
+end rbk_whole
+
+@test("rbk: nor the address read out of it, by whatever way")
+rbk_field()
+    rbk_refused([rbk_put, "pooled.next = near.next"])
+    rbk_refused([rbk_put, "pooled.next = l.far.next"])
+    rbk_refused([rbk_put, "val q = l.far.next", "pooled.next = q"])
+
+@test("rbk: a copy made before the address is there, or once it has been replaced, holds none")
+rbk_other_time()
+    rbk_runs(["pooled = near", rbk_put])
+    rbk_runs([rbk_put, "near.next = null", "pooled = near"])
+    rbk_runs([rbk_put, "l.far.next = null", "pooled = near"])
+    rbk_runs([rbk_put, "near = Head(null, 2)", "pooled = near"])
+    rbk_runs([rbk_put, "l.far = &second", "pooled.next = l.far.next"])
+end rbk_other_time
+
+@test("rbk: a copy that is dropped before the frame leaves, or goes to another local, is no one else's")
+rbk_dropped()
+    rbk_runs([rbk_put, "pooled = near", "pooled.next = null"])
+    rbk_runs([rbk_put, "pooled = near", "pooled = Head(null, 1)"])
+    rbk_runs([rbk_put, "var other = near", "println(other.next.word)"])
+    rbk_runs([rbk_put, "var other = near", "other.next = null", "pooled = other"])
+    rbk_runs([rbk_put, "pooled.word = near.word"])
+end rbk_dropped
+
+@test("rbk: the address of module storage may be copied out")
+rbk_lasting()
+    rbk_runs(["l.far.next = &lasting", "pooled = near"])
+    rbk_runs(["l.far.next = &shelf[1]", "pooled = near"])
+    rbk_runs([rbk_put, "near.next = &lasting", "pooled = near"])
+
+@test("rbk: a copy made under a condition is refused, and one whose two conditions may never both hold is not")
+rbk_conditions()
+    rbk_refused([rbk_put, "if lasting.word == 5 then pooled = near"])
+    rbk_runs(["val c = lasting.word == 5", "if c then l.far.next = &home[0]", "if !c then pooled = near"])
+    rbk_runs(["val c = lasting.word == 5", "if c then l.far.next = &home[0]", "if c then return", "pooled = near"])
+
+// -- copied out in what is called -------------------------------------------------------------------------
+
+private const rbk_calls: string = """
+    put(h: Head) = pooled = h
+    out(l: &Pair) = pooled.next = l.far.next
+    out_if(l: &Pair, c: bool)
+        if c then out(l)
+    both(l: &Pair)
+        println(l.far.word)
+        out(l)
+    off(l: &Pair) = l.far.next = null
+    back() = pooled.next = null
+    """
+
+@test("rbk: what a function called copies out is refused as what the body does")
+rbk_called()
+    rbk_refused([rbk_put, "put(near)"], rbk_calls)
+    rbk_refused([rbk_put, "out(l)"], rbk_calls)
+    rbk_refused([rbk_put, "both(l)"], rbk_calls)
+    rbk_runs(["out(l)", rbk_put], rbk_calls)
+    rbk_runs([rbk_put, "off(l)", "out(l)"], rbk_calls)
+    rbk_runs([rbk_put, "l.far = &second", "out(l)"], rbk_calls)
+    rbk_refused([rbk_put, "out_if(l, true)"], rbk_calls)
+    rbk_runs([rbk_put, "out_if(l, false)"], rbk_calls)
+    rbk_runs([rbk_put, "out(l)", "back()"], rbk_calls)
+    rbk_runs([rbk_put, "put(second)"], rbk_calls)
+end rbk_called
+
+private const rbk_objects: string = """
+    trait Sets
+        set(&self)
+
+    struct Outs
+        l: &Pair
+
+    impl Sets for Outs
+        set(&self) = pooled.next = self.l.far.next
+
+    struct Quiets
+        l: &Pair
+
+    impl Sets for Quiets
+        set(&self) = pooled.word = self.l.far.word
+    """
+
+@test("rbk: and what a method does, called directly or through an object")
+rbk_methods()
+    rbk_refused(["val u: &Outs = Outs(l)", rbk_put, "u.set()"], rbk_objects)
+    rbk_refused(["val u: &Sets = Outs(l)", rbk_put, "u.set()"], rbk_objects)
+    rbk_refused(["val u: &Sets = if lasting.word == 5 then Outs(l) else Quiets(l)", rbk_put, "u.set()"], rbk_objects)
+    rbk_runs(["val u: &Sets = Outs(l)", "u.set()", rbk_put], rbk_objects)
+    rbk_runs(["val u: &Sets = Outs(l)", rbk_put, "near.next = null", "u.set()"], rbk_objects)
+    rbk_runs(["val u: &Outs = Outs(l)", rbk_put, "u.l = Pair(null, &second)", "u.set()"], rbk_objects)
+    rbk_runs(["val u: &Sets = Outs(Pair(null, &second))", rbk_put, "u.set()"], rbk_objects)
+    rbk_runs(["val u: &Sets = Quiets(l)", rbk_put, "u.set()"], rbk_objects)
+    rbk_runs(["val u: &Sets = Outs(l)", rbk_put, "u.set()", "pooled.next = null"], rbk_objects)
+end rbk_methods
+
+private const rbk_closes: string = """
+    struct Closes
+        l: &Pair
+
+    impl Drop for Closes
+        drop(*self) = pooled.next = self.l.far.next
+    """
+
+@test("rbk: and what a destructor does as the frame leaves")
+rbk_drop()
+    rbk_refused(["val s: &Closes = Closes(l)", rbk_put, "println(s.l.far.word)"], rbk_closes)
+    rbk_runs(["val s: &Closes = Closes(l)", rbk_put, "println(s.l.far.word)", "near.next = null"], rbk_closes)
+    rbk_runs(["val s: &Closes = Closes(l)", rbk_put, "s.l = Pair(null, &second)"], rbk_closes)
+
+// -- read back out of storage a caller lent---------------------------------------------------------------
+
+// `link1` puts `&here` in `q.word`, answers `answer` of a node whose next is `q`, and does `between` before it does.
+private rbk_chain(answer: string, between: string = "q.word = null") -> string =
+    "struct Node\n    word: *int\n    next: *Node\n\nlink0(p: *Node) -> *int = p.next.word\n\n" +
+        "own(p: *Node) -> *int = p.word\n\nlink1(e: *int, q: *Node) -> *int\n    var here = 4\n    var b = Node(e, q)\n\n" +
+        s"    q.word = &here\n\n    val w = $answer\n\n    $between\n    w\n\nvar n = 3\nvar o = Node(&n, null)\n\n" +
+        "println(*link1(&n, &o))\n"
+
+@test("rbk: a local's address put in a caller's storage and read back through a local may not be returned")
+rbk_foreign_chain()
+    if xvr_no_library() then return
+
+    for answer in ["link0(&b)", "b.next.word", "q.word"]
+        val out = rbk_outcome(rbk_chain(answer))
+
+        assert_eq(out.1, -1, answer)
+        assert(out.0.index_of("is returned, but it holds the address of a local of 'link1'").is_some(), out.0)
+    end for
+end rbk_foreign_chain
+
+@test("rbk: what the caller handed in may be, whichever field it was in")
+rbk_foreign_own()
+    if xvr_no_library() then return
+
+    for answer in ["own(&b)", "b.word", "e"]
+        val out = rbk_outcome(rbk_chain(answer))
+
+        assert_eq(out.0, "3\n", answer)
+        assert_eq(out.1, 0)
+    end for
+end rbk_foreign_own

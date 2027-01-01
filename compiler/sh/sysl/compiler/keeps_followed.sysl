@@ -28,6 +28,7 @@ import sysl.container.{Map, map}
 private enum Seen
     SeenAny
     SeenPlain
+    SeenBool(yes: bool)
     SeenAt(thing: usize, way: Buf[int], owns: bool, from: Option[TExpr])
     SeenMade(parts: Buf[Seen])
 
@@ -151,25 +152,10 @@ private read_body(cx: &KeepsCx, faults: &KeepFaults, f: TFunc)
         end for
 
         run_body(r, m, f)
-        println(s"DBG ${f.name} unsure ${m.unsure} left ${r.left} ans ${if m.answer is Some(a) then dbg(a.0) else "-"}")
-        for (id, t) in m.things
-            println(s"DBG   $id ${type_show(t.ty)} d${t.depth} ${dbg(t.value)}")
 
         if !m.unsure then told(r, m, faults, f, said)
     end while
 end read_body
-
-private dbg(v: Seen) -> string = v match
-    SeenAny -> "?"
-    SeenPlain -> "."
-    SeenAt(t, way, owns, _) -> s"@$t+${way.len()}${if owns then "!" else ""}"
-    SeenMade(parts) ->
-        var out = "("
-
-        for p in parts
-            out = out + dbg(p) + " "
-
-        out + ")"
 
 // Whether a body puts the address of something in its own storage, or in an array that it holds a view of, in a place, a
 // value it makes, or a local.
@@ -439,7 +425,9 @@ private place_keys(place: TExpr) -> Map[string, bool]
                 out.put(s"f:${type_key(ty)}.", true)
                 at = r
             TDeref(_, ty) ->
-                out.put(s"f:${type_key(ty)}.", true)
+                // The whole of it, where no field of it was stepped into.
+                if out.is_empty() then out.put(s"f:${type_key(ty)}.", true)
+
                 return out
             _ -> return out
     end loop
@@ -526,7 +514,7 @@ private unseen_write(r: &Reader, key: string, holder: string) -> bool
 
     val u = unshown(r.cx)
     val keys = one_name(key)
-    var out = u.recast.has(holder)
+    var out = u.reread.has(holder)
 
     for (name, _) in u.hidden
         if !out && may_write(r.cx, name, keys) then out = true
@@ -720,6 +708,7 @@ end join_into_mem
 private joined(m: &Mem, a: Seen, b: Seen) -> Seen
     a match
         SeenPlain -> if b is SeenPlain then return a
+        SeenBool(x) -> if b is SeenBool(y) && x == y then return a
         SeenAt(t, way, owns, _) ->
             if b is SeenAt(u, other, owned, _) && t == u && owns == owned && same_way(way, other) then return a
         SeenMade(parts) ->
@@ -859,13 +848,23 @@ private leave_scope(r: &Reader, m: &Mem, from: usize, kept: Seen)
         m.scope.truncate(m.scope.len() - 1)
 
         if !r.drops.is_empty() && m.things.get(id) is Some(t)
-            let_go(r, m, t.value, kept)
+            if may_own(t.ty) then let_go(r, m, t.value, kept)
 
             if is_address(t.ty) then set_value(m, id, SeenAny)
     end while
 end leave_scope
 
 private is_address(t: Type) -> bool = pointee(t).is_some() || erased_trait(t).is_some()
+
+// Whether a value of a type may be what keeps an object alive.
+private may_own(t: Type) -> bool = underlying(t) match
+    Integer(_, _, _, _) | Floating(_, _, _) | Char | Bool | Unit | Ptr(_, _, _) -> false
+    Struct(d) ->
+        for f in d.fields
+            if may_own(f.1) then return true
+
+        false
+    _ -> true
 
 private let_go(r: &Reader, m: &Mem, v: Seen, kept: Seen)
     v match
@@ -898,7 +897,7 @@ private let_go(r: &Reader, m: &Mem, v: Seen, kept: Seen)
                     if call_body(r, m, f, args, id).is_none() then unfollow_drops(r, m)
                 None -> ()
 
-            let_go(r, m, m.things.get(id).unwrap().value, kept)
+            if may_own(t.unwrap().ty) then let_go(r, m, m.things.get(id).unwrap().value, kept)
         _ -> ()
 end let_go
 
@@ -973,6 +972,12 @@ private call_body(r: &Reader, m: &Mem, f: TFunc, args: Buf[Seen], at: usize) -> 
     val held = m.held
     val path_on = r.at
 
+    // A destructor is run once the body that let go of the object has its answer.
+    val answer = m.answer
+    val broke = m.broke
+
+    m.answer = None
+    m.broke = false
     r.depth += 1
     r.at = s"$path_on/$at"
     m.names = map()
@@ -995,8 +1000,8 @@ private call_body(r: &Reader, m: &Mem, f: TFunc, args: Buf[Seen], at: usize) -> 
     m.names = names
     m.scope = scope
     m.held = held
-    m.answer = None
-    m.broke = false
+    m.answer = answer
+    m.broke = broke
     Some(out)
 end call_body
 
@@ -1055,7 +1060,11 @@ private value_of(r: &Reader, m: &Mem, e: TExpr) -> Seen
     if gone(m) then return SeenAny
 
     *e.kind match
-        TIntLit(_, _) | TBoolLit(_) | TUnitLit | TNullLit(_) | TStrLit(_) | TFloatLit(_, _) -> SeenPlain
+        TBoolLit(b) -> SeenBool(b)
+        TUnary("!", x, _) -> value_of(r, m, x) match
+            SeenBool(b) -> SeenBool(!b)
+            _ -> SeenAny
+        TIntLit(_, _) | TUnitLit | TNullLit(_) | TStrLit(_) | TFloatLit(_, _) -> SeenPlain
         TLoad(_, ty) -> read_at(r, m, e, ty)
         TGlobal(_, ty, _) -> read_at(r, m, e, ty)
         TField(_, _, ty) -> read_at(r, m, e, ty)
@@ -1112,10 +1121,24 @@ private value_of(r: &Reader, m: &Mem, e: TExpr) -> Seen
             out
         TBlockExpr(b) -> run_block(r, m, b)
         TIf(cond, yes, no, _) ->
+            var all = true
+            var never = false
+
             for c in cond
-                c match
+                val of = c match
                     TCondTest(x) -> value_of(r, m, x)
-                    TCondIs(x, _, _) -> value_of(r, m, x)
+                    TCondIs(x, _, _) ->
+                        value_of(r, m, x)
+                        SeenAny
+
+                of match
+                    SeenBool(b) -> if !b then never = true
+                    _ -> all = false
+            end for
+
+            // A condition that is known, as of a flag the caller wrote out, leaves one way on.
+            if never then return if no is Some(x) then run_block(r, m, x) else SeenPlain
+            if all then return run_block(r, m, yes)
 
             branching(r, m, e, 2, (o, b) ->
                 if b == 0 then run_arm(r, o, yes, bound_in_cond(cond))
