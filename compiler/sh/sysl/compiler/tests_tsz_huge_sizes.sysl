@@ -1,0 +1,269 @@
+module sh.sysl.compiler
+
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.text.{replace_all, Search}
+
+// **A size past 32 bits is written out whole.** The emitter's copies and zeros of a large value
+// (`emit_large.sysl`) and the copies the body itself emits (`emit_memcpy`) count their bytes in 64
+// bits. Counted in an `int`, a struct of `2^32 + 70000` bytes was copied as its first 70000, and one
+// of `2^31 + 70000` as a negative length or as one LLVM value.
+//
+// Every program here is only lowered, never built or run: the storage it names is gigabytes.
+//
+// The axes and the cells skipped:
+// - **the size**: just over 2^31, just over 2^32, and an array of wide elements whose count fits an
+//   `int` where its bytes do not.
+// - **what is done with it**: assigned through a pointer, into a field, as a variant's payload,
+//   passed by value and copied by the callee, returned, zeroed, asked for `sizeof`, encoded and
+//   decoded as plain data.
+// - **the machine**: hosted and freestanding 64-bit. A 32-bit target holds no such type.
+
+private val tsz_types: string = raw"""
+    struct Neg
+        a: [1073741824]u8
+        b: [1073741824]u8
+        c: [70000]u8
+
+    struct Wide
+        a: [536870912]u64
+        b: [70000]u8
+
+    """
+
+private const NegBytes: string = "2147553648"
+private const WideBytes: string = "4295037296"
+
+private tsz_ir(body: string, target: Option[string] = None) -> string
+    val root = replace_all(make_temp_dir("sysl-tsz").unwrap(), "//", "/")
+
+    write_text(s"$root/main.sysl", tsz_types + body).unwrap()
+
+    val ir = emit_llvm_text(root, target) match
+        Err(why) -> s"did not compile: ${failure_text(why)}"
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    ir
+end tsz_ir
+
+private tsz_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    true
+end tsz_ready
+
+// The definition of the function `name`, its own lines only.
+private tsz_function(ir: string, name: string) -> string
+    var inside = false
+    var out = ""
+
+    for line in ir.lines()
+        if line.starts_with("define ") && line.contains(s"@$name$$$$sysl(") then inside = true
+
+        if inside
+            out += line + "\n"
+
+            if line == "}" then return out
+
+    out
+end tsz_function
+
+// Whether `text` moves one of the two types, or an array of one, as a single LLVM value.
+private tsz_moves_whole(text: string) -> bool =
+    text.contains("load %struct.Neg") || text.contains("load %struct.Wide") ||
+    text.contains("store %struct.Neg") || text.contains("store %struct.Wide") ||
+    text.contains("load [") || text.contains("store [")
+
+private tsz_copies(text: string, bytes: string) -> bool =
+    text.contains("call void @llvm.memcpy") && text.contains(s", i64 $bytes, i1 false)")
+
+@test("tsz: an assignment through a pointer copies all of a struct past 2^31 and past 2^32 bytes")
+tsz_assignment_copies_the_whole_struct()
+    if !tsz_ready() then return
+
+    val ir = tsz_ir(raw"""
+        neg(p: *Neg, q: *Neg)
+            *p = *q
+
+        wide(p: *Wide, q: *Wide)
+            *p = *q
+
+        main()
+            var p: *Neg = null
+            var w: *Wide = null
+
+            if sizeof(Neg) == 0
+                neg(p, p)
+                wide(w, w)
+        """)
+
+    for (name, bytes) in [("neg", NegBytes), ("wide", WideBytes)]
+        val f = tsz_function(ir, name)
+
+        assert(tsz_copies(f, bytes), f)
+        assert(!tsz_moves_whole(f), f)
+end tsz_assignment_copies_the_whole_struct
+
+@test("tsz: a field, an array of large elements and a variant's payload are copied whole")
+tsz_fields_arrays_and_payloads_are_copied_whole()
+    if !tsz_ready() then return
+
+    val ir = tsz_ir(raw"""
+        struct Holder
+            inner: Wide
+            n: int
+
+        enum Either
+            One(w: Wide)
+            Two
+
+        field(h: *Holder, q: *Wide)
+            h.inner = *q
+
+        array(p: *[3][1073741824]u8, q: *[3][1073741824]u8)
+            *p = *q
+
+        wrap(p: *Either, q: *Wide)
+            *p = One(*q)
+
+        main()
+            var h: *Holder = null
+            var x: *[3][1073741824]u8 = null
+            var en: *Either = null
+            var w: *Wide = null
+
+            if sizeof(Neg) == 0
+                field(h, w)
+                array(x, x)
+                wrap(en, w)
+        """)
+    val f = tsz_function(ir, "field")
+    val a = tsz_function(ir, "array")
+    val w = tsz_function(ir, "wrap")
+
+    assert(tsz_copies(f, WideBytes), f)
+    assert(tsz_copies(a, "3221225472"), a)
+    assert(tsz_copies(w, WideBytes), w)
+    // The enum holds its tag as well, eight bytes with the padding after it.
+    assert(tsz_copies(w, "4295037304"), w)
+
+    for text in [f, a, w]
+        assert(!tsz_moves_whole(text), text)
+end tsz_fields_arrays_and_payloads_are_copied_whole
+
+@test("tsz: a parameter the callee writes and a result are copied whole")
+tsz_parameters_and_results_are_copied_whole()
+    if !tsz_ready() then return
+
+    val ir = tsz_ir(raw"""
+        writes(b: Neg, n: int) -> u8
+            var out: u8 = 0
+
+            if n > 0
+                var c = b
+
+                c.a[n] = 1
+                out = c.a[0]
+
+            out
+
+        back(p: *Wide) -> Wide = *p
+
+        put(p: *Wide, q: *Wide)
+            *p = back(q)
+
+        main()
+            var p: *Neg = null
+            var w: *Wide = null
+
+            if sizeof(Neg) == 0
+                println(writes(*p, 1))
+                put(w, w)
+        """)
+    val f = tsz_function(ir, "writes")
+    val b = tsz_function(ir, "back")
+
+    assert(tsz_copies(f, NegBytes), f)
+    assert(tsz_copies(b, WideBytes), b)
+    // The slot the branch declares has its life marked at its whole size.
+    assert(f.contains(s"@llvm.lifetime.start.p0(i64 $NegBytes,"), f)
+    assert(!ir.contains("i64 -214"), "a negative length")
+end tsz_parameters_and_results_are_copied_whole
+
+@test("tsz: sizeof and a large zero name every byte, with a C library and without one")
+tsz_sizeof_and_zeros_name_every_byte()
+    if !tsz_ready() then return
+
+    val body = raw"""
+        struct Bytes
+            a: [1073741824][3]u8
+
+        fill(p: *[1073741824][3]u8)
+            var z: [1073741824][3]u8
+
+            *p = z
+
+        main()
+            var p: *[1073741824][3]u8 = null
+
+            println(sizeof(Neg), " ", sizeof(Wide))
+
+            if sizeof(Neg) == 0 then fill(p)
+        """
+    val hosted = tsz_ir(body)
+    val f = tsz_function(hosted, "fill")
+
+    assert(hosted.contains(s"i64 $NegBytes"), "sizeof past 2^31")
+    assert(hosted.contains(s"i64 $WideBytes"), "sizeof past 2^32")
+    assert(f.contains("i8 0, i64 3221225472, i1 false)"), f)
+    assert(tsz_copies(f, "3221225472"), f)
+
+    val bare = tsz_ir(raw"""
+        @export("fill")
+        fill(p: *[1073741824][3]u8)
+            var z: [1073741824][3]u8
+
+            *p = z
+        """, Some("aarch64-freestanding"))
+
+    // The zeros are a loop's, which runs to the last whole chunk of all of them.
+    assert(bare.contains(", 3221225472"), bare)
+    assert(!bare.contains("store [1073741824"), bare)
+end tsz_sizeof_and_zeros_name_every_byte
+
+@test("tsz: plain data past 2^32 bytes is measured, decoded and encoded whole")
+tsz_plain_data_is_decoded_and_encoded_whole()
+    if !tsz_ready() then return
+
+    val ir = tsz_ir(raw"""
+        import sysl.encoding.Plain
+
+        reads(bytes: []u8, p: *Wide)
+            Wide.decode(bytes) match
+                Some(w) -> *p = w
+                None -> ()
+
+        writes(w: *Wide, out: []u8) -> bool = w.encode(out)
+
+        main()
+            var w: *Wide = null
+            var some: [4]u8 = [0; 4]
+
+            if sizeof(Wide) == 0
+                reads(some[..], w)
+                println(writes(w, some[..]))
+        """)
+    val r = tsz_function(ir, "reads")
+    val w = tsz_function(ir, "writes")
+
+    assert(r.contains(s", $WideBytes\n"), r)
+    assert(tsz_copies(r, WideBytes), r)
+    assert(w.contains(s", $WideBytes\n"), w)
+    assert(tsz_copies(w, WideBytes), w)
+    assert(!tsz_moves_whole(w), w)
+end tsz_plain_data_is_decoded_and_encoded_whole
