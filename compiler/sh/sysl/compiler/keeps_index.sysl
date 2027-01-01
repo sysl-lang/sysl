@@ -1,0 +1,277 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+
+// **What a way holds, found by the node that made it.** A body that stores one address in many arms holds one keep
+// for each store at every place the address is moved on to, and every piece asks of each whether it is held there
+// already. Nearly every keep is told by its node (`same_site`), so a list of them is looked through by node: the
+// index says where in the list the keeps of one node are, and it is brought up to date with the list as it is asked.
+
+// Where in a list each node's keeps are: the last one of each slot, and for each the one before it there. The first
+// slot is that of the keeps no node made.
+struct SiteIndex
+    last: Buf[int] = buf()
+    before: Buf[int] = buf()
+end SiteIndex
+
+// A list no longer than this is read through.
+private val FewKeeps: usize = 16
+
+private slot_for(ix: &SiteIndex, site: usize) -> usize
+    if site == 0 then return 0
+
+    // A node is told by its address, whose low bits are all alike.
+    val mixed = (site >> 4) ^ (site >> 13)
+
+    1 + mixed % (ix.last.len() - 1)
+end slot_for
+
+// Brings the index up to a list of `n`, whose node at each position `site` says.
+private index_to(ix: &SiteIndex, n: usize, site: &Fn(usize) -> usize)
+    if ix.last.len() <= n
+        ix.last = buf()
+        ix.before = buf()
+
+        for i in 0..<n * 2 + 31
+            ix.last.push(-1)
+    end if
+
+    for i in ix.before.len()..<n
+        val at = slot_for(ix, site(i))
+
+        ix.before.push(ix.last[at])
+        ix.last[at] = int(i)
+    end for
+end index_to
+
+// The first position `is` holds of among those that may be a keep of the node `site`, or -1.
+private found_at(ix: &SiteIndex, n: usize, site: usize, is: &Fn(usize) -> bool) -> int
+    // One no node made is told by where it points, whatever made the other.
+    if site == 0
+        for i in 0..<n
+            if is(i) then return int(i)
+
+        return -1
+    end if
+
+    var i = ix.last[slot_for(ix, site)]
+
+    while i >= 0
+        if is(usize(i)) then return i
+
+        i = ix.before[usize(i)]
+    end while
+
+    i = ix.last[0]
+
+    while i >= 0
+        if is(usize(i)) then return i
+
+        i = ix.before[usize(i)]
+    end while
+
+    -1
+end found_at
+
+// How many keeps have been compared with another. Read by the test that holds the walks to a cost.
+private var compared: usize = 0
+
+keeps_compared() -> usize = compared
+
+private same_kept(a: KeptAt, b: KeptAt) -> bool
+    compared += 1
+    same_keep(a, b)
+end same_kept
+
+// Where `st` holds `k`, looked for at `from` first, or -1.
+where_held(st: &PathState, k: KeptAt, from: usize = 0) -> int
+    val n = st.pending.len()
+
+    if from < n && same_kept(st.pending[from], k) then return int(from)
+
+    if n <= FewKeeps
+        for i in 0..<n
+            if same_kept(st.pending[i], k) then return int(i)
+
+        return -1
+    end if
+
+    val ix = st.index.unwrap_or_else(() -> SiteIndex())
+
+    st.index = Some(ix)
+    index_to(ix, n, i -> st.pending[i].site)
+    found_at(ix, n, k.site, i -> same_kept(st.pending[i], k))
+end where_held
+
+// -- what is held together -------------------------------------------------------------------------------
+
+// Each box mark `st` holds.
+marks_on(st: &PathState) -> Buf[KeptAt]
+    if st.marks is Some(known)
+        if known.0 == st.held_stamp then return known.1
+    end if
+
+    val out: Buf[KeptAt] = buf()
+
+    for p in st.pending
+        if is_box_mark(p) then out.push(p)
+
+    st.marks = Some((st.held_stamp, out))
+    out
+end marks_on
+
+// What `st` holds together, written anew.
+together_now(st: &PathState, together: Buf[(KeptAt, KeptAt)])
+    st.together = together
+    st.met_shared = true
+    st.met_index = None
+    st.met_stamp = fresh_stamp()
+end together_now
+
+// Where `st` holds `mark` together with `address`, looked for at `from` first, or -1.
+where_met(st: &PathState, mark: KeptAt, address: KeptAt, from: usize = 0) -> int
+    val n = st.together.len()
+
+    if from < n && same_kept(st.together[from].1, address) && same_kept(st.together[from].0, mark) then return int(from)
+
+    if n <= FewKeeps
+        for i in 0..<n
+            if same_kept(st.together[i].1, address) && same_kept(st.together[i].0, mark) then return int(i)
+
+        return -1
+    end if
+
+    val ix = st.met_index.unwrap_or_else(() -> SiteIndex())
+
+    st.met_index = Some(ix)
+    index_to(ix, n, i -> st.together[i].1.site)
+    found_at(ix, n, address.site, i -> same_kept(st.together[i].1, address) && same_kept(st.together[i].0, mark))
+end where_met
+
+private add_met(st: &PathState, mark: KeptAt, address: KeptAt)
+    if where_met(st, mark, address) >= 0 then return
+
+    if st.met_shared
+        val own: Buf[(KeptAt, KeptAt)] = buf()
+
+        for item in st.together
+            own.push(item)
+
+        st.together = own
+        st.met_shared = false
+    end if
+
+    st.together.push((mark, address))
+    st.met_stamp = fresh_stamp()
+end add_met
+
+// Adds what the keep `k`, just made on the way `st` is of, is met with. A box moved out of what held it (`from`) is
+// met with what it was there, and no more.
+meet(st: &PathState, k: KeptAt, from: Option[KeptAt])
+    if from is Some(was)
+        if where_held(st, was) >= 0
+            val before = st.together
+            val n = before.len()
+
+            for i in 0..<n
+                if same_keep(before[i].0, was) then add_met(st, k, before[i].1)
+
+            return
+        end if
+    end if
+
+    if is_box_mark(k)
+        val name = marked_box(k)
+
+        for p in st.pending
+            if !is_box_mark(p) && in_box(p, name) then add_met(st, k, p)
+    else
+        for p in marks_on(st)
+            if in_box(k, marked_box(p)) then add_met(st, p, k)
+    end if
+end meet
+
+// Adds to `out` what the way `b` holds together.
+join_met(out: &PathState, b: &PathState)
+    if out.met_stamp == b.met_stamp then return
+
+    var from: usize = 0
+
+    for item in b.together
+        val at = where_met(out, item.0, item.1, from)
+
+        if at >= 0 then from = usize(at) + 1 else add_met(out, item.0, item.1)
+    end for
+end join_met
+
+same_met(a: &PathState, b: &PathState) -> bool
+    if a.met_stamp == b.met_stamp then return true
+    if a.together.len() != b.together.len() then return false
+
+    var from: usize = 0
+
+    for item in a.together
+        val at = where_met(b, item.0, item.1, from)
+
+        if at < 0 then return false
+
+        from = usize(at) + 1
+    end for
+
+    true
+end same_met
+
+// Which of the marks `st` holds (`marks_on`) each thing it holds is together with, a bit for each; none where there
+// are more marks than bits, or something no node made, which may be told for more than one of the others.
+met_marks(st: &PathState) -> Option[Buf[u64]]
+    val marks = marks_on(st)
+
+    if marks.len() > 64 then return None
+
+    var out: Buf[u64] = buf()
+
+    for p in st.pending
+        if p.site == 0 && !st.together.is_empty() then return None
+
+        out.push(0)
+    end for
+
+    var from: usize = 0
+
+    for item in st.together
+        val at = where_held(st, item.1, from)
+
+        if at < 0 then continue
+
+        from = usize(at) + 1
+
+        for j in 0..<marks.len()
+            if same_keep(marks[j], item.0) then out[usize(at)] = out[usize(at)] | (u64(1) << j)
+    end for
+
+    Some(out)
+end met_marks
+
+// -- what a piece has done already ------------------------------------------------------------------------
+
+// What a piece does and holds so far, by node (`keeps_moved.sysl`'s `put_on`).
+struct PieceIndex
+    evs: &SiteIndex = SiteIndex()
+    held: &SiteIndex = SiteIndex()
+end PieceIndex
+
+// Whether one of the piece's own calls and stores put `k` somewhere already.
+holds_move(ix: &PieceIndex, held: Buf[(KeptAt, int)], k: KeptAt) -> bool
+    index_to(ix.held, held.len(), i -> held[i].0.site)
+    found_at(ix.held, held.len(), k.site, i -> held[i].1 >= 0 && same_kept(held[i].0, k)) >= 0
+end holds_move
+
+holds_event(ix: &PieceIndex, evs: &EvBuf, k: KeptAt) -> bool
+    index_to(ix.evs, evs.items.len(), i -> evs.items[i].site)
+    found_at(ix.evs, evs.items.len(), k.site, i -> is_event(evs.items[i], k)) >= 0
+end holds_event
+
+private is_event(ev: FlowEv, k: KeptAt) -> bool
+    compared += 1
+    !ev.clear && ev.loc == k.loc && same_keep(kept_at(ev, ev.loc), k)
+end is_event

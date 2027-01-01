@@ -247,6 +247,9 @@ struct KeepsCx
     // What is asked about objects that module variables hold as well as locals (`keeps_parked.sysl`).
     parked: &ParkedAt = ParkedAt()
 
+    // Whether each body asked may store an address behind a pointer (`keeps_slots.sysl`'s `stores_behind`).
+    behind: Map[string, bool] = map()
+
     find(&self, name: string) -> Option[TFunc] = self.index.get(name) match
         Some(i) -> Some(self.funcs[i])
         None -> self.named.aliased.get(name) match
@@ -940,10 +943,10 @@ private val OwnMark = "|"
 
 private field_of(path: string) -> string = path.index_of(OwnMark) match
     Some(at) -> path[0..<at]
-    None -> path
+    None -> without_slots(path)
 
 private own_of(path: string) -> string = path.index_of(OwnMark) match
-    Some(at) -> path[at + OwnMark.bytes.len..<path.bytes.len]
+    Some(at) -> without_slots(path[at + OwnMark.bytes.len..<path.bytes.len])
     None -> ""
 
 private with_own(field: string, own: string) -> string = if own == "" then field else field + OwnMark + own
@@ -1081,7 +1084,7 @@ read_answers_of(cx: &KeepsCx, name: string, i: usize, steps: int, failing: bool 
 // takes it): a closure body answering what it reads along one capture's field of its environment
 // answers that capture, and not the others (`captures_answered`).
 read_answers_path_of(cx: &KeepsCx, name: string, i: usize, steps: int, path: string) -> bool =
-    if reads_past(cx, name, i, steps) then through_answers_of(cx, name, i)
+    if reads_past(cx, name, i, steps) then summary(cx, name, i, through_answers_asked(slots_of(path))).kept
     else if path == "" then read_answers_of(cx, name, i, steps)
     else summary(cx, name, i, s"$ReadAnswersQ$steps<$path>").kept
 
@@ -2856,6 +2859,13 @@ struct Track
     // what `p` points at. `""` is the local whole.
     addressed: Buf[(string, string, int)] = buf()
 
+    // The fields that what is followed sits in, where the question names them (`keeps_slots.sysl`): what is read out of
+    // any other is not followed. The locals that are given nothing but what the parameter leads to, and the names bound
+    // by more than one declaration and its stores, once asked.
+    slots: string = ""
+    straight: Map[string, bool] = map()
+    apart: Option[Buf[string]] = None
+
     holds(self, name: string) -> bool = holds_string(if self.named then self.direct else self.held, name)
 
     // Whether a local holds what is tracked at the piece being asked.
@@ -2889,6 +2899,7 @@ private track_along(cx: &KeepsCx, f: TFunc, i: usize, raw: bool, through: bool, 
         t.param = f.params[i].0
     end if
 
+    t.slots = slots_of(path)
     track_locals(t, f.body)
     t
 end track_along
@@ -5015,7 +5026,8 @@ private steps_afresh(t: &Track, e: TExpr, out: *Buf[int], depth: int)
 
             if carries(t, place) then push_step(out, t.steps - 1)
         TDeref(x, _) -> steps_on(t, x, out, depth)
-        TField(r, _, _) -> if path_ok(t, e) && !in_other_field(t, e) then part_steps(t, e, r, out, depth)
+        TField(r, _, _) ->
+            if path_ok(t, e) && !in_other_field(t, e) && !in_other_slot(t, e) then part_steps(t, e, r, out, depth)
         TIndex(r, _, _) -> texpr_type(r) match
             Array(_, _, _) -> if path_ok(t, e) && !in_other_field(t, e) then part_steps(t, e, r, out, depth)
             _ -> steps_on(t, r, out, depth)
@@ -5330,7 +5342,8 @@ private first_path(t: &Track, e: TExpr) -> Option[string]
     None
 end first_path
 
-private param_load(t: &Track, x: TExpr) -> bool = *x.kind match
+// Whether `x` is the parameter, in a body that never rebinds, writes or takes the address of it.
+param_load(t: &Track, x: TExpr) -> bool = *x.kind match
     TLoad(n, _) -> t.param != "" && n == t.param && !t.org.unstable.has(n) && t.org.binders.get(n).unwrap_or(0) == 0 &&
         !holds_ref(t.refs, n)
     _ -> false
@@ -5369,7 +5382,8 @@ end path_within
 // about `.inner.bus`, asks the callee about `.bus`); every field otherwise.
 //
 // Where the argument is an object whose type is known, the question says that too (`OwnMark`).
-private hand_path(t: &Track, arg: TExpr, left: int) -> string = with_own(hand_field(t, arg, left), own_type(t, arg))
+private hand_path(t: &Track, arg: TExpr, left: int) -> string =
+    with_slots(with_own(hand_field(t, arg, left), own_type(t, arg)), slots_handed(t, arg))
 
 // **The fields a callee handed `arg` is asked about**, where the callee is to read `left` steps through it: the
 // one the walk asks about, where the argument leads straight there (`hand_path`), and otherwise the fields of
@@ -5381,14 +5395,15 @@ private hand_paths(t: &Track, arg: TExpr, left: int) -> Buf[string]
     var out: Buf[string] = buf()
     val own = own_type(t, arg)
     val field = hand_field(t, arg, left)
+    val slots = slots_handed(t, arg)
 
     if field != ""
-        out.push(with_own(field, own))
+        out.push(with_slots(with_own(field, own), slots))
         return out
     end if
 
     for f in fields_reached(t, arg, 0)
-        out.push(with_own(f, own))
+        out.push(with_slots(with_own(f, own), slots))
 
     out
 end hand_paths
@@ -6053,18 +6068,11 @@ end track_locals
 // declared by exactly one `var` or `val` and bound by nothing else -- no pattern, no loop variable, no
 // `ref` -- so that whatever binds the name anew is a declaration or a store the walk sees as one.
 private copy_locals(t: &Track) -> Buf[string]
-    val others: &Binders = Binders(buf(), buf())
-
-    walk_block_stmts(t.func.body, TWalk(false, e -> other_binders(t, e, others), w -> (), s -> s match
-        TRefDecl(n, _, place) ->
-            others.names.push(n)
-            held_address(t, place, others)
-        _ -> ()))
-
+    val others = names_bound_apart(t)
     var out: Buf[string] = buf()
 
     for n in t.held
-        if holds_string(others.names, n) || holds_string(out, n) then continue
+        if holds_string(others, n) || holds_string(out, n) then continue
 
         var decls = 0
 
@@ -6076,6 +6084,22 @@ private copy_locals(t: &Track) -> Buf[string]
 
     out
 end copy_locals
+
+// The names bound by something other than a declaration or a store, or whose address is held.
+names_bound_apart(t: &Track) -> Buf[string]
+    if t.apart is Some(known) then return known
+
+    val others: &Binders = Binders(buf(), buf())
+
+    walk_block_stmts(t.func.body, TWalk(false, e -> other_binders(t, e, others), w -> (), s -> s match
+        TRefDecl(n, _, place) ->
+            others.names.push(n)
+            held_address(t, place, others)
+        _ -> ()))
+
+    t.apart = Some(others.names)
+    others.names
+end names_bound_apart
 
 // The names bound some other way than one declaration, and the addresses of locals handed straight to
 // a callee that does not keep them (`lent`, by node).
@@ -6685,7 +6709,8 @@ private carries_afresh(t: &Track, e: TExpr) -> bool = *e.kind match
     // body. A field read through a pointer is somebody else's storage -- but one read out of a box
     // that carries it is the box's own, and for a walk of what is read through a parameter, anything
     // read through what carries it is what is followed.
-    TField(r, _, ty) -> may_hold_pointer(t.cx, ty) && path_ok(t, e) && carries(t, r) && !in_other_field(t, e)
+    TField(r, _, ty) ->
+        may_hold_pointer(t.cx, ty) && path_ok(t, e) && !in_other_slot(t, e) && carries(t, r) && !in_other_field(t, e)
     TDeref(x, ty) ->
         may_hold_pointer(t.cx, ty) &&
             (steps_in(t, x) || boxed(texpr_type(x)) || at_the_value(t, x) || vessel_slot(t, x)) && carries(t, x)
@@ -7705,6 +7730,13 @@ struct FrameTrack
     // Where each call lands, by its node (`call_landing`).
     landings: Map[usize, &CallLanding] = map()
 
+    // Every parameter and local with the type it is declared with, whether the body reads an address as something else
+    // (`recasts`), and whether an address of this frame's may be in storage no point names, once asked
+    // (`keeps_slots.sysl`).
+    kinds: Buf[(string, Type)] = buf()
+    recast: bool = false
+    parks: Option[bool] = None
+
     // Whether a closure that borrows its views is read as holding them (`lent_core`): not where it is handed
     // to a scope the frame does not own, which `scope_view` and `lend_of` judge.
     lends: bool = true
@@ -7914,11 +7946,13 @@ frame_track(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool, viewed: bo
                                      buf(), buf(), buf(), false, None, buf(), buf(), false, buf(), buf())
 
     ft.viewed = viewed
+    ft.kinds.extend(f.params[..])
 
     walk_block_stmts(f.body, stmt_walk(false, s -> s match
         TRefDecl(n, _, place) -> ft.refs.push((n, place))
         TVarDecl(n, ty, init, _) ->
             ft.local_types.push((n, type_show(ty)))
+            ft.kinds.push((n, ty))
             ft.decls.push((n, init))
 
             if may_hold_pointer(cx, ty) && stable_name(org, n) != "" then ft.inits.push((n, init))
@@ -7928,6 +7962,7 @@ frame_track(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool, viewed: bo
         val points = TWalk(false, e -> note_point_expr(ft, e), w -> note_point_store(ft, w.place, w.value), s -> s match
             TVarDecl(n, ty, init, _) ->
                 if holds_address(ft, ty) then note_value(ft, n, "", init) else ft.flat.push(n)
+            TAsm(_, _, _, _) -> ft.recast = true
             _ -> ())
 
         walk_block_stmts(f.body, with_effects(cx.drops, true, points))
@@ -9714,7 +9749,16 @@ private frame_read_locs(ft: &FrameTrack, name: string, j: usize, arg: TExpr) -> 
     val own = made_type(ft.org, arg)
 
     for r in read_cores_along(ft, arg)
-        for item in read_path_of(ft.cx, name, j, r.0, with_own(r.2, own)).locs
+        var lets = read_path_of(ft.cx, name, j, r.0, with_own(r.2, own)).locs
+
+        // Asked again with the fields the address sits in (`keeps_slots.sysl`).
+        if !lets.is_empty()
+            val named = slots_holding(ft, name, arg, r.1)
+
+            if named != "" then lets = read_path_of(ft.cx, name, j, r.0, with_slots(with_own(r.2, own), named)).locs
+        end if
+
+        for item in lets
             if !(closed && stays_reached(item, j)) && !(held && moved_within(item.loc, j) && is_point(ft, r.1))
                 out.push((name, item, r.1))
 
@@ -10118,7 +10162,14 @@ private answer_core(ft: &FrameTrack, name: string, args: Buf[TExpr], ty: Type, f
 
         for r in read_cores_along(ft, args[i])
             if read_answers_of(ft.cx, name, i, r.0, failing) &&
-               (failing || read_answers_path_of(ft.cx, name, i, r.0, with_own(r.2, own))) then return Some(r.1)
+               (failing || read_answers_path_of(ft.cx, name, i, r.0, with_own(r.2, own)))
+                // Asked again with the fields the address sits in (`keeps_slots.sysl`).
+                val named = if failing then "" else slots_holding(ft, name, args[i], r.1)
+
+                if named == "" || read_answers_path_of(ft.cx, name, i, r.0, with_slots(with_own(r.2, own), named))
+                    return Some(r.1)
+                end if
+            end if
     end for
 
     None
@@ -10669,6 +10720,8 @@ element_step(path: string) -> string = if path.ends_with("#") then path else s"$
 // names, a loop's, and storage made in place -- a value whose address is taken, a box, a view's
 // elements -- named by where it is written (`made_point`).
 private note_point_expr(ft: &FrameTrack, e: TExpr)
+    if recasts(e) then ft.recast = true
+
     *e.kind match
         TStore(place, v, _, _) -> note_point_store(ft, place, v)
         TCall(_, _, _, _) -> ft.calls.push(e)
@@ -11011,7 +11064,7 @@ end view_points
 
 // The storage an address taken of a place is: a local's own (as the refusal says it), what a pointer
 // the place is reached through points at, or module storage.
-private place_points(ft: &FrameTrack, place: TExpr, out: *Buf[(string, string)], depth: int)
+place_points(ft: &FrameTrack, place: TExpr, out: *Buf[(string, string)], depth: int)
     local_root(ft.refs, place) match
         Some(n) ->
             push_point(out, (n, frame_place(ft, place).unwrap_or(s"the address of a local of '${ft.owner}'")))

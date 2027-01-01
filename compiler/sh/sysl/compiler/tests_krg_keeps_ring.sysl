@@ -1,0 +1,242 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.buf
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.replace_all
+
+// Two locals that hold each other's address are a ring, and a callee handed one of them is asked which field it
+// answers out of (`keeps_slots.sysl`): `p.next.word` is what was put in `.word`, and is the frame's own only where the
+// frame put it there. Then what it costs to follow many stores at the same places (`keeps_index.sysl`).
+
+private krg_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-krg").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end krg_outcome
+
+// `callee` answers what the caller handed in, out of a ring of two nodes that `before` and `after` may have put
+// something else in: before the ring is closed, and after.
+private krg_ring(callee: string, before: string = "", after: string = "") -> string =
+    "import sysl.raw.ptr_cast\n\nstruct Node\n    word: *int\n    next: *Node\n    n: int = 0\nend Node\n\n" + callee +
+        "\n\nlink1(e: *int) -> *int\n    var here = 4\n    var a = Node(e, null)\n    var b = Node(e, &a)\n\n" + before +
+        "\n    a.next = &b\n" + after + "\n    link0(&b)\nend link1\n\nvar n = 3\n\nprintln(*link1(&n))\n"
+
+private const krg_word: string = "link0(p: *Node) -> *int = p.next.word"
+
+private krg_runs(text: string)
+    if xvr_no_library() then return
+
+    val out = krg_outcome(text)
+
+    assert_eq(out.0, "3\n", text)
+    assert_eq(out.1, 0)
+end krg_runs
+
+private krg_refused(text: string, said: string = "'link0(&b)' is returned, but it holds the address of a local of 'link1'")
+    if xvr_no_library() then return
+
+    val out = krg_outcome(text)
+
+    assert_eq(out.1, -1, text)
+    assert(out.0.index_of(said).is_some(), out.0)
+end krg_refused
+
+// -- a ring whose callee answers what was handed in -------------------------------------------------------
+
+@test("krg: what a callee reads out of a ring of locals, in a field no local's address is in, may be returned")
+krg_plain()
+    krg_runs(krg_ring(krg_word))
+
+@test("krg: however far round the ring the callee goes, and by whatever local of its own")
+krg_ways_round()
+    krg_runs(krg_ring("link0(p: *Node) -> *int = p.next.next.next.next.next.word"))
+    krg_runs(krg_ring("link0(p: *Node) -> *int = if p.next == null then p.word else p.next.next.word"))
+    krg_runs(krg_ring("link0(p: *Node) -> *int\n    val q = p.next\n\n    q.next.word"))
+    krg_runs(krg_ring("link0(p: *Node) -> *int\n    var q = p\n\n    for i in 0..<3 do q = q.next\n\n    q.word"))
+end krg_ways_round
+
+@test("krg: a callee that hands the ring on is asked with it")
+krg_handed_on()
+    krg_runs(krg_ring("sub(p: *Node) -> *int = p.word\n\nlink0(p: *Node) -> *int = sub(p.next)"))
+    krg_runs(krg_ring("deep(p: *Node, k: int) -> *int = if k == 0 then p.word else deep(p.next, k - 1)\n\n" +
+                      "link0(p: *Node) -> *int = deep(p, 3)"))
+end krg_handed_on
+
+@test("krg: a local that holds its own address, and a ring of three")
+krg_other_rings()
+    val head = "struct Node\n    word: *int\n    next: *Node\n\nlink0(p: *Node) -> *int = p.next.next.word\n\n" +
+        "link1(e: *int) -> *int\n"
+    val tail = "\nvar n = 3\n\nprintln(*link1(&n))\n"
+
+    krg_runs(head + "    var a = Node(e, null)\n\n    a.next = &a\n    link0(&a)\n" + tail)
+    krg_runs(head + "    var a = Node(e, null)\n    var b = Node(e, &a)\n    var c = Node(e, &b)\n\n" +
+             "    a.next = &c\n    link0(&c)\n" + tail)
+end krg_other_rings
+
+@test("krg: a local's address in one field is no part of what is read out of another")
+krg_other_field()
+    krg_runs("struct Node\n    word: *int\n    other: *int\n    next: *Node\nend Node\n\n" +
+             "link0(p: *Node) -> *int = p.next.word\n\nlink1(e: *int) -> *int\n    var here = 4\n" +
+             "    var a = Node(e, &here, null)\n    var b = Node(e, e, &a)\n\n    a.next = &b\n    link0(&b)\n\n" +
+             "var n = 3\n\nprintln(*link1(&n))\n")
+
+@test("krg: a ring of a generic struct")
+krg_generic()
+    val text = "struct Link[T]\n    item: *T\n    next: *Link[T]\n\nbeyond[T](p: *Link[T]) -> *T = p.next.item\n\n" +
+        "link1(e: *int) -> *int\n    var here = 4\n    var a = Link[int](e, null)\n    var b = Link[int](e, &a)\n\n" +
+        "    a.next = &b\n    a.item = WHAT\n    beyond(&b)\n\nvar n = 3\n\nprintln(*link1(&n))\n"
+
+    krg_runs(replace_all(text, "WHAT", "e"))
+    krg_refused(replace_all(text, "WHAT", "&here"), "'beyond(&b)' is returned, but it holds the address of a local")
+end krg_generic
+
+// -- a ring the callee reads one of the frame's own addresses out of --------------------------------------
+
+@test("krg: a node of the ring is the frame's, and so is the address of a field of one")
+krg_node_itself()
+    krg_refused(krg_ring("link0(p: *Node) -> *int = &p.next.n"))
+    krg_refused(krg_ring("link0(p: *Node) -> *int = if p.n == 7 then p.next.word else &p.next.n"))
+    krg_refused(krg_ring("link0(p: *Node) -> *int = *ptr_cast[**int](&p.next.next)"))
+end krg_node_itself
+
+@test("krg: a local's address put in the field that is read is refused, by whatever way it is put there")
+krg_put_there()
+    krg_refused(krg_ring(krg_word, "", "    a.word = &here\n"))
+    krg_refused(krg_ring(krg_word, "    var c = Node(&here, &b)\n", "    a = c\n"))
+    krg_refused(krg_ring(krg_word, "    var c = Node(&here, &b)\n    val q = &c\n", "    a = *q\n"))
+    krg_refused(krg_ring(krg_word, "", "    val p = &a\n\n    p.word = &here\n"))
+    krg_refused(krg_ring(krg_word, "", "    val w = &a.word\n\n    *w = &here\n"))
+    krg_refused(krg_ring(krg_word, "", "    a.word = &b.n\n"))
+end krg_put_there
+
+@test("krg: one a callee puts there")
+krg_callee_puts()
+    krg_refused(krg_ring("set(p: *Node, x: *int) = p.word = x\n\n" + krg_word, "", "    set(&a, &here)\n"))
+    krg_refused(krg_ring("put(w: **int, x: *int) = *w = x\n\n" + krg_word, "", "    put(&a.word, &here)\n"))
+    krg_refused(krg_ring("fill(p: *Node, x: *int) = p.next.word = x\n\n" + krg_word, "", "    fill(&b, &here)\n"))
+end krg_callee_puts
+
+@test("krg: one a closure puts there, run by the callee it is handed to")
+krg_closure_puts()
+    krg_refused(krg_ring("twice(f: () -> unit)\n    f()\n    f()\nend twice\n\n" + krg_word, "",
+                         "    val p = &a\n    val x = &here\n\n    twice(() -> p.word = x)\n"))
+
+@test("krg: one copied there byte by byte, in a callee or in the frame itself")
+krg_bytes_put()
+    val each = "for i in 0..<8 do d[i] = s[i]\n"
+
+    krg_refused(krg_ring("copy_bytes(d: *u8, s: *u8)\n    " + each + "\n" + krg_word, "    var x = &here\n",
+                         "    copy_bytes(ptr_cast[*u8](&a.word), ptr_cast[*u8](&x))\n"))
+    krg_refused(krg_ring("put(p: *Node, x: **int)\n    val d = ptr_cast[*u8](&p.word)\n    val s = ptr_cast[*u8](x)\n\n    " +
+                         each + "end put\n\n" + krg_word, "    var x = &here\n", "    put(&a, &x)\n"))
+    krg_refused(krg_ring(krg_word, "    var x = &here\n",
+                         "    val d = ptr_cast[*u8](&a.word)\n    val s = ptr_cast[*u8](&x)\n\n    " + each))
+    krg_refused(krg_ring(krg_word, "", "    *ptr_cast[*usize](&a.word) = usize(&here)\n"))
+    krg_refused(krg_ring("same(x: *int) -> *int = ptr_cast[*int](usize(x))\n\n" + krg_word, "",
+                         "    a.word = same(&here)\n"))
+end krg_bytes_put
+
+@test("krg: a callee that moves one field's address into another before it reads it")
+krg_callee_moves()
+    val text = "struct Node\n    word: *int\n    other: *int\n    next: *Node\nend Node\n\nCALLEE\n\n" +
+        "link1(e: *int) -> *int\n    var here = 4\n    var a = Node(e, &here, null)\n    var b = Node(e, e, &a)\n\n" +
+        "    a.next = &b\n    link0(&b)\n\nvar n = 3\n\nprintln(*link1(&n))\n"
+
+    krg_refused(replace_all(text, "CALLEE", "link0(p: *Node) -> *int\n    p.next.word = p.next.other\n    p.next.word"))
+    krg_refused(replace_all(text, "CALLEE", "shift(p: *Node) = p.word = p.other\n\nlink0(p: *Node) -> *int\n" +
+                             "    shift(p.next)\n    p.next.word"))
+    krg_refused(replace_all(text, "CALLEE", "link0(p: *Node) -> *int\n    var c = Node(p.next.other, p.next.word, null)\n" +
+                             "    var q = p\n\n    q = &c\n    q.word"))
+    krg_refused(replace_all(text, "CALLEE", "link0(p: *Node) -> *int = p.next.other"))
+end krg_callee_moves
+
+@test("krg: a ring whose callee lets a node of it out of the call")
+krg_let_out()
+    krg_refused(krg_ring("var kept: *Node = null\n\nlink0(p: *Node) -> *int\n    kept = p.next\n    p.word"),
+                "'link0' lets what it reads through its parameter 'p' outlive the call")
+
+@test("krg: a field of the same name in a struct of another type")
+krg_mixed()
+    krg_refused("struct Leaf\n    word: *int\n    back: *Node\nend Leaf\n\nstruct Node\n    word: *int\n    next: *Leaf\n" +
+                "end Node\n\nlink0(p: *Node) -> *int = p.next.word\n\nlink1(e: *int) -> *int\n    var here = 4\n" +
+                "    var a = Leaf(&here, null)\n    var b = Node(e, &a)\n\n    a.back = &b\n    link0(&b)\n\n" +
+                "var n = 3\n\nprintln(*link1(&n))\n")
+
+// -- what following many stores costs --------------------------------------------------------------------
+
+// `6 * k` stores, each under a condition of its own, that move what four places of two boxes hold between them.
+// `far` is what the second box begins with.
+private krg_wide(k: int, far: string) -> string
+    "struct Head\n    next: *Head\n    word: usize\n\nstruct Pair\n    near: *Head\n    far: *Head\n\n" +
+        "var pooled: Head = Head(null, 1)\n\nrun(c: int)\n    var home: []Head = [Head(null, 3), Head(null, 4)]\n" +
+        s"    var a = Head(null, 5)\n    val l: &Pair = Pair(&a, &a)\n    val m: &Pair = Pair(&a, $far)\n\n" +
+        krg_swaps(k, "l.near", "m.far") + krg_swaps(k, "l.far", "m.near") + krg_swaps(k, "l.far", "l.near") +
+        "    l.far.next = &home[0]\n    println(l.far.next.word)\nend run\n\nvar turn = 5\n\nrun(turn)\n"
+end krg_wide
+
+private krg_swaps(k: int, x: string, y: string) -> string
+    var out = ""
+
+    for i in 1..k
+        out = out + s"    if c > $i then $x = $y\n    if c < $i then $y = $x\n"
+
+    out
+end krg_swaps
+
+private krg_compared(text: string) -> usize
+    // Nothing of the library is read here, 'println' among it.
+    val done = typed_of(replace_all(text, "    println(l.far.next.word)\n", ""))
+
+    assert(done.reported.is_empty(), if done.reported.is_empty() then "" else done.reported[0].diag.message)
+
+    val fx = fpa_analyze(done.an, done.funcs)
+    val before = keeps_compared()
+
+    check_keeps(done.an, done.funcs, reached_vtables(done.an), buf(), fx)
+    keeps_compared() - before
+end krg_compared
+
+@test("krg: following stores at the same places costs no more than the square of how many there are")
+krg_cost()
+    val some = krg_compared(krg_wide(12, "&a"))
+    val twice = krg_compared(krg_wide(24, "&a"))
+
+    assert(some > 0)
+
+    // Twice the stores are twice the pieces, and twice what each holds: four times, and it was eight.
+    assert(twice <= some * 5, s"$some keeps compared for 72 stores, $twice for 144")
+end krg_cost
+
+@test("krg: many stores at the same places run where they stay in the frame, and are refused where one may not")
+krg_wide_verdicts()
+    krg_outcome_is(krg_wide(6, "&a"), "3\n")
+    krg_refused(krg_wide(6, "&pooled"), "'&home[0]' is the address of an array literal in 'run', and it is stored in " +
+                "'l.far.next', which 'run' cannot show is its own storage")
+end krg_wide_verdicts
+
+private krg_outcome_is(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = krg_outcome(text)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end krg_outcome_is

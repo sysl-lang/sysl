@@ -1,0 +1,437 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **Which fields hold the address a callee is asked about** (`reference/memory.md § A borrowed pointer cannot
+// escape`). Two locals that hold each other's address are a ring: whatever a callee reads through one of them, at any
+// depth, may be the address of the other, as far as depth tells (`read_cores`). `p.next.word` is not, where the
+// addresses sit in `.next` alone: what `.word` holds was put there, and is somebody else's.
+//
+// So a question a frame would refuse by is asked once more, naming the fields its address sits in, and the callee's
+// walk does not follow what it reads out of another field -- **where that is certain**:
+//
+// - every value the callee can reach through the argument is at a field the frame's own walk knows (`FrameTrack.fields`),
+//   of a local of exactly the type each pointer to it says, so that one type's fields are never read as another's;
+// - the frame has put no address of its own in storage it did not make, where no point says it is (`parked_outside`);
+// - the callee, and whatever it calls, stores nothing behind a pointer, so that each field holds what it did
+//   (`stores_behind`);
+// - the field is read by a chain of plain pointers from the parameter itself (`straight_place`), and holds a pointer
+//   to something that holds none, so that nothing further in is reached by way of it.
+//
+// Where any of that is not known, nothing is named, and the first answer stands.
+
+// What stands before each field a question names (`#1<.next|Node\u{2}Node.next>`).
+val SlotMark = "\u{2}"
+
+// A question's path with the fields named besides.
+with_slots(path: string, slots: string) -> string = path + slots
+
+slots_of(path: string) -> string = path.index_of(SlotMark) match
+    Some(at) -> path[at..<path.bytes.len]
+    None -> ""
+
+without_slots(path: string) -> string = path.index_of(SlotMark) match
+    Some(at) -> path[0..<at]
+    None -> path
+
+private slot_named(slots: string, s: string) -> bool = (slots + SlotMark).index_of(SlotMark + s + SlotMark).is_some()
+
+// -- the callee's walk ------------------------------------------------------------------------------------
+
+// Whether `e` is read out of a field that is none of those the question names, and leads to none of them.
+in_other_slot(t: &Track, e: TExpr) -> bool = t.slots != "" && (*e.kind match
+    TField(r, i, ty) ->
+        points_to_plain(t.cx, ty) && (slot_name(texpr_type(r), i) match
+            Some(s) -> !slot_named(t.slots, s) && straight_place(t, r)
+            None -> false)
+    _ -> false)
+
+// A pointer to something that holds no address.
+private points_to_plain(cx: &KeepsCx, ty: Type) -> bool = underlying(ty) match
+    Ptr(at, _, _) ->
+        var seen: Buf[string] = buf()
+
+        read_depth(cx, *at, &seen, 0) == 0 && !may_hold_pointer(cx, *at)
+    _ -> false
+
+// A field of a struct by the struct it is a field of, and none in a union, whose fields are one storage.
+private slot_name(ty: Type, i: int) -> Option[string] = underlying(ty) match
+    Struct(d) ->
+        if d.union_layout || i < 0 || usize(i) >= d.fields.len() then None
+        else Some(s"${type_show(underlying(ty))}.${d.fields[usize(i)].0}")
+    _ -> None
+
+// The fields a callee handed `arg` is asked about: this walk's own, where `arg` leads to the same storage.
+slots_handed(t: &Track, arg: TExpr) -> string = if t.slots != "" && straight_pointer(t, arg) then t.slots else ""
+
+// Whether a place is in what the parameter leads to, by fields and plain pointers alone, nothing on the way being read
+// as any other type.
+private straight_place(t: &Track, place: TExpr) -> bool = *place.kind match
+    TDeref(x, _) -> is_plain_pointer(texpr_type(x)) && straight_pointer(t, x)
+    TField(r, _, _) -> !is_boxed(texpr_type(r)) && straight_place(t, r)
+    TIndex(r, _, _) -> is_array(texpr_type(r)) && straight_place(t, r)
+    _ -> false
+
+private straight_pointer(t: &Track, x: TExpr) -> bool = *x.kind match
+    TLoad(n, ty) -> is_plain_pointer(ty) && (param_load(t, x) || straight_local(t, n))
+    TAddrOf(place, _) -> straight_place(t, place)
+    TDeref(_, _) -> straight_place(t, x)
+    TField(_, _, _) -> straight_place(t, x)
+    TIndex(_, _, _) -> straight_place(t, x)
+    _ -> false
+
+// A local, or the parameter itself written over, given nothing but such pointers. One met again on the way round
+// (`q = q.next`) is given no other by that.
+private straight_local(t: &Track, n: string) -> bool
+    if t.straight.get(n) is Some(known) then return known
+
+    if holds_string(names_bound_apart(t), n) then return false
+
+    var given: Buf[TExpr] = buf()
+
+    for item in t.decls
+        if item.0 == n then given.push(item.1)
+
+    // One declared more than once is more than one local.
+    if given.len() > 1 || (given.is_empty() && n != t.param) then return false
+
+    walk_block_stmts(t.func.body, with_effects(t.cx.drops, true, TWalk(false, e -> *e.kind match
+        TStore(place, v, _, _) -> if names_local(place, n) then given.push(v)
+        _ -> (), w -> if names_local(w.place, n) then given.push(whole_write(w).value), s -> ())))
+
+    t.straight.put(n, true)
+
+    for v in given
+        if !straight_pointer(t, v)
+            // What leaned on this one meanwhile is worked out again.
+            t.straight.clear()
+            t.straight.put(n, false)
+            return false
+        end if
+    end for
+
+    true
+end straight_local
+
+private names_local(place: TExpr, n: string) -> bool = *place.kind match
+    TLoad(m, _) -> m == n
+    _ -> false
+
+private is_plain_pointer(t: Type) -> bool = t match
+    Ptr(_, _, _) -> true
+    _ -> false
+
+private is_boxed(t: Type) -> bool = underlying(t) match
+    Ref(_, _, _) -> true
+    Weak(_) -> true
+    _ -> false
+
+private is_array(t: Type) -> bool = underlying(t) match
+    Array(_, _, _) -> true
+    _ -> false
+
+// -- what a callee may overwrite --------------------------------------------------------------------------
+
+// **Whether a body, or anything it calls, may store an address anywhere but in a local of its own or a module variable
+// that is one pointer**: what it reads through a pointer afterwards is then not what was there when it was called. A
+// call it does not see the body of may, and so may one that reads an address as something else (`recasts`), whose
+// answer may be an address no summary follows.
+stores_behind(cx: &KeepsCx, name: string) -> bool
+    if cx.behind.get(name) is Some(known) then return known
+
+    var asked: Buf[string] = buf()
+    var at: usize = 0
+
+    asked.push(name)
+
+    while at < asked.len()
+        val body = cx.find(asked[at])
+
+        if body.is_none() || stores_itself(cx, body.unwrap(), &asked)
+            cx.behind.put(name, true)
+            return true
+        end if
+
+        at += 1
+    end while
+
+    // None of them does, each having been asked with all it calls.
+    for n in asked
+        cx.behind.put(n, false)
+
+    false
+end stores_behind
+
+private struct Stored
+    any: bool
+end Stored
+
+private stores_itself(cx: &KeepsCx, f: TFunc, calls: *Buf[string]) -> bool
+    val found = &Stored(false)
+    val names: Buf[string] = buf()
+
+    walk_block_stmts(f.body, with_effects(cx.drops, true, TWalk(false, e -> *e.kind match
+        TStore(place, v, _, _) -> if !kept_apart(cx, place, v) then found.any = true
+        TCall(n, _, _, _) -> names.push(n)
+        _ -> if may_store(e) || recasts(e) then found.any = true,
+            w -> if !kept_apart(cx, w.place, w.value) then found.any = true, s -> s match
+                TAsm(_, _, _, _) -> found.any = true
+                _ -> ())))
+
+    if found.any then return true
+
+    for n in names
+        if cx.behind.get(n) is Some(known)
+            if known then return true
+
+            continue
+        end if
+
+        if !holds_string(*calls, n) then calls.push(n)
+    end for
+
+    false
+end stores_itself
+
+// What may store something, or run somebody else's code, without saying where.
+private may_store(e: TExpr) -> bool = may_write_apart(e) || (*e.kind match
+    TVCall(_, _, _, _, _) -> true
+    TCallPtr(_, _, _, _) -> true
+    _ -> false)
+
+private may_write_apart(e: TExpr) -> bool = *e.kind match
+    TAtomic(_, _, _, _, _, _) -> true
+    TSlots(_, _, _, _) -> true
+    TVecStore(_, _, _) -> true
+    TEncode(_, _) -> true
+    TSysOp(_, _, _) -> true
+    TVaStart(_) -> true
+    TVaArg(_, _) -> true
+    TVaCopy(_, _) -> true
+    TStep(_, _) -> true
+    TPark(_) -> true
+    TAwait(_, _) -> true
+    TBlockOn(_, _) -> true
+    _ -> false
+
+// Whether a store leaves what any pointer leads to alone: into a local in place, or a module variable that is a pointer
+// or a number, or of something that is no address.
+private kept_apart(cx: &KeepsCx, place: TExpr, v: TExpr) -> bool
+    val ty = texpr_type(v)
+
+    if in_own_frame(place) then return true
+    if !may_hold_pointer(cx, ty) && !is_integer_type(ty) then return true
+
+    *place.kind match
+        TGlobal(_, at, _) -> is_plain_pointer(at) || is_integer_type(at)
+        _ -> false
+end kept_apart
+
+private in_own_frame(place: TExpr) -> bool = *place.kind match
+    TLoad(_, _) -> true
+    TField(r, _, _) -> !is_boxed(texpr_type(r)) && in_own_frame(r)
+    TIndex(r, _, _) -> is_array(texpr_type(r)) && in_own_frame(r)
+    _ -> false
+
+// -- the frame's side -------------------------------------------------------------------------------------
+
+// The fields the address `core` sits in, in all that `arg` leads to, for a question of what the callee `name` reads
+// there; `""` where they are not known.
+slots_holding(ft: &FrameTrack, name: string, arg: TExpr, core: string) -> string
+    if ft.probe || ft.lent || stores_behind(ft.cx, name) || parked_outside(ft) then return ""
+
+    val pointee = texpr_type(arg) match
+        Ptr(at, _, _) -> *at
+        _ -> return ""
+
+    var first: Buf[(string, string)] = buf()
+
+    addrs(ft, arg, &first, 0)
+
+    for p in first
+        if p.0 != "?" && !declared_as(ft, p.0, pointee) then return ""
+
+    var all = reach(ft, first)
+
+    for p in first
+        push_point(&all, p)
+
+    var slots = ""
+
+    for p in all
+        if p.0 == "?" then continue
+
+        val at = storage_of(p.0)
+        val ty = declared_type(ft, at)
+
+        if ty.is_none() then return ""
+
+        var said = false
+
+        for item in ft.fields
+            if item.0 != at || item.2 == "?" then continue
+
+            val slot = pointer_slot(ty.unwrap(), item.1)
+
+            if slot.is_none() || !declared_as(ft, item.2, slot.unwrap().1) then return ""
+            if item.3 != core then continue
+
+            said = true
+
+            if !slot_named(slots, slot.unwrap().0) then slots = slots + SlotMark + slot.unwrap().0
+        end for
+
+        // What this frame's walk says the local holds, and no field is known to.
+        if ft.core_of(at) is Some(c) && c == core && !said then return ""
+    end for
+
+    slots
+end slots_holding
+
+// A field of a value of type `ty` that is one plain pointer, by the struct it is a field of, and what it points at.
+private pointer_slot(ty: Type, path: string) -> Option[(string, Type)]
+    var at = ty
+    var rest = path
+    var name = ""
+
+    while rest != ""
+        if !rest.starts_with(".") || rest.ends_with("#") then return None
+
+        val step = rest[1..<rest.bytes.len]
+        val end_at = next_step(step)
+        val field = step[0..<end_at]
+        var found = false
+
+        underlying(at) match
+            Struct(d) ->
+                if d.union_layout then return None
+
+                for i in 0..<d.fields.len()
+                    if found || d.fields[i].0 != field then continue
+
+                    name = slot_name(at, int(i)).unwrap_or("")
+                    at = d.fields[i].1
+                    found = true
+                end for
+            _ -> return None
+
+        if !found || name == "" then return None
+
+        rest = step[end_at..<step.bytes.len]
+    end while
+
+    at match
+        Ptr(to, _, _) -> if name == "" then None else Some((name, *to))
+        _ -> None
+end pointer_slot
+
+// Where the first field of a path said without its dot ends.
+private next_step(s: string) -> usize
+    for i in 0..<s.bytes.len
+        if s.bytes[i] == u8('.') || s.bytes[i] == u8('[') then return i
+
+    s.bytes.len
+end next_step
+
+// The one type a local of this frame is declared with.
+private declared_type(ft: &FrameTrack, n: string) -> Option[Type]
+    var out: Option[Type] = None
+
+    for item in ft.kinds
+        if item.0 != n then continue
+        if out is Some(t) && !type_eq(t, item.1) then return None
+
+        out = Some(item.1)
+    end for
+
+    out
+end declared_type
+
+private declared_as(ft: &FrameTrack, n: string, t: Type) -> bool = declared_type(ft, storage_of(n)) match
+    Some(d) -> type_eq(underlying(d), underlying(t))
+    None -> false
+
+// **Whether an address of this frame's may be somewhere no point says**:
+//
+// - in storage the frame did not make, put there by a store, be it only until something overwrites it;
+// - anywhere a call that is handed one may store it, since a callee is known only by what it lets out: not by what a
+//   closure it runs stores, nor by what it copies byte by byte;
+// - wherever the frame itself writes through an address read as another type's (`FrameTrack.recast`).
+private parked_outside(ft: &FrameTrack) -> bool
+    if ft.parks is Some(known) then return known
+
+    settle_points(ft)
+
+    val out = ft.recast || stores_outside(ft) || calls_park(ft)
+
+    ft.parks = Some(out)
+    out
+end parked_outside
+
+// Whether `e` reads an address as something else, or stores something at a place no point could name.
+recasts(e: TExpr) -> bool = may_write_apart(e) || (*e.kind match
+    TCast(x, ty) -> is_plain_pointer(underlying(ty)) || is_plain_pointer(underlying(texpr_type(x)))
+    TViewAs(_, _) -> true
+    TFromRaw(_, _) -> true
+    _ -> false)
+
+private stores_outside(ft: &FrameTrack) -> bool
+    for s in ft.stores
+        var vals: Buf[(string, string)] = buf()
+
+        addrs(ft, s.1, &vals, 0)
+
+        if !any_own(vals) then continue
+
+        var at: Buf[(string, string)] = buf()
+
+        place_points(ft, s.0, &at, 0)
+
+        for p in at
+            if !own_point(p.0) then return true
+    end for
+
+    false
+end stores_outside
+
+private calls_park(ft: &FrameTrack) -> bool
+    for c in ft.calls
+        var args: Buf[TExpr] = buf()
+        var name = ""
+
+        *c.kind match
+            TCall(n, given, _, _) ->
+                name = n
+                args = given
+            TVCall(recv, _, given, _, _) -> args = with_receiver(recv, given)
+            TCallPtr(callee, given, _, _) ->
+                args.push(callee)
+                args.extend(given[..])
+            _ -> ()
+
+        if !hands_own(ft, args) then continue
+        if name == "" || stores_behind(ft.cx, name) then return true
+    end for
+
+    false
+end calls_park
+
+private hands_own(ft: &FrameTrack, args: Buf[TExpr]) -> bool
+    for a in args
+        var level: Buf[(string, string)] = buf()
+
+        addrs(ft, a, &level, 0)
+
+        if any_own(level) || any_own(reach(ft, level)) then return true
+    end for
+
+    false
+end hands_own
+
+private any_own(ps: Buf[(string, string)]) -> bool
+    for p in ps
+        if own_point(p.0) then return true
+
+    false
+end any_own
