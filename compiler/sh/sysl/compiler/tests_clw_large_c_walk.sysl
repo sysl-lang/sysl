@@ -1,0 +1,243 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.text.{replace_all, Search}
+
+// **How a struct crosses to C is settled without looking at every element of an array in it**, and its
+// size is counted in the layout's own width. A walk over every element took 60 GB on a struct holding
+// half a billion of them, and a size cut to an `int` read one of `2^32 + 8` bytes as eight.
+//
+// The work is held by a count (`c_members_walked`), which must not grow with the array. Nothing here is
+// built or run: some of the storage named is gigabytes. What clang says of the small shapes is asked of
+// clang itself in `tests_abc_abi_against_clang.sysl`; the expectations here that it does not reach were
+// read off clang 23 for the same triple.
+//
+// The axes:
+// - **the element**: an integer, a float, a pair, an array of arrays, an enum with a payload, a struct
+//   of unnamed bitfields (no member at all to System V and wasm), one that occupies nothing.
+// - **where the array is**: a struct's field, a union's, a field beside a C bitfield.
+// - **the machine**: one of each convention, and both float variants of the two that have them.
+
+private val ClwTargets: []const string = ["aarch64-macos", "aarch64-linux", "x86_64-linux", "x86_64-windows",
+                                          "riscv64-linux", "riscv32-freestanding", "thumb-freestanding",
+                                          "thumb-freestanding-softfp", "wasm32-freestanding", "craft-freestanding"]
+
+// The `declare`s of a function returning `S` and one taking it, and the members walked to write them.
+private clw_crossing(target: string, decls: string) -> (string, usize)
+    val before = c_members_walked()
+    val lines = emit_declare_lines(s"$decls\nextern give() -> S\nextern take(v: S)\ntake(give())\n", target)
+    var give = ""
+    var take = ""
+
+    for line in lines
+        if line.contains("@give(") then give = line
+        if line.contains("@take(") then take = line
+
+    (s"$give\n$take", c_members_walked() - before)
+end clw_crossing
+
+// The same walk whether `#` is a thousand or a hundred thousand, and a short one.
+private clw_bounded(decls: string)
+    for target in ClwTargets
+        // CRAFT addresses 64K, so its larger array is what it can hold.
+        val large = if target == "craft-freestanding" then "4000" else "100000"
+        val small = clw_crossing(target, replace_all(decls, "#", "1000"))
+        val big = clw_crossing(target, replace_all(decls, "#", large))
+
+        assert(small.0.contains("@give(") && small.0.contains("@take("), s"$target: ${small.0}")
+        assert_eq(s"$target: ${big.0}", s"$target: ${small.0}")
+        assert_eq(big.1, small.1, s"$target: the walk grows with the array")
+        assert(big.1 < 100, s"$target: ${big.1} members walked")
+end clw_bounded
+
+@test("clw: an array of integers, floats or pairs is not walked element by element")
+clw_arrays_in_a_struct()
+    clw_bounded("struct S\n    a: [#]u64\n    b: u64\n")
+    clw_bounded("struct S\n    a: [#]f32\n")
+    clw_bounded("struct S\n    b: f64\n    a: [#]f64\n")
+    clw_bounded("struct P\n    x: f32\n    n: u8\nstruct S\n    a: [#]P\n")
+end clw_arrays_in_a_struct
+
+@test("clw: nor is one of arrays, in a union, or in an enum's payload")
+clw_arrays_held_by_others()
+    clw_bounded("struct S\n    a: [2][#]u16\n")
+    clw_bounded("struct S\n    a: [#][2]u8\n")
+    clw_bounded("union S\n    a: [#]f32\n    b: u32\n")
+    clw_bounded("enum E\n    None_\n    Some_(a: [#]u8)\nstruct S\n    e: E\n")
+end clw_arrays_held_by_others
+
+@test("clw: nor one whose elements hold nothing a convention counts, or nothing at all")
+clw_arrays_of_no_members()
+    clw_bounded("struct B\n    _: u3 in u32\nstruct S\n    a: [#]B\n")
+    clw_bounded("struct B\n    a: u3 in u32\nstruct S\n    a: [#]B\n")
+    clw_bounded("struct Z\nend Z\nstruct S\n    b: u3 in u32\n    z: [#]Z\n")
+end clw_arrays_of_no_members
+
+// -- sizes past an `int` ----------------------------------------------------------------------------
+
+@test("clw: a struct of 2^32 + 8 bytes goes by address, and is not read as one of eight")
+clw_past_32_bits()
+    val decls = "struct S\n    a: [536870912]u64\n    b: u64\n"
+    val give = "void @give(ptr sret(%struct.S) align 8)"
+
+    for target in ["aarch64-macos", "aarch64-linux", "x86_64-windows", "riscv64-linux"]
+        val got = clw_crossing(target, decls)
+
+        assert(got.0.contains(give), s"$target: ${got.0}")
+        assert(got.0.contains("void @take(ptr align 8)"), s"$target: ${got.0}")
+        assert(got.1 < 100, s"$target: ${got.1} members walked")
+
+    val sysv = clw_crossing("x86_64-linux", decls)
+
+    assert(sysv.0.contains(give), sysv.0)
+    assert(sysv.0.contains("void @take(ptr byval(%struct.S) align 8)"), sysv.0)
+end clw_past_32_bits
+
+@test("clw: a gibibyte crosses by address on a 32-bit machine, as one parameter")
+clw_a_gibibyte_on_32_bits()
+    val decls = "struct S\n    a: [134217727]u64\n    b: u64\n"
+
+    for target in ["thumb-freestanding", "thumb-freestanding-softfp", "wasm32-freestanding"]
+        val got = clw_crossing(target, decls)
+
+        assert(got.0.contains("void @give(ptr sret(%struct.S) align 8)"), s"$target: ${got.0}")
+        assert(got.0.contains("void @take(ptr byval(%struct.S) align 8)"), s"$target: ${got.0}")
+
+    val rv = clw_crossing("riscv32-freestanding", decls)
+
+    assert(rv.0.contains("void @take(ptr align 8)"), rv.0)
+end clw_a_gibibyte_on_32_bits
+
+// MSVC's C gives each empty struct four bytes, so 2^30 of them are 2^32 there and nothing in sysl.
+@test("clw: an array of 2^30 empty structs is 2^32 bytes to Microsoft's C")
+clw_empty_structs_past_32_bits()
+    val got = clw_crossing("x86_64-windows", "struct Z\nend Z\nstruct S\n    z: [1073741824]Z\n")
+
+    assert(got.0.contains("sret({ [4 x [1073741824 x i8]], [0 x i8] })"), got.0)
+end clw_empty_structs_past_32_bits
+
+// -- where the size that settles it lies --------------------------------------------------------------
+
+private clw_says(target: string, fields: string, give: string, take: string)
+    val got = clw_crossing(target, s"struct S\n$fields\n").0
+
+    assert(got.contains(s"$give\n"), s"$target, $fields: $got")
+    assert(got.contains(s"@take($take)"), s"$target, $fields: $got")
+end clw_says
+
+// Sixty-four bytes is the largest homogeneous floating aggregate there is, so the size that turns one
+// away must not turn this one away.
+@test("clw: four quads are still a floating aggregate on AArch64, and five are not")
+clw_four_quads()
+    clw_says("aarch64-linux", "    a: [4]f128", "%struct.S @give()", "[4 x fp128] alignstack(16)")
+    clw_says("aarch64-linux", "    a: [5]f128", "void @give(ptr sret(%struct.S) align 16)", "ptr align 16")
+    clw_says("aarch64-macos", "    a: [4]f64", "%struct.S @give()", "[4 x double]")
+    clw_says("aarch64-macos", "    a: [5]f64", "void @give(ptr sret(%struct.S) align 8)", "ptr align 8")
+end clw_four_quads
+
+@test("clw: an AAPCS32 argument is words up to sixty-four bytes and the caller's copy past it")
+clw_arm_words_end_at_64()
+    val sret = (n: int) -> s"void @give(ptr sret(%struct.S) align $n)"
+
+    for target in ["thumb-freestanding", "thumb-freestanding-softfp"]
+        clw_says(target, "    a: [16]i32", sret(4), "[16 x i32]")
+        clw_says(target, "    a: [8]i64", sret(8), "[8 x i64]")
+        clw_says(target, "    a: [17]i32", sret(4), "ptr byval(%struct.S) align 4")
+        clw_says(target, "    a: [9]i64", sret(8), "ptr byval(%struct.S) align 8")
+        clw_says(target, "    a: [65]u8", sret(1), "ptr byval(%struct.S) align 4")
+        clw_says(target, "    a: [17]f32", sret(4), "ptr byval(%struct.S) align 4")
+end clw_arm_words_end_at_64
+
+// -- the emitted code ----------------------------------------------------------------------------------
+
+private clw_ir(text: string, target: Option[string]) -> string
+    val root = replace_all(make_temp_dir("sysl-clw").unwrap(), "//", "/")
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val ir = emit_llvm_text(root, target) match
+        Err(why) -> s"did not compile: ${failure_text(why)}"
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    ir
+end clw_ir
+
+private clw_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    true
+end clw_ready
+
+private clw_function(ir: string, head: string) -> string
+    var inside = false
+    var out = ""
+
+    for line in ir.lines()
+        if line.starts_with("define ") && line.contains(head) then inside = true
+
+        if inside
+            out += line + "\n"
+
+            if line == "}" then return out
+
+    s"no function '$head' in: $ir"
+end clw_function
+
+// The convention puts a sixteen-aligned struct's copy on a boundary of eight, and sysl code reads it as
+// standing on sixteen.
+@test("clw: an exported function moves a copy C left on a narrower boundary, and only then")
+clw_export_moves_a_short_boundary()
+    if !clw_ready() then return
+
+    val program = "struct Big\n    a: [20]i32\n\n@export(\"seen\")\nseen(b: Big) -> i32 = b.a[3]\n"
+    val raised = clw_function(clw_ir("@align(16)\n" + program, Some("thumb-freestanding")), "@seen(")
+    val plain = clw_function(clw_ir(program, Some("thumb-freestanding")), "@seen(")
+
+    assert(raised.contains("byval(%struct.Big) align 8"), raised)
+    assert(raised.contains("align 16"), raised)
+    assert(raised.contains("@llvm.memcpy"), raised)
+    assert(plain.contains("byval(%struct.Big) align 4"), plain)
+    assert(!plain.contains("@llvm.memcpy"), plain)
+end clw_export_moves_a_short_boundary
+
+// A task's local on a raised boundary is a run of bytes in the frame, its size and the boundary less
+// one: 2^31 + 63 and 2^32 + 63 here, the first a negative length in an `int` and the second sixty-three.
+@test("clw: an aligned local past 2^31 and past 2^32 bytes keeps its whole size in a task's frame")
+clw_frame_past_32_bits()
+    if !clw_ready() then return
+
+    val program = raw"""
+        async fill() -> int
+            @align(64)
+            var held: [LENGTH]u64 = [0; LENGTH]
+            val head = held[0..<4]
+
+            await yield_now()
+            int(head[3])
+
+        println(block_on(fill()))
+        """
+    val two = clw_function(clw_ir(replace_all(program, "LENGTH", "268435456"), None), "@fill(")
+    val four = clw_function(clw_ir(replace_all(program, "LENGTH", "536870912"), None), "@fill(")
+
+    assert(two.contains("{ [2 x [1073741824 x i8]], [63 x i8] } }"), two)
+    assert(four.contains("{ [4 x [1073741824 x i8]], [63 x i8] } }"), four)
+end clw_frame_past_32_bits
+
+// The rest of a union after its leading field is such a run too, in its type and in its constants.
+@test("clw: a union of three gibibytes led by a short field keeps its whole size")
+clw_union_past_31_bits()
+    if !clw_ready() then return
+
+    val ir = clw_ir("union Either\n    n: u64\n    a: [3][1073741824]u8\n\nstatic var one: Either = Either(n = 1)\n\n" +
+                    "println(one.n, sizeof(Either))\n", None)
+    val rest = "{ [2 x [1073741824 x i8]], [1073741816 x i8] }"
+
+    assert(ir.contains(s"Either = type { i64, $rest }"), ir)
+    assert(ir.contains(s"$rest zeroinitializer"), ir)
+end clw_union_past_31_bits
