@@ -117,11 +117,23 @@ struct PathState
     cleared_stamp: usize = 0
 
     // Each place a box is held at with each address in the box while it is held there (`keeps_boxes.sysl`): what
-    // one way does with the box and another with the address is never met by either. Written anew, never in place.
+    // one way does with the box and another with the address is never met by either.
+    //
+    // `met_shared` says another state may have the same list, and `met_stamp` is to it what `held_stamp` is to
+    // `pending`.
     together: Buf[(KeptAt, KeptAt)] = buf()
 
     // What each container that is followed is known to hold (`keeps_taken.sysl`). Written anew, never in place.
     occupied: Buf[Occupied] = buf()
+
+    met_stamp: usize = 0
+    met_shared: bool = true
+
+    // Where each node's keeps are in `pending` and in `together`, and the marks `pending` had at a stamp
+    // (`keeps_index.sysl`). Each is this state's alone.
+    index: Option[&SiteIndex] = None
+    met_index: Option[&SiteIndex] = None
+    marks: Option[(usize, Buf[KeptAt])] = None
 end PathState
 
 // The states a loop's body leaves by, gathered while it is walked: by a `break`, and back to its head.
@@ -232,8 +244,9 @@ private dead_state() -> &PathState = PathState(buf(), buf(), true)
 
 private copy_state(s: &PathState) -> &PathState
     s.shared = true
-    PathState(s.pending, s.cleared, s.dead, true, s.held_stamp, s.cleared_stamp, s.together,
-              s.occupied)
+    s.met_shared = true
+    PathState(s.pending, s.cleared, s.dead, true, s.held_stamp, s.cleared_stamp, s.together, s.occupied, s.met_stamp,
+              marks = s.marks)
 end copy_state
 
 private assign_state(into: &PathState, from: &PathState)
@@ -245,12 +258,17 @@ private assign_state(into: &PathState, from: &PathState)
     into.cleared_stamp = from.cleared_stamp
     into.together = from.together
     into.occupied = from.occupied
+    into.met_stamp = from.met_stamp
+    into.met_shared = from.met_shared
+    into.index = from.index
+    into.met_index = from.met_index
+    into.marks = from.marks
 end assign_state
 
 // The last stamp given to a list a state holds. An empty list no state has written is 0.
 private var stamps: usize = 0
 
-private fresh_stamp() -> usize
+fresh_stamp() -> usize
     stamps += 1
     stamps
 end fresh_stamp
@@ -275,7 +293,7 @@ end own_state
 
 // `k` is held on the way `st` is of, if it is not already (`add_kept`).
 private hold(st: &PathState, k: KeptAt)
-    if has_site(st.pending, k) then return
+    if where_held(st, k) >= 0 then return
 
     own_state(st)
     st.pending.push(k)
@@ -285,6 +303,7 @@ end hold
 // What is held on the way `st` is of, and what it has overwritten, written anew.
 private hold_only(st: &PathState, pending: Buf[KeptAt])
     st.pending = pending
+    st.index = None
     st.held_stamp = fresh_stamp()
 
 private clear_only(st: &PathState, cleared: Buf[string])
@@ -304,15 +323,15 @@ private join_states(a: &PathState, b: &PathState) -> &PathState
         var from: usize = 0
 
         for i in 0..<b.pending.len()
-            val at = place_in(a.pending, b.pending[i], from)
+            val at = where_held(out, b.pending[i], from)
 
-            if at < a.pending.len() then from = at + 1 else hold(out, b.pending[i])
+            if at >= 0 then from = usize(at) + 1 else hold(out, b.pending[i])
         end for
     end if
 
     if a.cleared_stamp != b.cleared_stamp then clear_only(out, intersect_cleared(a.cleared, b.cleared))
 
-    out.together = either_together(a.together, b.together)
+    join_met(out, b)
     out.occupied = either_occupied(a.occupied, b.occupied)
 
     // What `intersect_cleared` answers may be one of the two lists itself.
@@ -325,17 +344,17 @@ private same_state(a: &PathState, b: &PathState) -> bool
         return false
     end if
 
-    if !same_together(a.together, b.together) || !same_occupied(a.occupied, b.occupied) then return false
+    if !same_met(a, b) || !same_occupied(a.occupied, b.occupied) then return false
 
     if a.held_stamp != b.held_stamp
         var from: usize = 0
 
         for i in 0..<a.pending.len()
-            val at = place_in(b.pending, a.pending[i], from)
+            val at = where_held(b, a.pending[i], from)
 
-            if at == b.pending.len() then return false
+            if at < 0 then return false
 
-            from = at + 1
+            from = usize(at) + 1
         end for
     end if
 
@@ -361,22 +380,15 @@ end has_loc
 // each of which escapes; read as one, every one after the first is laid in its frame and released
 // after the frame has gone. A chain's calls all start where its receiver does, and two closures on
 // one line differ by a column at most. So a keep is told by its node (`same_site`).
-private has_site(xs: Buf[KeptAt], k: KeptAt) -> bool = place_in(xs, k, 0) < xs.len()
-
-// Where `xs` holds it, looking from `from` on and then before it, or how long `xs` is.
-private place_in(xs: Buf[KeptAt], k: KeptAt, from: usize) -> usize
-    val n = xs.len()
-
-    for step in 0..<n
-        val i = if from + step < n then from + step else from + step - n
-
+private has_site(xs: Buf[KeptAt], k: KeptAt) -> bool
+    for x in xs
         // Told apart by their nodes alone, as nearly all are.
-        if xs[i].site != k.site && xs[i].site != 0 && k.site != 0 then continue
-        if same_keep(xs[i], k) then return i
+        if x.site != k.site && x.site != 0 && k.site != 0 then continue
+        if same_keep(x, k) then return true
     end for
 
-    n
-end place_in
+    false
+end has_site
 
 same_keep(x: KeptAt, k: KeptAt) -> bool =
     same_site(x, k) && x.left == k.left && x.exact == k.exact && x.back == k.back && x.loc == k.loc && x.how == k.how
@@ -459,7 +471,7 @@ private apply_event(w: &FlowWalk, st: &PathState, ev: FlowEv)
 
             if kept.len() != st.pending.len()
                 hold_only(st, kept)
-                st.together = apart_from(st.together, one.name)
+                together_now(st, apart_from(st.together, one.name))
             end if
         end if
 
@@ -476,7 +488,7 @@ private apply_event(w: &FlowWalk, st: &PathState, ev: FlowEv)
             for k in left.1
                 hold(st, k)
 
-            st.together = left.2
+            together_now(st, left.2)
         end if
 
         return
@@ -504,12 +516,16 @@ private apply_event(w: &FlowWalk, st: &PathState, ev: FlowEv)
     if !ev.clear
         hold(st, kept_at(ev, ev.loc))
 
-        if w.leaves.is_some() then st.together = met_with(st.pending, st.together, kept_at(ev, ev.loc), ev.source)
+        if w.leaves.is_some() then meet(st, kept_at(ev, ev.loc), ev.source)
 
         return
     end if
 
-    if !st.together.is_empty() then st.together = apart_after(st.together, ev.loc)
+    if !st.together.is_empty()
+        val left = apart_after(st.together, ev.loc)
+
+        if left.len() != st.together.len() then together_now(st, left)
+    end if
 
     if clears_any(ev.loc, st.pending)
         var kept: Buf[KeptAt] = buf()
@@ -566,7 +582,7 @@ private moved_pointer(st: &PathState, what: string)
         for item in st.together
             together.push((moved_keep(item.0, what), moved_keep(item.1, what)))
 
-        st.together = together
+        together_now(st, together)
     end if
 
     if gone

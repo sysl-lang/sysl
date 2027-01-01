@@ -77,8 +77,8 @@ struct HeldMoves
     // Every value the body stores in a local whole, gathered with `givers`.
     whole: Buf[(string, TExpr)] = buf()
 
-    // Which boxes are held somewhere while an address is in them, on the way `now` is of.
-    together: Buf[(KeptAt, KeptAt)] = buf()
+    // The way `now` is of, which says which boxes are held somewhere while an address is in them.
+    way: Option[&PathState] = None
 
     // The mark being asked about, where what is asked about is such a box rather than an address; the callee it is
     // asked of, where that is known; and whether what the callee reads anywhere in what it is handed is asked too,
@@ -110,7 +110,7 @@ struct HeldMoves
     on_way(*self, st: &PathState)
         self.occupied = st.occupied
         self.now = st.pending
-        self.together = st.together
+        self.way = Some(st)
         self.stamp = st.held_stamp
     end on_way
 end HeldMoves
@@ -168,19 +168,21 @@ moved_events(m: &HeldMoves, walk: &Fn(&TWalk) -> unit, evs: &EvBuf)
         if op.name != "" && holds_place(if m.steady then places_held(m).firsts else m.now, s"l:${op.name}")
             evs.items.push(cleared_ev(s"l:${op.name}", op.value.unwrap().span))
 
-    // First what is held on the way to the piece, in the order it is held. Two addresses at one place in a box may be
-    // held together with different holders of it, so there each is asked about by itself.
-    if m.steady && !m.boxes
-        move_by_place(m, ops, evs, held)
+    val seen = PieceIndex()
+
+    // First what is held on the way to the piece, in the order it is held.
+    if m.steady
+        move_by_place(m, ops, evs, held, seen)
     else
         for p in m.now
             if stays_put(m, p) then continue
 
-            put_on(m, movers_of(m, ops, p, -1), p, -1, evs, held)
+            put_on(m, movers_of(m, ops, p, -1), p, -1, evs, held, seen)
         end for
     end if
 
     var at: usize = 0
+    val worked: Map[string, Buf[(usize, Buf[Put])]] = map()
 
     while at < held.len()
         val (p, by) = held[at]
@@ -189,7 +191,17 @@ moved_events(m: &HeldMoves, walk: &Fn(&TWalk) -> unit, evs: &EvBuf)
 
         if stays_put(m, p) then continue
 
-        put_on(m, movers_of(m, ops, p, by), p, by, evs, held)
+        // What the piece has put at one place itself, it moves on from there alike.
+        if !m.steady || is_box_mark(p)
+            put_on(m, movers_of(m, ops, p, by), p, by, evs, held, seen)
+            continue
+        end if
+
+        val key = s"$by|${place_key(p)}"
+        val movers = worked.get(key).unwrap_or_else(() -> movers_of(m, ops, p, by))
+
+        worked.put(key, movers)
+        put_on(m, movers, p, by, evs, held, seen)
     end while
 
     if m.boxes then name_thirds(m, evs)
@@ -218,30 +230,77 @@ private stays_put(m: &HeldMoves, p: KeptAt) -> bool =
 // **Many things held at one place are one question to a call** (`moved_to`), and an interpreter's body holds
 // one for each of its arms at the few places they all store at. Most pieces move none of them, which the places
 // alone tell. They are the same for as long as the way holds what it did (`PathState.held_stamp`).
+//
+// Two addresses at one place in a box may be held together with different holders of it (`PathState.together`), and
+// are one question only where they are not. Each mark is asked about by itself.
 struct PlacesHeld
     stamp: usize
+    met: usize
     firsts: Buf[KeptAt]
     movable: Buf[bool]
     place: Buf[usize]
 end PlacesHeld
 
+// The places looked through one by one before they are looked up by name.
+private val FewPlaces: usize = 16
+
+// Which of the first places is the one `p` is at, held together with the same marks, or -1.
+private nearby(firsts: Buf[KeptAt], with_marks: Buf[u64], p: KeptAt, bits: u64) -> int
+    for k in 0..<firsts.len().min(FewPlaces)
+        val f = firsts[k]
+
+        if with_marks[k] == bits && same_hold(f, p) && f.loc == p.loc && !is_box_mark(f) then return int(k)
+    end for
+
+    -1
+end nearby
+
+// The marks held on the way to the piece, whether `p` is held there, and whether the mark `k` is held there together
+// with it.
+marks_now(m: &HeldMoves) -> Buf[KeptAt] = if m.way is Some(st) then marks_on(st) else buf()
+
+held_now(m: &HeldMoves, p: KeptAt) -> bool = if m.way is Some(st) then where_held(st, p) >= 0 else false
+
+met_now(m: &HeldMoves, k: KeptAt, p: KeptAt) -> bool = if m.way is Some(st) then where_met(st, k, p) >= 0 else false
+
 private places_held(m: &HeldMoves) -> &PlacesHeld
+    val met_stamp = if m.way is Some(st) then st.met_stamp else 0
+
     if m.places is Some(known)
-        if known.stamp == m.stamp then return known
+        if known.stamp == m.stamp && known.met == met_stamp then return known
     end if
 
-    val out: &PlacesHeld = PlacesHeld(m.stamp, buf(), buf(), buf())
+    val out: &PlacesHeld = PlacesHeld(m.stamp, met_stamp, buf(), buf(), buf())
+    val marks = if m.boxes then m.way.and_then(st -> met_marks(st)) else None
     var at: Map[string, usize] = map()
 
-    for p in m.now
-        val key = place_key(p)
-        val known = at.get(key)
-        val k = known.unwrap_or(out.firsts.len())
+    // The marks each of `firsts` is together with.
+    var with_marks: Buf[u64] = buf()
 
-        if known.is_none()
-            at.put(key, k)
+    for i in 0..<m.now.len()
+        val p = m.now[i]
+        val bits = if marks is Some(known) then known[i] else 0
+        val alone = m.boxes && (marks.is_none() || is_box_mark(p))
+        var k = out.firsts.len()
+        var key = ""
+
+        if !alone
+            val near = nearby(out.firsts, with_marks, p, bits)
+
+            if near >= 0
+                k = usize(near)
+            else if out.firsts.len() >= FewPlaces
+                key = s"$bits|${place_key(p)}"
+                k = at.get(key).unwrap_or(k)
+            end if
+        end if
+
+        if k == out.firsts.len()
+            if key != "" then at.put(key, k)
+
             out.firsts.push(p)
             out.movable.push(false)
+            with_marks.push(bits)
         end if
 
         out.place.push(k)
@@ -253,7 +312,7 @@ private places_held(m: &HeldMoves) -> &PlacesHeld
     out
 end places_held
 
-private move_by_place(m: &HeldMoves, ops: Buf[MoveOp], evs: &EvBuf, held: Buf[(KeptAt, int)])
+private move_by_place(m: &HeldMoves, ops: Buf[MoveOp], evs: &EvBuf, held: Buf[(KeptAt, int)], seen: &PieceIndex)
     if m.now.is_empty() then return
 
     val places = places_held(m)
@@ -271,14 +330,14 @@ private move_by_place(m: &HeldMoves, ops: Buf[MoveOp], evs: &EvBuf, held: Buf[(K
     for i in 0..<m.now.len()
         val movers = moving[places.place[i]]
 
-        if !movers.is_empty() && !stays_put(m, m.now[i]) then put_on(m, movers, m.now[i], -1, evs, held)
+        if !movers.is_empty() && !stays_put(m, m.now[i]) then put_on(m, movers, m.now[i], -1, evs, held, seen)
     end for
 end move_by_place
 
 // Holds what `p` does wherever `movers` put it, unless it is known to be there. `by` is which of the piece's own
 // calls and stores put `p` where it is, or -1 for the way to the piece.
 private put_on(m: &HeldMoves, movers: Buf[(usize, Buf[Put])], p: KeptAt, by: int, evs: &EvBuf,
-               held: Buf[(KeptAt, int)])
+               held: Buf[(KeptAt, int)], seen: &PieceIndex)
     for one in movers
         for put in one.1
             val loc = put.loc
@@ -288,8 +347,8 @@ private put_on(m: &HeldMoves, movers: Buf[(usize, Buf[Put])], p: KeptAt, by: int
             val moved = KeptAt(loc, p.how, p.at, p.site, back, "", left, exact)
 
             if loc == p.loc && by == -1 && !op_clears(evs, loc) then continue
-            if holds_move(held, moved) && by != -1 then continue
-            if holds_event(evs, moved) then continue
+            if by != -1 && holds_move(seen, held, moved) then continue
+            if holds_event(seen, evs, moved) then continue
 
             evs.items.push(FlowEv(false, loc, p.how, p.at, p.site, back, "", left, exact, moved_from(p)))
             held.push((moved, int(one.0)))
@@ -354,23 +413,6 @@ private holds_place(xs: Buf[KeptAt], loc: string) -> bool
 
     false
 end holds_place
-
-private holds_move(held: Buf[(KeptAt, int)], k: KeptAt) -> bool
-    for h in held
-        if h.1 >= 0 && h.0.loc == k.loc && h.0.how == k.how && same_hold(h.0, k) && same_site(h.0, k) then return true
-
-    false
-end holds_move
-
-private holds_event(evs: &EvBuf, k: KeptAt) -> bool
-    for ev in evs.items
-        if !ev.clear && ev.loc == k.loc && ev.how == k.how && same_hold(kept_at(ev, ev.loc), k) &&
-                same_site(kept_at(ev, ev.loc), k)
-            return true
-        end if
-
-    false
-end holds_event
 
 private same_hold(a: KeptAt, b: KeptAt) -> bool = a.left == b.left && a.exact == b.exact && a.back == b.back
 
@@ -539,8 +581,8 @@ moved_afresh(m: &HeldMoves, op: MoveOp, p: KeptAt) -> Buf[Put]
 
     var marked = false
 
-    for k in m.now
-        if !is_box_mark(k) || marked_box(k) != home then continue
+    for k in marks_now(m)
+        if marked_box(k) != home then continue
 
         val puts = moved_whole(m, op, k)
 
