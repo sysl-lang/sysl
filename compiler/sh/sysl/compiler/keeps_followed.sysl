@@ -49,6 +49,24 @@ private struct Thing
     shown: Option[TExpr]
 end Thing
 
+// The things known, each at the place its number names; none at one that only another branch has met. A thing is never written
+// in place, only replaced (`set_value`), so a copy of these for a branch shares them.
+private struct Things
+    items: Buf[Option[&Thing]] = buf()
+
+    get(self, id: usize) -> Option[&Thing] = if id < self.items.len() then self.items[id] else None
+    has(self, id: usize) -> bool = self.get(id).is_some()
+
+    put(*self, id: usize, t: &Thing)
+        while self.items.len() <= id
+            self.items.push(None)
+
+        self.items[id] = Some(t)
+    end put
+
+    copied(self) -> Things = Things(self.items.copy())
+end Things
+
 private struct Spot
     thing: usize
     way: Buf[int]
@@ -57,7 +75,7 @@ end Spot
 // What is so at one point of one reading. `names` and `scope` are those of the body being read, and `held` its deferred
 // statements. `away` are the things that something not followed may keep alive.
 private struct Mem
-    things: Map[usize, Thing] = map()
+    things: Things = Things()
     names: Map[string, Spot] = map()
     scope: Buf[usize] = buf()
     held: Buf[Buf[TStmt]] = buf()
@@ -200,7 +218,10 @@ private told(r: &Reader, m: &Mem, faults: &KeepFaults, f: TFunc, said: Map[strin
     val scope = func_home(r.cx.an, f.name)
     val shown = shown_name(r.cx.an, f.name)
 
-    for (_, t) in m.things
+    for known in m.things.items
+        if known.is_none() then continue
+
+        val t = known.unwrap()
         val holder = t.whose match
             WhoseModule(symbol) -> if t.shown is Some(e) then s"'${value_text(scope, e)}'" else s"'$symbol'"
             WhoseGiven(p) -> s"what '$p' leads to"
@@ -302,11 +323,13 @@ end add_thing
 private set_value(m: &Mem, id: usize, v: Seen)
     if m.things.get(id) is Some(t) then m.things.put(id, Thing(t.whose, t.depth, t.ty, v, t.shown))
 
-private is_outside(t: Thing) -> bool = t.whose match
+private same_thing(a: &Thing, b: &Thing) -> bool = usize(&*a) == usize(&*b)
+
+private is_outside(t: &Thing) -> bool = t.whose match
     WhoseModule(_) | WhoseGiven(_) -> true
     _ -> false
 
-private is_given(t: Thing) -> bool = t.whose match
+private is_given(t: &Thing) -> bool = t.whose match
     WhoseGiven(_) -> true
     _ -> false
 
@@ -384,12 +407,12 @@ end has_element
 private give(r: &Reader, m: &Mem, place: TExpr, spot: Option[Spot], v: Seen)
     if !r.drops.is_empty() && may_own(texpr_type(place)) then unfollow_drops(r, m)
 
-    val keys = place_keys(place)
-    val root = type_key(texpr_type(place))
+    val keys = place_keys(r, place)
+    val root = key_of(r.writers, texpr_type(place))
 
     if spot.is_none()
         let_away(m, v)
-        forget(m, k -> keys.has(k), t -> true, root)
+        forget(r, m, k -> keys.has(k), t -> true, root)
         return
     end if
 
@@ -397,8 +420,8 @@ private give(r: &Reader, m: &Mem, place: TExpr, spot: Option[Spot], v: Seen)
     val t = m.things.get(at.thing).unwrap()
 
     // The same storage may be known by another name where either is something the body was given.
-    if is_given(t) then forget(m, k -> keys.has(k), o -> true, root, at.thing)
-    else forget(m, k -> keys.has(k), o -> is_given(o), root, at.thing)
+    if is_given(t) then forget(r, m, k -> keys.has(k), o -> true, root, at.thing)
+    else forget(r, m, k -> keys.has(k), o -> is_given(o), root, at.thing)
 
     if is_outside(t) || m.away.has(at.thing) || has_element(at.way) then let_away(m, v)
 
@@ -407,27 +430,27 @@ end give
 
 // Every name a write of a place may be known by: each field on the way to it, of the type it is a field of, and the whole of
 // what a pointer points at.
-private place_keys(place: TExpr) -> Map[string, bool]
+private place_keys(r: &Reader, place: TExpr) -> Map[string, bool]
     val out: Map[string, bool] = map()
     var at = place
 
     loop
         *at.kind match
-            TField(r, k, _) ->
-                val ty = texpr_type(r)
+            TField(of, k, _) ->
+                val ty = texpr_type(of)
                 val to = pointee(ty)
 
-                out.put(s"f:${type_key(to.unwrap_or(ty))}.$k", true)
+                out.put(s"f:${key_of(r.writers, to.unwrap_or(ty))}.$k", true)
 
                 if to.is_some() then return out
 
-                at = r
-            TIndex(r, _, ty) ->
-                out.put(s"f:${type_key(ty)}.", true)
-                at = r
+                at = of
+            TIndex(of, _, ty) ->
+                out.put(s"f:${key_of(r.writers, ty)}.", true)
+                at = of
             TDeref(_, ty) ->
                 // The whole of it, where no field of it was stepped into.
-                if out.is_empty() then out.put(s"f:${type_key(ty)}.", true)
+                if out.is_empty() then out.put(s"f:${key_of(r.writers, ty)}.", true)
 
                 return out
             _ -> return out
@@ -437,28 +460,28 @@ private place_keys(place: TExpr) -> Map[string, bool]
 end place_keys
 
 // Makes unknown what `hit` says may be written, in the things `of` takes; one of type `root` altogether, but not `but`.
-private forget(m: &Mem, hit: &Fn(string) -> bool, of: &Fn(Thing) -> bool, root: string = "", but: usize = 0)
-    var ids: Buf[usize] = buf()
+private forget(r: &Reader, m: &Mem, hit: &Fn(string) -> bool, of: &Fn(&Thing) -> bool, root: string = "", but: usize = 0)
+    for id in 0..<m.things.items.len()
+        if id == but || m.things.items[id].is_none() then continue
 
-    for (id, t) in m.things
-        if id != but && tells(t.value) && of(t) then ids.push(id)
+        val t = m.things.items[id].unwrap()
 
-    for id in ids
-        val t = m.things.get(id).unwrap()
-        val whole = root != "" && is_outside(t) && type_key(t.ty) == root || (t.whose match
+        if !tells(t.value) || !of(t) then continue
+
+        val whole = root != "" && is_outside(t) && key_of(r.writers, t.ty) == root || (t.whose match
             WhoseModule(symbol) -> hit(s"g:$symbol")
             _ -> false)
 
         if whole then let_away(m, t.value)
 
-        set_value(m, id, if whole then SeenAny else forgotten(m, t.ty, t.value, hit))
+        set_value(m, id, if whole then SeenAny else forgotten(r, m, t.ty, t.value, hit))
     end for
 end forget
 
-private forgotten(m: &Mem, ty: Type, v: Seen, hit: &Fn(string) -> bool) -> Seen
+private forgotten(r: &Reader, m: &Mem, ty: Type, v: Seen, hit: &Fn(string) -> bool) -> Seen
     if !tells(v) then return v
 
-    val key = type_key(ty)
+    val key = key_of(r.writers, ty)
 
     if hit(s"f:$key.")
         let_away(m, v)
@@ -472,7 +495,7 @@ private forgotten(m: &Mem, ty: Type, v: Seen, hit: &Fn(string) -> bool) -> Seen
                 if !tells(parts[k])
                     out.push(parts[k])
                 else if field_type(ty, int(k)) is Some(of) && !hit(s"f:$key.$k")
-                    out.push(forgotten(m, of, parts[k], hit))
+                    out.push(forgotten(r, m, of, parts[k], hit))
                 else
                     let_away(m, parts[k])
                     out.push(SeenAny)
@@ -539,7 +562,7 @@ private unfollow(r: &Reader, m: &Mem, s: TStmt)
     val touched: &Touches = Touches(map(), map(), false)
 
     walk_stmt(s, touches_walk(touched))
-    forget(m, k -> written_unseen(r.writers, k, holder_of(k)) || touched_writes(r.writers, touched, k), t -> true)
+    forget(r, m, k -> written_unseen(r.writers, k, holder_of(k)) || touched_writes(r.writers, touched, k), t -> true)
 
     val put: Map[string, bool] = map()
     val read_only: Map[usize, bool] = map()
@@ -580,7 +603,7 @@ private named_root(place: TExpr) -> Option[string] = *place.kind match
 private passed(m: &Mem) =
     if m.chosen then m.unsure = true
 
-private unfollow_drops(r: &Reader, m: &Mem) = forget(m, k -> written_by_drop(r.writers, r.drops, k), t -> true)
+private unfollow_drops(r: &Reader, m: &Mem) = forget(r, m, k -> written_by_drop(r.writers, r.drops, k), t -> true)
 
 private untold(r: &Reader, m: &Mem, e: TExpr) -> Seen
     unfollow(r, m, TExprStmt(e))
@@ -593,20 +616,33 @@ private copy_of(m: &Mem) -> &Mem
     val out: &Mem = Mem()
 
     adopt(out, m)
+    out.things = m.things.copied()
+    out.names = copied(m.names)
+    out.scope = m.scope.copy()
+    out.held = m.held.copy()
+    out.away = copied(m.away)
     out
 end copy_of
 
+// Makes `m` what `o` is, which is not used again.
 private adopt(m: &Mem, o: &Mem)
-    m.things = copied(o.things)
-    m.names = copied(o.names)
-    m.scope = o.scope.copy()
-    m.held = o.held.copy()
-    m.away = copied(o.away)
+    m.things = o.things
+    m.names = o.names
+    m.scope = o.scope
+    m.held = o.held
+    m.away = o.away
     m.answer = o.answer
     m.broke = o.broke
     m.chosen = o.chosen
     m.unsure = o.unsure
 end adopt
+
+private moved(m: &Mem) -> &Mem
+    val out: &Mem = Mem()
+
+    adopt(out, m)
+    out
+end moved
 
 private copied[K: Hash + Eq, V](from: Map[K, V]) -> Map[K, V]
     val out: Map[K, V] = map()
@@ -645,7 +681,8 @@ private branching(r: &Reader, m: &Mem, at: TExpr, n: int, way: &Fn(&Mem, int) ->
             r.seen.put(name, true)
             r.work.push(steps)
 
-        val o = copy_of(m)
+        // What is known here is asked about no more once the last way has it.
+        val o = if b < n - 1 then copy_of(m) else moved(m)
         val v = way(o, b)
 
         r.under.truncate(r.under.len() - 1)
@@ -678,10 +715,11 @@ private join_into_mem(m: &Mem, o: &Mem)
     for (id, _) in o.away
         m.away.put(id, true)
 
-    for (id, t) in o.things
-        m.things.get(id) match
-            Some(mine) -> set_value(m, id, joined(m, mine.value, t.value))
-            None -> m.things.put(id, t)
+    for id in 0..<o.things.items.len()
+        if o.things.items[id] is Some(t)
+            m.things.get(id) match
+                Some(mine) -> if !same_thing(mine, t) then set_value(m, id, joined(m, mine.value, t.value))
+                None -> m.things.put(id, t)
 
     if o.held.len() != m.held.len() || o.broke != m.broke || o.answer.is_some() != m.answer.is_some() then m.unsure = true
     if o.unsure then m.unsure = true
@@ -868,8 +906,8 @@ private let_go(r: &Reader, m: &Mem, v: Seen, kept: Seen)
 
             var held = 0
 
-            for (_, o) in m.things
-                if keeps_thing(o.value, id) then held += 1
+            for known in m.things.items
+                if known is Some(o) && keeps_thing(o.value, id) then held += 1
 
             if held > 1 then return
 
