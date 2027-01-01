@@ -67,7 +67,7 @@ here needs one, and a wrong answer from a primality test is the expensive kind.
 
 ## Index
 
-[`abs`](#abs) [`add`](#add) [`add_long`](#add_long) [`and`](#and) [`bit_length`](#bit_length) [`cmp`](#cmp) [`cmp_long`](#cmp_long) [`div`](#div) [`div_floor`](#div_floor) [`div_rem`](#div_rem) [`div_rem_floor`](#div_rem_floor) [`div_rem_long`](#div_rem_long) [`fits_long`](#fits_long) [`from_int`](#from_int) [`from_real`](#from_real) [`from_u64`](#from_u64) [`gcd`](#gcd) [`gcd_ext`](#gcd_ext) [`is_even`](#is_even) [`is_odd`](#is_odd) [`isqrt`](#isqrt) [`lcm`](#lcm) [`mod_floor`](#mod_floor) [`mod_inverse`](#mod_inverse) [`mod_pow`](#mod_pow) [`mul`](#mul) [`mul_long`](#mul_long) [`negate`](#negate) [`not`](#not) [`one`](#one) [`or`](#or) [`parse`](#parse) [`parse_radix`](#parse_radix) [`pow`](#pow) [`rem`](#rem) [`shl`](#shl) [`shr`](#shr) [`sub`](#sub) [`sub_long`](#sub_long) [`test_bit`](#test_bit) [`to_real`](#to_real) [`to_string`](#to_string) [`to_string_radix`](#to_string_radix) [`to_u64`](#to_u64) [`trailing_zeros`](#trailing_zeros) [`xor`](#xor) [`zero`](#zero) [`BigInt`](#bigint) [Add for BigInt](#add-for-bigint) [BitAnd for BigInt](#bitand-for-bigint) [BitOr for BigInt](#bitor-for-bigint) [BitXor for BigInt](#bitxor-for-bigint) [Display for BigInt](#display-for-bigint) [Div for BigInt](#div-for-bigint) [Eq for BigInt](#eq-for-bigint) [From for BigInt](#from-for-bigint) [From for BigInt](#from-for-bigint-1) [Hash for BigInt](#hash-for-bigint) [Mul for BigInt](#mul-for-bigint) [Neg for BigInt](#neg-for-bigint) [Not for BigInt](#not-for-bigint) [One for BigInt](#one-for-bigint) [Ord for BigInt](#ord-for-bigint) [Rem for BigInt](#rem-for-bigint) [Shl for BigInt](#shl-for-bigint) [Shr for BigInt](#shr-for-bigint) [Sub for BigInt](#sub-for-bigint) [Zero for BigInt](#zero-for-bigint)
+[`abs`](#abs) [`add`](#add) [`add_long`](#add_long) [`and`](#and) [`bit_length`](#bit_length) [`cmp`](#cmp) [`cmp_long`](#cmp_long) [`div`](#div) [`div_floor`](#div_floor) [`div_rem`](#div_rem) [`div_rem_floor`](#div_rem_floor) [`div_rem_long`](#div_rem_long) [`fits_long`](#fits_long) [`from_int`](#from_int) [`from_real`](#from_real) [`from_u64`](#from_u64) [`gcd`](#gcd) [`gcd_ext`](#gcd_ext) [`iroot`](#iroot) [`iroot_exact`](#iroot_exact) [`is_even`](#is_even) [`is_odd`](#is_odd) [`isqrt`](#isqrt) [`lcm`](#lcm) [`mod_floor`](#mod_floor) [`mod_inverse`](#mod_inverse) [`mod_pow`](#mod_pow) [`mul`](#mul) [`mul_long`](#mul_long) [`negate`](#negate) [`not`](#not) [`one`](#one) [`or`](#or) [`parse`](#parse) [`parse_radix`](#parse_radix) [`pow`](#pow) [`rem`](#rem) [`shl`](#shl) [`shr`](#shr) [`sub`](#sub) [`sub_long`](#sub_long) [`test_bit`](#test_bit) [`to_real`](#to_real) [`to_string`](#to_string) [`to_string_radix`](#to_string_radix) [`to_u64`](#to_u64) [`trailing_zeros`](#trailing_zeros) [`xor`](#xor) [`zero`](#zero) [`BigInt`](#bigint) [Add for BigInt](#add-for-bigint) [BitAnd for BigInt](#bitand-for-bigint) [BitOr for BigInt](#bitor-for-bigint) [BitXor for BigInt](#bitxor-for-bigint) [Display for BigInt](#display-for-bigint) [Div for BigInt](#div-for-bigint) [Eq for BigInt](#eq-for-bigint) [From for BigInt](#from-for-bigint) [From for BigInt](#from-for-bigint-1) [Hash for BigInt](#hash-for-bigint) [Mul for BigInt](#mul-for-bigint) [Neg for BigInt](#neg-for-bigint) [Not for BigInt](#not-for-bigint) [One for BigInt](#one-for-bigint) [Ord for BigInt](#ord-for-bigint) [Rem for BigInt](#rem-for-bigint) [Shl for BigInt](#shl-for-bigint) [Shr for BigInt](#shr-for-bigint) [Sub for BigInt](#sub-for-bigint) [Zero for BigInt](#zero-for-bigint)
 
 ## Functions
 
@@ -308,6 +308,36 @@ of zero gives `s = 0`, `t = sign(b)`; `|b| == 2g` gives `s = sign(a)`. `gcd_ext(
 **It is the same reduction `gcd` is** -- the half-gcd from `gcd_dc_threshold` limbs, Lehmer's
 matrices below it -- with `s` carried through every matrix the reduction applies, and `t` found
 once at the end as `(g - a s) / b`, one exact division, rather than carried as well.
+
+### `iroot`
+
+```sysl
+iroot(x: BigInt, n: u64) -> BigInt
+```
+
+The `n`th root of `x`, rounded toward zero: `iroot(9, 3)` is `2` and `iroot(-9, 3)` is `-2`.
+
+**One rule holds for both signs.** A negative `x` with an odd `n` answers `-iroot(-x, n)`, which is
+truncation toward zero as `div` truncates. For `x >= 0` it is the greatest integer whose `n`th power
+is at most `x`.
+
+It is Newton's method on the integers, as `isqrt` is: it starts from two raised to
+`bit_length(x) / n`, rounded up, which is never below the root, and stops at the first step that
+fails to decrease.
+
+**`n` of zero traps, and so does a negative `x` with an even `n`**, there being no integer answer.
+
+### `iroot_exact`
+
+```sysl
+iroot_exact(x: BigInt, n: u64) -> Option[BigInt]
+```
+
+The `n`th root of `x` when `x` is exactly an `n`th power, and `None` when it is not:
+`iroot_exact(-8, 3)` is `Some(-2)` and `iroot_exact(-9, 3)` is `None`.
+
+**A negative `x` with an even `n` is `None`**, no integer having that power, where `iroot` traps
+for having nothing to round. **`n` of zero traps.**
 
 ### `is_even`
 

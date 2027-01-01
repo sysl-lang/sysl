@@ -451,3 +451,70 @@ isqrt(x: BigInt) -> BigInt
 
     g
 end isqrt
+
+/** The `n`th root of `x`, rounded toward zero: `iroot(9, 3)` is `2` and `iroot(-9, 3)` is `-2`.
+ *
+ * **One rule holds for both signs.** A negative `x` with an odd `n` answers `-iroot(-x, n)`, which is
+ * truncation toward zero as `div` truncates. For `x >= 0` it is the greatest integer whose `n`th power
+ * is at most `x`.
+ *
+ * It is Newton's method on the integers, as `isqrt` is: it starts from two raised to
+ * `bit_length(x) / n`, rounded up, which is never below the root, and stops at the first step that
+ * fails to decrease.
+ *
+ * **`n` of zero traps, and so does a negative `x` with an even `n`**, there being no integer answer.
+ */
+iroot(x: BigInt, n: u64) -> BigInt
+    if n == 0 then panic("sysl.math.bigint: the zeroth root of a number")
+    if x.minus && n % 2 == 0 then panic("sysl.math.bigint: an even root of a negative number")
+
+    val (r, _) = root_mag(abs(x), n)
+
+    if x.minus then negate(r) else r
+end iroot
+
+/** The `n`th root of `x` when `x` is exactly an `n`th power, and `None` when it is not:
+ * `iroot_exact(-8, 3)` is `Some(-2)` and `iroot_exact(-9, 3)` is `None`.
+ *
+ * **A negative `x` with an even `n` is `None`**, no integer having that power, where `iroot` traps
+ * for having nothing to round. **`n` of zero traps.**
+ */
+iroot_exact(x: BigInt, n: u64) -> Option[BigInt]
+    if n == 0 then panic("sysl.math.bigint: the zeroth root of a number")
+    if x.minus && n % 2 == 0 then return None
+
+    val (r, exact) = root_mag(abs(x), n)
+
+    if !exact then return None
+
+    Some(if x.minus then negate(r) else r)
+end iroot_exact
+
+// The floor of the `n`th root of a non-negative `x` for `n >= 1`, and whether its `n`th power is `x`.
+private root_mag(x: BigInt, n: u64) -> (BigInt, bool)
+    val bits = bit_length(x)
+
+    // Zero and one are their own roots at every `n`.
+    if bits <= 1 || n == 1 then return (x, true)
+
+    // `x` is at least two and below `2^n`, so the root is one and is not exact.
+    if n >= u64(bits) then return (one(), false)
+
+    if n == 2
+        val r = isqrt(x)
+
+        return (r, cmp(square(r), x) == 0)
+
+    // `n` is below `bits` from here, so it fits every type it is converted to.
+    val k = usize(n)
+    var g = shl(one(), (bits + k - 1) / k)
+
+    loop
+        val (q, left) = div_rem(x, pow(g, k - 1))
+        val next = div_rem_long(add(mul_long(g, long(n - 1)), q), long(n)).0
+
+        // At the root, `x` is `g^n` exactly when dividing it by `g^(n - 1)` gives back `g` and nothing.
+        if cmp(next, g) >= 0 then return (g, left.is_zero() && cmp(q, g) == 0)
+
+        g = next
+end root_mag

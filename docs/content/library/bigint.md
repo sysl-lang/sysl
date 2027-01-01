@@ -278,6 +278,26 @@ many bits are set. A constant-time exponentiation is a different function and wo
 step from a starting over-estimate is still an over-estimate, and the first step that fails to
 decrease is the one that has arrived. It is the exact floor, so `isqrt(2)` is `1`. A negative traps.
 
+**`iroot(x, n)` is the `n`th root rounded toward zero**, whatever the sign of `x`, and
+`iroot_exact(x, n)` is that root only where `x` is exactly an `n`th power:
+
+```sysl
+import sysl.math.bigint.{from_int, iroot, iroot_exact, pow}
+
+println(iroot(from_int(9), 3).to_string(), iroot(from_int(-9), 3).to_string())
+println(iroot(pow(from_int(10), 30), 5).to_string())
+println(iroot_exact(from_int(-8), 3).unwrap().to_string(), iroot_exact(from_int(-9), 3).is_none())
+```
+
+```output
+2 -2
+1000000
+-2 true
+```
+
+An `n` of zero traps. A negative `x` with an even `n` traps in `iroot` and is `None` from
+`iroot_exact`.
+
 ## Text in any base from 2 to 36
 
 Both directions work a chunk at a time rather than a digit at a time, the chunk being the largest
