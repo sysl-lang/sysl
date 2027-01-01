@@ -1,0 +1,291 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.cstring
+
+private extern "setenv" vco_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" vco_c_unsetenv(name: *u8) -> int
+
+// **What a call through a trait object may let out of what it is handed**, asked of a store that is certain to be through
+// storage of the body's own (`keeps_ours.sysl`): what the bodies it may run let out, and no more (`done_by_any`).
+// `tests_dfh_held_object.sysl` asks the same of calls by name.
+//
+// The axes: **why the store is the body's own** (the object was given another to write, before or after it was erased) x
+// **how the object is called** (a local, a second name, a callee's parameter, a variable, a closure, a buffer) x **which
+// body lets the array out** (the one, the first or second of two, one inside another object, one that is handed it or
+// answers it) x **which bodies are in sight** (a program, two modules, an archive handed an object).
+// Each correct program runs under AddressSanitizer, and stands beside one that differs in one thing and dangles.
+
+private val vco_prelude = raw"""
+    struct Head
+        next: *Head
+        word: usize
+
+    struct Pair
+        near: *Head
+        far: *Head
+
+    var pooled: Head = Head(null, 1)
+    var lasting: Head = Head(null, 5)
+
+    apart() -> &Pair = Pair(null, null)
+    steady() -> &Pair = Pair(null, &lasting)
+
+    trait Sets
+        set(&self)
+
+    struct Setter
+        l: &Pair
+
+    impl Sets for Setter
+        set(&self) = self.l.far = &pooled
+
+    struct Ticker
+        l: &Pair
+
+    impl Sets for Ticker
+        set(&self) = self.l.near = null
+
+    struct Outs
+        l: &Pair
+
+    impl Sets for Outs
+        set(&self) = pooled.next = self.l.far.next
+
+    struct Inner
+        o: &Sets
+
+    impl Sets for Inner
+        set(&self) = self.o.set()
+
+    runs(o: &Sets) = o.set()
+
+    by_name(o: &Sets)
+        val k = o
+
+        k.set()
+    end by_name
+
+    trait Takes
+        take(&self, l: &Pair)
+        give(&self) -> *Head
+
+    struct Leaves
+        n: int
+
+    impl Takes for Leaves
+        take(&self, l: &Pair) = l.near = null
+        give(&self) -> *Head = &lasting
+
+    struct Shows
+        l: &Pair
+
+    impl Takes for Shows
+        take(&self, l: &Pair) = pooled.next = l.far.next
+        give(&self) -> *Head = self.l.far
+
+    """
+
+// `l.far` is `near`'s address, and no `t.set()` after `s.l = ...` writes it.
+private val vco_home = "    var home: []Head = [Head(null, 9); 4]\n    var near = Head(null, 2)\n" +
+    "    val b = pooled.word == 1\n    val l: &Pair = Pair(null, null)\n\n    l.far = &near\n"
+private val vco_object = "    val s: &Setter = Setter(l)\n    val t: &Sets = s\n"
+private val vco_other = "    s.l = Pair(null, null)\n"
+private val vco_told = vco_object + vco_other + "    t.set()\n"
+private val vco_store = "    l.far.next = &home[0]\n"
+
+struct VcoRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private vco_run(files: []const (string, string), level: string) -> VcoRun
+    val root = make_temp_dir("sysl-vco").unwrap()
+
+    for (dir, text) in files
+        make_dir_all(s"$root/$dir").unwrap()
+        write_text(s"$root/$dir/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    vco_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(if files.len > 1 then root else s"$root/main.sysl", None, None, level, Some(exe))
+
+    vco_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return VcoRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> VcoRun(false, "could not be started", hooks)
+        Ok(o) -> VcoRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end vco_run
+
+private vco_text(body: string, after: string) -> string =
+    "run()\n" + vco_home + body + vco_store + "    println(l.far.next.word)\n" + after +
+        "main()\n    run()\n    println(pooled.next == null)\n"
+
+private val vco_said = "'&home[0]' is the address of an array literal in 'run', and it is stored in 'l.far.next', which " +
+    "'run' cannot show is its own storage — store the value itself, or storage that lasts"
+
+// Each runs at both ends of the optimizer under AddressSanitizer, and leaves nothing of the array in module storage.
+private vco_sound(bodies: []const (string, string), before: string = "")
+    if xvr_no_library() then return
+
+    for body in bodies
+        val text = before + vco_prelude + vco_text(body.0, body.1)
+
+        for level in ["0", DefaultOptimization]
+            val got = vco_run([("", text)], level)
+
+            assert(got.ok, s"-O$level: $text${got.out}")
+            assert(got.out.starts_with("9\n") && got.out.ends_with("true\n"), s"-O$level: $text${got.out}")
+            assert(got.hooks > 0, s"-O$level: not instrumented")
+        end for
+    end for
+end vco_sound
+
+private vco_refused(bodies: []const (string, string), before: string = "")
+    if xvr_no_library() then return
+
+    for body in bodies
+        val text = before + vco_prelude + vco_text(body.0, body.1)
+        val got = vco_run([("", text)], "0")
+
+        assert(!got.ok && got.out.contains(vco_said), text + got.out)
+    end for
+end vco_refused
+
+// -- the object was given another to write --
+
+@test("vco: a method called on a trait object that was given another to write says nothing of the first")
+vco_other_object() =
+    vco_sound([(vco_told, ""),
+               (vco_object + "    val o = apart()\n    s.l = o\n    t.set()\n", ""),
+               ("    val s: &Setter = Setter(l)\n" + vco_other + "    val t: &Sets = s\n    t.set()\n", ""),
+               (vco_object + vco_other + "    val u = t\n    u.set()\n", ""),
+               ("    val s: &Setter = Setter(l)\n" + vco_other + "    runs(s)\n", ""),
+               (vco_object + vco_other + "    by_name(t)\n", "")])
+
+@test("vco: and is refused where it may still have been the first, by any name or on any turn")
+vco_other_object_back() =
+    vco_refused([(vco_object + "    t.set()\n", ""), (vco_object + "    t.set()\n" + vco_other, ""),
+                 (vco_object + vco_other + "    s.l = l\n    t.set()\n", ""),
+                 (vco_object + "    if !b then s.l = Pair(null, null)\n    t.set()\n", ""),
+                 (vco_object + "    val f: &Fn() -> unit = () -> s.l = l\n" + vco_other + "    f()\n    t.set()\n", ""),
+                 (vco_object + "    for i in 0..<2\n        t.set()\n        s.l = l\n", "")])
+
+@test("vco: and where the variable was given another object between the two")
+vco_reassigned() =
+    vco_refused([("    val s: &Setter = Setter(l)\n    var t: &Sets = s\n" + vco_other + "    t = Setter(l)\n    t.set()\n", ""),
+                 (vco_told + "    var u: &Sets = Ticker(l)\n    if b then u = Outs(l)\n", "    u.set()\n")])
+
+// -- what the bodies let out --
+
+@test("vco: a body that lets the array out is no reason to refuse where the object is not its type's, or holds another's")
+vco_not_it() =
+    vco_sound([(vco_told + "    val u: &Sets = Outs(steady())\n", "    u.set()\n"),
+               (vco_told + "    val u: &Sets = Ticker(l)\n", "    u.set()\n"),
+               (vco_told + "    val u: &Takes = Leaves(1)\n", "    u.take(l)\n"),
+               (vco_told + "    val u: &Takes = Shows(l)\n", "    println(u.give().word)\n")])
+
+@test("vco: and is refused where the object may be, whichever of the bodies it is, first or second")
+vco_either() =
+    vco_refused([(vco_told + "    val u: &Sets = if b then Ticker(l) else Outs(l)\n", "    u.set()\n"),
+                 (vco_told + "    val u: &Sets = if b then Outs(l) else Ticker(l)\n", "    u.set()\n"),
+                 (vco_told + "    val u: &Takes = if b then Leaves(1) else Shows(l)\n", "    u.take(l)\n"),
+                 (vco_told + "    val u: &Takes = Shows(l)\n", "    pooled.next = u.give().next\n")])
+
+@test("vco: and where a callee, another object, or a closure is what calls it")
+vco_by_way() =
+    vco_refused([(vco_told + "    val u: &Sets = if b then Ticker(l) else Outs(l)\n", "    runs(u)\n"),
+                 (vco_told + "    val u: &Sets = if b then Ticker(l) else Outs(l)\n", "    by_name(u)\n"),
+                 (vco_told + "    val u: &Sets = if b then Ticker(l) else Outs(l)\n    val v: &Sets = Inner(u)\n", "    v.set()\n"),
+                 (vco_told + "    val u: &Sets = if b then Ticker(l) else Outs(l)\n    val f: &Fn() -> unit = () -> u.set()\n",
+                  "    f()\n")])
+
+@test("vco: and a second thread is not given the object, by what threads are held to")
+vco_thread()
+    if xvr_no_library() then return
+
+    val either = vco_told + "    val u: &Sets = if b then Ticker(l) else Outs(l)\n"
+    val spawned = vco_run([("", "import sysl.threads.spawn\n\nstruct Held\n    o: &Sets\n\non_thread(h: *Held) = h.o.set()\n\n" +
+        vco_prelude + vco_text(either + "    var h = Held(u)\n", "    if spawn(&on_thread, &h) is Some(k) then k.join()\n"))], "0")
+    val scoped = vco_run([("", "import sysl.threads.scope\n\n" + vco_prelude +
+        vco_text(either, "    scope((s) -> s.spawn(() -> u.set()))\n"))], "0")
+
+    assert(!spawned.ok && spawned.out.contains("'spawn' keeps its parameter 'arg'"), spawned.out)
+    assert(!scoped.ok && scoped.out.contains("'u' is lent to the threads of this scope"), scoped.out)
+end vco_thread
+
+@test("vco: a local's address that a method leaves in its object is refused where it is written")
+vco_local()
+    if xvr_no_library() then return
+
+    val lazy = "struct Lazy\n    l: &Pair\n\nimpl Sets for Lazy\n    set(&self)\n        var h = Head(null, 3)\n\n" +
+        "        self.l.far = &h\n    end set\n\n"
+    val got = vco_run([("", vco_prelude + lazy + vco_text("    val s: &Lazy = Lazy(apart())\n    val t: &Sets = s\n" +
+        "    s.l = l\n    t.set()\n", ""))], "0")
+
+    assert(!got.ok && got.out.contains("'&h' is the address of a local of 'set', and it is stored in 'self.l.far'"), got.out)
+end vco_local
+
+// -- which bodies are in sight --
+
+@test("vco: a body in another module counts as one beside the call does")
+vco_two_modules()
+    if xvr_no_library() then return
+
+    val away = "module away\n\n" + vco_prelude +
+        "either(l: &Pair, c: bool) -> &Sets = if c then Ticker(l) else Outs(l)\nticks(l: &Pair) -> &Sets = Ticker(l)\n"
+    val here = "import away.*\n\n"
+    val good = vco_run([("", here + vco_text(vco_told + "    val u = ticks(l)\n", "    u.set()\n")), ("away", away)], "0")
+    val bad = vco_run([("", here + vco_text(vco_told + "    val u = either(l, b)\n", "    u.set()\n")), ("away", away)], "0")
+
+    assert(good.ok && good.out == "9\ntrue\n", good.out)
+    assert(!bad.ok && bad.out.contains(vco_said), bad.out)
+end vco_two_modules
+
+// What `build-c` said of a program, or nothing where it wrote the archive.
+private vco_archived(text: string) -> string
+    val root = make_temp_dir("sysl-vco").unwrap()
+
+    make_dir_all(s"$root/lib").unwrap()
+    write_text(s"$root/lib/main.sysl", vco_prelude + text).unwrap()
+
+    val out = build_c_archive(s"$root/lib", None, None, "0", Some(s"$root/lib.a"), None, (m) -> ()) match
+        Err(why) -> failure_text(why)
+        Ok(_) -> ""
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end vco_archived
+
+@test("vco: an archive that may be handed an object whose body it never saw is refused, and one that may not is not")
+vco_archive()
+    if xvr_no_library() then return
+
+    val hung = "hangs(l: &Pair) = l.far = &pooled\n\n"
+    val open = "struct Box\n    u: &Takes\n\n@export(\"take\")\ntake(x: *Box) = run(x.u)\n\n"
+    val shut = "@export(\"take\")\ntake() = run(Leaves(1))\n\n"
+    val run = "run(u: &Takes)\n" + vco_home + "    hangs(l)\n    l.far = &near\n" + vco_store + "    u.take(l)\n"
+    val refused = vco_archived(hung + open + run)
+
+    assert(refused.contains(vco_said), refused)
+    assert_eq(vco_archived(hung + shut + run), "")
+end vco_archive
