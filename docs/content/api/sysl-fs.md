@@ -71,8 +71,8 @@ cache_dir[P: PathLike = string]() -> Option[P]
 
 Where a program's own cache belongs -- the things it can regenerate and would rather not.
 
-`~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows, and `$XDG_CACHE_HOME` or `~/.cache`
-elsewhere, which is the freedesktop rule.
+`~/Library/Caches` on macOS and iOS (where `~` is the app's own container), `%LOCALAPPDATA%` on
+Windows, and `$XDG_CACHE_HOME` or `~/.cache` elsewhere, which is the freedesktop rule.
 
 **A program appends its own name and nothing here does it for you**: this answers where the
 machine keeps caches, not where yours goes, so the call is
@@ -101,7 +101,7 @@ config_dir[P: PathLike = string]() -> Option[P]
 
 Where a program's configuration belongs -- what a person edits, and what survives a reinstall.
 
-`~/Library/Application Support` on macOS, `%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or
+`~/Library/Application Support` on macOS and iOS, `%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or
 `~/.config` elsewhere.
 
 **macOS answers the same directory for this and for `data_dir`, and that is Apple's convention
@@ -202,7 +202,7 @@ data_dir[P: PathLike = string]() -> Option[P]
 
 Where a program's own data belongs -- what it wrote and cannot regenerate.
 
-`~/Library/Application Support` on macOS, `%APPDATA%` on Windows, `$XDG_DATA_HOME` or
+`~/Library/Application Support` on macOS and iOS, `%APPDATA%` on Windows, `$XDG_DATA_HOME` or
 `~/.local/share` elsewhere. See `config_dir` for why two of those three are the same answer.
 
 ### `entries`

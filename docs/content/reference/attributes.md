@@ -7622,11 +7622,9 @@ itself, since the compiler does not know its features — name the extension bes
 reads this symbol to choose the instruction over its table.
 
 macOS and iOS are the BSDs sysl targets, and they have one C library, so `#if bsd` is the gate for a
-fact about it. A gate that says `macos` for one sends iOS into
-the glibc branch at every one of those sites, where exactly one of them says anything: the `errno`
-accessor fails at the link, while a wrong `ENOTEMPTY` merely stops matching and a `mode_t` at the
-wrong width appears to work. **A symbol that means what it says costs nothing today and is the whole
-of the fix later.**
+fact about it. A gate that says `macos` for one sends iOS into the glibc branch at every one of those
+sites, where exactly one of them says anything: the `errno` accessor fails at the link, while a wrong
+`ENOTEMPTY` merely stops matching and a `mode_t` at the wrong width appears to work.
 
 **The floating-point four are facts of the whole target, not of the processor.** Seven Arm targets
 are all `thumb`, and they differ in exactly this: a Cortex-M0+ has no floating-point registers, a

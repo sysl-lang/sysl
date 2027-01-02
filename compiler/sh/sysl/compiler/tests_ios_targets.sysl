@@ -39,8 +39,8 @@ private ios_count(text: string, piece: string) -> int = int(split(text, piece).l
 
 @test("ios: two rows, one system, and the minimum version in each triple")
 ios_rows()
-    assert_eq(ios_device().triple, "arm64-apple-ios16.0")
-    assert_eq(ios_sim().triple, "arm64-apple-ios16.0-simulator")
+    assert_eq(ios_device().triple, "arm64-apple-ios17.4")
+    assert_eq(ios_sim().triple, "arm64-apple-ios17.4-simulator")
     assert(ios_device().os == Ios && ios_sim().os == Ios, "both are iOS")
     assert(!ios_device().simulator() && ios_sim().simulator() && !ios_mac().simulator(), "one is the simulator")
     assert(ios_device().supported() && ios_device().builds_with_clang(), "and both build")
@@ -111,7 +111,7 @@ ios_boundary()
 
     assert_eq(ios_llvm("aarch64-ios"), mac)
     assert_eq(ios_llvm("aarch64-ios-simulator"), mac)
-    assert(ios_llvm("aarch64-linux") != mac, "a program AAPCS64 and Apple agree about compares nothing")
+    assert(ios_llvm("x86_64-macos") != mac, "a program two conventions agree about compares nothing")
 
 @test("ios: bit-fields, a va_list, 'long double' and the function attributes are Apple's")
 ios_apple_rules()
@@ -228,10 +228,18 @@ ios_frameworks()
 
 // -- the archive ------------------------------------------------------------------------------------
 
-// An export that allocates, uses a string and a `Buf`, and calls the package's own C and Objective-C.
+// Two exports: one allocates, uses a string and a `Buf`, and calls the package's own C and Objective-C;
+// the other has four threads meet on a lock.
 private ios_app() -> string = absolute_path(pkc_tree("sysl-ios-app", [
     "sysl.hocon", "package { name = \"demo\", version = \"1.0.0\" }\n",
-    "main.sysl", "import sysl.buf.{Buf, buf}\n\n@export(\"ios_answer\")\nanswer(n: int) -> int\n" +
+    "main.sysl", "import sysl.buf.{Buf, buf}\nimport sysl.threads.{Mutex, Thread, spawn}\n\n" +
+        "struct Tally\n    m: Mutex[int]\nend Tally\n\n" +
+        "add_many(t: *Tally) -> unit\n    for _ in 0..<5000\n        t.m.with((n) -> *n += 1)\n\n" +
+        "@export(\"ios_threads\")\nthreaded() -> int\n    val tally: &Tally = Tally(Mutex.new(0))\n" +
+        "    var running: [4]Option[Thread] = [None; 4]\n\n    for i in 0..<4\n" +
+        "        running[i] = spawn(&add_many, &*tally)\n\n    for i in 0..<4\n        running[i] match\n" +
+        "            Some(t) -> assert(t.join())\n            None -> assert(false, \"no thread\")\n\n" +
+        "    tally.m.with((n) -> *n)\nend threaded\n\n@export(\"ios_answer\")\nanswer(n: int) -> int\n" +
         "    var words: Buf[string] = buf()\n\n    for i in 0..<n\n        words.push(s\"w$i\")\n\n" +
         "    var said = \"\"\n\n    for w in words\n        said = said + w\n\n" +
         "    println(s\"$said ${note.where_am_i()}\")\n    int(said.len) + note.length(n) + note.plain()\nend answer\n",
@@ -244,8 +252,8 @@ private ios_app() -> string = absolute_path(pkc_tree("sysl-ios-app", [
     "note/note.m", "#import <Foundation/Foundation.h>\n" +
         "int note_length(int n) {\n    NSString *s = [@\"\" stringByPaddingToLength: n withString: @\"ab\" " +
         "startingAtIndex: 0];\n    return (int)s.length * 10;\n}\n",
-    "host/main.c", "#include <stdio.h>\nint ios_answer(int);\n" +
-        "int main(void) { printf(\"%d\\n\", ios_answer(3)); return 0; }\n"]))
+    "host/main.c", "#include <stdio.h>\nint ios_answer(int);\nint ios_threads(void);\n" +
+        "int main(void) { printf(\"%d\\n\", ios_answer(3)); printf(\"%d\\n\", ios_threads()); return 0; }\n"]))
 
 // The project built by `build-c` for a target into `root/lib.a`, and what was said.
 private ios_archive(root: string, target: string) -> string
@@ -261,7 +269,7 @@ private ios_archive(root: string, target: string) -> string
     assert(members > 3, loads)
     assert_eq(ios_count(loads, "LC_BUILD_VERSION"), members)
     assert_eq(ios_count(loads, if target == "aarch64-ios" then " platform 2\n" else " platform 7\n"), members)
-    assert_eq(ios_count(loads, " minos 16.0\n"), members)
+    assert_eq(ios_count(loads, " minos 17.4\n"), members)
     got.1 + got.2
 end ios_archive
 
@@ -327,14 +335,16 @@ ios_simulator_archive()
 
     remove_dir_all(root).unwrap_or(())
     assert(ran.0, ran.1)
-    assert_eq(ran.1, "w0w1w2 simulator Ios\n1036\n")
+    assert_eq(ran.1, "w0w1w2 simulator Ios\n1036\n20000\n")
 end ios_simulator_archive
 
 @test("ios: a program and a shared library link for the simulator, and each is its platform's")
 ios_linked_here()
     ios_ready()
 
-    val root = pkc_tree("sysl-ios-build", ["main.sysl", "@export(\"ios_two\")\ntwo() -> int = 2\n\nprintln(s\"on ${os()}\")\n"])
+    val root = pkc_tree("sysl-ios-build", [
+        "sysl.hocon", "package { name = \"two\", version = \"1.0.0\" }\n",
+        "main.sysl", "@export(\"ios_two\")\ntwo() -> int = 2\n\nprintln(s\"on ${os()}\")\n"])
     val built = clx_ran(["sysl", "build", root, "-o", s"$root/app", "--target", "aarch64-ios-simulator"])
     val shared = clx_ran(["sysl", "build-c", root, "--shared", "-o", s"$root/libtwo.dylib", "--target", "aarch64-ios"])
     val app = ios_ran("otool", ["-l", s"$root/app"]).1
@@ -343,6 +353,6 @@ ios_linked_here()
     remove_dir_all(root).unwrap_or(())
     assert_eq(built.0, 0, built.2)
     assert_eq(shared.0, 0, shared.2)
-    assert(app.contains(" platform 7\n") && app.contains(" minos 16.0\n"), app)
-    assert(lib.contains(" platform 2\n") && lib.contains(" minos 16.0\n"), lib)
+    assert(app.contains(" platform 7\n") && app.contains(" minos 17.4\n"), app)
+    assert(lib.contains(" platform 2\n") && lib.contains(" minos 17.4\n"), lib)
 end ios_linked_here

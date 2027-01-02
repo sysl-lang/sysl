@@ -1179,8 +1179,8 @@ thread's bounds would be wrong for the code asking. A fiber's own are its `Stack
 **Everything above is written over seven hooks**, the `extern`s of `sysl.threads.sys` — the shape
 `sysl.fs.sys` and `sysl.env.sys` already have. On a hosted target `sysl.threads.hosted` answers them
 over pthreads and the platform's futex (`futex(2)` on Linux and Android, `os_sync_wait_on_address` on
-macOS 14.4 and later); a program for a target with no C library answers each one it reaches with an
-`@export`, and one it leaves unanswered is refused when it is compiled, naming it:
+macOS 14.4 and iOS 17.4, and later); a program for a target with no C library answers each one it
+reaches with an `@export`, and one it leaves unanswered is refused when it is compiled, naming it:
 
 | hook | answers | over Linux's numbers |
 |---|---|---|

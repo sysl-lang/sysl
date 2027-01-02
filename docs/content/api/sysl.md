@@ -1392,11 +1392,12 @@ enum Os
     Freestanding
     Android
     Wasi
+    Ios
 ```
 
 The operating system a program was compiled for.
 
-**These are the same five machines `#if` gates on**, under the same names a source file writes at
+**These are the same systems `#if` gates on**, under the same names a source file writes at
 the margin: `#if macos` and `os() == MacOS` ask one question, and the two must never come to
 disagree. `Freestanding` is a member because a target with no operating system under it is still a
 target with an answer, and a program that has to say what it is running on would otherwise have
@@ -1405,7 +1406,8 @@ one case it could not spell.
 `Android` is its own row rather than a kind of `Linux`, for the reason `Conditional.osSymbol`
 gives: what a program asking this wants to know is which libc and which conventions it has, and
 Bionic is neither glibc's nor its headers'. A program that means either writes
-`os() == Linux || os() == Android`.
+`os() == Linux || os() == Android`. `Ios` is likewise its own row beside `MacOS`, and is the answer
+in the simulator as well as on a device; `#if ios_simulator` tells those two apart.
 
 ### `PeekableIter`
 

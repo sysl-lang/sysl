@@ -1273,8 +1273,8 @@ triple it stands for, and, for a target sysl knows but cannot build for, the rea
 ```
 aarch64-macos                arm64-apple-macosx
 x86_64-macos                 x86_64-apple-macosx
-aarch64-ios                  arm64-apple-ios16.0
-aarch64-ios-simulator        arm64-apple-ios16.0-simulator
+aarch64-ios                  arm64-apple-ios17.4
+aarch64-ios-simulator        arm64-apple-ios17.4-simulator
 aarch64-linux                aarch64-unknown-linux-gnu
 x86_64-linux                 x86_64-unknown-linux-gnu
 riscv64-linux                riscv64-unknown-linux-gnu
@@ -1306,8 +1306,9 @@ detected.
 **The two iOS rows build for an iPhone or iPad and for the simulator on an Apple silicon Mac.** They
 are one system, `#if ios`, and two platforms: an object built for one cannot be linked beside the
 other's, so an app that runs in both places links an archive of each. `#if ios_simulator` tells them
-apart. The `16.0` is the oldest iOS the code runs on; an app with a later deployment target links it
-too. The way in is `build-c`, whose archive an Xcode project links:
+apart. The `17.4` is the oldest iOS the code runs on, because the library's locks sleep on a system
+call that is public from that version; an app with a later deployment target links it too. The way in
+is `build-c`, whose archive an Xcode project links:
 
 ```
 sysl build-c --target aarch64-ios-simulator . -o libgame-simulator.a
@@ -1322,12 +1323,12 @@ so:
 sysl: error: building for iOS needs Xcode's 'iphoneos' SDK, and none was found (xcrun: error: SDK "iphoneos" cannot be located). Install Xcode from the App Store — the Command Line Tools alone carry no iOS SDK — and where it is installed already, select it with 'sudo xcode-select -s /Applications/Xcode.app'
 ```
 
-**`aarch64-android` is the one row that needs an environment variable.** The `24` in its triple is an Android API level, which determines which of
-Bionic's declarations exist. It is in the triple because clang requires it there: without a level,
-`__ANDROID_API__` is not defined, and the first system header that guards a declaration on it fails
-to compile. Its C calling convention is the same as `aarch64-linux` (both are AAPCS64); everything
-above the ABI differs, which is why Android is a separate system and `#if android` is a symbol
-distinct from `#if linux`.
+**`aarch64-android` is the one row that needs an environment variable.** The `24` in its triple is an
+Android API level, which determines which of Bionic's declarations exist. It is in the triple because
+clang requires it there: without a level, `__ANDROID_API__` is not defined, and the first system header
+that guards a declaration on it fails to compile. Its C calling convention is the same as
+`aarch64-linux` (both are AAPCS64); everything above the ABI differs, which is why Android is a
+separate system and `#if android` is a symbol distinct from `#if linux`.
 
 The variable says *which clang* to use. Every other target here works with any clang that has the
 right back end, but a back end is not a toolchain: Android's headers and libraries come from the
