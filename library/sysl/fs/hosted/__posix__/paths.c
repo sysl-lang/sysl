@@ -12,6 +12,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 // The calls `sysl.fs.hosted` makes that need a POSIX C library rather than any hosted one: each
 // writes into a buffer whose size is `PATH_MAX`, a `#define`, or builds a name in place.
 
@@ -42,12 +46,14 @@ long long sysl_fs_host_realpath(const char *path, char *out, unsigned long long 
 
 // The directory temporary files go in, written into `buf`: `TMPDIR` where it is set and not empty;
 // otherwise, on macOS, the per-user directory `confstr(_CS_DARWIN_USER_TEMP_DIR)` names, which is the
-// one Apple's own `NSTemporaryDirectory` answers and which nobody else can write in; otherwise `/tmp`.
-// Trailing slashes are dropped (macOS's own `TMPDIR` ends in one), except from `/` itself, so a name
-// joined to the answer with one `/` is the name the file system will report.
+// one Apple's own `NSTemporaryDirectory` answers and which nobody else can write in, and on iOS
+// `$HOME/tmp`, the app's own container being its home; otherwise `/tmp`. Trailing slashes are dropped
+// (macOS's own `TMPDIR` ends in one), except from `/` itself, so a name joined to the answer with one
+// `/` is the name the file system will report.
 //
 // It is the one rule for the three temporary calls, so `temp_root` cannot name a different place from
-// the one `temp_dir` and `temp_file` make things in.
+// the one `temp_dir` and `temp_file` make things in, and for the file a child's output is captured
+// through (`sysl/process/hosted/__posix__/spawn.c`).
 //
 // Answers the length written, not counting the terminator, or negative with `errno` set.
 long long sysl_fs_host_temp_root(char *buf, size_t n) {
@@ -64,11 +70,29 @@ long long sysl_fs_host_temp_root(char *buf, size_t n) {
 
         memcpy(buf, tmp, len + 1);
     } else {
-#ifdef __APPLE__
-        // The answer counts its terminator; zero is a failure, and more than `n` did not fit.
-        size_t need = confstr(_CS_DARWIN_USER_TEMP_DIR, buf, n);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        // `confstr` has no name of an app's own here: without `TMPDIR` it says `/var/tmp`, which an
+        // app may not write in. The container's `tmp` is the directory `NSTemporaryDirectory` names.
+        const char *home = getenv("HOME");
 
-        if (need > 1 && need <= n) len = need - 1;
+        if (home && home[0]) {
+            int wrote = snprintf(buf, n, "%s/tmp", home);
+
+            if (wrote < 0 || (size_t) wrote >= n) {
+                errno = ENAMETOOLONG;
+                return -1;
+            }
+
+            len = (size_t) wrote;
+        }
+#endif
+#ifdef __APPLE__
+        if (len == 0) {
+            // The answer counts its terminator; zero is a failure, and more than `n` did not fit.
+            size_t need = confstr(_CS_DARWIN_USER_TEMP_DIR, buf, n);
+
+            if (need > 1 && need <= n) len = need - 1;
+        }
 #endif
         if (len == 0) {
             if (n < 5) {

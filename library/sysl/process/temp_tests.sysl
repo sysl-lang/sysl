@@ -2,6 +2,8 @@ module sysl.process
 @requires(posix)
 @tests
 
+import sysl.buf.{Buf, buf}
+import sysl.env.{get, get_or}
 import sysl.fs.{entries, exists, make_dir, make_temp_dir, remove_dir_all, set_permissions, write_text}
 import sysl.testing.compiler
 
@@ -71,8 +73,14 @@ private tmr_program() -> string
     make_dir(s"$root/t").unwrap()
     write_text(s"$root/main.sysl", tmr_source).unwrap()
 
+#if ios_simulator
+    // For the system this test runs on, where a plain `build` is for the Mac the compiler runs on.
+    val built = capture(compiler(), ["build", "--target", "aarch64-ios-simulator", "-o", s"$root/prog",
+                                     s"$root/main.sysl"], stderr = true).unwrap()
+#else
     val built = capture(compiler(), ["build", "-o", s"$root/prog", s"$root/main.sysl"],
                         stderr = true).unwrap()
+#endif
 
     assert_eq(built.status, Status.Exited(0), built.err.unwrap_or(""))
     root
@@ -87,23 +95,41 @@ private tmr_ask(root: string, tmp: string, what: []const string) -> string
 end tmr_ask
 
 /** The same through a shell, for a `TMPDIR` or a umask an argument list cannot carry. `$1` is the
- * program's directory.
+ * program's directory. The Mac takes every `DYLD_*` variable from its own shell, and a simulator
+ * program does not start without `DYLD_ROOT_PATH`, so that one goes as `$2` and is set again inside.
  */
 private tmr_sh(root: string, script: string) -> string
-    val o = capture("/bin/sh", ["-c", script, "sh", root]).unwrap()
+    val whole = "[ -z \"$2\" ] || export DYLD_ROOT_PATH=\"$2\"; " + script
+    val o = capture("/bin/sh", ["-c", whole, "sh", root, get_or("DYLD_ROOT_PATH", "")]).unwrap()
 
     assert_eq(o.status, Status.Exited(0))
     o.text
 end tmr_sh
 
-/** Where the root is when `TMPDIR` says nothing: the per-user directory on macOS, `/tmp` elsewhere. */
+/** Where the root is when `TMPDIR` says nothing: the per-user directory on macOS, the `tmp` of the app's
+ * container on iOS, `/tmp` elsewhere.
+ */
 private tmr_fallback() -> string
+    if os() == Ios then return s"${get("HOME").unwrap()}/tmp"
     if os() != MacOS then return "/tmp"
 
     val o = capture("getconf", ["DARWIN_USER_TEMP_DIR"]).unwrap()
 
     o.text.trim_end_matches("/\n")
 end tmr_fallback
+
+/** What a program is started with that inherits nothing: no variable, but on iOS the two it cannot do
+ * without -- its container, and where the simulator's loader finds the system's libraries.
+ */
+private tmr_bare() -> Buf[Var]
+    var out: Buf[Var] = buf()
+
+    if os() == Ios
+        for name in ["HOME", "DYLD_ROOT_PATH"]
+            if get(name) is Some(v) then out.push(Var(name, v))
+
+    out
+end tmr_bare
 
 @test("tmr: TMPDIR is the root, and the directory and the file are made inside it, 0700 and 0600")
 tmr_tmpdir_honoured()
@@ -139,12 +165,14 @@ tmr_fallback_when_unset()
 
     assert_eq(tmr_ask(root, "", ["root"]), want)
 
-    val o = capture(s"$root/prog", ["root"], inherit_env = false).unwrap()
+    val bare = tmr_bare()
+    val o = capture(s"$root/prog", ["root"], env = bare.view(), inherit_env = false).unwrap()
 
     assert_eq(o.text, want)
 
     // And the fallback is where a directory is made, not only what is answered.
-    val made = capture(s"$root/prog", ["dir", "sysl-tmr-fallback-"], inherit_env = false).unwrap().text
+    val made = capture(s"$root/prog", ["dir", "sysl-tmr-fallback-"], env = bare.view(),
+                       inherit_env = false).unwrap().text
 
     assert(made.starts_with(s"ok ${tmr_fallback()}/sysl-tmr-fallback-"), made)
     assert(made.ends_with(" 448\n"), made)
@@ -193,7 +221,7 @@ tmr_root_not_utf8()
     val odd = "d=\"$1/$(printf '\\377')\"; mkdir \"$d\" 2>/dev/null; "
     val ask = "TMPDIR=\"$d\" \"$1/prog\" dir d-; TMPDIR=\"$d\" \"$1/prog\" file f-; " +
               "TMPDIR=\"$d\" \"$1/prog\" root; ls -A \"$d\" 2>/dev/null | wc -l | tr -d ' '"
-    val why = if os() == MacOS then "NotFound" else "InvalidUtf8"
+    val why = if os() == MacOS || os() == Ios then "NotFound" else "InvalidUtf8"
 
     assert_eq(tmr_sh(root, odd + ask), s"err $why\nerr $why\n/tmp\n0\n")
     remove_dir_all(root).unwrap()

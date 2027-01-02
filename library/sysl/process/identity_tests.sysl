@@ -7,7 +7,7 @@ import sysl.posix.time.sleep
 import sysl.time.millis
 import sysl.text.join
 import sysl.fs.{IoError, executable, link_metadata, make_temp_dir, metadata, remove_dir_all}
-import sysl.fs.{set_link_owner, set_owner, set_permissions, space, symlink, unchanged, write_text}
+import sysl.fs.{set_link_owner, set_owner, set_permissions, space, symlink, unchanged, unsupported, write_text}
 import sysl.process.hosted.{meminfo_available, meminfo_field, vm_available}
 import sysl.process.sys as psys
 import sysl.slices.as_mut_ptr
@@ -182,6 +182,17 @@ mem_resident_grows_when_touched()
     assert(after >= before + 32 * 1024 * 1024, s"resident went from $before to $after")
     assert_eq(block[4096], u8(1))
 
+#if ios
+@test("on iOS resident_bytes of any other process is 'not supported on this target', live or not")
+mem_resident_of_others_on_ios()
+    for id in [1, 2147483647]
+        assert_eq(resident_bytes(id).unwrap_err(), unsupported())
+
+    for id in [0, -1, -2147483647]
+        assert_eq(resident_bytes(id).unwrap_err(), IoError.Other(22))
+
+    assert_eq(resident_bytes(1).unwrap_err().message(), "not supported on this target")
+#else
 @test("resident_bytes reads a live child, and a reaped child is an error")
 mem_resident_of_a_child()
     var child = start("sleep", ["5"]).unwrap()
@@ -204,9 +215,29 @@ mem_resident_of_pid_one()
     resident_bytes(1) match
         Ok(n) -> assert(n > 0, "pid 1 resident")
         Err(e) -> assert_eq(e, IoError.NotPermitted)
+#endif
 
 // ## Who is in a group, and whose child a process is
 
+@test("a pid or group of zero or less is Other(22), whatever the sign")
+tree_non_positive_is_an_error()
+    assert_eq(children(0).unwrap_err(), IoError.Other(22))
+    assert_eq(children(-1).unwrap_err(), IoError.Other(22))
+    assert_eq(children(-2147483647).unwrap_err(), IoError.Other(22))
+    assert_eq(group_members(0).unwrap_err(), IoError.Other(22))
+    assert_eq(group_members(-1).unwrap_err(), IoError.Other(22))
+    assert_eq(group_members(-2147483647).unwrap_err(), IoError.Other(22))
+
+#if ios
+@test("on iOS children and group_members are 'not supported on this target', this program's own included")
+tree_not_listed_on_ios()
+    for id in [int(pid()), 1, 2147483647]
+        assert_eq(children(id).unwrap_err(), unsupported())
+        assert_eq(group_members(id).unwrap_err(), unsupported())
+
+    assert_eq(group_members(process_group()).unwrap_err(), unsupported())
+    assert_eq(children(1).unwrap_err().message(), "not supported on this target")
+#else
 private has(found: Buf[int], id: int) -> bool
     for v in found.view()
         if v == id then return true
@@ -323,15 +354,6 @@ tree_leaf_has_no_children()
     child.kill(9).unwrap()
     child.wait().unwrap()
 
-@test("a pid or group of zero or less is Other(22), whatever the sign")
-tree_non_positive_is_an_error()
-    assert_eq(children(0).unwrap_err(), IoError.Other(22))
-    assert_eq(children(-1).unwrap_err(), IoError.Other(22))
-    assert_eq(children(-2147483647).unwrap_err(), IoError.Other(22))
-    assert_eq(group_members(0).unwrap_err(), IoError.Other(22))
-    assert_eq(group_members(-1).unwrap_err(), IoError.Other(22))
-    assert_eq(group_members(-2147483647).unwrap_err(), IoError.Other(22))
-
 @test("pid 1's children, or its group, are answered where the host lets the program see them")
 tree_pid_one_is_listed_or_empty()
     assert(children(1).is_ok(), "children of pid 1")
@@ -354,7 +376,20 @@ tree_a_long_list_is_complete()
     for i in 0..<kids.len()
         kids[i].kill(9).unwrap()
         kids[i].wait().unwrap()
+#endif
 
+// The iOS simulator's programs run as the Mac's user, whom its user database does not have: no name is
+// the honest answer there, and one that is answered has to lead back to the same user.
+#if ios
+@test("on iOS this program's user has no name or its own, and root's round trips")
+user_name_on_ios()
+    user_name(user()) match
+        Ok(name) -> assert_eq(user_id(name).unwrap(), user())
+        Err(e) -> assert_eq(e, IoError.NotFound)
+
+    assert_eq(user_id("root").unwrap(), 0)
+    assert_eq(user_name(user_id("root").unwrap()).unwrap(), "root")
+#else
 @test("user_name of this program's user is the name `id -un` reports")
 user_name_matches_id()
     val out = capture("id", ["-un"]).unwrap()
@@ -362,14 +397,21 @@ user_name_matches_id()
     assert(out.status.ok(), "id -un failed")
     assert_eq(user_name(user()).unwrap(), out.text.trim())
 
+@test("user_name of the real user agrees with the effective one when they are the same")
+user_name_real_user()
+    if real_user() == user() then assert_eq(user_name(real_user()).unwrap(), user_name(user()).unwrap())
+
+@test("user_id is user_name's reverse: the program's own name, and root's, round trip")
+user_id_round_trips()
+    assert_eq(user_id(user_name(user()).unwrap()).unwrap(), user())
+    assert_eq(user_id("root").unwrap(), 0)
+    assert_eq(user_name(user_id(user_name(user()).unwrap()).unwrap()).unwrap(), user_name(user()).unwrap())
+#endif
+
 @test("user_name of 0 is root, and an id nobody has is NotFound")
 user_name_root_and_absent()
     assert_eq(user_name(0).unwrap(), "root")
     assert_eq(user_name(4_000_000_001).unwrap_err(), IoError.NotFound)
-
-@test("user_name of the real user agrees with the effective one when they are the same")
-user_name_real_user()
-    if real_user() == user() then assert_eq(user_name(real_user()).unwrap(), user_name(user()).unwrap())
 
 @test("a user name that does not fit the room it is given is a failure, never a cut-short success")
 user_name_refuses_a_short_room()
@@ -402,12 +444,6 @@ group_name_refuses_a_short_room()
 
     assert(psys.group_name(0, as_mut_ptr(raw), 0) < 0, "a room of zero bytes held a name")
     assert(psys.group_name(0, as_mut_ptr(raw), 1) < 0, "a one-byte room held group 0's name")
-
-@test("user_id is user_name's reverse: the program's own name, and root's, round trip")
-user_id_round_trips()
-    assert_eq(user_id(user_name(user()).unwrap()).unwrap(), user())
-    assert_eq(user_id("root").unwrap(), 0)
-    assert_eq(user_name(user_id(user_name(user()).unwrap()).unwrap()).unwrap(), user_name(user()).unwrap())
 
 @test("group_id is group_name's reverse, for every group `id -G` says the program is in")
 group_id_round_trips()

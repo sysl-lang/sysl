@@ -38,6 +38,10 @@
 /* `fflush(NULL)`, waiting where standard output is full (`library/sysl/__hosted__/stdout.c`). */
 int sysl_flush_all(void);
 
+/* Where temporary files go (`library/sysl/fs/hosted/__posix__/paths.c`): the length written, or negative
+ * with `errno` set. */
+long long sysl_fs_host_temp_root(char *buf, size_t n);
+
 /* Whether this is macOS, and not another of Apple's systems: iOS has neither a working directory for a
  * spawned child nor `libproc`, which lists processes and reads another's memory. */
 #if defined(__APPLE__)
@@ -1378,13 +1382,13 @@ int sysl_proc_posix_pipe(int *read_end, int *write_end) {
  * to a child as its standard output.
  */
 int sysl_proc_posix_temp_path(char *buf, size_t n) {
-    const char *tmp = getenv("TMPDIR");
+    static const char leaf[] = "/sysl-proc-XXXXXX";
+    long long root = sysl_fs_host_temp_root(buf, n);
 
-    if (!tmp || !tmp[0]) tmp = "/tmp";
+    if (root < 0) return errno;
+    if ((size_t) root + sizeof leaf > n) return ENAMETOOLONG;
 
-    int wrote = snprintf(buf, n, "%s/sysl-proc-XXXXXX", tmp);
-
-    if (wrote < 0 || (size_t) wrote >= n) return ENAMETOOLONG;
+    memcpy(buf + root, leaf, sizeof leaf);
 
     int fd = mkstemp(buf);
 
@@ -1617,11 +1621,12 @@ int sysl_proc_posix_read_meminfo(unsigned char *into, unsigned long long room, u
 
 /* The resident set of process `pid`, in bytes, written to `out`; an `errno` where it cannot be read:
  * `ESRCH` for a process that is not there, `EPERM` (or `EACCES`) for one this program may not look
- * at, `EINVAL` for a number no process has. iOS lets a program look at itself alone. */
+ * at, `EINVAL` for a number no process has. iOS lets a program look at itself alone and has no call to
+ * ask of another, so any other process there is `ENOSYS`, as the lists below are. */
 int sysl_proc_posix_resident(long long pid, unsigned long long *out) {
     if (pid <= 0 || pid > 0x7fffffffLL) return EINVAL;
 #if defined(__APPLE__) && !SYSL_PROC_MACOS
-    if (pid != (long long)getpid()) return EPERM;
+    if (pid != (long long)getpid()) return ENOSYS;
 
     mach_task_basic_info_data_t info;
     mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;

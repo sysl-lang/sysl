@@ -5,7 +5,7 @@ import sysl.process.sys.{Text, Usage, UserEntry, changed_continued, changed_stop
                          ended_signalled, ended_timed_out, id_group, id_process, id_real_group,
                          id_real_user, id_user}
 import sysl.slices.{as_mut_ptr, as_ptr}
-import sysl.sys.host_status
+import sysl.sys.{UNSUPPORTED, host_status}
 import sysl.text.from_utf8
 
 // `sysl.process.sys`'s hooks answered over a POSIX host -- `posix_spawn`, or `fork` and `exec` where
@@ -55,10 +55,21 @@ private extern "kill" c_kill(pid: i32, sig: int) -> int
 
 private extern "strlen" c_strlen(s: *const u8) -> usize
 
+// An iPhone lets no app start a program, become one or copy itself. The three calls that would are
+// refused before anything is looked up or opened, so the answer is the same whatever was asked for. The
+// simulator's processes are the Mac's, and there all three work.
+#if ios && !ios_simulator
+private const starts_programs: bool = false
+#else
+private const starts_programs: bool = true
+#endif
+
 @export("sysl_proc_spawn")
 proc_spawn(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize,
            inherit_env: int, dir: *const u8, dir_len: usize, stdin_fd: int, stdout_fd: int, stderr_fd: int,
            started: *i64, pgid: i64, foreground: int, terminal: int) -> i64
+    if !starts_programs then return i64(UNSUPPORTED)
+
     val file = resolved(path[0..<path_len], envp, envc, inherit_env != 0, dir[0..<dir_len]) match
         Ok(file) -> file
         Err(code) -> return i64(code)
@@ -247,6 +258,8 @@ private extern "sysl_proc_posix_exec" c_exec(program: *const u8, program_len: us
 @export("sysl_proc_exec")
 proc_exec(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize,
           inherit_env: int) -> int
+    if !starts_programs then return UNSUPPORTED
+
     val file = resolved(path[0..<path_len], envp, envc, inherit_env != 0, "".bytes) match
         Ok(file) -> file
         Err(code) -> return code
@@ -267,6 +280,8 @@ private extern "_exit" c_exit_now(code: int) -> never
 
 @export("sysl_proc_fork")
 proc_fork() -> i64
+    if !starts_programs then return i64(UNSUPPORTED)
+
     c_flush_all()
 
     val pid = c_fork()

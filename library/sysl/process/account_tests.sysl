@@ -8,6 +8,7 @@ import sysl.text.split
 // `user_account`, checked against what the system's own tools say of the account running the tests:
 // `id` for who that is, and `dscl` on macOS or `getent` elsewhere for what the database holds.
 
+#if !ios
 private acct_output(program: string, args: []const string) -> string
     val out = capture(program, args).unwrap()
 
@@ -15,6 +16,7 @@ private acct_output(program: string, args: []const string) -> string
 
     out.text.trim()
 end acct_output
+#endif
 
 #if macos
 // The value `dscl` prints for `key` in the entry of `name`: `Key: value`.
@@ -31,7 +33,7 @@ private acct_home(name: string) -> string = acct_field(name, "NFSHomeDirectory")
 private acct_shell(name: string) -> string = acct_field(name, "UserShell")
 
 private acct_group(name: string) -> string = acct_field(name, "PrimaryGroupID")
-#else
+#elif !ios
 // Field `n` of the line `getent passwd` prints: name, password, id, group, comment, home, shell.
 private acct_field(name: string, n: usize) -> string =
     acct_output("getent", ["passwd", name]).split(":")[n]
@@ -43,6 +45,30 @@ private acct_shell(name: string) -> string = acct_field(name, 6)
 private acct_group(name: string) -> string = acct_field(name, 3)
 #endif
 
+#if ios
+// The simulator's programs run as the Mac's user, whom its user database does not have. So this user is
+// either absent, which is the honest answer, or itself; root is in every database, and stands for what
+// an account holds.
+@test("on iOS this user is NotFound or itself, and root's account is the same by id, by name and as bytes")
+acct_on_ios()
+    user_account(user()) match
+        Ok(a) -> assert_eq(a.id, user())
+        Err(e) -> assert_eq(e, IoError.NotFound)
+
+    val root = user_account(0).unwrap()
+    val named = user_account("root").unwrap()
+    val bytes = user_account[[]u8](0).unwrap()
+
+    assert_eq(root.name, "root")
+    assert_eq(root.id, 0)
+    assert_eq(root.group, 0)
+    assert(root.home.starts_with("/"), root.home)
+    assert(root.shell.starts_with("/"), root.shell)
+    assert_eq(s"${named.name} ${named.id} ${named.group} ${named.home} ${named.shell}",
+              s"${root.name} ${root.id} ${root.group} ${root.home} ${root.shell}")
+    assert(bytes.home == root.home.bytes && bytes.shell == root.shell.bytes, "as bytes")
+end acct_on_ios
+#else
 @test("user_account of this user agrees with id and with the system's own reading of the database")
 acct_matches_the_database()
     val name = acct_output("id", ["-un"])
@@ -90,6 +116,7 @@ acct_as_bytes()
         for i in 0..<a.shell.len do assert_eq(a.shell[i], text.shell.bytes[i])
     end for
 end acct_as_bytes
+#endif
 
 @test("an id and a name the database does not have are NotFound, as is a name holding a zero byte")
 acct_absent()
