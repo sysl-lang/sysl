@@ -1175,8 +1175,8 @@ __bsd__              whichever of them carry a BSD libc
 __hosted__           any machine with an operating system under it
 ```
 
-**The vocabulary is `#if`'s** — the operating systems `macos`, `linux`, `windows` and
-`freestanding`, plus the three facts that hold without naming one: `hosted`, `posix` and `bsd`. They
+**The vocabulary is `#if`'s** — the operating systems `macos`, `ios`, `linux`, `windows`,
+`android`, `wasi` and `freestanding`, plus the three facts that hold without naming one: `hosted`, `posix` and `bsd`. They
 are the same words because they are the same idea: a machine named one way in a directory and another way in
 a `#if` would be a thing to look up rather than a thing to know. A directory of the `__x__` shape
 naming anything else is an **error** — a misspelled `__linx__` read as an ordinary module directory

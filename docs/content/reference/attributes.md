@@ -7559,9 +7559,10 @@ disturbs nothing.
 
 | kind | symbols |
 |---|---|
-| operating system | `macos`, `linux`, `windows`, `freestanding`, `android`, `wasi` |
+| operating system | `macos`, `ios`, `linux`, `windows`, `freestanding`, `android`, `wasi` |
+| simulator | `ios_simulator` (an iOS target that is the simulator, where a device is `ios && !ios_simulator`) |
 | processor | `aarch64`, `x86_64`, `riscv64`, `riscv32`, `thumb`, `x86`, `wasm32`, `craft` |
-| derived | `hosted` (not `freestanding`), `posix` (`macos`, `linux` or `android`), `bsd` (`macos`) |
+| derived | `hosted` (not `freestanding`), `posix` (`macos`, `ios`, `linux` or `android`), `bsd` (`macos` or `ios`) |
 | floating point | `fpu` (the machine has floating-point registers), `fpu_dp` (they hold a double), `hardfloat` / `softfp` (the float ABI), `fma` (a fused multiply-add is one instruction at `f32`), `fma_dp` (and at `f64`) |
 | instructions | `crc32c` (the CRC-32C instructions are there: AArch64's `crc32c*`, SSE 4.2's `crc32`) |
 | storage | `thread_local` (a `@thread_local` is accepted on this build) |
@@ -7612,15 +7613,16 @@ program's to name; the compiler reads it before the first condition, a dependenc
 of an `extern` naming one needs neither an `@extensions` caller nor an `@unchecked("crc")` block
 ([ffi](/reference/ffi/)). The instructions are optional on both machines that have them: AArch64
 makes them mandatory only from Armv8.1, and SSE 4.2 is past the x86-64 baseline the x86 rows ask for.
-So the symbol is true on `aarch64-macos`, whose every processor has them, and elsewhere only where the
+So the symbol is true on `aarch64-macos`, whose every processor has them, and on
+`aarch64-ios-simulator`, which runs on that Mac, and elsewhere only where the
 build promises them: `codegen { extensions = ["crc"] }` on an AArch64 row, `["sse4.2"]` on an x86-64
 one, or `--cpu native` on a machine that has them. A processor named with `--cpu` does not count by
 itself, since the compiler does not know its features — name the extension beside it. Under
 `general_regs_only` an x86-64 build has no SSE, and so no `crc32c`. `sysl.checksum`'s `crc32c`
 reads this symbol to choose the instruction over its table.
 
-That distinction is worth making before it is needed rather than after. macOS is the only BSD sysl
-targets today, so `#if macos` and `#if bsd` select identically — and a second BSD would route into
+macOS and iOS are the BSDs sysl targets, and they have one C library, so `#if bsd` is the gate for a
+fact about it. A gate that says `macos` for one sends iOS into
 the glibc branch at every one of those sites, where exactly one of them says anything: the `errno`
 accessor fails at the link, while a wrong `ENOTEMPTY` merely stops matching and a `mode_t` at the
 wrong width appears to work. **A symbol that means what it says costs nothing today and is the whole
@@ -7810,7 +7812,7 @@ println(say())
 ```
 
 ```error
-'darwin' is not something a target says about itself — sysl knows aarch64, android, bsd, craft, crc32c, debug, fma, fma_dp, fpu, fpu_dp, freestanding, hardfloat, hosted, linux, macos, posix, ptr16, ptr32, ptr64, riscv32, riscv64, sanitize_address, sanitize_thread, softfp, thread_local, thumb, wasi, wasm32, windows, x86, x86_64
+'darwin' is not something a target says about itself — sysl knows aarch64, android, bsd, craft, crc32c, debug, fma, fma_dp, fpu, fpu_dp, freestanding, hardfloat, hosted, ios, ios_simulator, linux, macos, posix, ptr16, ptr32, ptr64, riscv32, riscv64, sanitize_address, sanitize_thread, softfp, thread_local, thumb, wasi, wasm32, windows, x86, x86_64
 ```
 
 The set is closed, so a name outside it is a mistake rather than a fact this build happens not to

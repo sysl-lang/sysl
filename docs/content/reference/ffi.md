@@ -2861,20 +2861,20 @@ whose placement actually differs. An unrecognized name is passed straight throug
 guessed about. Being wrong in that direction produces a link error naming the *library*; being wrong
 in the other produces one naming a *function*, on a platform the author does not have.
 
-**A framework is the one other thing a directive may name.** On macOS a system API such as Metal
+**A framework is the one other thing a directive may name.** On macOS and iOS a system API such as Metal
 or Foundation ships as a framework, which is not a `-l` library and has a flag of its own, so it has
 its own spelling:
 
 ```sysl
 module gpu.metal
-#if macos
+#if macos || ios
 @link(framework: "Metal")
 #endif
 
 extern "MTLCreateSystemDefaultDevice" create_device() -> *u8
 ```
 
-`@link(framework: "Metal")` becomes `-framework Metal` on a macOS target, in the same place in the
+`@link(framework: "Metal")` becomes `-framework Metal` on a macOS or iOS target, in the same place in the
 command line, in the same order, and through every path that links: `build`, `test`, `build-lib`
 (which only checks), `build-c` (which names the framework among the things the C project must
 link) and `build-c --shared` (which links it into the library). A framework and a library may share a
@@ -2882,8 +2882,8 @@ name, and are different requirements. The name is checked as a library's is: not
 leading dash.
 
 **A target with no frameworks refuses the directive, and does not drop it.** On Linux, Windows, WASI
-or a freestanding target `@link(framework: "Metal")` is an error — *names a macOS framework, and this
-target has none — gate it with '#if macos'*. Refusing loses nothing, since `#if macos` around the
+or a freestanding target `@link(framework: "Metal")` is an error — *names a macOS or iOS framework, and
+this target has none — gate it with '#if macos || ios'*. Refusing loses nothing, since the gate around the
 line says exactly what a portable binding means, and it keeps a build that silently lacked the
 framework from reaching a link error naming a function. There is no manifest form: a manifest's
 `pkg_config` names installed libraries, and a framework is a property of a file's `extern`s like any
@@ -4431,7 +4431,9 @@ Three build rules:
 ### Objective-C, on an Apple target
 
 **A `.m` file beside a module is compiled and linked as a `.c` is**, which is how a package reaches
-AppKit, Metal or any other framework whose interface is Objective-C. Every rule above holds for it:
+AppKit, UIKit, Metal or any other framework whose interface is Objective-C. The Apple targets are the
+macOS and the iOS ones, and a file for one of the two systems goes in a `__macos__` or `__ios__`
+directory. Every rule above holds for it:
 the module it sits in, the include paths and `defines` it is compiled with, the directory that selects
 it, and the rebuild when it or a header it imports is edited. The sysl side sees C functions, and
 names the frameworks with `@link`:
@@ -4452,7 +4454,7 @@ int host_name_length(void) {
 
 - **Any other target leaves the file out**, without a word. A package for several systems carries the
   `.m` beside whatever answers on the others, puts the `@link` and the `extern`s only the `.m` defines
-  under `#if macos`, and needs nothing in its manifest.
+  under `#if macos || ios`, and needs nothing in its manifest.
 - **Automatic reference counting is always on** (`-fobjc-arc`), so a file holds no `retain`, `release`
   or `[super dealloc]`. An object handed to sysl as a pointer is handed over with `__bridge_retained`
   and taken back with `__bridge_transfer`.

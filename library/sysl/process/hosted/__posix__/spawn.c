@@ -38,16 +38,26 @@
 /* `fflush(NULL)`, waiting where standard output is full (`library/sysl/__hosted__/stdout.c`). */
 int sysl_flush_all(void);
 
+/* Whether this is macOS, and not another of Apple's systems: iOS has neither a working directory for a
+ * spawned child nor `libproc`, which lists processes and reads another's memory. */
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <crt_externs.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_OSX
+#define SYSL_PROC_MACOS 1
+#else
+#define SYSL_PROC_MACOS 0
+#endif
+
 /* Whether a child is started with `posix_spawnp` rather than `fork` and `execvp` -- see
  * `start_spawned`. It needs `posix_spawn_file_actions_addchdir_np` for a child's directory, which
  * macOS has had since 10.15 and glibc since 2.29; anywhere else keeps the `fork` path. */
-#if defined(__APPLE__) || (defined(__GLIBC__) && \
+#if SYSL_PROC_MACOS || (defined(__GLIBC__) && \
     (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29)))
 #define SYSL_PROC_SPAWNS 1
 #include <spawn.h>
-#if defined(__APPLE__)
-#include <crt_externs.h>
-#else
+#if !SYSL_PROC_MACOS
 extern char **environ;
 /* A glibc as old as 2.35 declares this only under `_GNU_SOURCE`, which would change what this file's
  * other declarations mean; a later one declares it by default, and this repeats it. */
@@ -1511,7 +1521,9 @@ int sysl_proc_posix_tcsetpgrp(int pgid) {
 }
 
 #if defined(__APPLE__)
+#if SYSL_PROC_MACOS
 #include <libproc.h>
+#endif
 #include <mach/mach.h>
 #elif defined(__linux__)
 #include <sys/sysinfo.h>
@@ -1605,10 +1617,21 @@ int sysl_proc_posix_read_meminfo(unsigned char *into, unsigned long long room, u
 
 /* The resident set of process `pid`, in bytes, written to `out`; an `errno` where it cannot be read:
  * `ESRCH` for a process that is not there, `EPERM` (or `EACCES`) for one this program may not look
- * at, `EINVAL` for a number no process has. */
+ * at, `EINVAL` for a number no process has. iOS lets a program look at itself alone. */
 int sysl_proc_posix_resident(long long pid, unsigned long long *out) {
     if (pid <= 0 || pid > 0x7fffffffLL) return EINVAL;
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !SYSL_PROC_MACOS
+    if (pid != (long long)getpid()) return EPERM;
+
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
+        return EIO;
+
+    *out = info.resident_size;
+    return 0;
+#elif SYSL_PROC_MACOS
     struct proc_taskinfo info;
 
     errno = 0;
@@ -1656,7 +1679,7 @@ int sysl_proc_posix_list(int which, long long id, int *into, unsigned long long 
 
     *count = 0;
     if (id <= 0 || id > 0x7fffffffLL) return EINVAL;
-#if defined(__APPLE__)
+#if SYSL_PROC_MACOS
     int need = proc_listpids(which == 0 ? PROC_PGRP_ONLY : PROC_PPID_ONLY, (uint32_t)id, NULL, 0);
 
     if (need < 0) return errno != 0 ? errno : ESRCH;

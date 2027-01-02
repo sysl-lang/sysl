@@ -1,0 +1,122 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.env.{get as env_var}
+import sysl.process.Output
+import sysl.text.{join, split, Search}
+
+// The toolchain that builds for iOS: Xcode's clang, and the SDK its headers and libraries are in.
+//
+// **A device and the simulator are two SDKs**, each the sysroot of one target, and `xcrun` is what
+// knows where the selected Xcode keeps them. The Mac's own clang compiles for either triple, and
+// without the sysroot it reads the macOS headers while doing so.
+//
+// **Nothing here runs for another target**: every question below answers at once where the machine is
+// not iOS.
+
+struct IosSdk
+    // The clang of the selected Xcode.
+    clang: string
+
+    // The SDK's directory, the sysroot of every command line for the target.
+    root: string
+
+    // The SDK's build number, or `""` where `xcrun` gave none. Two SDKs of one version at one path are
+    // told apart by it, which is what a cache key needs.
+    build: string
+end IosSdk
+
+// What `xcrun` calls the SDK a target builds with, or nothing for a target that is not iOS.
+ios_sdk_name(t: Target) -> Option[string] =
+    if t.os != Ios then None
+    else if t.simulator() then Some("iphonesimulator")
+    else Some("iphoneos")
+
+// What each lookup answered, by everything `xcrun` decides by: the SDK, and the two variables that
+// choose the Xcode and the `xcrun`.
+private var is_found: Buf[(string, Result[IosSdk, string])] = buf()
+
+// The SDK `t` builds with, or the sentence saying what is missing. Asked once per process.
+ios_sdk(t: Target) -> Result[IosSdk, string]
+    val sdk = ios_sdk_name(t) match
+        None -> return Err(s"'${t.name}' is not an iOS target")
+        Some(name) -> name
+
+    val asking = s"$sdk|${env_var("DEVELOPER_DIR").unwrap_or("")}|${env_var("PATH").unwrap_or("")}"
+
+    for row in is_found
+        if row.0 == asking then return row.1
+
+    val answer = ios_sdk_by("xcrun", sdk)
+
+    is_found.push((asking, answer))
+    answer
+end ios_sdk
+
+// The lookup behind `ios_sdk`, with the `xcrun` to ask given rather than found, so that what it decides
+// can be asserted with a program standing in for one.
+ios_sdk_by(xcrun: string, sdk: string) -> Result[IosSdk, string]
+    val root = xcrun_said(xcrun, sdk, "--show-sdk-path") match
+        Ok(said) -> said
+        Err(why) -> return Err(ios_sdk_none(sdk, why))
+
+    val clang = xcrun_said(xcrun, sdk, "--find", "clang") match
+        Ok(said) -> said
+        Err(why) -> return Err(ios_sdk_none(sdk, why))
+
+    Ok(IosSdk(clang, root, xcrun_said(xcrun, sdk, "--show-sdk-build-version").unwrap_or("")))
+end ios_sdk_by
+
+// What to say where there is no iOS SDK, `why` being what `xcrun` said of it.
+private ios_sdk_none(sdk: string, why: string) -> string =
+    s"building for iOS needs Xcode's '$sdk' SDK, and none was found ($why). Install Xcode from the App " +
+        "Store — the Command Line Tools alone carry no iOS SDK — and where it is installed already, " +
+        "select it with 'sudo xcode-select -s /Applications/Xcode.app'"
+
+// The one line `xcrun --sdk <sdk> <ask...>` prints, or why there is none: its first line of complaint.
+private xcrun_said(xcrun: string, sdk: string, ask: string, of: string = "") -> Result[string, string]
+    var args: Buf[string] = buf()
+
+    args.push("--sdk")
+    args.push(sdk)
+    args.push(ask)
+
+    if of != "" then args.push(of)
+
+    val got = tool_ran(xcrun, args.view()) match
+        Err(_) -> return Err(s"'$xcrun' cannot be run, and only a Mac has it")
+        Ok(ran) -> ran
+
+    val said = got.text.trim()
+
+    if got.status.ok() && said != "" then return Ok(said)
+
+    val complaint = split(got.err.unwrap_or("").trim(), "\n")
+
+    Err(if complaint.len > 0 && complaint[0] != "" then complaint[0] else s"'$xcrun ${join(args.view(), " ")}' said nothing")
+end xcrun_said
+
+// What every clang command line for `t` carries to find the SDK: its sysroot, or nothing for a target
+// that is not iOS and on a machine without the SDK, where `find_clang` has already refused the build.
+ios_sdk_flags(t: Target) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if t.os != Ios then return out
+
+    ios_sdk(t) match
+        Err(_) -> ()
+        Ok(sdk) ->
+            out.push("-isysroot")
+            out.push(sdk.root)
+
+    out
+end ios_sdk_flags
+
+// What a cache key owes the SDK: nothing for a target that has none, and which SDK it is otherwise.
+ios_sdk_key(t: Target) -> string
+    if t.os != Ios then return ""
+
+    ios_sdk(t) match
+        Err(_) -> ""
+        Ok(sdk) -> s"\nsdk:${sdk.root} ${sdk.build}"
+end ios_sdk_key

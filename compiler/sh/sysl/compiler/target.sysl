@@ -24,7 +24,9 @@ import sysl.text.{Search, to_lower}
 // `Freestanding` is a member because a machine with no operating system under it is still a machine
 // with an answer. `Android` is its own row rather than a kind of `Linux`: what a source file gating
 // on a system asks about is the libc and the libraries, and Bionic is neither glibc's set of `-l`
-// names nor its headers.
+// names nor its headers. `Ios` is its own row beside `MacOS` for the same reason: the kernel, the C
+// library and the calling convention are one (`os_apple`), and the processes, the frameworks and the
+// places a program may write are not.
 enum Os
     MacOS
     Linux
@@ -32,6 +34,7 @@ enum Os
     Freestanding
     Android
     Wasi
+    Ios
 end Os
 
 // The processor a target is built for.
@@ -68,7 +71,7 @@ end BitfieldRule
 // 8-byte integer inside a struct (`TargetLayout.unit_align_cap`).
 bitfield_rule_of(os: Os, cpu: Cpu) -> BitfieldRule
     if os == Windows then return BfMsvc
-    if cpu == Thumb || (cpu == Aarch64 && os != MacOS) then return BfAapcs
+    if cpu == Thumb || (cpu == Aarch64 && !os_apple(os)) then return BfAapcs
 
     BfItanium
 end bitfield_rule_of
@@ -117,6 +120,7 @@ os_symbol(os: Os) -> string
         Freestanding -> "freestanding"
         Android -> "android"
         Wasi -> "wasi"
+        Ios -> "ios"
 end os_symbol
 
 // What a processor is called where a source file names one.
@@ -192,11 +196,11 @@ heap_boundary(word_bits: usize) -> usize = word_bits / 4
 // gating on a platform is usually really asking: whether there is a libc there to call.
 os_hosted(os: Os) -> bool = os_symbol(os) != "freestanding"
 
-// Whether the system conventions are POSIX's. macOS, Linux and Android, which is the third of them
-// and the reason this reads as a set rather than as a pair.
+// Whether the system conventions are POSIX's: macOS, iOS, Linux and Android.
 os_posix(os: Os) -> bool
     os match
         MacOS -> true
+        Ios -> true
         Linux -> true
         Android -> true
         _ -> false
@@ -208,11 +212,12 @@ end os_posix
 // has to get right -- `__error` against `__errno_location`, `ENOTEMPTY` at 66 against 39, `mode_t`
 // at sixteen bits against thirty-two. Every one of those is a libc fact with nothing about any
 // particular system in it, which is why a gate for one says `bsd` and not `macos`.
-os_bsd(os: Os) -> bool = os_symbol(os) == "macos"
+os_bsd(os: Os) -> bool = os_apple(os)
 
-// Whether the system is one of Apple's, which is the question of whether it has frameworks and an
-// Objective-C runtime to link with.
-os_apple(os: Os) -> bool = os == MacOS
+// Whether the system is one of Apple's, which settles everything macOS and iOS share: frameworks and an
+// Objective-C runtime to link with, Mach-O and `ld`, a C library inside `libSystem`, and Apple's own
+// arm64 calling convention, bit-field rule and `long double`.
+os_apple(os: Os) -> bool = os == MacOS || os == Ios
 
 // Every operating system there is, in the order the registry lists them.
 all_os() -> Buf[Os]
@@ -224,6 +229,7 @@ all_os() -> Buf[Os]
     out.push(Freestanding)
     out.push(Android)
     out.push(Wasi)
+    out.push(Ios)
     out
 end all_os
 
@@ -430,6 +436,11 @@ struct Target
     symbols_bind_locally(self) -> bool =
         self.os == Freestanding && self.cpu != Wasm32 && self.cpu != Craft
 
+    // Whether this is the iOS simulator, a program of this Mac's rather than of a device. Its objects
+    // carry a platform of their own, so a device's cannot be linked beside them, and its processor is
+    // the Mac's.
+    simulator(self) -> bool = self.os == Ios && self.triple.ends_with("-simulator")
+
     // The word a hand-written runtime block puts after a definition's linkage -- `dso_local ` where
     // the machine binds every symbol locally, nothing elsewhere -- so a template says what the IR
     // model's `dso_local` flag says for a function it builds.
@@ -480,6 +491,10 @@ machine_lacks(os: Os) -> Buf[string]
     out
 end machine_lacks
 
+// The oldest iOS an object for either iOS row runs on, which its triple says and its load command
+// repeats. A host whose own deployment target is later links it; an earlier one is warned by `ld`.
+const IosMinimum: string = "16.0"
+
 // Every target the compiler knows, in the order `sysl targets` lists them.
 //
 // **A row is added by measuring its answers against a C compiler for the same triple**, not by
@@ -491,6 +506,10 @@ all_targets() -> Buf[Target]
                     VaLoaded, 8))
     out.push(row("x86_64-macos", "x86_64-apple-macosx", X86_64, MacOS, false, "", false, false,
                     VaAddress, 24))
+    out.push(row("aarch64-ios", s"arm64-apple-ios$IosMinimum", Aarch64, Ios, false, "", false, false,
+                    VaLoaded, 8))
+    out.push(row("aarch64-ios-simulator", s"arm64-apple-ios$IosMinimum-simulator", Aarch64, Ios, false, "",
+                    false, false, VaLoaded, 8))
     out.push(row("aarch64-linux", "aarch64-unknown-linux-gnu", Aarch64, Linux, false, "", false,
                     false, VaCopied, 32))
     out.push(row("x86_64-linux", "x86_64-unknown-linux-gnu", X86_64, Linux, false, "", false,
@@ -601,7 +620,7 @@ end host_name
 // Read the way any other program reads it: from the gate, which the compiler that built this one ran
 // over these very lines. There is deliberately no `#else`, so an operating system added to the
 // registry without a branch here fails to build for that target rather than quietly answering
-// something else.
+// something else. iOS has none: a compiler runs clang, and no program there starts another.
 host_os() -> Os
 #if macos
     MacOS

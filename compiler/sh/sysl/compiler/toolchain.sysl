@@ -181,17 +181,21 @@ find_clang(target: Target, named: Option[string]) -> Result[string, string]
                 return Err(s"'$path' has no '$want' back end, so it cannot build for " +
                            s"'${target.name}' — it registers ${shown_backends(path)}")
 
+            // A clang somebody named still reads iOS's headers out of Xcode.
+            if target.os == Ios then _ = ios_sdk(target)?
+
             return not_too_old(path)
         None -> ()
 
-    // **Two machines are not served by a clang picked for its back end**, and both fail at the first
-    // `#include` rather than at the search: an NDK carries Bionic's headers and a wasi-sdk carries
-    // wasi-libc's, and no clang outside those downloads has either. So the environment is asked, and
-    // where it says nothing this refuses with the variable to set rather than handing back a compiler
-    // that will get further and fail worse.
+    // **Three machines are not served by a clang picked for its back end**, and all fail at the first
+    // `#include` rather than at the search: an NDK carries Bionic's headers, a wasi-sdk carries
+    // wasi-libc's, and no clang outside those downloads has either; iOS's are in Xcode's SDK for it
+    // (`ios_sdk.sysl`). So the environment is asked, and where it says nothing this refuses with what
+    // to set or install rather than handing back a compiler that will get further and fail worse.
     target.os match
         Android -> return not_too_old(android_clang()?)
         Wasi -> return not_too_old(wasi_clang(target)?)
+        Ios -> return not_too_old(ios_sdk(target)?.clang)
         _ -> ()
 
     find_backend_clang(target)
@@ -809,8 +813,7 @@ end size_attributes
 // The `uwtable` attribute clang gives a function on `t`, or nothing where it gives none. `sync` on
 // Apple's arm64, whose compact unwind needs only call-site accuracy; the plain (asynchronous) form
 // elsewhere.
-unwind_table(t: Target) -> Option[string] = t.triple match
-    "arm64-apple-macosx" -> Some("uwtable(sync)")
+unwind_table(t: Target) -> Option[string] = if os_apple(t.os) && t.cpu == Aarch64 then Some("uwtable(sync)") else t.triple match
     "x86_64-apple-macosx" -> Some("uwtable")
     "aarch64-unknown-linux-gnu" -> Some("uwtable")
     "x86_64-unknown-linux-gnu" -> Some("uwtable")
@@ -825,12 +828,14 @@ unwind_table(t: Target) -> Option[string] = t.triple match
 // function that calls another, which is what a platform's ABI promises (Apple's and AArch64 Linux's)
 // and what a profiler, a crash report and a debugger walk the stack by. Without it a sampled sysl
 // program is a flat list of leaves. A bare-metal target is left as it was, its frame register its own.
-frame_pointer(t: Target) -> Option[string] = if !os_hosted(t.os) then None else t.triple match
-    "arm64-apple-macosx" -> Some("\"frame-pointer\"=\"non-leaf\"")
-    "x86_64-apple-macosx" -> Some("\"frame-pointer\"=\"all\"")
-    "aarch64-unknown-linux-gnu" -> Some("\"frame-pointer\"=\"non-leaf\"")
-    "aarch64-linux-android24" -> Some("\"frame-pointer\"=\"non-leaf\"")
-    _ -> None
+frame_pointer(t: Target) -> Option[string] =
+    if !os_hosted(t.os) then None
+    else if os_apple(t.os) && t.cpu == Aarch64 then Some("\"frame-pointer\"=\"non-leaf\"")
+    else t.triple match
+        "x86_64-apple-macosx" -> Some("\"frame-pointer\"=\"all\"")
+        "aarch64-unknown-linux-gnu" -> Some("\"frame-pointer\"=\"non-leaf\"")
+        "aarch64-linux-android24" -> Some("\"frame-pointer\"=\"non-leaf\"")
+        _ -> None
 
 // The text clang is handed for a module built for `t`: every definition marked with the function
 // attributes. Wherever IR is written for clang it goes through here, and `emit-llvm` prints it, so a
@@ -933,7 +938,7 @@ private level_flag(level: string) -> string = s"-O$level"
 
 // What the linker is told to drop, which is per operating system rather than per processor.
 dead_strip(target: Target) -> string =
-    if target.os == MacOS then "-Wl,-dead_strip" else "-Wl,--gc-sections"
+    if os_apple(target.os) then "-Wl,-dead_strip" else "-Wl,--gc-sections"
 
 // The flag a C project passes to link a `build-c` archive without the libraries of what its program
 // never calls, or `None` for a target whose linker is not told that by a driver flag. The archive is
@@ -941,6 +946,7 @@ dead_strip(target: Target) -> string =
 // ones together with the undefined symbols they alone referred to.
 dead_strip_advice(target: Target) -> Option[string] = target.os match
     MacOS -> Some("-Wl,-dead_strip")
+    Ios -> Some("-Wl,-dead_strip")
     Linux -> Some("-Wl,--gc-sections")
     Android -> Some("-Wl,--gc-sections")
     Freestanding -> Some("-Wl,--gc-sections")
@@ -992,7 +998,7 @@ link_command(cc: string, ll: string, objects: Buf[string], exe: string, target: 
     // `compile_c` gives a tree's C: without it the module is one `.text`, kept whole by the first
     // call into it, so an export nothing reaches -- and the thread-local storage it touches -- stays
     // in the image whenever its neighbour is reached. Mach-O strips by atom and needs neither.
-    if target.os != MacOS
+    if !os_apple(target.os)
         out.push("-ffunction-sections")
         out.push("-fdata-sections")
 
@@ -1045,13 +1051,13 @@ link_command(cc: string, ll: string, objects: Buf[string], exe: string, target: 
 end link_command
 
 // The library tail of a link line for `target`, with **a `-l` named twice kept at its last place only
-// on macOS**: `@link("sqlite3")` and `pkg-config`'s `-lsqlite3` name one library, and Apple's `ld`
+// on macOS and iOS**: `@link("sqlite3")` and `pkg-config`'s `-lsqlite3` name one library, and Apple's `ld`
 // says "ignoring duplicate libraries: '-lsqlite3'" on every link that names it twice. Its `ld` searches
 // every library for whatever is still undefined, so where a library stands does not matter there. A
 // GNU link reads an archive once, in order, so its line keeps every place it was given (a pair of
 // archives needing each other is spelled `-la -lb -la`).
 darwin_unique_libraries(flags: Buf[string], target: Target) -> Buf[string]
-    if target.os != MacOS then return flags
+    if !os_apple(target.os) then return flags
 
     var out: Buf[string] = buf()
 
@@ -1086,9 +1092,16 @@ end darwin_unique_libraries
 //
 // **And the project's `codegen` settings** (`codegen_features.sysl`), which are a statement about the
 // machine the image runs on in the same sense: `-mgeneral-regs-only`, `-mstrict-align`.
+//
+// **And the sysroot an iOS target's headers and libraries are in** (`ios_sdk_flags`), which the triple
+// does not lead clang to: on a Mac it finds the macOS SDK by itself and no other.
 machine_flags(t: Target) -> Buf[string]
     var out = unit_flags(t)
+    val sdk = ios_sdk_flags(t)
     val features = codegen_feature_flags(t)
+
+    for item in sdk
+        out.push(item)
 
     for feature in features
         out.push(feature)
@@ -1125,7 +1138,7 @@ selector_flags(t: Target, linking: bool = false) -> Buf[string]
 
     out.push("-fno-global-isel")
 
-    if linking && t.os == MacOS && settled_lto().is_some() then out.push("-Wl,-mllvm,-global-isel=0")
+    if linking && os_apple(t.os) && settled_lto().is_some() then out.push("-Wl,-mllvm,-global-isel=0")
 
     out
 end selector_flags
@@ -1547,7 +1560,7 @@ build_native(cc: string, ir: string, objects: Buf[string], exe: string, target: 
     if units > 1
         split_module(ir, units) match
             Some(parts) ->
-                val made = compile_units(cc, parts, exe, target, level, target.os != MacOS,
+                val made = compile_units(cc, parts, exe, target, level, !os_apple(target.os),
                                          defines_libcall(ir))?
                 var rest: Buf[string] = buf()
 
@@ -1745,7 +1758,7 @@ private link_objects(cc: string, first: string, objects: Buf[string], exe: strin
     // **Every file the link loads is an input of the program** (`linked_inputs`): ld64, GNU ld and lld
     // each list them under `-t`. A Windows or WebAssembly link names its inputs no such way and is
     // never replayed by the run cache, which runs only what this machine can.
-    if target.os != MacOS && target.os != Linux
+    if !os_apple(target.os) && target.os != Linux
         return told(command[0], args) match
             Ok(_) -> Ok(())
             Err(f) -> Err(link_failure(cc, command, f))

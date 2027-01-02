@@ -1,0 +1,348 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env.{get as env_var}
+import sysl.fs.{make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.testing.skip
+import sysl.text.{join, split, Search}
+
+// **The two iOS targets** (`target.sysl`, `ios_sdk.sysl`): what each is, that C crosses to it as it does
+// to a Mac, that `build-c` writes an archive of its own platform, and that an app's link takes one.
+
+private ios_device() -> Target = target_named("aarch64-ios").unwrap()
+private ios_sim() -> Target = target_named("aarch64-ios-simulator").unwrap()
+private ios_mac() -> Target = target_named("aarch64-macos").unwrap()
+
+// Skips where no iOS archive can be built, saying why.
+private ios_ready()
+    if !pkc_ready() then skip("no clang or no library to build with")
+
+    ios_sdk(ios_device()) match
+        Err(why) -> skip(why)
+        Ok(_) -> ()
+
+    ios_sdk(ios_sim()) match
+        Err(why) -> skip(why)
+        Ok(_) -> ()
+end ios_ready
+
+// A tool's output and whether it went well, standard error after standard output.
+private ios_ran(program: string, args: []const string) -> (bool, string) = capture(program, args, "", [], true) match
+    Err(_) -> (false, s"cannot run $program")
+    Ok(out) -> (out.status.ok(), out.text + out.err.unwrap_or(""))
+
+private ios_count(text: string, piece: string) -> int = int(split(text, piece).len) - 1
+
+// -- the rows ---------------------------------------------------------------------------------------
+
+@test("ios: two rows, one system, and the minimum version in each triple")
+ios_rows()
+    assert_eq(ios_device().triple, "arm64-apple-ios16.0")
+    assert_eq(ios_sim().triple, "arm64-apple-ios16.0-simulator")
+    assert(ios_device().os == Ios && ios_sim().os == Ios, "both are iOS")
+    assert(!ios_device().simulator() && ios_sim().simulator() && !ios_mac().simulator(), "one is the simulator")
+    assert(ios_device().supported() && ios_device().builds_with_clang(), "and both build")
+    assert(os_posix(Ios) && os_bsd(Ios) && os_apple(Ios) && os_hosted(Ios), "iOS is a hosted BSD of Apple's")
+
+@test("ios: a condition asks for the system, its family, and the simulator")
+ios_symbols()
+    val device = defined(ios_device())
+    val sim = defined(ios_sim())
+
+    for s in ["ios", "posix", "bsd", "hosted", "aarch64", "ptr64", "thread_local"]
+        assert(holds_string(device, s) && holds_string(sim, s), s)
+
+    for s in ["macos", "linux", "android", "freestanding"]
+        assert(!holds_string(device, s) && !holds_string(sim, s), s)
+
+    assert(holds_string(sim, "ios_simulator") && !holds_string(device, "ios_simulator"), "the simulator says so")
+    assert(!holds_string(defined(ios_mac()), "ios_simulator"), "and a Mac does not")
+    assert(holds_string(sim, "crc32c") && !holds_string(device, "crc32c"),
+           "the simulator's processor is the Mac's, and an A7 has no CRC-32C")
+    assert(holds_string(directory_symbols(), "ios") && !holds_string(directory_symbols(), "ios_simulator"),
+           "a directory selects on the system")
+end ios_symbols
+
+@test("ios: crc32c is what clang's default processor has on each row")
+ios_crc_agrees_with_clang()
+    ios_ready()
+
+    for t in [ios_device(), ios_sim()]
+        val said = ios_ran(ios_sdk(t).unwrap().clang, [s"--target=${t.triple}", "-dM", "-E", "-x", "c", "/dev/null"])
+
+        assert(said.0, said.1)
+        assert_eq(said.1.contains("__ARM_FEATURE_CRC32 "), crc32c_instruction(t))
+
+// -- the C boundary ---------------------------------------------------------------------------------
+
+private val IosBoundary: string = "struct Small\n    a: i8\n    b: i16\n    c: i8\nend Small\n\n" +
+    "struct Floats\n    x: f32\n    y: f32\nend Floats\n\n" +
+    "struct Large\n    a: i64\n    b: i64\n    c: i64\nend Large\n\n" +
+    "extern \"printf\" c_printf(form: *const u8, ...) -> i32\n" +
+    "extern \"take\" c_take(a: i8, b: bool, s: Small, f: Floats, l: Large) -> u16\n\n" +
+    "@export(\"give\")\ngive(n: i8, s: Small) -> Floats = Floats(f32(n), f32(s.b))\n\n" +
+    "println(c_take(-1, true, Small(1, 2, 3), Floats(1.0, 2.0), Large(1, 2, 3)))\n" +
+    "c_printf(c\"%d %f\\n\", 3, 1.5)\n"
+
+// The program's LLVM for a target, without the lines that name the machine.
+private ios_llvm(target: string) -> string
+    val root = pkc_tree("sysl-ios-abi", ["main.sysl", IosBoundary])
+    val got = pkc_cli(["sysl", "emit-llvm", s"$root/main.sysl", "--target", target])
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(got.0, 0, got.1)
+
+    var out: Buf[string] = buf()
+
+    for line in split(got.1, "\n")
+        if line.contains("@take(") || line.contains("@give(") || line.contains("@printf(") then out.push(line)
+
+    assert(out.len() >= 5, got.1)
+    join(out.view(), "\n")
+end ios_llvm
+
+@test("ios: structs, narrow integers and a variadic call cross to C as they do on a Mac")
+ios_boundary()
+    if !pkc_ready() then skip("no clang or no library to build with")
+
+    val mac = ios_llvm("aarch64-macos")
+
+    assert_eq(ios_llvm("aarch64-ios"), mac)
+    assert_eq(ios_llvm("aarch64-ios-simulator"), mac)
+    assert(ios_llvm("aarch64-linux") != mac, "a program AAPCS64 and Apple agree about compares nothing")
+
+@test("ios: bit-fields, a va_list, 'long double' and the function attributes are Apple's")
+ios_apple_rules()
+    for t in [ios_device(), ios_sim()]
+        assert(bitfield_rule_of(t.os, t.cpu) == BfItanium, "an unnamed bit-field raises no boundary")
+        assert(t.va_list == VaLoaded && t.va_list_bytes == 8, "a va_list is one pointer")
+        assert(!c_long_double_is_quad(t), "long double is a double")
+        assert_eq(unwind_table(t).unwrap_or(""), unwind_table(ios_mac()).unwrap())
+        assert_eq(frame_pointer(t).unwrap_or(""), frame_pointer(ios_mac()).unwrap())
+        assert_eq(dead_strip(t), "-Wl,-dead_strip")
+        assert_eq(shared_suffix(t), ".dylib")
+        assert(main_thread_checked(t), "a @main_thread is checked")
+
+@test("ios: clang lays out the same bit-fields and structs for iOS")
+ios_clang_layout()
+    ios_ready()
+
+    val dir = make_temp_dir("sysl-ios-layout").unwrap()
+
+    // Five bytes long where an unnamed field raises no boundary, and a multiple of four where it does.
+    write_text(s"$dir/a.c", "struct b { char a; int : 20; char c; };\n" +
+               "_Static_assert(_Alignof(struct b) == 1, \"rule\");\n" +
+               "_Static_assert(sizeof(long double) == 8, \"long double\");\n" +
+               "_Static_assert(sizeof(__builtin_va_list) == 8, \"va_list\");\n").unwrap()
+
+    for t in [ios_device(), ios_sim()]
+        val said = ios_ran(ios_sdk(t).unwrap().clang, [s"--target=${t.triple}", "-fsyntax-only", s"$dir/a.c"])
+
+        assert(said.0, said.1)
+
+    remove_dir_all(dir).unwrap_or(())
+end ios_clang_layout
+
+// -- the SDK ----------------------------------------------------------------------------------------
+
+// A directory holding an `xcrun` of the script `body`, its first argument being `--sdk`.
+private ios_fake_xcrun(body: string) -> string
+    val dir = make_temp_dir("sysl-ios-xcrun").unwrap()
+
+    write_text(s"$dir/xcrun", "#!/bin/sh\n" + body).unwrap()
+    assert(ios_ran("chmod", ["+x", s"$dir/xcrun"]).0, "chmod")
+    dir
+end ios_fake_xcrun
+
+@test("ios: an SDK that is missing is named, with what xcrun said and how to get it")
+ios_missing_sdk()
+    val dir = ios_fake_xcrun("echo \"xcrun: error: SDK \\\"$2\\\" cannot be located\" >&2\necho more >&2\nexit 1\n")
+    val why = ios_sdk_by(s"$dir/xcrun", "iphoneos").unwrap_err()
+
+    remove_dir_all(dir).unwrap_or(())
+    assert(why.contains("needs Xcode's 'iphoneos' SDK"), why)
+    assert(why.contains("SDK \"iphoneos\" cannot be located)"), why)
+    assert(why.contains("Install Xcode from the App Store") && why.contains("sudo xcode-select -s"), why)
+
+    val none = ios_sdk_by("/nonexistent/xcrun", "iphonesimulator").unwrap_err()
+
+    assert(none.contains("'iphonesimulator' SDK") && none.contains("only a Mac has it"), none)
+end ios_missing_sdk
+
+@test("ios: the SDK is xcrun's answer: its clang, its root and its build, each in the cache key")
+ios_found_sdk()
+    val dir = ios_fake_xcrun("case \"$3\" in\n--show-sdk-path) echo \"/sdk/$2\";;\n--find) echo \"/x/$4\";;\n" +
+                             "*) echo 27A1;;\nesac\n")
+    val found = ios_sdk_by(s"$dir/xcrun", "iphoneos").unwrap()
+
+    pkc_set_env("PATH", s"$dir:${env_path()}")
+
+    val flags = join(machine_flags(ios_sim()).view(), " ")
+    val key = ios_sdk_key(ios_device())
+
+    remove_dir_all(dir).unwrap_or(())
+    assert_eq(found.clang, "/x/clang")
+    assert_eq(found.root, "/sdk/iphoneos")
+    assert_eq(flags, "-isysroot /sdk/iphonesimulator")
+    assert(key.contains("/sdk/iphoneos 27A1"), key)
+    assert_eq(ios_sdk_key(ios_mac()), "")
+end ios_found_sdk
+
+private env_path() -> string = env_var("PATH").unwrap_or("")
+
+@test("ios: build-c without the SDK says so, and a build for another target never asks")
+ios_cli_missing_sdk()
+    if !pkc_ready() then skip("no clang or no library to build with")
+
+    val root = pkc_tree("sysl-ios-none", ["main.sysl", "@export(\"ios_one\")\none() -> int = 1\n"])
+    val dir = ios_fake_xcrun("echo asked >> \"$(dirname \"$0\")/log\"\necho 'no such SDK' >&2\nexit 1\n")
+
+    pkc_set_env("PATH", s"$dir:${env_path()}")
+
+    val here = pkc_cli(["sysl", "build-c", root, "-o", s"$dir/here.a"])
+    val asked = read_text(s"$dir/log").unwrap_or("")
+    val there = pkc_cli(["sysl", "build-c", root, "-o", s"$dir/there.a", "--target", "aarch64-ios"])
+
+    remove_dir_all(dir).unwrap_or(())
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(here.0, 0, here.1)
+    assert_eq(asked, "")
+    assert(there.0 != 0 && there.1.contains("building for iOS needs Xcode's 'iphoneos' SDK"), there.1)
+end ios_cli_missing_sdk
+
+// -- a framework ------------------------------------------------------------------------------------
+
+@test("ios: a framework reaches the link and the note, and libSystem's own libraries do not")
+ios_frameworks()
+    var links: Buf[string] = buf()
+
+    links.push("-framework UIKit")
+    links.push("m")
+    links.push("z")
+
+    for t in [ios_device(), ios_sim()]
+        assert_eq(join(library_flags(links, t).view(), " "), "-framework UIKit -lz")
+        assert_eq(join(link_hint(links, t).view(), ","), "-framework UIKit,m,z")
+
+// -- the archive ------------------------------------------------------------------------------------
+
+// An export that allocates, uses a string and a `Buf`, and calls the package's own C and Objective-C.
+private ios_app() -> string = absolute_path(pkc_tree("sysl-ios-app", [
+    "sysl.hocon", "package { name = \"demo\", version = \"1.0.0\" }\n",
+    "main.sysl", "import sysl.buf.{Buf, buf}\n\n@export(\"ios_answer\")\nanswer(n: int) -> int\n" +
+        "    var words: Buf[string] = buf()\n\n    for i in 0..<n\n        words.push(s\"w$i\")\n\n" +
+        "    var said = \"\"\n\n    for w in words\n        said = said + w\n\n" +
+        "    println(s\"$said ${note.where_am_i()}\")\n    int(said.len) + note.length(n) + note.plain()\nend answer\n",
+    "note/note.sysl", "module note\n#if macos || ios\n@link(framework: \"Foundation\")\n#endif\n\n" +
+        "extern \"note_length\" length(n: int) -> int\nextern \"note_plain\" plain() -> int\n\n" +
+        "where_am_i() -> string\n#if ios_simulator\n    s\"simulator ${os()}\"\n#elif ios\n    s\"device ${os()}\"\n" +
+        "#else\n    \"elsewhere\"\n#endif\nend where_am_i\n",
+    "note/note.c", "#include <TargetConditionals.h>\n#include <stdlib.h>\n" +
+        "int note_plain(void) { return TARGET_OS_IOS ? 1000 : 2000; }\n",
+    "note/note.m", "#import <Foundation/Foundation.h>\n" +
+        "int note_length(int n) {\n    NSString *s = [@\"\" stringByPaddingToLength: n withString: @\"ab\" " +
+        "startingAtIndex: 0];\n    return (int)s.length * 10;\n}\n",
+    "host/main.c", "#include <stdio.h>\nint ios_answer(int);\n" +
+        "int main(void) { printf(\"%d\\n\", ios_answer(3)); return 0; }\n"]))
+
+// The project built by `build-c` for a target into `root/lib.a`, and what was said.
+private ios_archive(root: string, target: string) -> string
+    val got = clx_ran(["sysl", "build-c", root, "-o", s"$root/lib.a", "--target", target])
+
+    assert_eq(got.0, 0, got.1 + got.2)
+
+    val listed = ios_ran("ar", ["t", s"$root/lib.a"])
+    val loads = ios_ran("otool", ["-l", s"$root/lib.a"]).1
+    val members = ios_count(loads, s"$root/lib.a(")
+
+    assert(listed.1.contains("note.note.m.o") && listed.1.contains("note.note.o"), listed.1)
+    assert(members > 3, loads)
+    assert_eq(ios_count(loads, "LC_BUILD_VERSION"), members)
+    assert_eq(ios_count(loads, if target == "aarch64-ios" then " platform 2\n" else " platform 7\n"), members)
+    assert_eq(ios_count(loads, " minos 16.0\n"), members)
+    got.1 + got.2
+end ios_archive
+
+@test("ios: build-c for a device is a device's archive, and an app links it")
+ios_device_archive()
+    ios_ready()
+
+    val root = ios_app()
+    val said = ios_archive(root, "aarch64-ios")
+    val sdk = ios_sdk(ios_device()).unwrap()
+    val linked = ios_ran(sdk.clang, [s"--target=${ios_device().triple}", "-isysroot", sdk.root, "-Werror",
+                                     s"$root/host/main.c", s"$root/lib.a", "-framework", "Foundation", "-o",
+                                     s"$root/app"])
+    val symbols = ios_ran("nm", ["-gU", s"$root/app"]).1
+
+    remove_dir_all(root).unwrap_or(())
+    assert(said.contains("link this against: ") && said.contains("-framework Foundation"), said)
+    assert(linked.0 && linked.1 == "", linked.1)
+    assert(symbols.contains(" _ios_answer"), symbols)
+end ios_device_archive
+
+// A device the simulator can run a program on, or why there is none.
+private ios_simulator_device() -> Result[string, string]
+    val said = ios_ran("xcrun", ["simctl", "list", "devices", "available"])
+
+    if !said.0 then return Err("xcrun simctl does not run here")
+
+    var system = ""
+
+    for line in split(said.1, "\n")
+        if line.starts_with("-- ") then system = line
+
+        if system.starts_with("-- iOS ") && line.contains(" (")
+            for part in split(line, "(")
+                if part.len > 36 && ios_count(part[0..<36], "-") == 4 then return Ok(part[0..<36])
+
+    Err("no iOS simulator device is installed")
+end ios_simulator_device
+
+@test("ios: build-c for the simulator is the simulator's archive, and a program over it runs there")
+ios_simulator_archive()
+    ios_ready()
+
+    val root = ios_app()
+    val sdk = ios_sdk(ios_sim()).unwrap()
+
+    _ = ios_archive(root, "aarch64-ios-simulator")
+
+    val linked = ios_ran(sdk.clang, [s"--target=${ios_sim().triple}", "-isysroot", sdk.root, "-Werror",
+                                     s"$root/host/main.c", s"$root/lib.a", "-framework", "Foundation", "-o",
+                                     s"$root/app"])
+
+    assert(linked.0 && linked.1 == "", linked.1)
+
+    val device = ios_simulator_device() match
+        Ok(d) -> d
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            skip(why)
+
+    // `-s` runs the program without booting the device.
+    val ran = ios_ran("xcrun", ["simctl", "spawn", "-s", device, s"$root/app"])
+
+    remove_dir_all(root).unwrap_or(())
+    assert(ran.0, ran.1)
+    assert_eq(ran.1, "w0w1w2 simulator Ios\n1036\n")
+end ios_simulator_archive
+
+@test("ios: a program and a shared library link for the simulator, and each is its platform's")
+ios_linked_here()
+    ios_ready()
+
+    val root = pkc_tree("sysl-ios-build", ["main.sysl", "@export(\"ios_two\")\ntwo() -> int = 2\n\nprintln(s\"on ${os()}\")\n"])
+    val built = clx_ran(["sysl", "build", root, "-o", s"$root/app", "--target", "aarch64-ios-simulator"])
+    val shared = clx_ran(["sysl", "build-c", root, "--shared", "-o", s"$root/libtwo.dylib", "--target", "aarch64-ios"])
+    val app = ios_ran("otool", ["-l", s"$root/app"]).1
+    val lib = ios_ran("otool", ["-l", s"$root/libtwo.dylib"]).1
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(built.0, 0, built.2)
+    assert_eq(shared.0, 0, shared.2)
+    assert(app.contains(" platform 7\n") && app.contains(" minos 16.0\n"), app)
+    assert(lib.contains(" platform 2\n") && lib.contains(" minos 16.0\n"), lib)
+end ios_linked_here

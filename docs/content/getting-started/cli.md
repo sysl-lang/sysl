@@ -1273,6 +1273,8 @@ triple it stands for, and, for a target sysl knows but cannot build for, the rea
 ```
 aarch64-macos                arm64-apple-macosx
 x86_64-macos                 x86_64-apple-macosx
+aarch64-ios                  arm64-apple-ios16.0
+aarch64-ios-simulator        arm64-apple-ios16.0-simulator
 aarch64-linux                aarch64-unknown-linux-gnu
 x86_64-linux                 x86_64-unknown-linux-gnu
 riscv64-linux                riscv64-unknown-linux-gnu
@@ -1301,8 +1303,26 @@ processor and operating system sysl detects — `this machine reports: aarch64 /
 silicon Mac. On a machine with no entry in the registry, that line is the only place to see what sysl
 detected.
 
-**`aarch64-android` is the only row whose triple carries a version number, and the only one that
-needs an environment variable.** The `24` is an Android API level, which determines which of
+**The two iOS rows build for an iPhone or iPad and for the simulator on an Apple silicon Mac.** They
+are one system, `#if ios`, and two platforms: an object built for one cannot be linked beside the
+other's, so an app that runs in both places links an archive of each. `#if ios_simulator` tells them
+apart. The `16.0` is the oldest iOS the code runs on; an app with a later deployment target links it
+too. The way in is `build-c`, whose archive an Xcode project links:
+
+```
+sysl build-c --target aarch64-ios-simulator . -o libgame-simulator.a
+sysl build-c --target aarch64-ios . -o libgame.a
+```
+
+Both are built by Xcode's own clang against the iOS SDK inside Xcode, which sysl asks `xcrun` for, so
+there is nothing to configure. The Command Line Tools alone have no iOS SDK, and then the build says
+so:
+
+```
+sysl: error: building for iOS needs Xcode's 'iphoneos' SDK, and none was found (xcrun: error: SDK "iphoneos" cannot be located). Install Xcode from the App Store — the Command Line Tools alone carry no iOS SDK — and where it is installed already, select it with 'sudo xcode-select -s /Applications/Xcode.app'
+```
+
+**`aarch64-android` is the one row that needs an environment variable.** The `24` in its triple is an Android API level, which determines which of
 Bionic's declarations exist. It is in the triple because clang requires it there: without a level,
 `__ANDROID_API__` is not defined, and the first system header that guards a declaration on it fails
 to compile. Its C calling convention is the same as `aarch64-linux` (both are AAPCS64); everything
@@ -1854,7 +1874,7 @@ sysl: error: 'run' executes what it builds, and 'x86_64-linux' is not this machi
 An unknown target name is answered with the list of known ones:
 
 ```
-sysl: error: unknown target 'arm-linux' — sysl knows aarch64-macos, x86_64-macos, aarch64-linux, x86_64-linux, riscv64-linux, x86_64-windows, aarch64-android, aarch64-freestanding, x86_64-freestanding, riscv64-freestanding, thumb-freestanding, thumb-freestanding-softfp, thumb-freestanding-soft, thumbv6m-freestanding, thumbv7m-freestanding, thumbv7em-freestanding, thumbv7em-freestanding-soft, thumbv7em-freestanding-dp, riscv32-freestanding, wasm32-freestanding, wasm32-wasi, craft-freestanding, x86-linux
+sysl: error: unknown target 'arm-linux' — sysl knows aarch64-macos, x86_64-macos, aarch64-ios, aarch64-ios-simulator, aarch64-linux, x86_64-linux, riscv64-linux, x86_64-windows, aarch64-android, aarch64-freestanding, x86_64-freestanding, riscv64-freestanding, thumb-freestanding, thumb-freestanding-softfp, thumb-freestanding-soft, thumbv6m-freestanding, thumbv7m-freestanding, thumbv7em-freestanding, thumbv7em-freestanding-soft, thumbv7em-freestanding-dp, riscv32-freestanding, wasm32-freestanding, wasm32-wasi, craft-freestanding, x86-linux
 ```
 
 ### `-v`, `--verbose`
