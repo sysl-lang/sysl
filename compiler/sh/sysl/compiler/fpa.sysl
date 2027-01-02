@@ -1221,8 +1221,10 @@ private add_to(fb: &FBody, name: string, atoms: Buf[FAtom])
     for a in atoms
         if c.has.has(a.key) then continue
 
-        // A parameter's path somewhere inside a value stands for every path it begins.
-        if !a.off.is_empty() && a.off[0].id == TILDE && a.root.starts_with("p") &&
+        // A parameter's path somewhere inside a value stands for every path it begins -- but the parameter's own
+        // value does not, since a place whose type cannot hold it drops it alone (`held_by_place`), and what is
+        // inside it may still be there.
+        if !a.off.is_empty() && a.off[0].id == TILDE && a.root.starts_with("p") && !a.path.is_empty() &&
            covered(fb.fx(), &c.under, u64(a.rid) << 32, without_tilde(a.path))
             continue
 
@@ -3479,19 +3481,21 @@ private store_at(fb: &FBody, at: Buf[FAtom], v: Buf[FAtom], through: Buf[FStep] 
             val aimed_at = if inside then extend(a.path, tilde_step()) else a.path
             val at_path = if through.is_empty() then aimed_at else concat(aimed_at, through)
             val at_id = path_id(fb.fx(), at_path)
-            var out: Buf[FAtom] = buf()
-
-            for b in v
-                if b.rid != a.rid || fb.fx().links || between_captures(fb, param_of(a.root), b.path, at_path)
-                    if !b.root.starts_with("p") || !covered(fb.fx(), &fb.thru, u64(pair_id(fb.fx(), pair_id(fb.fx(), a.rid, b.rid), at_id)) << 32, without_tilde(b.path))
-                        out.push(moved(fb, buf(), b))
+            val dest = param_of(a.root)
 
             // What the parameter can hold there, by its own type, bounds what lands (M44): the place may
             // have been reached through a box's whole interior, where a store into one field of the
-            // box is a store into every value the box holds.
-            val dest = param_of(a.root)
-            val held = if !has_param_value(out) || dest >= fb.f.params.len() then out
-            else held_by_place(fb, out, param_reach(fb, dest, at_path, at_id))
+            // box is a store into every value the box holds. That is asked before a path is noted as
+            // stored there: a value that does not land stands for nothing below it, and a field of it may land.
+            val fit = if !has_param_value(v) || dest >= fb.f.params.len() then v
+            else held_by_place(fb, v, param_reach(fb, dest, at_path, at_id))
+
+            var held: Buf[FAtom] = buf()
+
+            for b in fit
+                if b.rid != a.rid || fb.fx().links || between_captures(fb, dest, b.path, at_path)
+                    if !b.root.starts_with("p") || !covered(fb.fx(), &fb.thru, u64(pair_id(fb.fx(), pair_id(fb.fx(), a.rid, b.rid), at_id)) << 32, without_tilde(b.path))
+                        held.push(moved(fb, buf(), b))
 
             add_to(fb, dest_cell(fb, dest, at_path, at_id), held)
             if !untold then note_let_out(fb, held)

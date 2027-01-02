@@ -202,6 +202,100 @@ ckm_fpa_store_gained()
                        "main()\n    hop(&spare, &spare)\n")
 end ckm_fpa_store_gained
 
+// What the analysis of `text` says of each of `asked`'s functions, one line each: what it answers, then of each
+// parameter whether it is let out at all (`o`) and whether it is pointed at module storage (`m`), or `-`. The same
+// with the shortcut off.
+private ckm_says(text: string, asked: []string) -> string
+    var said: Buf[string] = buf()
+
+    for reapply in [true, false]
+        fpa_reapply(reapply)
+
+        val done = typed_of(ckm_decls + text + "\n\nmain()\n    ()\n")
+
+        assert(done.reported.is_empty(), if done.reported.is_empty() then "" else done.reported[0].diag.message)
+
+        val fx = fpa_analyze(done.an, done.funcs)
+        var out = ""
+
+        fpa_reapply(true)
+
+        for name in asked
+            out = out + s"$name:${fpa_result_text(fx, name)}"
+
+            for f in done.funcs
+                if f.name != name then continue
+
+                for i in 0..<f.params.len()
+                    out = out + (if fpa_lets_out_whole(fx, name, i) then " o" else if fpa_points_there(fx, name, i, None) then " m" else " -")
+            end for
+
+            out = out + "\n"
+        end for
+
+        said.push(out)
+    end for
+
+    assert(said[0] == said[1], s"answered again:\n${said[0]}\nworked out:\n${said[1]}")
+    said[0]
+end ckm_says
+
+// Each kind of entry a summary has is asked two ways: applied again with its argument moved (`x` is `a`, then `b`),
+// and gained by the callee after it was applied. For the second, `one` and `two` call each other and each does to
+// one parameter what the other does to the next, so whichever is walked first is applied before it has the other's.
+private ckm_moved(head: string, callee: string, t: string) -> string =
+    s"$head\n\nhop(${callee}a: $t, b: $t)\n    var x = a\n    var i = 0\n    while i < 2\n        i += 1\n"
+
+@test("ckm: what a callee keeps is applied again where its argument moved, and where the callee came to keep it")
+ckm_fpa_kept_again()
+    assert_eq(ckm_says(ckm_moved("stash(v: *int)\n    held = v", "", "*int") + "        stash(x)\n        x = b", ["hop"]),
+              "hop: o o\n")
+    assert_eq(ckm_says("one(a: *int, b: *int, n: int)\n    held = a\n    if n > 0 then two(a, b, n - 1)\n\n" +
+                       "two(a: *int, b: *int, n: int)\n    held = b\n    if n > 0 then one(a, b, n - 1)", ["one", "two"]),
+              "one: o o -\ntwo: o o -\n")
+end ckm_fpa_kept_again
+
+@test("ckm: what a callee hands to a body out of sight is applied again in both ways")
+ckm_fpa_lent_again()
+    assert_eq(ckm_says(ckm_moved("pass(g: *extern(*int) -> unit, v: *int)\n    g(v)", "g: *extern(*int) -> unit, ", "*int") +
+                       "        pass(g, x)\n        x = b", ["hop"]),
+              "hop: - o o\n")
+    assert_eq(ckm_says("one(g: *extern(*int) -> unit, a: *int, b: *int, n: int)\n    g(a)\n    if n > 0 then two(g, a, b, n - 1)\n\n" +
+                       "two(g: *extern(*int) -> unit, a: *int, b: *int, n: int)\n    g(b)\n    if n > 0 then one(g, a, b, n - 1)",
+                       ["one", "two"]),
+              "one: - o o -\ntwo: - o o -\n")
+end ckm_fpa_lent_again
+
+@test("ckm: a place a callee points at module storage is applied again in both ways")
+ckm_fpa_foreign_again()
+    assert_eq(ckm_says(ckm_moved("aim(p: **int)\n    *p = &spare", "", "**int") + "        aim(x)\n        x = b", ["hop"]),
+              "hop: m m\n")
+    assert_eq(ckm_says("one(a: **int, b: **int, n: int)\n    *a = &spare\n    if n > 0 then two(a, b, n - 1)\n\n" +
+                       "two(a: **int, b: **int, n: int)\n    *b = &spare\n    if n > 0 then one(a, b, n - 1)", ["one", "two"]),
+              "one: m m -\ntwo: m m -\n")
+end ckm_fpa_foreign_again
+
+// A heap object made follows no argument, so it is only ever gained. Either of the two may be the one that makes it.
+@test("ckm: a heap object a callee comes to answer after it was applied is answered")
+ckm_fpa_fresh_gained()
+    assert_eq(ckm_says("struct L\n    v: int\n\none(n: int) -> &L = two(n)\n\n" +
+                       "two(n: int) -> &L\n    if n > 0 then return one(n - 1)\n    L(n)\n\n" +
+                       "uno(n: int) -> &L\n    if n > 0 then return dos(n - 1)\n    L(n)\n\ndos(n: int) -> &L = uno(n)\n\n" +
+                       "first() -> &L = one(3)\n\nsecond() -> &L = two(3)\n\nthird() -> &L = uno(3)\n\nfourth() -> &L = dos(3)",
+                       ["first", "second", "third", "fourth"]),
+              "first:heap\nsecond:heap\nthird:heap\nfourth:heap\n")
+end ckm_fpa_fresh_gained
+
+// What a scope holds is stored in the scope, so it follows the receiver too: `a` is handed to `s`, then to `t`, and only
+// `t`'s is kept.
+@test("ckm: what a scoped member holds is stored again where the scope it is called on moved")
+ckm_fpa_scope_moved()
+    assert_eq(ckm_says("struct Scope\n    kept: *int\n\n    @scoped(v)\n    @crossing(v)\n    hold(*self, v: *int)\n        ()\n\n" +
+                       "hop(a: *int, b: *int)\n    var s = Scope(b)\n    var t = Scope(b)\n    var d = &s\n    var i = 0\n" +
+                       "    while i < 2\n        i += 1\n        d.hold(a)\n        d = &t\n    held = t.kept", ["hop"]),
+              "hop: o o\n")
+end ckm_fpa_scope_moved
+
 // `p` holds the address of each of `s`'s fields, which are one local's storage at two places.
 @test("ckm: two addresses in one local's storage are each followed")
 ckm_fpa_two_places()

@@ -1,0 +1,182 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{Search, cstring}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+private extern "setenv" fsd_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" fsd_c_unsetenv(name: *u8) -> int
+
+// **A value a place cannot hold says nothing of what is inside it** (`fpa.sysl`'s `store_at`, `add_to`). A box's whole
+// interior is one cell, so a store through one of its pointers is a store through each, and what a place cannot hold
+// by its type is dropped there. A path of a parameter stands for every path below it, so a parameter dropped after it
+// was noted as stored hid a field of it stored in the same place: a view of a local's array got out by it, and the
+// array stayed in the frame.
+//
+// The axes: **where the value is dropped** (at a store through a parameter; out of a heap object stored through one)
+// x **which is met first** (the whole value, the field of it) x **what is asked** (what the summary says; a
+// program's run under AddressSanitizer at both ends of the optimizer; an array that cannot be moved to the heap,
+// refused). The near cases are bodies of the same shape storing no field of it, where nothing of it is let out and the
+// program is taken.
+
+private val fsd_types = "enum Link\n    Loose\n    To(h: &Holder)\n\n" +
+    "struct Inner\n    v: []int\n\n" +
+    "struct Holder\n    l: &Inner\n    v: []int\n    me: Link\n\n" +
+    "struct Plain\n    v: []int\n\n" +
+    "struct Two\n    a: &Holder\n    b: &Plain\n\n" +
+    "struct Wrap\n    l: &Inner\n\n" +
+    "struct Out\n    m: &Wrap\n\n" +
+    "struct Keep\n    h: &Holder\n\n" +
+    "struct Both\n    k: &Keep\n    m: &Wrap\n\n" +
+    "struct Swapped\n    m: &Wrap\n    k: &Keep\n\n" +
+    "pack(h: &Holder, q: &Plain) -> &Two = Two(h, q)\n\n" +
+    "split(h: &Holder) -> Both = Both(Keep(h), Wrap(h.l))\n\n" +
+    "swapped(h: &Holder) -> Swapped = Swapped(Wrap(h.l), Keep(h))\n\n" +
+    "apart(h: &Holder, l: &Inner) -> Both = Both(Keep(h), Wrap(l))\n\n"
+
+// A store through each of the two pointers a box holds: the whole of `h` through one, a field of it through the other.
+private val fsd_whole_first = "fill(q: &Plain, h: &Holder)\n    val c = pack(h, q)\n    c.a.me = To(h)\n    c.b.v = h.v\n    c.a.me = Loose\n\n"
+private val fsd_field_first = "fill(q: &Plain, h: &Holder)\n    val c = pack(h, q)\n    c.b.v = h.v\n    c.a.me = To(h)\n    c.a.me = Loose\n\n"
+private val fsd_whole_only = "fill(q: &Plain, h: &Holder)\n    val c = pack(h, q)\n    c.a.me = To(h)\n    c.a.me = Loose\n\n"
+
+// One of two heap objects a call made, which are one cell: one holds the whole of `h`, the other a field of it.
+private val fsd_made = "fill(q: &Out, h: &Holder)\n    val t = split(h)\n    q.m = t.m\n\n"
+private val fsd_made_swapped = "fill(q: &Out, h: &Holder)\n    val t = swapped(h)\n    q.m = t.m\n\n"
+private val fsd_made_apart = "fill(q: &Out, h: &Holder, l: &Inner)\n    val t = apart(h, l)\n    q.m = t.m\n\n"
+
+// Whether `fill` lets out anything of its parameter `i`.
+private fsd_out(fill: string, i: usize) -> bool
+    val done = typed_of(fsd_types + fill + "main()\n    ()\n")
+
+    assert(done.reported.is_empty(), if done.reported.is_empty() then "" else done.reported[0].diag.message)
+    fpa_lets_out(fpa_analyze(done.an, done.funcs), "fill", i)
+end fsd_out
+
+@test("fsd: a field of a value is stored where the whole value was dropped, whichever is stored first")
+fsd_store()
+    assert(fsd_out(fsd_whole_first, 1), "the whole value first")
+    assert(fsd_out(fsd_field_first, 1), "the field first")
+
+@test("fsd: a field of a value leaves in one heap object where the whole value is in another of the same call")
+fsd_object()
+    assert(fsd_out(fsd_made, 1), "the whole value first")
+    assert(fsd_out(fsd_made_swapped, 1), "the field first")
+
+@test("fsd: a value a place cannot hold, stored with no field of it, is not let out")
+fsd_dropped()
+    assert(!fsd_out(fsd_whole_only, 1), "stored back in itself")
+    assert(!fsd_out(fsd_made_apart, 1), "held by the object that stays")
+    assert(fsd_out(fsd_made_apart, 2), "held by the object that leaves")
+
+struct FsdRun
+    ok: bool
+    out: string
+    hooks: usize
+
+private fsd_run(text: string, level: string) -> FsdRun
+    val root = make_temp_dir("sysl-fsd").unwrap()
+
+    write_text(s"$root/main.sysl", fsd_types + text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val flags = cstring("-fsanitize=address -g")
+
+    fsd_c_setenv(name.ptr, flags.ptr, 1)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    fsd_c_unsetenv(name.ptr)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return FsdRun(false, failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> FsdRun(false, "could not be started", hooks)
+        Ok(o) -> FsdRun(o.status.ok(), o.text + o.err.unwrap_or(""), hooks)
+end fsd_run
+
+// Prints `want` at both ends of the optimizer under AddressSanitizer, with the instrumentation in the binary.
+private fsd_sound(text: string, want: string)
+    for level in ["0", DefaultOptimization]
+        val got = fsd_run(text, level)
+
+        assert(got.ok, s"-O$level: $text${got.out}")
+        assert_eq(got.out, want, s"-O$level: $text")
+        assert(got.hooks > 0, s"-O$level: not instrumented")
+    end for
+end fsd_sound
+
+private val fsd_none = "    var none: []int = [0; 1]\n"
+private val fsd_over = "over(n: int) -> int\n    var other = [n; 16]\n    var t = 0\n    for i in 0..<16\n        other[i] += i\n        t += other[i]\n    t\n\n"
+
+// `hand` puts the view it is given in a `Holder` for `fill`: a view put in a box by the body whose array it is of moves
+// the array by that alone.
+private val fsd_plain_hand = "hand(q: &Plain, v: []int) = fill(q, Holder(Inner(v), v, Loose))\n\n"
+private val fsd_out_hand = "hand(q: &Out, v: []int) = fill(q, Holder(Inner(v), v, Loose))\n\n"
+private val fsd_apart_hand = "hand(q: &Out, v: []int) = fill(q, Holder(Inner(v), v, Loose), Inner([7; 1]))\n\n"
+
+// `make` hands on a view of its own array, which is read after `make` has returned.
+private val fsd_plain_main = fsd_plain_hand + fsd_over +
+    "make(q: &Plain, n: int)\n    var here = [n, n + 1, n + 2]\n    hand(q, here[..])\n\n" +
+    "main()\n" + fsd_none + "    val q: &Plain = Plain(none)\n    make(q, 10)\n    val t = over(99)\n" +
+    "    println(s\"${q.v[0]} ${q.v[1]} ${q.v[2]} $t\")\n"
+
+private val fsd_out_main = fsd_out_hand + fsd_over +
+    "make(q: &Out, n: int)\n    var here = [n, n + 1, n + 2]\n    hand(q, here[..])\n\n" +
+    "main()\n" + fsd_none + "    val q: &Out = Out(Wrap(Inner(none)))\n    make(q, 10)\n    val t = over(99)\n" +
+    "    println(s\"${q.m.l.v[0]} ${q.m.l.v[1]} ${q.m.l.v[2]} $t\")\n"
+
+@test("fsd: an array whose view got out by a field outlives its frame, under AddressSanitizer")
+fsd_sound_store()
+    if xvr_no_library() then return
+
+    for fill in [fsd_whole_first, fsd_field_first]
+        fsd_sound(fill + fsd_plain_main, "10 11 12 1704\n")
+
+@test("fsd: an array whose view got out in a heap object outlives its frame, under AddressSanitizer")
+fsd_sound_object()
+    if xvr_no_library() then return
+
+    for fill in [fsd_made, fsd_made_swapped]
+        fsd_sound(fill + fsd_out_main, "10 11 12 1704\n")
+
+// An array in a struct passed by value cannot be moved to the heap, so a view of it let out is refused, and a program
+// that lets none out must be taken.
+private val fsd_fixed = "struct Fixed\n    xs: [3]int\n\n"
+
+private val fsd_plain_fixed = fsd_fixed +
+    "make(q: &Plain, f: Fixed)\n    hand(q, f.xs[..])\n\n" +
+    "main()\n" + fsd_none + "    val q: &Plain = Plain(none)\n    make(q, Fixed([1, 2, 3]))\n    println(s\"${q.v[0]}\")\n"
+
+private val fsd_out_fixed = fsd_fixed +
+    "make(q: &Out, f: Fixed)\n    hand(q, f.xs[..])\n\n" +
+    "main()\n" + fsd_none +
+    "    val q: &Out = Out(Wrap(Inner(none)))\n    make(q, Fixed([1, 2, 3]))\n    println(s\"${q.m.l.v[0]}\")\n"
+
+@test("fsd: a view of an array that cannot be moved is refused where a field carries it out, and taken where none does")
+fsd_unmovable()
+    if xvr_no_library() then return
+
+    for text in [fsd_whole_first + fsd_plain_hand + fsd_plain_fixed, fsd_field_first + fsd_plain_hand + fsd_plain_fixed,
+                 fsd_made + fsd_out_hand + fsd_out_fixed, fsd_made_swapped + fsd_out_hand + fsd_out_fixed]
+        val got = fsd_run(text, "0")
+
+        assert(!got.ok && got.out.contains("the storage is not this body's to move"), text + got.out)
+    end for
+
+    fsd_sound(fsd_whole_only + fsd_plain_hand + fsd_plain_fixed, "0\n")
+    fsd_sound(fsd_made_apart + fsd_apart_hand + fsd_out_fixed, "7\n")
+end fsd_unmovable
