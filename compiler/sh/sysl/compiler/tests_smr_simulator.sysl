@@ -1,0 +1,541 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env.{get as env_var}
+import sysl.fs.{canonicalize, is_file, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.{capture, pid, start, Var}
+import sysl.signal.{send, KILL}
+import sysl.testing.{compiler, skip}
+import sysl.text.{split, Search}
+import sysl.time.{millis, sleep}
+
+// **`sysl test` and `sysl run` in the iOS simulator** (`simulator.sysl`, `testprocess.c`): which device,
+// what reaches the program, and that nothing of it is left behind.
+//
+// The choice and the variables are asserted on lists written here. Everything about a program that runs
+// goes through the real compiler as a child, against the device a reader would get, and skips where
+// there is none.
+//
+// Cells not written: a device that is booted (the runs are the same, and booting one takes half a
+// minute); a run on a real iPhone, which is refused; the address sanitizer, whose runtime for the
+// simulator is clang's.
+
+// -- which device -----------------------------------------------------------------------------------
+
+// One device as `simctl list -j` writes it, of the type `kind`.
+private smr_device(name: string, udid: string, kind: string) -> string =
+    "{ \"udid\" : \"" + udid + "\", \"isAvailable\" : true, \"state\" : \"Shutdown\", \"name\" : \"" + name +
+        "\", \"deviceTypeIdentifier\" : \"com.apple.CoreSimulator.SimDeviceType." + kind + "\" }"
+
+// A listing from `runtime, devices` pairs.
+private smr_listing(runtimes: []const string) -> string
+    var out = "{ \"devices\" : {"
+    var i: usize = 0
+
+    while i + 1 < runtimes.len
+        if i > 0 then out = out + ","
+
+        out = out + "\n\"com.apple.CoreSimulator.SimRuntime." + runtimes[i] + "\" : [" + runtimes[i + 1] + "]"
+        i += 2
+
+    out + "\n} }\n"
+end smr_listing
+
+private smr_several() -> string = smr_listing([
+    "iOS-26-4", smr_device("iPhone 17", "AAAA-264", "iPhone-17"),
+    "tvOS-28-0", smr_device("Apple TV", "AAAA-TV", "Apple-TV-4K"),
+    "iOS-27-10", smr_device("iPad", "AAAA-PAD", "iPad-Air") + "," + smr_device("My phone", "AAAA-2710", "iPhone-18") + "," +
+        smr_device("iPhone 17", "BBBB-2710", "iPhone-17"),
+    "iOS-27-9", smr_device("iPhone 17", "AAAA-279", "iPhone-17"),
+    "iOS-29-0", "",
+    "iOS-16-4", smr_device("Old", "AAAA-164", "iPhone-8")])
+
+@test("smr: with nothing asked for, the first iPhone of the newest iOS that has one")
+smr_the_newest_iphone()
+    val d = sim_choice(smr_several(), "").unwrap()
+
+    assert_eq(d.udid, "AAAA-2710")
+    assert_eq(d.name, "My phone")
+    assert_eq(d.version, "27.10")
+end smr_the_newest_iphone
+
+@test("smr: a device asked for by name or UDID is the one, an iPad too, and a name two systems have is the newest's")
+smr_the_device_asked_for()
+    assert_eq(sim_choice(smr_several(), "iPad").unwrap().udid, "AAAA-PAD")
+    assert_eq(sim_choice(smr_several(), "aaaa-264").unwrap().udid, "AAAA-264")
+    assert_eq(sim_choice(smr_several(), "iPhone 17").unwrap().udid, "BBBB-2710")
+end smr_the_device_asked_for
+
+@test("smr: a device that is not there, or too old, is said, with what there is")
+smr_the_device_not_there()
+    val missing = sim_choice(smr_several(), "iPhone 99").unwrap_err()
+    val television = sim_choice(smr_several(), "Apple TV").unwrap_err()
+    val old = sim_choice(smr_several(), "Old").unwrap_err()
+    val none = sim_choice(smr_listing([]), "iPhone 99").unwrap_err()
+
+    assert(missing.contains("SYSL_IOS_DEVICE names 'iPhone 99', and no iOS simulator has that name or UDID"), missing)
+    assert(missing.contains("My phone (iOS 27.10, AAAA-2710)") && !missing.contains("Apple TV"), missing)
+    assert(television.contains("no iOS simulator has that name"), television)
+    assert(old.contains("names 'Old', whose iOS is 16.4") && old.contains("needs iOS 17.4 or later"), old)
+    assert(none.contains("none is installed"), none)
+end smr_the_device_not_there
+
+@test("smr: with no iPhone to run on, the error says how to add one")
+smr_no_iphone()
+    for listing in [smr_listing([]), smr_listing(["iOS-27-1", ""]),
+                    smr_listing(["iOS-27-1", smr_device("iPad", "A", "iPad-Air")]),
+                    smr_listing(["iOS-17-3", smr_device("iPhone", "A", "iPhone-15")])]
+        val why = sim_choice(listing, "").unwrap_err()
+
+        assert(why.contains("no iPhone simulator with iOS 17.4 or later is installed"), why)
+        assert(why.contains("Settings > Components") && why.contains("xcodebuild -downloadPlatform iOS"), why)
+    end for
+
+    // The oldest that will do.
+    assert(sim_choice(smr_listing(["iOS-17-4", smr_device("iPhone", "A", "iPhone-15")]), "").is_ok())
+end smr_no_iphone
+
+@test("smr: versions are compared number by number")
+smr_versions()
+    assert(sim_older("9.0", "27.1") && !sim_older("27.1", "9.0"))
+    assert(sim_older("27.1", "27.1.1") && !sim_older("27.1.0", "27.1"))
+end smr_versions
+
+// A directory holding an `xcrun` of the script `body`.
+private smr_xcrun(body: string) -> string
+    val dir = make_temp_dir("sysl-smr-xcrun").unwrap()
+
+    write_text(s"$dir/xcrun", "#!/bin/sh\n" + body).unwrap()
+    assert(capture("chmod", ["+x", s"$dir/xcrun"]).unwrap().status.ok(), "chmod")
+    dir
+end smr_xcrun
+
+@test("smr: an xcrun without simctl is said, with what it said and where Xcode comes from")
+smr_no_simctl()
+    val dir = smr_xcrun("echo 'xcrun: error: unable to find utility \"simctl\"' >&2\necho more >&2\nexit 72\n")
+    val why = sim_device_by(s"$dir/xcrun", "").unwrap_err()
+    val none = sim_device_by("/nonexistent/xcrun", "").unwrap_err()
+
+    remove_dir_all(dir).unwrap_or(())
+    assert(why.contains("unable to find utility \"simctl\")") && why.contains("Install Xcode"), why)
+    assert(none.contains("only a Mac has it"), none)
+end smr_no_simctl
+
+// -- what the program is given ----------------------------------------------------------------------
+
+private smr_value(vars: Buf[Var], name: string) -> string
+    var got = "(unset)"
+
+    for v in vars
+        if v.name == name
+            assert_eq(got, "(unset)", s"$name twice")
+            got = v.value
+
+    got
+end smr_value
+
+@test("smr: every variable goes over under simctl's prefix, but for what the device has its own of")
+smr_the_variables()
+    val held = [("GREETING", "hello"), ("EMPTY", ""), ("SYSL", "outer"), ("HOME", "/Users/x"),
+                                       ("PATH", "/bin"), ("DYLD_LIBRARY_PATH", "/mac"), ("TMPDIR", "/t/reader"),
+                                       ("SIMCTL_CHILD_BOTH", "asked"), ("BOTH", "plain"), ("SYSL_RUN_PARENT", "7")]
+    val over = [Var("SYSL", "inner"), Var("TMPDIR", "/t/run")]
+    val got = sim_env(held, over, "/work", 42)
+
+    assert_eq(smr_value(got, "SIMCTL_CHILD_GREETING"), "hello")
+    assert_eq(smr_value(got, "SIMCTL_CHILD_EMPTY"), "")
+    assert_eq(smr_value(got, "SIMCTL_CHILD_SYSL"), "inner")
+    assert_eq(smr_value(got, "SIMCTL_CHILD_HOME"), "(unset)")
+    assert_eq(smr_value(got, "SIMCTL_CHILD_PATH"), "/bin")
+    assert_eq(smr_value(got, "SIMCTL_CHILD_DYLD_LIBRARY_PATH"), "(unset)")
+    assert_eq(smr_value(got, "SIMCTL_CHILD_TMPDIR"), "(unset)")
+    assert_eq(smr_value(got, "SIMCTL_CHILD_SYSL_RUN_TMPDIR"), "/t/run")
+    assert_eq(smr_value(got, "SIMCTL_CHILD_SYSL_RUN_DIRECTORY"), "/work")
+    assert_eq(smr_value(got, "SIMCTL_CHILD_SYSL_RUN_PARENT"), "42")
+
+    // Inherited by `simctl` as it stands, so nothing of this compiler's may stand over it.
+    assert_eq(smr_value(got, "SIMCTL_CHILD_BOTH"), "(unset)")
+end smr_the_variables
+
+@test("smr: a TMPDIR the reader gave the program through simctl's own variable is kept")
+smr_the_readers_own_tmpdir()
+    val held = [("TMPDIR", "/t/mac"), ("SIMCTL_CHILD_TMPDIR", "/t/asked")]
+    val got = sim_env(held, [], "/work", 42)
+
+    assert_eq(smr_value(got, "SIMCTL_CHILD_SYSL_RUN_TMPDIR"), "(unset)")
+end smr_the_readers_own_tmpdir
+
+@test("smr: simctl's line about a signal is not the program's, and one the program wrote itself is")
+smr_simctls_line()
+    val line = "Child process terminated with signal 5: Trace/BPT trap\n"
+
+    assert_eq(sim_unsaid("mine\n" + line, 133), "mine\n")
+    assert_eq(sim_unsaid("mine" + line, 133), "mine")
+    assert_eq(sim_unsaid("mine\nChild process terminated with signal 15: Terminated\n", 124), "mine\n")
+    assert_eq(sim_unsaid("mine\n", 124), "mine\n")
+    assert_eq(sim_unsaid(line, 1), line)
+    assert_eq(sim_unsaid(line, 134), line)
+    assert_eq(sim_unsaid(line + "after\n", 133), line + "after\n")
+end smr_simctls_line
+
+// -- refusals ---------------------------------------------------------------------------------------
+
+@test("smr: the device's own target is refused by run and test, which point at the simulator's")
+smr_a_device_is_refused()
+    if host_target().name != "aarch64-macos" then skip("the iOS simulator is an Apple silicon Mac's")
+
+    if !clx_ready() then skip("no clang or no library to build with")
+
+    val root = clx_project("main()\n    println(1)\n\n@test(\"one\")\none()\n    assert(true)\n")
+
+    for (command, does) in [("run", "executes"), ("test", "runs")]
+        val got = clx_ran(["sysl", command, root, "--target", "aarch64-ios"])
+
+        assert_eq(got.0, Failed, command)
+        assert(got.2.contains(s"'$command' $does what it builds, and 'aarch64-ios' is a device"), got.2)
+        assert(got.2.contains("'--target aarch64-ios-simulator' runs it in the iOS simulator"), got.2)
+    end for
+
+    remove_dir_all(root).unwrap_or(())
+end smr_a_device_is_refused
+
+// -- programs that run ------------------------------------------------------------------------------
+
+// The device a run here would be on, or a skip saying why there is none.
+private smr_ready() -> SimDevice
+    if !clx_ready() then skip("no clang or no library to build with")
+
+    val t = target_named("aarch64-ios-simulator").unwrap()
+
+    if !runs_in_simulator(t) then skip("the iOS simulator is an Apple silicon Mac's")
+
+    ios_sdk(t) match
+        Err(why) -> skip(why)
+        Ok(_) -> ()
+
+    sim_device() match
+        Err(why) -> skip(why)
+        Ok(d) -> d
+end smr_ready
+
+// A project holding `files`, `path, text` pairs, at its real path: what a program answers for its
+// working directory has every link resolved.
+private smr_project(files: []const string) -> string
+    val root = smr_real(pkc_tree("sysl-smr", files))
+
+    write_text(s"$root/sysl.hocon", "").unwrap()
+    root
+end smr_project
+
+private smr_real(path: string) -> string = canonicalize(path).unwrap_or(path)
+
+// The compiler run on `args` for the simulator from `dir`, with `env`: its status, and its two streams.
+private smr_sysl(dir: string, command: string, args: []const string, env: []const Var = []) -> (int, string, string)
+    var all: Buf[string] = buf()
+
+    all.push(command)
+    all.push(".")
+    all.push("--target")
+    all.push("aarch64-ios-simulator")
+
+    for a in args
+        all.push(a)
+
+    val o = capture(compiler(), all.view(), dir, env, true, 300000).unwrap()
+
+    (shell_status(o.status), o.text, o.err.unwrap_or(""))
+end smr_sysl
+
+// Whether the process whose pid is in `file` is gone within five seconds; it is ended where it is not.
+private smr_gone(file: string) -> bool
+    val n = smr_pid(read_text(file).unwrap_or(""))
+
+    assert(n > 1, s"no pid in $file")
+
+    for _ in 0..<50
+        if send(i64(n), 0).is_err() then return true
+
+        sleep(millis(100))
+
+    _ = send(i64(n), KILL)
+    false
+end smr_gone
+
+private smr_pid(text: string) -> int
+    var n = 0
+
+    for c in text.bytes
+        if c >= u8('0') && c <= u8('9') then n = n * 10 + int(c - u8('0'))
+
+    n
+end smr_pid
+
+// The report's line for the test `name`.
+private smr_row(report: string, name: string) -> string
+    for line in split(report, "\n")
+        if line.contains(name) then return line.trim()
+
+    s"(no row for $name)"
+end smr_row
+
+private smr_suite() -> string = raw"""
+    import sysl.env.{get, get_or}
+    import sysl.fs.{read_text, write_text}
+    import sysl.process.{capture, pid}
+    import sysl.testing.skip
+
+    @test("is in the simulator")
+    here()
+    #if ios_simulator
+        println("simulator")
+    #else
+        assert(false)
+    #endif
+
+    @test("reads a file beside it")
+    beside() = assert_eq(read_text("note.txt").unwrap(), "noted")
+
+    @test("has the variable")
+    variable() = assert_eq(get_or("SMR_GREETING", "none"), "hello world")
+
+    @test("sees nothing of the runner")
+    nothing()
+        assert(get("SYSL_RUN_DIRECTORY").is_none())
+        assert(get("SYSL_RUN_TMPDIR").is_none())
+        assert(get("SYSL_RUN_PARENT").is_none())
+        assert(!get("TMPDIR").unwrap().contains("CoreSimulator"))
+
+    @test("starts a program of the Mac's")
+    starts() = assert_eq(capture("sh", ["-c", "echo started"]).unwrap().text, "started\n")
+
+    @test("fails")
+    fails()
+        println("before the failure")
+        assert_eq(1, 2)
+
+    @test("traps")
+    traps()
+        var a = [1, 2, 3]
+        var i = 3
+
+        println(a[i])
+
+    @test("is meant to trap", should_trap)
+    meant()
+        var a = [1, 2, 3]
+        var i = 3
+
+        println(a[i])
+
+    @test("is skipped")
+    skipped() = skip("not today")
+
+    @test("never ends")
+    never()
+        write_text("never.pid", pid().to_string()).unwrap()
+        println("before the loop")
+
+        var n = 0
+
+        loop
+            n = n +% 1
+    """
+
+@test("smr: a suite runs in the simulator: a pass, a failure, traps, a skip, a timeout, its files, its variables")
+smr_a_suite()
+    _ = smr_ready()
+
+    val root = smr_project(["main.sysl", smr_suite(), "note.txt", "noted"])
+    val got = smr_sysl(root, "test", ["--timeout", "3", "--jobs", "4"], [Var("SMR_GREETING", "hello world")])
+    val said = got.1 + got.2
+
+    assert_eq(got.0, 1, said)
+
+    for name in ["is in the simulator", "reads a file beside it", "has the variable", "sees nothing of the runner",
+                 "starts a program of the Mac's", "is meant to trap"]
+        assert(smr_row(said, name).starts_with("ok"), said)
+
+    assert(said.contains("before the failure"), said)
+    assert(smr_row(said, "is skipped").contains("not today"), said)
+    assert(said.contains("timed out after 3s") && said.contains("before the loop"), said)
+    assert(said.contains("6 passed, 3 failed, 1 ignored"), said)
+    assert(said.contains("133"), said)
+    assert(!said.contains("Child process terminated"), said)
+
+    val gone = smr_gone(s"$root/never.pid")
+
+    remove_dir_all(root).unwrap_or(())
+    assert(gone, "the test that timed out is still running")
+end smr_a_suite
+
+@test("smr: --filter, --file and --fail-fast choose the tests as they do here, and a kept binary is run again, not remembered")
+smr_the_choosing()
+    _ = smr_ready()
+
+    val root = smr_project([
+        "a.sysl", "import sysl.env.get_or\n\n@test(\"first\")\nfirst() = assert_eq(get_or(\"SMR_WANT\", \"\"), \"yes\")\n\n" +
+            "@test(\"second\")\nsecond() = assert(true)\n",
+        "b.sysl", "@test(\"third\")\nthird() = assert(true)\n"])
+    val yes = [Var("SMR_WANT", "yes")]
+    val filtered = smr_sysl(root, "test", ["--filter", "second"])
+    val named = smr_sysl(root, "test", ["--file", "b.sysl"])
+    val fast = smr_sysl(root, "test", ["--fail-fast", "--jobs", "1"])
+    val good = smr_sysl(root, "test", [], yes)
+    val bad = smr_sysl(root, "test", [])
+
+    remove_dir_all(root).unwrap_or(())
+    assert(filtered.0 == 0 && filtered.1.contains("1 passed, 0 failed"), filtered.1 + filtered.2)
+    assert(named.0 == 0 && named.1.contains("1 passed, 0 failed") && named.1.contains("third"), named.1 + named.2)
+    assert(fast.0 == 1 && fast.1.contains("0 passed, 1 failed"), fast.1 + fast.2)
+    assert(good.0 == 0 && good.1.contains("3 passed, 0 failed"), good.1 + good.2)
+    assert(bad.0 == 1 && bad.1.contains("2 passed, 1 failed"), bad.1 + bad.2)
+end smr_the_choosing
+
+@test("smr: sysl run hands a program its arguments, its input, its directory and both its streams")
+smr_a_program()
+    _ = smr_ready()
+
+    val root = smr_project(["main.sysl", raw"""
+        import sysl.env.get
+        import sysl.fs.current_dir
+        import sysl.io.{lines, stdin}
+
+        main(args: []string)
+            for a in args[1..]
+                println(s"[$a]")
+
+            println(current_dir().unwrap())
+            println(get("TMPDIR").unwrap())
+            println(get("SYSL_RUN_PARENT").is_none() && get("SYSL_RUN_DIRECTORY").is_none())
+
+            var input = stdin()
+            var typed = lines(&input)
+
+            println(typed.try_getline().unwrap().unwrap())
+            eprintln("aside")
+            exit(7)
+        """])
+
+    // Built first, so that the run below says nothing of a library being compiled.
+    _ = capture("sh", ["-c", "echo first | \"$0\" run . --target aarch64-ios-simulator", compiler()], root, [], true,
+                300000).unwrap()
+
+    val o = capture("sh", ["-c", "echo typed | \"$0\" run . --target aarch64-ios-simulator -- 'a b' '' '\"c'", compiler()],
+                    root, [Var("TMPDIR", root)], true, 300000).unwrap()
+    val err = o.err.unwrap_or("")
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(o.text, s"[a b]\n[]\n[\"c]\n$root\n$root\ntrue\ntyped\n", err)
+    assert_eq(err, "aside\n")
+    assert_eq(shell_status(o.status), 7)
+end smr_a_program
+
+@test("smr: a program that traps under sysl run is 133")
+smr_a_program_that_traps()
+    _ = smr_ready()
+
+    val root = smr_project(["main.sysl", "main()\n    var a = [1, 2, 3]\n    var i = 3\n\n    println(a[i])\n"])
+    val got = smr_sysl(root, "run", [])
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(got.0, 133, got.2)
+    assert_eq(got.1, "")
+end smr_a_program_that_traps
+
+// A runner started with `args` in `root` and killed once what it runs has written `file`.
+private smr_killed_runner(root: string, command: string, file: string)
+    val runner = start(compiler(), [command, ".", "--target", "aarch64-ios-simulator"], root, [], true).unwrap()
+    var waited = 0
+
+    while !is_file(s"$root/$file") && waited < 2400
+        sleep(millis(100))
+        waited += 1
+
+    sleep(millis(300))
+    _ = runner.kill(KILL)
+    _ = runner.wait()
+end smr_killed_runner
+
+@test("smr: a runner that is killed leaves neither its program nor its test running in the simulator")
+smr_no_orphans()
+    _ = smr_ready()
+
+    val root = smr_project(["main.sysl", raw"""
+        import sysl.fs.write_text
+        import sysl.process.pid
+
+        private spin(file: string)
+            write_text(file, pid().to_string()).unwrap()
+
+            var n = 0
+
+            loop
+                n = n +% 1
+
+        main() = spin("run.pid")
+
+        @test("spins")
+        spins() = spin("test.pid")
+        """])
+
+    smr_killed_runner(root, "run", "run.pid")
+
+    val run_gone = smr_gone(s"$root/run.pid")
+
+    smr_killed_runner(root, "test", "test.pid")
+
+    val test_gone = smr_gone(s"$root/test.pid")
+
+    remove_dir_all(root).unwrap_or(())
+    assert(run_gone, "the program outlived its runner")
+    assert(test_gone, "the test outlived its runner")
+end smr_no_orphans
+
+// The device `udid` as `simctl` lists it, its state with it.
+private smr_listed(udid: string) -> string
+    val said = capture("xcrun", ["simctl", "list", "devices", "available"]).unwrap().text
+
+    for line in split(said, "\n")
+        if line.contains(udid) then return line.trim()
+
+    ""
+end smr_listed
+
+// A device of the test's own, so that what is left in its name is the test's.
+@test("smr: SYSL_IOS_DEVICE chooses the device, once for a run, which is not booted and leaves no directory")
+smr_a_device_of_its_own()
+    val first = smr_ready()
+    val name = s"sysl-smr-${pid()}"
+    val cloned = capture("xcrun", ["simctl", "clone", first.udid, name], "", [], true).unwrap()
+
+    if !cloned.status.ok() then skip(s"no device of its own: ${cloned.err.unwrap_or("").trim()}")
+
+    val udid = cloned.text.trim()
+    val root = smr_project(["main.sysl", "import sysl.env.get_or\n\n" +
+        "@test(\"one\")\none() = assert_eq(get_or(\"SIMULATOR_UDID\", \"\"), \"" + udid + "\")\n\n" +
+        "@test(\"two\")\ntwo()\n    assert(true)\n\n@test(\"three\")\nthree()\n    assert(true)\n"])
+    val dir = smr_xcrun("echo \"$2\" >> \"$(dirname \"$0\")/log\"\nexec /usr/bin/xcrun \"$@\"\n")
+    val got = smr_sysl(root, "test", [], [Var("SYSL_IOS_DEVICE", name), Var("PATH", s"$dir:${env_var("PATH").unwrap_or("")}")])
+    val asked = split(read_text(s"$dir/log").unwrap_or(""), "\n")
+    val state = smr_listed(udid)
+    val made = capture("sh", ["-c", "ls \"$(getconf DARWIN_USER_TEMP_DIR)\" | grep -c " + udid]).unwrap().text.trim()
+    val gone = capture("xcrun", ["simctl", "delete", udid]).unwrap().status.ok()
+
+    remove_dir_all(root).unwrap_or(())
+    remove_dir_all(dir).unwrap_or(())
+
+    var lists = 0
+    var spawns = 0
+
+    for line in asked
+        if line == "list" then lists += 1
+        if line == "spawn" then spawns += 1
+
+    assert(got.0 == 0 && got.1.contains("3 passed, 0 failed"), got.1 + got.2)
+    assert_eq(lists, 1)
+    assert_eq(spawns, 3)
+    assert(state.ends_with("(Shutdown)"), state)
+    assert_eq(made, "0")
+    assert(gone, s"the device $name could not be deleted")
+end smr_a_device_of_its_own

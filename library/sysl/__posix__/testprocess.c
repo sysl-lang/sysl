@@ -46,6 +46,18 @@
  * a program that ignores nothing dies of and a program that watches it can clean up after, and
  * `SIGKILL` two seconds later for one that is still there. Only the process itself is ended -- the
  * group is the runner's caller's, not the program's.
+ *
+ * **In the iOS simulator the parent is `simctl`**, which the runner started and which starts the program
+ * (`compiler/sh/sysl/compiler/simulator.sysl`). It outlives a runner that was killed, so the parent's
+ * number says nothing there and the runner is asked after by its pid: both commands name it in
+ * `SYSL_RUN_PARENT`. A zombie is a runner that has gone. A test's group is led by `simctl`, and is the
+ * test's to end where the runner is named, since only a runner names one.
+ *
+ * **And `simctl` starts the program in the device's directory, with a temporary directory of its own
+ * making**, one for every program it starts, which it never removes. Before anything else the program
+ * goes to the directory the runner was in (`SYSL_RUN_DIRECTORY`), removes that temporary directory, and
+ * takes up the runner's (`SYSL_RUN_TMPDIR`). All three variables are gone before the program's own code
+ * runs. A program started by hand has none of them, and is left as `simctl` started it.
  */
 
 #include <pthread.h>
@@ -55,15 +67,81 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
 static pid_t sysl_test_parent;
 static pid_t sysl_run_parent;
+
+/* The pid `SYSL_RUN_PARENT` names, taken out of the environment, or zero. */
+static pid_t sysl_named_runner(void) {
+    const char *named = getenv("SYSL_RUN_PARENT");
+
+    if (named == 0) return 0;
+
+    long runner = strtol(named, 0, 10);
+
+    unsetenv("SYSL_RUN_PARENT");
+
+    return runner > 0 && (pid_t)runner == runner ? (pid_t)runner : 0;
+}
+
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+
+#include <string.h>
+#include <sys/sysctl.h>
+
+static int sysl_test_group;
+
+static int sysl_still_there(pid_t runner) {
+    struct kinfo_proc found;
+    size_t size = sizeof found;
+    int which[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, runner };
+
+    if (sysctl(which, 4, &found, &size, 0, 0) != 0) return 1;
+
+    return size > 0 && found.kp_proc.p_stat != SZOMB;
+}
+
+static void sysl_take_surroundings(void) {
+    const char *dir = getenv("SYSL_RUN_DIRECTORY");
+    const char *temp = getenv("SYSL_RUN_TMPDIR");
+
+    if (dir != 0 && chdir(dir) != 0) {
+        perror(dir);
+        _exit(127);
+    }
+
+    if (temp != 0) {
+        const char *made = getenv("TMPDIR");
+
+        /* `rmdir` takes an empty directory only. */
+        if (made != 0 && strstr(made, "/com.apple.CoreSimulator.SimDevice.") != 0) rmdir(made);
+
+        setenv("TMPDIR", temp, 1);
+    }
+
+    unsetenv("SYSL_RUN_DIRECTORY");
+    unsetenv("SYSL_RUN_TMPDIR");
+}
+
+#else
+
+static int sysl_still_there(pid_t runner) { return getppid() == runner; }
+
+#endif
 
 static void *sysl_watch_parent(void *unused) {
     (void)unused;
 
     struct timespec nap = { 0, 100 * 1000 * 1000 };
 
-    while (getppid() == sysl_test_parent) nanosleep(&nap, 0);
+    while (sysl_still_there(sysl_test_parent)) nanosleep(&nap, 0);
+
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    if (sysl_test_group) kill(0, SIGKILL);
+#endif
 
     if (getpgrp() == getpid()) kill(0, SIGKILL);
 
@@ -76,7 +154,7 @@ static void *sysl_watch_runner(void *unused) {
 
     struct timespec nap = { 0, 100 * 1000 * 1000 };
 
-    while (getppid() == sysl_run_parent) nanosleep(&nap, 0);
+    while (sysl_still_there(sysl_run_parent)) nanosleep(&nap, 0);
 
     kill(getpid(), SIGTERM);
 
@@ -107,20 +185,27 @@ void sysl_test_process_start(void) {
     setvbuf(stdout, 0, _IOLBF, 0);
 
     sysl_test_parent = getppid();
+
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    sysl_take_surroundings();
+
+    pid_t runner = sysl_named_runner();
+
+    if (runner != 0) {
+        sysl_test_parent = runner;
+        sysl_test_group = 1;
+    }
+#endif
+
     sysl_start_watch(sysl_watch_parent);
 }
 
 void sysl_run_process_start(void) {
-    const char *named = getenv("SYSL_RUN_PARENT");
+#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+    sysl_take_surroundings();
+#endif
 
-    if (named == 0) return;
+    sysl_run_parent = sysl_named_runner();
 
-    long runner = strtol(named, 0, 10);
-
-    unsetenv("SYSL_RUN_PARENT");
-
-    if (runner <= 0 || (pid_t)runner != runner) return;
-
-    sysl_run_parent = (pid_t)runner;
-    sysl_start_watch(sysl_watch_runner);
+    if (sysl_run_parent != 0) sysl_start_watch(sysl_watch_runner);
 }

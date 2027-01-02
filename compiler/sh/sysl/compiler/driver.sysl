@@ -2372,6 +2372,7 @@ private run_attempt(path: string, named_target: Option[string], cc: Option[strin
 
     heap_refusal(path, t).map_err(said)?
     not_this_machine(t, "run").map_err(said)?
+    run_programs_of(t).map_err(said)?
     headers_refused(path).map_err(said)?
 
     val key = run_cache_key_for("run", path, named_target, level, cc)
@@ -2489,7 +2490,8 @@ private started(exe: string, args: Buf[string], staging: Option[string]) -> Resu
     for v in readers_temp_vars()
         env.push(v)
 
-    val state = run_child(exe, args.view(), "", env.view()) match
+    val launch = program_launch(exe, args.view(), env)
+    val state = run_child(launch.program, launch.args.view(), "", launch.env.view()) match
         Err(_) ->
             discard_staging(staging)
             return Err(Refusal(s"$exe could not be run"))
@@ -2635,11 +2637,15 @@ shell_status(state: Status) -> int = state match
     TimedOut -> 124
 
 // The refusal `run` and `test` share, and the reason they share it: both execute what they build, and
-// only this machine can execute anything.
+// only this machine can execute anything -- itself, or in the iOS simulator it runs (`simulator.sysl`).
 private not_this_machine(t: Target, command: string) -> Result[unit, Refusal]
-    if t.name == host_target().name then return Ok(())
+    if t.name == host_target().name || runs_in_simulator(t) then return Ok(())
 
     val does = if command == "run" then "executes" else "runs"
+
+    if t.name == "aarch64-ios" && host_target().name == "aarch64-macos"
+        return Err(Refusal(s"'$command' $does what it builds, and '${t.name}' is a device, which sysl cannot start " +
+            "a program on — '--target aarch64-ios-simulator' runs it in the iOS simulator on this Mac"))
 
     Err(Refusal(s"'$command' $does what it builds, and '${t.name}' is not this machine — use " +
         s"'sysl build --target ${t.name}'"))

@@ -1,0 +1,303 @@
+module sh.sysl.compiler
+
+import sh.sysl.json.{Json, parse as json_parse}
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.env.{get as env_var, vars as env_vars}
+import sysl.process.{pid, Var}
+import sysl.text.{join, parse_int, split, Search}
+
+// How `sysl run` and `sysl test` start what they built: on this machine, or in the iOS simulator.
+//
+// **A simulator program is a process of this Mac's**, started by `xcrun simctl spawn -s <device> <exe>`
+// against the device's own system libraries. `-s` is what leaves the device as it was: one that is shut
+// down stays shut down, and one that is booted stays booted. `simctl` becomes the child this compiler
+// waits for, and the program is `simctl`'s. Standard input, output and error are the ones `simctl` was
+// started with, the process group is `simctl`'s, and its exit status is the program's, `128 + n` where
+// signal `n` ended it.
+//
+// **What `simctl` does not hand over, this file does**: the environment (`sim_env`), and by way of three
+// variables the program takes back out of its environment before any of its own code runs
+// (`testprocess.c`), the working directory, the temporary directory, and the pid of this process, which
+// the program watches so as not to outlive it.
+//
+// **A stopped test is stopped in the simulator too**, since `simctl` and the program are in the one
+// process group the runner gave them, and the runner ends the group.
+
+struct SimDevice
+    udid: string
+    name: string
+
+    // The version of its iOS, `27.1`.
+    version: string
+end SimDevice
+
+// One program to start: what is run, with what, and the variables laid over this process's own.
+struct Launch
+    program: string
+    args: Buf[string]
+    env: Buf[Var]
+end Launch
+
+// The variables the program is told its surroundings in, each of them read and removed by
+// `testprocess.c`; the third is `run_parent_variable`.
+sim_directory_variable() -> string = "SYSL_RUN_DIRECTORY"
+
+sim_temp_variable() -> string = "SYSL_RUN_TMPDIR"
+
+// The variable a reader names a device in, by its name or its UDID.
+sim_device_variable() -> string = "SYSL_IOS_DEVICE"
+
+// What `simctl` takes off the front of a variable's name to make it one of the program's.
+private sim_child_prefix() -> string = "SIMCTL_CHILD_"
+
+// The device the programs being run are started on, or none where they are this machine's own.
+private var sim_current: Option[SimDevice] = None
+
+// What the choice came to, by the device asked for and the `xcrun` that would answer: made once per
+// process, so every test of a run is on one device.
+private var sim_chosen: Buf[(string, Result[SimDevice, string])] = buf()
+
+// Whether this machine can run a program built for `t` in the iOS simulator.
+runs_in_simulator(t: Target) -> bool = t.simulator() && host_target().name == "aarch64-macos"
+
+// What is run from here on is built for `t`: the device it goes to is settled, or said to be missing.
+run_programs_of(t: Target) -> Result[unit, Refusal]
+    sim_current = None
+
+    if !runs_in_simulator(t) then return Ok(())
+
+    sim_current = Some(sim_device().map_err((why) -> Refusal(why))?)
+    Ok(())
+end run_programs_of
+
+// The device of this process's simulator runs.
+sim_device() -> Result[SimDevice, string]
+    val asked = env_var(sim_device_variable()).unwrap_or("")
+    val asking = s"$asked|${env_var("DEVELOPER_DIR").unwrap_or("")}|${env_var("PATH").unwrap_or("")}"
+
+    for row in sim_chosen
+        if row.0 == asking then return row.1
+
+    val answer = sim_device_by("xcrun", asked)
+
+    sim_chosen.push((asking, answer))
+    answer
+end sim_device
+
+// The same with the `xcrun` to ask given, so that a program standing in for one can be asked.
+sim_device_by(xcrun: string, asked: string) -> Result[SimDevice, string]
+    val got = tool_ran(xcrun, ["simctl", "list", "-j", "devices", "available"]) match
+        Err(_) -> return Err(sim_none(s"'$xcrun' cannot be run, and only a Mac has it"))
+        Ok(ran) -> ran
+
+    if !got.status.ok()
+        val complaint = split(got.err.unwrap_or("").trim(), "\n")
+
+        return Err(sim_none(if complaint.len > 0 && complaint[0] != "" then complaint[0] else "it said nothing"))
+    end if
+
+    sim_choice(got.text, asked)
+end sim_device_by
+
+private sim_none(why: string) -> string =
+    s"running a program in the iOS simulator needs Xcode's 'simctl', which did not answer ($why). Install " +
+        "Xcode from the App Store, and where it is installed already, select it with " +
+        "'sudo xcode-select -s /Applications/Xcode.app'"
+
+// The device `listing` -- what `simctl list -j devices available` prints -- offers for `asked`: the one of
+// that name or UDID, or where nothing is asked for, the first iPhone. Of several, the newest iOS's.
+sim_choice(listing: string, asked: string) -> Result[SimDevice, string]
+    val doc = json_parse(source_of("simctl.json", listing)) match
+        Ok(d) -> d
+        Err(_) -> return Err(sim_none("its list of devices is not JSON"))
+
+    var best: Option[SimDevice] = None
+    var too_old: Option[SimDevice] = None
+    var all: Buf[string] = buf()
+
+    for (d, phone) in sim_listed(doc)
+        val wanted = if asked == "" then phone else d.name == asked || sim_same_udid(d.udid, asked)
+
+        all.push(s"${d.name} (iOS ${d.version}, ${d.udid})")
+
+        if !wanted then continue
+
+        if sim_older(d.version, IosMinimum)
+            too_old = Some(d)
+            continue
+        end if
+
+        best match
+            Some(b) if !sim_older(b.version, d.version) -> ()
+            _ -> best = Some(d)
+    end for
+
+    best match
+        Some(d) -> return Ok(d)
+        None -> ()
+
+    if asked != ""
+        too_old match
+            Some(d) -> return Err(s"${sim_device_variable()} names '$asked', whose iOS is ${d.version}, and a " +
+                s"program sysl builds needs iOS $IosMinimum or later")
+            None -> ()
+
+        val there = if all.is_empty() then "none is installed" else s"there are ${join(all.view(), ", ")}"
+
+        return Err(s"${sim_device_variable()} names '$asked', and no iOS simulator has that name or UDID — $there")
+    end if
+
+    Err(s"no iPhone simulator with iOS $IosMinimum or later is installed, and this target's programs run in " +
+        "one. Add an iOS runtime in Xcode under Settings > Components, or with 'xcodebuild -downloadPlatform " +
+        "iOS', and where there is a runtime already, add an iPhone to it under Window > Devices and Simulators")
+end sim_choice
+
+// Every iOS device of the listing, in its order, and whether it is an iPhone.
+private sim_listed(doc: Json) -> Buf[(SimDevice, bool)]
+    var out: Buf[(SimDevice, bool)] = buf()
+
+    doc.get("devices") match
+        Some(Obj(runtimes)) ->
+            for r in runtimes
+                val version = sim_ios_version(r.key)
+
+                if version == "" then continue
+
+                r.value match
+                    Arr(devices) ->
+                        for d in devices
+                            val udid = sim_text(d, "udid")
+                            val usable = d.get("isAvailable").and_then((b) -> b.as_bool()).unwrap_or(true)
+                            val phone = sim_text(d, "deviceTypeIdentifier").contains(".iPhone")
+
+                            if udid != "" && usable then out.push((SimDevice(udid, sim_text(d, "name"), version), phone))
+                    _ -> ()
+        _ -> ()
+
+    out
+end sim_listed
+
+private sim_text(j: Json, key: string) -> string = j.get(key).and_then((v) -> v.as_str()).unwrap_or("")
+
+// `27.1` of `com.apple.CoreSimulator.SimRuntime.iOS-27-1`, and `""` for another system's runtime.
+private sim_ios_version(key: string) -> string
+    val mark = ".iOS-"
+
+    key.last_index_of(mark) match
+        None -> ""
+        Some(at) -> join(split(key[at + mark.len..<key.len], "-"), ".")
+end sim_ios_version
+
+// Whether version `a` comes before `b`, number by number; a part that is missing is zero.
+sim_older(a: string, b: string) -> bool
+    val x = split(a, ".")
+    val y = split(b, ".")
+
+    for i in 0..<(if x.len > y.len then x.len else y.len)
+        val p = if i < x.len then parse_int(x[i]).unwrap_or(0) else 0
+        val q = if i < y.len then parse_int(y[i]).unwrap_or(0) else 0
+
+        if p != q then return p < q
+
+    false
+end sim_older
+
+private sim_same_udid(a: string, b: string) -> bool
+    if a.len != b.len then return false
+
+    for i in 0..<a.len
+        if a.bytes[i].to_upper() != b.bytes[i].to_upper() then return false
+
+    true
+end sim_same_udid
+
+// `exe` with `args`, and `env` laid over what it inherits, as this run starts it.
+program_launch(exe: string, args: []const string, env: Buf[Var]) -> Launch
+    var given: Buf[string] = buf()
+
+    sim_current match
+        None ->
+            for a in args
+                given.push(a)
+
+            Launch(exe, given, env)
+        Some(d) ->
+            for a in ["simctl", "spawn", "-s", d.udid, absolute_path(exe)]
+                given.push(a)
+
+            for a in args
+                given.push(a)
+
+            Launch("xcrun", given, sim_env(env_vars().view(), env.view(), absolute_path("."), int(pid())))
+end program_launch
+
+// The variables `simctl` is started with so that the program's own are `held` -- this process's -- with
+// `env` laid over them, its working directory `dir` and its runner `runner`.
+//
+// **What the device has an answer of its own for is left to it**: where the home directory is, which is
+// where an iOS program's documents and caches go, and what the dynamic linker and the system's own
+// libraries read, since the Mac's would point an iOS program at macOS libraries. The search path is the
+// Mac's: the simulator lets a program start another, and the programs there are to start are the Mac's.
+//
+// **A `SIMCTL_CHILD_<NAME>` the reader set is `simctl`'s way of saying exactly this**, so it wins, over
+// what is left to the device too.
+//
+// **The temporary directory goes under a name of its own.** `simctl` makes a directory for every program
+// it starts this way, names it in the program's `TMPDIR`, and never removes it; the program removes that
+// one and takes up this (`testprocess.c`).
+sim_env(held: []const (string, string), env: []const Var, dir: string, runner: int) -> Buf[Var]
+    val prefix = sim_child_prefix()
+    var out: Buf[Var] = buf()
+    var temp = ""
+
+    for (name, value) in held
+        if name == "TMPDIR" then temp = value
+        else if !name.starts_with(prefix) && !sim_devices_own(name) && !sim_overlaid(name, env) &&
+            !sim_holds(held, prefix + name)
+            out.push(Var(prefix + name, value))
+
+    for v in env
+        if v.name == "TMPDIR" then temp = v.value
+        else if !sim_holds(held, prefix + v.name) then out.push(Var(prefix + v.name, v.value))
+
+    if temp != "" && !sim_holds(held, prefix + "TMPDIR") then out.push(Var(prefix + sim_temp_variable(), temp))
+
+    out.push(Var(prefix + sim_directory_variable(), dir))
+    out.push(Var(prefix + run_parent_variable(), runner.to_string()))
+    out
+end sim_env
+
+private sim_devices_own(name: string) -> bool =
+    name == "HOME" || name == "CFFIXED_USER_HOME" || name.starts_with("DYLD_") ||
+        name.starts_with("XPC_") || name.starts_with("__CF") || name.starts_with("__XPC") ||
+        name == run_parent_variable()
+
+private sim_overlaid(name: string, env: []const Var) -> bool
+    for v in env
+        if v.name == name then return true
+
+    false
+end sim_overlaid
+
+private sim_holds(held: []const (string, string), name: string) -> bool
+    for h in held
+        if h.0 == name then return true
+
+    false
+end sim_holds
+
+// What a program wrote on standard error, where `err` is that and `state` its status: `simctl` adds a line
+// of its own after a program a signal ended, which the program did not write. 124 is a program stopped for
+// taking too long (`shell_status`), by a signal the status does not name.
+program_said(err: string, state: int) -> string = if sim_current.is_none() then err else sim_unsaid(err, state)
+
+sim_unsaid(err: string, state: int) -> string
+    if state <= 128 && state != 124 then return err
+
+    val line = "Child process terminated with signal " + (if state == 124 then "" else s"${state - 128}: ")
+
+    err.last_index_of(line) match
+        Some(at) if err.ends_with("\n") && !err[at..<err.len - 1].contains("\n") -> err[0..<at]
+        _ -> err
+end sim_unsaid
