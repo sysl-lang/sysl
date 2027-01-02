@@ -11,6 +11,11 @@ the child share this program's streams, and `capture`, which collects what it wr
 `start`, for when the waiting should come [later](#starting-now-waiting-later) — and `spawn` and
 `pipe`, which are what a [pipeline](#a-pipeline) is built from.
 
+**An iPhone or iPad starts no programs.** iOS lets no app start one, become one or copy itself, so on a
+device every call here that would fails with *not supported on this target*, without trying. In the
+simulator, whose processes are the Mac's, they work — so a test that starts a program and passes there
+says nothing about a device.
+
 ```sysl
 import sysl.process.{run, capture}
 import sysl.text.Search
@@ -813,14 +818,17 @@ which is what the empty field means to POSIX's `login`; an account that may not 
 that refuses (`/usr/bin/false`, `nologin`), and that is answered as it stands. `home` is what the
 entry says, which need not exist. These are the database's answers, and the environment's `HOME` and
 `SHELL` may say otherwise. The errors are `user_name`'s: an id or name with no entry is `NotFound`,
-and a name, or a path asked for as a `string`, that is not UTF-8 is `InvalidUtf8`.
+and a name, or a path asked for as a `string`, that is not UTF-8 is `InvalidUtf8`. A program in the iOS
+simulator runs as the Mac's user, whom the simulator's database does not have, so `user_name(user())` and
+`user_account(user())` are `NotFound` there.
 
 ## How much memory
 
-**`total_memory()` is the physical memory the machine has, in bytes** (macOS's `hw.memsize`, Linux's
-`sysinfo` total), and **`resident_bytes(pid)` is the memory a process has in RAM now** (macOS's
+**`total_memory()` is the physical memory the machine has, in bytes** (macOS's and iOS's `hw.memsize`,
+Linux's `sysinfo` total), and **`resident_bytes(pid)` is the memory a process has in RAM now** (macOS's
 `proc_pidinfo` task info, Linux's `/proc/<pid>/statm`). Both answer a `u64` in a `Result`;
-`resident_bytes(child.pid())` is a child's and `resident_bytes(int(pid()))` the program's own:
+`resident_bytes(child.pid())` is a child's and `resident_bytes(int(pid()))` the program's own. iOS
+answers the program's own alone, and any other `pid` with *not supported on this target*:
 
 ```sysl
 import sysl.process.{pid, resident_bytes, total_memory}
@@ -840,8 +848,8 @@ true
 from `/proc/meminfo`, or `MemFree + Buffers + Cached` before kernel 3.14). It is a moment's answer, so
 it moves as other programs allocate, and it is never more than `total_memory()`.
 
-On macOS it is the free pages, the file cache and the purgeable pages. Memory that programs hold, idle or
-not, is not counted. The system may choose to compress programs' idle memory to supply what is asked
+On macOS and iOS it is the free pages, the file cache and the purgeable pages. Memory that programs
+hold, idle or not, is not counted. The system may choose to compress programs' idle memory to supply what is asked
 for, rather than drop file cache. An answer may be up to a second old.
 
 A program that starts one job per gigabyte asks it before each start:
@@ -1019,7 +1027,8 @@ true
 
 **`group_members(pgid)` lists the live processes in a process group, and `children(pid)` the live
 processes whose parent is `pid`**, each as a `Buf[int]` of pids in a `Result` (macOS's `proc_listpids`,
-Linux's `/proc/<n>/stat`). `children(int(pid()))` is this program's own children and not their children.
+Linux's `/proc/<n>/stat`). iOS lists processes for no program, and both fail there with *not supported
+on this target*. `children(int(pid()))` is this program's own children and not their children.
 A child started with the default `Group.Inherit` is in this program's group, so it is listed in
 `group_members(process_group())`; one started with `Group.New` leads a group of its own, numbered by its
 pid, and a `Group.Join` child is listed in the group it joined:

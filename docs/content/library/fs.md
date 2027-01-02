@@ -1842,7 +1842,7 @@ no such file or directory
 
 **Every call comes in two, like `metadata` and `link_metadata`.** The plain one follows a symbolic
 link and asks about what it points at; the `link_` one asks about the link itself, which is the
-platform's `XATTR_NOFOLLOW` on macOS and its `l`-prefixed calls on Linux. macOS keeps attributes on
+platform's `XATTR_NOFOLLOW` on macOS and iOS and its `l`-prefixed calls on Linux. Those two keep attributes on
 a link apart from its target's; Linux refuses a `user.` attribute on a link with `NotPermitted`.
 
 **A name is what the platform says it is.** Linux wants a namespace before a dot (`user.`,
@@ -1880,7 +1880,8 @@ move the position** — which is what makes it usable in the middle of writing.
 
 **`temp_root()` is where temporary things go**: `TMPDIR` where it is set and not empty; otherwise, on
 macOS, the per-user directory `confstr(_CS_DARWIN_USER_TEMP_DIR)` names (`/var/folders/…/T`, the
-one `NSTemporaryDirectory` answers, which only this user can write in); otherwise `/tmp`. Trailing
+one `NSTemporaryDirectory` answers, which only this user can write in), and on iOS `$HOME/tmp`, the
+`tmp` of the app's own container, since an app may not write in `/tmp`; otherwise `/tmp`. Trailing
 slashes are dropped — macOS's own `TMPDIR` ends in one — so a name joined to it with one `/` is the
 path the system reports back. It is read afresh at every call and is not checked: a root that is not
 there is the failure of the call that tries to make something in it.
@@ -1950,12 +1951,14 @@ true true true
 true
 ```
 
-| call | macOS | Windows | elsewhere |
+| call | macOS and iOS | Windows | elsewhere |
 |---|---|---|---|
 | `home_dir` | `$HOME` | `%USERPROFILE%` | `$HOME` |
 | `cache_dir` | `~/Library/Caches` | `%LOCALAPPDATA%` | `$XDG_CACHE_HOME`, or `~/.cache` |
 | `config_dir` | `~/Library/Application Support` | `%APPDATA%` | `$XDG_CONFIG_HOME`, or `~/.config` |
 | `data_dir` | `~/Library/Application Support` | `%APPDATA%` | `$XDG_DATA_HOME`, or `~/.local/share` |
+
+On iOS `$HOME` is the app's own container, so all four are the app's alone.
 
 **They are `Option` because a machine may genuinely not say.** An environment with no `HOME` set is
 not a failure with an errno behind it; it is a machine that has not told the program where its user
@@ -1986,7 +1989,7 @@ true
 
 A library that guessed the leaf would be guessing the program's identity, which is not its to guess.
 
-**macOS answers the same directory for `config_dir` and `data_dir`, and that is Apple's convention
+**macOS and iOS answer the same directory for `config_dir` and `data_dir`, and that is Apple's convention
 rather than a gap here.** The platform draws the line between *cache* and everything else and does
 not draw one between configuration and data. Inventing a `~/Library/Config` to make the four look
 symmetrical would put files where nothing else on the machine looks.

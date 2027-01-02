@@ -14,7 +14,8 @@ system in behind it -- and the generator is deliberately usable on a target that
 freestanding program imports `sysl.rand` and never names this.
 
 **It lives under `sysl.posix` rather than under `sysl.rand` because `getentropy(2)` is what it
-is**, and that is the rule the whole namespace follows: a module there is one a freestanding
+is** (`arc4random_buf(3)` on iOS, whose SDK declares no such call, and on Android, which has it only
+from API 28), and that is the rule the whole namespace follows: a module there is one a freestanding
 target does not get. `sysl.posix.tty` sits beside `sysl.term` for the same reason.
 
 **`seed_from_os` is entropy for SEEDING, and it is not a cryptographic generator.** What it feeds

@@ -368,7 +368,8 @@ named for where it is — its directory's own name, resolved even when it was gi
 file's stem — with eight hex digits of its canonical path's fingerprint after the name
 (`SYSL_LIB_3F09A1C2_H`), so two such headers included in one C file never hide each other. Both paths are reported on stderr, together with the libraries the C project's link line still
 needs: what `@link` named, and the `pkg_config` modules the packages in the build require, given as
-the `pkg-config --libs …` command that produces their flags. A missing library shows up on the C
+the `pkg-config --libs …` command that produces their flags — or by name alone where the archive is for
+another machine, whose libraries this machine's `pkg-config` does not know. A missing library shows up on the C
 side as an unresolved sysl symbol, which looks like a missing definition rather than a missing
 archive, so `build-c` lists them up front. With `--no-std-lib` the standard library is folded into
 the object, and the archive is self-contained.
@@ -742,6 +743,47 @@ look at after the run is written somewhere else.
 filter that matched none of the tests present, both exit 0. Neither is a failure, and the report
 says which of the two occurred. A workspace member skipped because the target cannot build it is no
 failure either; a `test` block run whose own `filter` matches no test is one.
+
+#### In the iOS simulator
+
+On an Apple silicon Mac, `--target aarch64-ios-simulator` builds the suite for the iOS simulator and
+runs each test there:
+
+```
+sysl test . --target aarch64-ios-simulator
+SYSL_IOS_DEVICE="iPhone 17" sysl test . --target aarch64-ios-simulator
+```
+
+Every flag above means what it does on the Mac, and so does everything the report says. It needs Xcode
+and an iOS runtime, which Xcode adds under Settings > Components. [`sysl run`](#run) takes the same
+target.
+
+**`SYSL_IOS_DEVICE` names the device**, by its name or its UDID. Without it the run is on the first
+available iPhone of the newest iOS installed. One device serves the whole run, and it is chosen before
+the build starts. **The device is not booted, and a booted one is left as it is**: the program runs
+against the device's system libraries without its home screen or its services, so a test can use
+Foundation but cannot open a window.
+
+**What the program is given is what it would have here**: its arguments, its input, both its output
+streams, the working directory, the `TMPDIR` and your environment variables. Files are the Mac's, so a
+test reads the fixtures beside it. The exception is what the device has its own of: `HOME`, which is the
+device's data directory, and the variables of the dynamic linker and the system's frameworks
+(`DYLD_…`, `XPC_…`, `__CF…`). A variable named `SIMCTL_CHILD_<NAME>` sets even those. A program in the
+simulator can start others, and your `PATH` finds the Mac's; an iPhone lets no app do that. One built for
+the simulator and started that way needs `DYLD_ROOT_PATH` from the test's own environment, which a child
+given a clean environment does not have and the Mac's `sh` and `env` do not pass on.
+
+A program ended by a signal exits with `128` plus its number, as it does under a shell, and a program
+under `sysl run` then also has a line from `simctl` on its standard error, `Child process terminated with
+signal 5: …`.
+
+**The device's own target is refused**, because sysl does not install programs on a phone:
+
+```
+sysl: error: 'test' runs what it builds, and 'aarch64-ios' is a device, which sysl cannot start a program on — '--target aarch64-ios-simulator' runs it in the iOS simulator on this Mac
+```
+
+#### On a microcontroller
 
 **None of this mechanism exists on a microcontroller.** A board has no processes, no `argv` and no
 exit status, so `sysl test` cannot run code there. [`sysl.harness`](/library/harness/) covers that
@@ -1866,7 +1908,8 @@ machine, it says so and stops rather than guessing, because a wrong guess produc
 looks correct and is not.
 
 `run` executes what it builds, which only the current machine can do, so a cross target is refused
-before the build starts:
+before the build starts. The one other target it runs is `aarch64-ios-simulator`, on an Apple silicon
+Mac ([in the iOS simulator](#in-the-ios-simulator)):
 
 ```
 sysl: error: 'run' executes what it builds, and 'x86_64-linux' is not this machine — use 'sysl build --target x86_64-linux'

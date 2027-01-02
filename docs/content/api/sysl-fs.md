@@ -961,7 +961,8 @@ The directory temporary files go in, which `temp_dir` and `temp_file` make thing
 
 **The rule, in order:** `TMPDIR` where it is set and not empty; otherwise, on macOS, the per-user
 directory `confstr(_CS_DARWIN_USER_TEMP_DIR)` names (`/var/folders/…/T`), which is where Apple's
-own `NSTemporaryDirectory` points and which only this user can write in; otherwise `/tmp`.
+own `NSTemporaryDirectory` points and which only this user can write in, and on iOS `$HOME/tmp`, the
+`tmp` of the app's own container (an app may not write in `/tmp`); otherwise `/tmp`.
 Trailing slashes are dropped, so `s"${temp_root()}/name"` is the path the system will report back;
 `/` itself stays `/`.
 

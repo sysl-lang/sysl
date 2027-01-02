@@ -4,10 +4,10 @@ import sysl.process.{pid, resident_bytes}
 import sysl.slices.as_mut_ptr
 
 // What the process holds, for `SYSL_TIMINGS=1` (`timings.sysl`): its resident bytes, and the bytes the
-// allocator holds for live blocks.
+// allocator holds for live blocks. And `give_back_heap`, which returns what was freed where it can be.
 //
-// **The two part company after a large compilation, and nothing in the process can bring them back
-// together.** Measured on the compiler's own test build (`sysl test . --file tests_widening.sysl`,
+// **The two part company after a large compilation, and on macOS nothing in the process can bring them
+// back together.** Measured on the compiler's own test build (`sysl test . --file tests_widening.sysl`,
 // macOS 27): 18.7 GB in use as the text is printed, 1.3 GB once the analysis and the lowered module
 // are freed -- every tree freed, none kept by a cycle or a cache -- and still 21.5 GB resident, an
 // 11.5 GB footprint, through the 200 seconds the clangs run. `malloc_zone_pressure_relief` gives back
@@ -31,6 +31,23 @@ end heap_in_use
 
 // This process's resident bytes, or zero where the platform will not say.
 own_resident() -> u64 = resident_bytes(int(pid())).unwrap_or(0)
+
+// Returns to the system the memory this process freed and its allocator kept, before children that need
+// it start. **glibc gives back only the top of its heap by itself**, so a compilation's freed trees stay
+// resident under whatever outlived them; `malloc_trim` gives back every whole free page between live
+// blocks. Building avin's compiler on Debian's glibc, 7.0 GB resident came down to 0.9 GB. Nothing on other
+// systems: macOS has no call that does it (above).
+give_back_heap()
+#if linux
+    _ = c_malloc_trim(0)
+#else
+    ()
+#endif
+end give_back_heap
+
+#if linux
+private extern "malloc_trim" c_malloc_trim(pad: usize) -> i32
+#endif
 
 #if macos
 private extern "malloc_zone_statistics" c_zone_statistics(zone: *u8, into: *usize)

@@ -22,6 +22,12 @@ exists outside POSIX. It said `os` until
 the WASI row arrived and made the difference visible: preview1 has no way to start a program at
 all, and Windows was already the same case with nobody building for it.
 
+**An iPhone or iPad starts no programs.** iOS lets no app start one, become one or copy itself, so on
+a device every call here that would -- `run`, `capture`, `start`, `spawn`, `exec`, `fork` -- fails with
+"not supported on this target" without trying, and so do `children`, `group_members` and
+`resident_bytes` of another process, which no iOS program may ask about. In the simulator, whose
+processes are the Mac's, the calls that start a program work, and those three answer as a device does.
+
 **Everything it asks of the machine goes through the hooks of `sysl.process.sys`** -- start a
 program, wait for it, signal it, name a file for a captured stream, and read or change which user
 and group the program runs as (`identity.sysl`) -- which the library answers
@@ -78,8 +84,8 @@ from `/proc/meminfo`, or `MemFree + Buffers + Cached` on a kernel before 3.14 th
 It is a moment's answer: it moves as other programs allocate, and is never more than
 `total_memory()`.
 
-**On macOS it is the free pages, the file cache and the purgeable pages.** Memory that programs hold,
-idle or not, is not counted. The system may choose to compress programs' idle memory to supply what
+**On macOS and iOS it is the free pages, the file cache and the purgeable pages.** Memory that
+programs hold, idle or not, is not counted. The system may choose to compress programs' idle memory to supply what
 is asked for, rather than drop file cache. It limits how often its page counts are computed afresh,
 so an answer may be up to a second old, and need not yet show memory the program has just allocated
 or freed.
@@ -135,8 +141,8 @@ program's own children are `children(int(pid()))`, one per `start`, `spawn` or `
 for, and not the children's own children.
 
 **A parent with no children, or one that is gone, answers `Ok` with an empty buffer.** **A `pid` of zero
-or less fails** with `Other(22)`. The answer is a snapshot, and a target with no processes fails with
-`UNSUPPORTED`'s error.
+or less fails** with `Other(22)`. The answer is a snapshot. iOS and a target with no processes fail with
+`UNSUPPORTED`'s error, as `group_members` does.
 
 ### `exec`
 
@@ -324,8 +330,8 @@ has not been waited for yet is still listed, as `ps` lists it; once `wait_pid` h
 
 **A group nothing is in, or one that has ended, answers `Ok` with an empty buffer**, and so does a
 group the program may not see. **A `pgid` of zero or less fails** with `Other(22)` (`EINVAL`). The
-answer is a snapshot: a process may have exited or started by the time it is read. A target with no
-processes fails with `UNSUPPORTED`'s error.
+answer is a snapshot: a process may have exited or started by the time it is read. iOS, which lists
+processes for no program, and a target with no processes fail with `UNSUPPORTED`'s error.
 
 ### `group_name`
 
@@ -485,7 +491,8 @@ page size. `resident_bytes(child.pid())` is a child's, and `resident_bytes(int(p
 
 **Fails** for a process that is not there (a reaped child, a number nothing has; `NotFound`), for one
 the program may not look at (`NotPermitted`), and for a `pid` of zero or less, which names no process.
-A target with no processes fails with `UNSUPPORTED`'s error.
+iOS answers this program's own alone: any other `pid` there, and every one on a target with no
+processes, fails with `UNSUPPORTED`'s error.
 
 ### `run`
 

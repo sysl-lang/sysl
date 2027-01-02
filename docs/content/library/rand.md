@@ -97,7 +97,9 @@ true
 It answers an `Option` rather than trapping: a program that cannot get entropy usually has a
 reasonable fallback — a fixed seed and a line in its log saying so — and a library that aborted would
 take that choice away. It requires `posix` and `libc`: `getentropy` is called by symbol, so a C
-library has to be there to link against.
+library has to be there to link against. On iOS, whose SDK declares no `getentropy`, and on
+Android, which has it only from API 28, the call is `arc4random_buf`, which the same pool seeds and
+which never fails.
 
 ### Key material is `entropy_from_os`, and it is not the generator
 
@@ -105,7 +107,7 @@ library has to be there to link against.
 seed feeds is PCG32, whose whole output is computable by anyone who sees a few of its values — and
 seeding a predictable generator unpredictably does not make it unpredictable.
 
-`entropy_from_os` is the source. It fills a slice straight from the kernel's pool, which is what a
+`entropy_from_os` is the source. It fills a slice from the system's own generator, which is what a
 salt, a nonce, an IV, a session id and a token want:
 
 ```sysl

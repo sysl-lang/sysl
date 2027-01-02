@@ -291,6 +291,50 @@ ios_device_archive()
     assert(symbols.contains(" _ios_answer"), symbols)
 end ios_device_archive
 
+// -- an installed library ---------------------------------------------------------------------------
+
+// `pkg-config` knows the Mac's libraries, which no iOS link takes, so the tool here knows the one the
+// project needs and is still not asked; and where the project is told of the library by a flag, the
+// note names it without naming a command that would answer with the Mac's.
+@test("ios: a pkg_config library is refused with the flags that answer it, and the note names no Mac library")
+ios_pkg_config()
+    ios_ready()
+
+    val tool = pkc_fake_tool("-DPKC_FAKE=1 -I/nonexistent/pkc/include", "")
+    val root = pkc_tree("sysl-ios-pkg", ["sysl.hocon",
+        "package { name = \"app\", version = \"0.1.0\" }\n" +
+        "requires { pkg_config { pkcfake = \"a library to install\" } }\n",
+        "main.sysl", "@export(\"ios_two\")\ntwo() -> int = 2\n"])
+
+    for t in ["aarch64-ios", "aarch64-ios-simulator"]
+        val refused = pkc_cli(["sysl", "build-c", root, "-o", s"$root/lib.a", "--target", t])
+
+        assert_eq(refused.0, 1, refused.1)
+        assert(refused.1.contains("this project needs the 'pkcfake' library and this is a build for " +
+               s"'$t' rather than for this machine, so there is nothing to ask where it is — a library " +
+               "to install. Say where it is with '--include-path pkcfake=<dir>' and '--link-path <dir>'"),
+               refused.1)
+
+        val told = pkc_cli(["sysl", "build-c", root, "-o", s"$root/lib.a", "--target", t, "--include-path",
+                            s"pkcfake=$root"])
+
+        reset_search_paths()
+        assert_eq(told.0, 0, told.1)
+        assert(told.1.contains("sysl: and against what the packages require, each built for " +
+               s"'$t': pkcfake (pkg-config here answers with this machine's own, which that link " +
+               "cannot take)"), told.1)
+        assert(!told.1.contains("pkg-config --libs"), told.1)
+    end for
+
+    // For the Mac itself the command is the answer, as it is without the flag.
+    val here = pkc_cli(["sysl", "build-c", root, "-o", s"$root/lib.a"])
+
+    pkc_drop_tool(tool)
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(here.0, 0, here.1)
+    assert(here.1.contains("which pkg-config answers for: pkg-config --libs pkcfake"), here.1)
+end ios_pkg_config
+
 // A device the simulator can run a program on, or why there is none.
 private ios_simulator_device() -> Result[string, string]
     val said = ios_ran("xcrun", ["simctl", "list", "devices", "available"])
@@ -337,6 +381,84 @@ ios_simulator_archive()
     assert(ran.0, ran.1)
     assert_eq(ran.1, "w0w1w2 simulator Ios\n1036\n20000\n")
 end ios_simulator_archive
+
+// -- what the library answers there -----------------------------------------------------------------
+
+// A project whose `@export`s reach the calls an iPhone refuses, the system's random numbers, the
+// program's path and `@main_thread` storage, and a C program that owns `main` and calls two of them.
+private ios_hosted() -> string = absolute_path(pkc_tree("sysl-ios-hosted", [
+    "sysl.hocon", "package { name = \"hosted\", version = \"1.0.0\" }\n",
+    "main.sysl", "import sysl.env.current_exe\nimport sysl.fs.pending_name\n" +
+        "import sysl.posix.rand.seed_from_os\nimport sysl.process.{exec, exit_now, fork, run}\n\n" +
+        "@main_thread\nprivate var counter = 0\n\nprivate bump() -> int\n    counter += 1\n    counter\n\n" +
+        "@export(\"hosted_bump\")\nhosted_bump() -> int\n    val job: &sync Fn() -> int = () -> bump()\n\n" +
+        "    job()\n\n@export(\"hosted_exe\")\nhosted_exe() -> int = if current_exe().is_some() then 1 else 0\n\n" +
+        "@export(\"hosted_starts\")\nhosted_starts() -> int\n    if run(\"true\").is_ok() then return 1\n" +
+        "    if fork().is_ok() then exit_now(0)\n\n" +
+        "    println(s\"${exec(\"true\", [])} ${seed_from_os()} ${pending_name(\"x\")}\")\n    0\n",
+    "host/main.c", "#include <pthread.h>\n#include <stdio.h>\nint hosted_bump(void);\nint hosted_exe(void);\n" +
+        "static void *other(void *p) { hosted_bump(); return p; }\n" +
+        "int main(int n, char **v) {\n    printf(\"%d %d\\n\", hosted_exe(), hosted_bump());\n    fflush(stdout);\n" +
+        "    pthread_t t;\n    if (n > 1) { pthread_create(&t, 0, other, 0); pthread_join(t, 0); }\n" +
+        "    (void)v;\n    return 0;\n}\n"]))
+
+// `hosted` built for `t` and linked under the C program as `root/app`.
+private ios_hosted_app(root: string, t: Target)
+    val sdk = ios_sdk(t).unwrap()
+    val built = clx_ran(["sysl", "build-c", root, "-o", s"$root/lib.a", "--target", t.name])
+
+    assert_eq(built.0, 0, built.1 + built.2)
+
+    val linked = ios_ran(sdk.clang, [s"--target=${t.triple}", "-isysroot", sdk.root, "-Werror",
+                                     s"$root/host/main.c", s"$root/lib.a", "-o", s"$root/app"])
+
+    assert(linked.0 && linked.1 == "", linked.1)
+end ios_hosted_app
+
+// No device is here to run one, so this reads the code: each of the three calls that would start a
+// program is a return of `UNSUPPORTED`, -38, and nothing before it.
+@test("ios: a device's program refuses to start another before trying, and asks for no getentropy")
+ios_device_starts_nothing()
+    ios_ready()
+
+    val root = ios_hosted()
+
+    ios_hosted_app(root, ios_device())
+
+    for name in ["spawn", "exec", "fork"]
+        val text = ios_ran("xcrun", ["otool", "-tvV", "-p", s"_sysl_proc_$name", s"$root/app"]).1
+        val code = text[text.index_of(s"_sysl_proc_$name:").unwrap()..<text.len].lines()
+
+        assert(code.len > 2 && code[1].contains("#-0x26") && code[2].contains("ret"), s"$name: $text")
+
+    val wanted = ios_ran("nm", ["-u", s"$root/app"]).1
+
+    remove_dir_all(root).unwrap_or(())
+    assert(wanted.contains("_arc4random_buf"), wanted)
+    assert(!wanted.contains("_getentropy"), wanted)
+end ios_device_starts_nothing
+
+@test("ios: under a C program's main the path is answered, and the main-thread check knows the main thread")
+ios_hosted_main()
+    ios_ready()
+
+    val device = ios_simulator_device() match
+        Ok(d) -> d
+        Err(why) -> skip(why)
+
+    val root = ios_hosted()
+
+    ios_hosted_app(root, ios_sim())
+
+    val fine = ios_ran("xcrun", ["simctl", "spawn", "-s", device, s"$root/app"])
+    val wrong = ios_ran("xcrun", ["simctl", "spawn", "-s", device, s"$root/app", "other"])
+
+    remove_dir_all(root).unwrap_or(())
+    assert(fine.0, fine.1)
+    assert_eq(fine.1, "1 1\n")
+    assert(!wrong.0, wrong.1)
+    assert(wrong.1.contains("'counter' is @main_thread storage and was reached from another thread"), wrong.1)
+end ios_hosted_main
 
 @test("ios: a program and a shared library link for the simulator, and each is its platform's")
 ios_linked_here()
