@@ -2953,9 +2953,10 @@ something else. Writing the bare name says exactly that:
 
 ```
 'server' is not something a target says about itself — sysl knows aarch64, android, bsd, craft,
-crc32c, debug, fma, fma_dp, fpu, fpu_dp, freestanding, hardfloat, hosted, linux, macos, posix, ptr16, ptr32,
-ptr64, riscv32, riscv64, sanitize_address, sanitize_thread, softfp, thread_local, thumb, wasi, wasm32, windows, x86, x86_64. A feature this package's manifest
-declares is named 'feature_server'
+crc32c, debug, fma, fma_dp, fpu, fpu_dp, freestanding, hardfloat, hosted, ios, ios_simulator, linux,
+macos, posix, ptr16, ptr32, ptr64, riscv32, riscv64, sanitize_address, sanitize_thread, softfp,
+thread_local, thumb, wasi, wasm32, windows, x86, x86_64. A feature this package's manifest declares is
+named 'feature_server'
 ```
 
 **A file is gated against its own package's features and nobody else's.** The root project's
