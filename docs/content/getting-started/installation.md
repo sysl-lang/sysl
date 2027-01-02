@@ -215,10 +215,12 @@ from the command line.
 clang and try again. The tap installs LLVM with the compiler, so this only affects the Linux tarball
 and a build from source.
 
-**`cannot find llvm-ar`** — the platform's own `ar` is not a substitute, so sysl looks for LLVM's:
-`llvm-ar` on the `PATH`, then the one beside the `clang` on the `PATH`, then
-`/opt/homebrew/opt/llvm/bin` and `/usr/local/opt/llvm/bin`. Install
-LLVM, or put its `bin` directory on the `PATH`.
+**`cannot find llvm-ar`** — the platform's own `ar` is not a substitute, so sysl looks for LLVM's.
+First the one belonging to the clang the build drives: `llvm-ar` in the directory that clang really
+lives in, links followed, then, for a clang named with a version such as `clang-19`, `llvm-ar-19`
+beside it or on the `PATH`. Then `llvm-ar` on the `PATH`, the one beside the `clang` on the `PATH`,
+`/opt/homebrew/opt/llvm/bin` and `/usr/local/opt/llvm/bin`. Install LLVM, put its `bin` directory on
+the `PATH`, or name the archiver with `--ar` on `build-c` and `build-lib`.
 
 **`cannot find the standard module's source`** — the compiler could not find the library it ships
 with, and the message lists every path it tried. For a package installation this means the

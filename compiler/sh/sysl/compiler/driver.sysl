@@ -1676,7 +1676,7 @@ private settle_image_link(path: string, t: Target, cc: Option[string]) -> Result
     Ok(())
 end settle_image_link
 
-// `sysl build-c [--target <name>] [--cc <path>] [-O<level>] [-o <archive>] [--header <path>] <path>`
+// `sysl build-c [--target <name>] [--cc <path>] [--ar <path>] [-O<level>] [-o <archive>] [--header <path>] <path>`
 // -- the static archive and the C header a C project is handed.
 //
 // **This is a build with a different ending.** The compilation is the ordinary one rather than a
@@ -1709,7 +1709,8 @@ build_c_archive(path: string, named_target: Option[string], cc: Option[string], 
                 say: string -> unit, lto: Option[string] = None,
                 ll_at: Option[string] = None,
                 shared: Option[SharedLib] = None,
-                guard: Option[string] = None) -> Result[(string, string), Failure]
+                guard: Option[string] = None,
+                ar: Option[string] = None) -> Result[(string, string), Failure]
     // First, since nothing about the build can change the answer: an archive named as a shared
     // library is an `ar` file a linker or a loader would misread under that name. With `--shared`
     // the output is a real shared library, so the name is the one asked for.
@@ -1737,7 +1738,13 @@ build_c_archive(path: string, named_target: Option[string], cc: Option[string], 
 
     // Before the compile rather than after: the archiver is not needed until the end, so discovering
     // it late would make "there is no llvm-ar" a thing somebody waited the whole build for.
-    val archiver = find_ar(None) match
+    // The archiver is looked for by the clang this build drives. A clang that cannot be had is said
+    // further down, after what is wrong with the program.
+    val picked = find_clang(t, cc)
+    val driven = picked match
+        Ok(found) -> Some(found)
+        Err(_) -> None
+    val archiver = find_ar(ar, driven) match
         Err(why) -> return Err(Said(Refusal(why)))
         Ok(found) -> found
 
@@ -1756,7 +1763,7 @@ build_c_archive(path: string, named_target: Option[string], cc: Option[string], 
         Some(named) -> named
         None -> s"$archive_at.h"
 
-    val clang = find_clang(t, cc) match
+    val clang = picked match
         Err(why) -> return Err(Said(Refusal(why)))
         Ok(found) -> found
 
@@ -2513,7 +2520,8 @@ private discard_staging(staging: Option[string])
 // dependency stands in for is never fetched, and any other is fetched into the cache (or the
 // project's `vendor/`) and checked against `sysl.sum` before it is compiled.
 build_library_of(path: string, named_target: Option[string],
-                 level: string = DefaultOptimization) -> Result[string, Failure]
+                 level: string = DefaultOptimization,
+                 ar: Option[string] = None) -> Result[string, Failure]
     val t = target_for(path, named_target)?
 
     if !t.builds_with_clang() then return Err(said(Refusal(t.no_toolchain())))
@@ -2538,17 +2546,18 @@ build_library_of(path: string, named_target: Option[string],
 
     val named = if manifest.name == "" then basename(root) else manifest.name
 
-    build_library(root, t, c.units, c.own, s"'$named'", probed, level)?
+    build_library(root, t, c.units, c.own, s"'$named'", probed, level, ar)?
     Ok(root)
 end build_library_of
 
 build_std_artifact_of(path: string, named_target: Option[string], out: Option[string],
-                      level: string = DefaultOptimization) -> Result[string, Refusal]
+                      level: string = DefaultOptimization,
+                      ar: Option[string] = None) -> Result[string, Refusal]
     val t = target_for(path, named_target)?
 
     if !t.builds_with_clang() then return Err(Refusal(t.no_toolchain()))
 
-    build_std_library(path, t, out, level) match
+    build_std_library(path, t, out, level, ar) match
         Err(why) -> Err(Refusal(why))
         Ok(where) -> Ok(where)
 end build_std_artifact_of

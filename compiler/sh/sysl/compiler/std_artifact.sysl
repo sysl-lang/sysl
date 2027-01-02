@@ -300,7 +300,8 @@ private std_toolchain(t: Target) -> Result[string, string] =
 // running on a machine that cannot compile the C at all: a run for a board that reaches clang's
 // complaint about a missing SDK header is a sysl type-check that passed.
 build_library(root: string, t: Target, units: Buf[Program], own: Buf[string], who: string,
-              probed: PkgAnswer, level: string) -> Result[unit, Failure]
+              probed: PkgAnswer, level: string,
+              ar: Option[string] = None) -> Result[unit, Failure]
     val fingerprint = std_fingerprint(root, t).map_err((why) -> said(Refusal(why)))?
     val built = library_build(units, own, t, Some(project_files(units)), false, true)
 
@@ -314,7 +315,7 @@ build_library(root: string, t: Target, units: Buf[Program], own: Buf[string], wh
         Ok(dir) -> dir
 
     val made = write_built(built, root, s"$staging/check$SyslibExtension", fingerprint, t, who, probed,
-                           level)
+                           level, ar)
 
     remove_dir_all(staging).unwrap_or(())
     made.map_err((why) -> said(Refusal(why)))?
@@ -506,10 +507,11 @@ end write_artifact
 
 // The artifact written from a library that analyzed.
 private write_built(built: LibraryBuild, root: string, out: string, fingerprint: string, t: Target,
-                    who: string, probed: PkgAnswer, level: string) -> Result[Buf[string], string]
+                    who: string, probed: PkgAnswer, level: string,
+                    ar: Option[string] = None) -> Result[Buf[string], string]
     if !t.builds_with_clang() then return Err(t.no_toolchain())
 
-    write_half(half_of(built, t, who, level)?, root, out, fingerprint, t, probed, level)
+    write_half(half_of(built, t, who, level)?, root, out, fingerprint, t, probed, level, ar)
 end write_built
 
 // A source root's kept half (`root_artifact.sysl`): the root's object half and the metadata naming
@@ -525,7 +527,7 @@ write_root_artifact(built: LibraryBuild, out: string, key: string, t: Target,
 
     val half = half_of(built, t, "the source root", level)?
     val clang = find_clang(t, named_cc())?
-    val archiver = find_ar(None)?
+    val archiver = find_ar(None, Some(clang))?
     val staging = make_temp_dir("sysl-root-") match
         Err(_) -> return Err("cannot make a directory to build the source root in")
         Ok(dir) -> dir
@@ -583,7 +585,7 @@ private write_half(half: LibraryHalf, root: string, out: string, fingerprint: st
     // The clang `--cc` named, where one was: a rebuild underneath a build is still that build, and
     // changing compiler halfway through it would fail later than the flag and blame the library.
     val clang = find_clang(t, named_cc())?
-    val archiver = find_ar(ar)?
+    val archiver = find_ar(ar, Some(clang))?
     val staging = make_temp_dir("sysl-std-") match
         Err(_) -> return Err("cannot make a directory to build the standard module in")
         Ok(dir) -> dir

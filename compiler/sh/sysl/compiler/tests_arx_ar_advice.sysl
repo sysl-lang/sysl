@@ -3,14 +3,15 @@ module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
 import sysl.env.{get as env_var}
-import sysl.fs.{make_temp_dir, make_dir_all, remove_dir_all, symlink, write_text, canonicalize}
+import sysl.fs.{make_temp_dir, make_dir_all, remove_dir_all, symlink, write_text, canonicalize, is_file,
+                set_permissions}
 import sysl.text.{cstring, Search}
 
-// **The refusal for a missing `llvm-ar` gives advice the compiler takes.** It used to say "name one
-// with --ar", and this compiler's command line has no `--ar`: an unknown option is refused, so the
-// advice led straight to a second refusal. What a reader can do is put an `llvm-ar` on the `PATH`,
-// which is the first place `find_ar` looks -- so the second case follows that advice and watches it
-// work, and watches it fail with the archiver taken away again.
+// **Which `llvm-ar` a build gathers its archives with, and what it says when there is none.** The
+// refusal's advice is to put an `llvm-ar` on the `PATH`, so one case follows that advice and watches
+// it work, and watches it fail with the archiver taken away again. A build also looks by the clang it
+// drives -- beside the real file, and by that clang's version suffix -- and `build-c` and `build-lib`
+// take `--ar`.
 //
 // `PATH` is what is under test and `sysl.env` sets nothing, so a case sets it through libc and puts
 // the old value back before it returns.
@@ -29,7 +30,7 @@ private arx_bare() -> Buf[string]
     tried.push("llvm-ar")
     tried
 
-@test("a missing llvm-ar is refused with advice that names no option the command line lacks")
+@test("a missing llvm-ar is refused with advice to put one on the PATH")
 arx_the_refusal_names_the_path()
     var tried: Buf[string] = buf()
 
@@ -40,7 +41,6 @@ arx_the_refusal_names_the_path()
         Err(why) ->
             assert(why.index_of("cannot find llvm-ar").is_some(), why)
             assert(why.index_of("on the PATH").is_some(), why)
-            assert(why.index_of("--ar").is_none(), why)
 end arx_the_refusal_names_the_path
 
 @test("and putting an llvm-ar on the PATH, as the refusal says, is what finds one")
@@ -189,3 +189,223 @@ arx_the_search_finds_the_linked_archiver()
         Ok(p) -> assert(p == s"$want/llvm-ar", p)
         Err(why) -> assert(false, s"the archiver beside the linked clang was not found: $why")
 end arx_the_search_finds_the_linked_archiver
+
+// A tool that answers `--version`, or whatever `body` does: an executable script at `at`.
+private arx_script(at: string, body: string = "exit 0")
+    write_text(at, s"#!/bin/sh\n$body\n").unwrap()
+    set_permissions(at, 0o755).unwrap()
+
+// A fresh directory holding `llvm/bin` and `bin`, by its real path.
+private arx_toolchain_root() -> string
+    val made = make_temp_dir("sysl-arx-ver").unwrap()
+    val root = canonicalize(made).unwrap()
+
+    make_dir_all(s"$root/llvm/bin").unwrap()
+    make_dir_all(s"$root/bin").unwrap()
+    root
+
+// What `find_ar` answers for the clang `cc` with `path` as the whole PATH.
+private arx_found_on(path: string, cc: string) -> string
+    val saved = env_var("PATH").unwrap_or("")
+
+    arx_set_path(path)
+    forget_tool_answers()
+
+    val found = find_ar(None, Some(cc)) match
+        Ok(p) -> p
+        Err(why) -> why
+
+    arx_set_path(saved)
+    forget_tool_answers()
+    found
+
+@test("a named versioned clang's archiver is the llvm-ar in the folder it really lives in")
+arx_a_versioned_clang_has_llvm_ar_in_its_real_folder()
+    val root = arx_toolchain_root()
+
+    arx_script(s"$root/llvm/bin/clang")
+    arx_script(s"$root/llvm/bin/llvm-ar")
+    symlink("../llvm/bin/clang", s"$root/bin/clang-19").unwrap()
+
+    // By path, and by the bare name Debian puts on the PATH.
+    assert_eq(arx_found_on(s"$root/bin", s"$root/bin/clang-19"), s"$root/llvm/bin/llvm-ar")
+    assert_eq(arx_found_on(s"$root/bin", "clang-19"), s"$root/llvm/bin/llvm-ar")
+    remove_dir_all(root).unwrap()
+end arx_a_versioned_clang_has_llvm_ar_in_its_real_folder
+
+@test("and llvm-ar-19 beside it serves where there is no unversioned one")
+arx_a_versioned_archiver_beside_the_clang()
+    val root = arx_toolchain_root()
+    val empty = s"$root/nothing"
+
+    arx_script(s"$root/llvm/bin/clang")
+    arx_script(s"$root/llvm/bin/llvm-ar-19")
+    assert_eq(arx_found_on(empty, s"$root/llvm/bin/clang"), arx_found_on(empty, "/nonexistent/clang"))
+
+    symlink("../llvm/bin/clang", s"$root/bin/clang-19").unwrap()
+    assert_eq(arx_found_on(empty, s"$root/bin/clang-19"), s"$root/llvm/bin/llvm-ar-19")
+
+    // Beside the link, where the real folder holds none.
+    arx_script(s"$root/llvm/bin/other")
+    symlink("../llvm/bin/other", s"$root/bin/clang-20").unwrap()
+    arx_script(s"$root/bin/llvm-ar-20")
+    assert_eq(arx_found_on(empty, s"$root/bin/clang-20"), s"$root/bin/llvm-ar-20")
+    remove_dir_all(root).unwrap()
+end arx_a_versioned_archiver_beside_the_clang
+
+@test("and one on the PATH alone is found by the clang's suffix")
+arx_a_versioned_archiver_on_the_path()
+    val root = arx_toolchain_root()
+
+    arx_script(s"$root/llvm/bin/clang-19")
+    arx_script(s"$root/bin/llvm-ar-19")
+
+    assert_eq(arx_found_on(s"$root/bin", s"$root/llvm/bin/clang-19"), "llvm-ar-19")
+    remove_dir_all(root).unwrap()
+end arx_a_versioned_archiver_on_the_path
+
+@test("the named clang's archiver is preferred over the plain one on the PATH")
+arx_the_clangs_archiver_is_preferred()
+    val root = arx_toolchain_root()
+
+    arx_script(s"$root/llvm/bin/clang")
+    arx_script(s"$root/llvm/bin/llvm-ar")
+    arx_script(s"$root/bin/llvm-ar")
+    arx_script(s"$root/bin/llvm-ar-19")
+    symlink("../llvm/bin/clang", s"$root/bin/clang-19").unwrap()
+
+    assert_eq(arx_found_on(s"$root/bin", s"$root/bin/clang-19"), s"$root/llvm/bin/llvm-ar")
+
+    // With none in its folder, the versioned name still comes ahead of the plain one -- and a clang
+    // named with no version takes the plain one.
+    arx_script(s"$root/llvm/bin/llvm-ar", "exit 1")
+    assert_eq(arx_found_on(s"$root/bin", s"$root/bin/clang-19"), s"$root/bin/llvm-ar-19")
+    assert_eq(arx_found_on(s"$root/bin", s"$root/llvm/bin/clang"), "llvm-ar")
+    remove_dir_all(root).unwrap()
+end arx_the_clangs_archiver_is_preferred
+
+@test("only a version names a suffixed archiver")
+arx_which_clang_names_have_a_version()
+    assert_eq(versioned_ar("clang-19"), Some("llvm-ar-19"))
+    assert_eq(versioned_ar("/usr/bin/x86_64-linux-gnu-clang-19"), Some("llvm-ar-19"))
+    assert_eq(versioned_ar("clang-mp-19"), Some("llvm-ar-mp-19"))
+    assert_eq(versioned_ar("clang"), None)
+    assert_eq(versioned_ar("clang-cl"), None)
+    assert_eq(versioned_ar("clang-"), None)
+    assert_eq(versioned_ar("/usr/lib/llvm-19/bin/clang"), None)
+    assert_eq(versioned_ar("/opt/llvm-19"), None)
+end arx_which_clang_names_have_a_version
+
+@test("the refusal names the versioned archiver it looked for, and none where there was none")
+arx_the_refusal_names_the_versioned_archiver()
+    var tried: Buf[string] = buf()
+
+    tried.push("/nonexistent/sysl-arx/llvm-ar")
+
+    val versioned = find_ar_in(None, tried, Some("/usr/bin/clang-19")).unwrap_err()
+    val plain = find_ar_in(None, tried, Some("/usr/bin/clang")).unwrap_err()
+
+    assert(versioned.starts_with(plain), versioned)
+    assert(versioned.contains("'llvm-ar-19'"), versioned)
+    assert(!plain.contains("llvm-ar-"), plain)
+end arx_the_refusal_names_the_versioned_archiver
+
+@test("the llvm-nm is the one standing where the archiver stands, version and all")
+arx_the_nm_carries_the_archivers_version()
+    assert_eq(nm_beside("/usr/lib/llvm-19/bin/llvm-ar"), Some("/usr/lib/llvm-19/bin/llvm-nm"))
+    assert_eq(nm_beside("/usr/bin/llvm-ar-19"), Some("/usr/bin/llvm-nm-19"))
+    assert_eq(nm_beside("llvm-ar-19"), Some("llvm-nm-19"))
+    assert_eq(nm_beside("llvm-ar"), Some("llvm-nm"))
+    assert_eq(nm_beside("/usr/bin/ar"), None)
+    assert_eq(nm_beside("/opt/llvm-ar/bin/ar"), None)
+end arx_the_nm_carries_the_archivers_version
+
+// The real clang and llvm-ar of this machine as absolute paths, for scripts that stand in front of
+// them -- or nothing where a whole build cannot be run here.
+private arx_real_tools() -> Option[(string, string)]
+    if !clx_ready() then return None
+
+    val clang = find_clang(host_target(), None) match
+        Ok(p) -> resolved_tool(p)
+        Err(_) -> return None
+
+    val ar = find_ar(None) match
+        Ok(p) -> resolved_tool(p)
+        Err(_) ->
+            println("skipped: there is no llvm-ar on this machine")
+            return None
+
+    Some((clang, ar))
+end arx_real_tools
+
+// An archiver that leaves `marker` behind and then does the real one's work.
+private arx_marking_ar(at: string, real: string, marker: string) =
+    arx_script(at, s"[ \"$$1\" = --version ] || : > '$marker'\nexec '$real' \"$$@\"")
+
+@test("build-c --cc gathers its archive with the llvm-ar beside that clang")
+arx_build_c_uses_the_named_clangs_archiver()
+    val (clang, ar) = arx_real_tools() match
+        Some(tools) -> tools
+        None -> return
+
+    val tools = arx_toolchain_root()
+    val root = clx_project("@export(\"arx_one\")\none() -> i32 = 1\n")
+
+    arx_script(s"$tools/bin/clang-19", s"exec '$clang' \"$$@\"")
+    arx_marking_ar(s"$tools/bin/llvm-ar", ar, s"$tools/used")
+
+    val (code, _, err) = clx_ran(["sysl", "build-c", root, "-o", s"$root/lib.a", "--cc", s"$tools/bin/clang-19"])
+
+    assert_eq(code, Fine, err)
+    assert(is_file(s"$tools/used"), "the archiver beside the named clang was not run")
+    remove_dir_all(tools).unwrap_or(())
+    remove_dir_all(root).unwrap_or(())
+end arx_build_c_uses_the_named_clangs_archiver
+
+@test("build-c and build-lib gather with the archiver --ar names")
+arx_ar_is_used()
+    val (_, ar) = arx_real_tools() match
+        Some(tools) -> tools
+        None -> return
+
+    val tools = arx_toolchain_root()
+    val root = clx_project("@export(\"arx_one\")\none() -> i32 = 1\n")
+    val lib = clx_project("")
+
+    remove_dir_all(s"$lib/main.sysl").unwrap_or(())
+    make_dir_all(s"$lib/arxlib").unwrap()
+    write_text(s"$lib/arxlib/one.sysl", "module arxlib\n\none() -> i32 = 1\n").unwrap()
+
+    arx_marking_ar(s"$tools/bin/built-c", ar, s"$tools/used-c")
+    arx_marking_ar(s"$tools/bin/built-lib", ar, s"$tools/used-lib")
+
+    val (code, _, err) = clx_ran(["sysl", "build-c", root, "-o", s"$root/lib.a", "--ar", s"$tools/bin/built-c"])
+
+    assert_eq(code, Fine, err)
+    assert(is_file(s"$tools/used-c"), "build-c did not run the archiver --ar named")
+
+    val (checked, _, said) = clx_ran(["sysl", "build-lib", lib, "--ar", s"$tools/bin/built-lib"])
+
+    assert_eq(checked, Fine, said)
+    assert(is_file(s"$tools/used-lib"), "build-lib did not run the archiver --ar named")
+    remove_dir_all(tools).unwrap_or(())
+    remove_dir_all(root).unwrap_or(())
+    remove_dir_all(lib).unwrap_or(())
+end arx_ar_is_used
+
+@test("an --ar that cannot run is refused rather than searched past")
+arx_a_missing_ar_is_refused()
+    if !clx_ready() then return
+
+    val root = clx_project("@export(\"arx_one\")\none() -> i32 = 1\n")
+    val absent = "/nonexistent/sysl-arx/llvm-ar"
+    val (code, _, err) = clx_ran(["sysl", "build-c", root, "-o", s"$root/lib.a", "--ar", absent])
+
+    assert_eq(code, Failed, err)
+    assert_eq(err, s"sysl: error: cannot run '$absent' -- --ar names the llvm-ar to build libraries with")
+
+    val (_, _, bare) = clx_ran(["sysl", "build-c", root, "--ar"])
+
+    assert(bare.contains("--ar"), bare)
+    remove_dir_all(root).unwrap_or(())
+end arx_a_missing_ar_is_refused

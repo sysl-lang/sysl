@@ -1367,16 +1367,42 @@ compile_object(cc: string, ir: string, obj: string, target: Target,
     said
 end compile_object
 
-// Where an archiver is looked for, in the order tried. The same list `clang_candidates` is and for
-// the same reason: Homebrew keeps its LLVM off the PATH so as not to shadow the system clang, so on
-// a Mac the capable archiver is commonly installed, working, and invisible to `which`.
+// Where an archiver is looked for, in the order tried, for a build driving the clang `cc` -- the one
+// `--cc` named or the search picked.
 //
-// **Second comes the `llvm-ar` in the directory the PATH's `clang` really lives in.** A Debian or
-// Ubuntu LLVM puts no unversioned `llvm-ar` on the PATH -- only `llvm-ar-18` -- while its `clang` is a
-// link into `/usr/lib/llvm-18/bin`, where an `llvm-ar` sits beside the real one. Found that way, the
-// archiver is also the clang's own version, which is what an archive of bitcode needs.
-private ar_candidates() -> Buf[string]
+// **The clang's own archiver comes first**, since an archive of bitcode is read by the release that
+// wrote it: the `llvm-ar` in the directory that clang really lives in, then the one carrying that
+// clang's version suffix (`llvm-ar-19` for `clang-19`), which is all a Debian or Ubuntu LLVM puts on
+// the PATH.
+//
+// Then what serves any clang, and the same list `clang_candidates` is for the same reason: Homebrew
+// keeps its LLVM off the PATH so as not to shadow the system clang, so on a Mac the capable archiver
+// is commonly installed, working, and invisible to `which`. The directory the PATH's `clang` really
+// lives in is among them.
+ar_candidates(cc: Option[string] = None) -> Buf[string]
     var out: Buf[string] = buf()
+
+    cc match
+        Some(clang) ->
+            val real = ar_beside_clang(clang)
+
+            real match
+                Some(at) -> out.push(at)
+                None -> ()
+
+            versioned_ar(clang) match
+                Some(name) ->
+                    real match
+                        Some(at) -> out.push(s"$at${clang_suffix(clang).unwrap_or("")}")
+                        None -> ()
+
+                    parent_of(resolved_tool(clang)) match
+                        Some(dir) -> out.push(join_path(dir, name))
+                        None -> ()
+
+                    out.push(name)
+                None -> ()
+        None -> ()
 
     out.push("llvm-ar")
 
@@ -1388,6 +1414,28 @@ private ar_candidates() -> Buf[string]
     out.push("/usr/local/opt/llvm/bin/llvm-ar")
     out
 end ar_candidates
+
+// The version a clang is named by: what follows `clang` in the file name `cc` ends in, where that is
+// a `-` and ends in a digit -- `-19` of `clang-19`, nothing of `clang` or `clang-cl`.
+private clang_suffix(cc: string) -> Option[string]
+    val parts = split(cc, "/")
+    val pieces = split(parts[parts.len - 1], "clang")
+
+    if pieces.len < 2 then return None
+
+    val rest = pieces[pieces.len - 1]
+
+    if rest.len < 2 || !rest.starts_with("-") then return None
+
+    val last = rest.bytes[rest.bytes.len - 1]
+
+    if last < u8('0') || last > u8('9') then return None
+
+    Some(rest)
+end clang_suffix
+
+// The name of the archiver installed for the version `cc` is named by, where it is named by one.
+versioned_ar(cc: string) -> Option[string] = clang_suffix(cc).map((suffix) -> s"llvm-ar$suffix")
 
 // The `llvm-ar` beside the file a clang name finally runs -- the PATH searched, every symbolic link
 // followed -- or `None` when the name finds no file. Whether an archiver is there is the caller's
@@ -1414,11 +1462,13 @@ end ar_beside_clang
 // only its own object format, and drops the members of a library built for another machine without
 // failing -- so a cross-built artifact would archive, link, and be missing whatever the index never
 // named.
-find_ar(named: Option[string]) -> Result[string, string] = find_ar_in(named, ar_candidates())
+find_ar(named: Option[string], cc: Option[string] = None) -> Result[string, string] =
+    find_ar_in(named, ar_candidates(cc), cc)
 
 // `find_ar` over a list of candidates the caller hands in, which is what lets the refusal be asserted
 // on a machine that has an archiver.
-find_ar_in(named: Option[string], tried: Buf[string]) -> Result[string, string]
+find_ar_in(named: Option[string], tried: Buf[string],
+           cc: Option[string] = None) -> Result[string, string]
     named match
         Some(path) ->
             if clang_runs(path) then return Ok(path)
@@ -1429,9 +1479,18 @@ find_ar_in(named: Option[string], tried: Buf[string]) -> Result[string, string]
     for item in tried
         if clang_runs(item) then return Ok(item)
 
+    var also = ""
+
+    cc match
+        Some(clang) ->
+            versioned_ar(clang) match
+                Some(name) -> also = s". '$name', the archiver of '$clang', was looked for too"
+                None -> ()
+        None -> ()
+
     Err("cannot find llvm-ar, which building a library needs -- install LLVM, or put its 'bin' on " +
         "the PATH. The platform's own 'ar' is not a substitute: it indexes only its own object format, " +
-        "and drops the members of a library built for another machine without failing")
+        s"and drops the members of a library built for another machine without failing$also")
 end find_ar_in
 
 // The members gathered into one archive, with the index a linker reads written beside them.
