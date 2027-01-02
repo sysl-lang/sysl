@@ -97,7 +97,8 @@ true
 It answers an `Option` rather than trapping: a program that cannot get entropy usually has a
 reasonable fallback — a fixed seed and a line in its log saying so — and a library that aborted would
 take that choice away. It requires `posix` and `libc`: `getentropy` is called by symbol, so a C
-library has to be there to link against.
+library has to be there to link against. On Android, which has `getentropy` only from API 28, the call
+is `arc4random_buf`, which the same pool seeds and which never fails.
 
 ### Key material is `entropy_from_os`, and it is not the generator
 

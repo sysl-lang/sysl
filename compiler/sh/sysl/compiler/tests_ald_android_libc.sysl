@@ -56,12 +56,14 @@ private ald_publishes() -> string = raw"""
     """
 
 // The LLVM text of `emit-llvm` for one target, the library compiled from source, having succeeded.
-private ald_emitted(target: string) -> string
-    val got = ald_run(["sysl", "emit-llvm", ald_project(ald_publishes()), "--no-std-lib", "--target", target])
+private ald_emitted(target: string) -> string = ald_emitted_of(ald_publishes(), target)
+
+private ald_emitted_of(main: string, target: string) -> string
+    val got = ald_run(["sysl", "emit-llvm", ald_project(main), "--no-std-lib", "--target", target])
 
     assert_eq(got.0, 0, got.1)
     got.1
-end ald_emitted
+end ald_emitted_of
 
 // Every symbol a line starting with `keyword` names, quotes taken off -- the reference's
 // `symbols(ir, "define")` and `symbols(ir, "declare")`.
@@ -143,3 +145,35 @@ ald_macos_keeps_getentropy_and_error()
     assert(!ir.contains("__errno"), "and __errno is not named")
     assert(!ir.contains("arc4random_buf"), "nor is arc4random_buf")
 end ald_macos_keeps_getentropy_and_error
+
+// A program that takes a seed and fills a key, which are the two calls `sysl.posix.rand` has.
+private ald_draws() -> string = raw"""
+    import sysl.posix.rand.{entropy_from_os, seed_from_os}
+
+    @export("entry")
+    entry() -> i32
+        var key: [32]u8
+
+        if seed_from_os().is_some() && entropy_from_os(key) then 0 else 1
+    """
+
+@test("a seed and a key for aarch64-android come from arc4random_buf, which Bionic has at API 24")
+ald_android_draws_from_arc4random_buf()
+    if !ald_ready() then return
+
+    val ir = ald_emitted_of(ald_draws(), "aarch64-android")
+
+    assert(ald_declares(ir, "arc4random_buf"), "arc4random_buf is declared")
+    assert(!ald_declares(ir, "getentropy"), "and getentropy is not")
+end ald_android_draws_from_arc4random_buf
+
+@test("a seed and a key for x86_64-linux and aarch64-macos come from getentropy")
+ald_others_draw_from_getentropy()
+    if !ald_ready() then return
+
+    for target in ["x86_64-linux", "aarch64-macos"]
+        val ir = ald_emitted_of(ald_draws(), target)
+
+        assert(ald_declares(ir, "getentropy"), target)
+        assert(!ald_declares(ir, "arc4random_buf"), target)
+end ald_others_draw_from_getentropy
