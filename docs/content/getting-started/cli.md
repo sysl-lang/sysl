@@ -743,6 +743,44 @@ filter that matched none of the tests present, both exit 0. Neither is a failure
 says which of the two occurred. A workspace member skipped because the target cannot build it is no
 failure either; a `test` block run whose own `filter` matches no test is one.
 
+#### In the iOS simulator
+
+On an Apple silicon Mac, `--target aarch64-ios-simulator` builds the suite for the iOS simulator and
+runs each test there:
+
+```
+sysl test . --target aarch64-ios-simulator
+SYSL_IOS_DEVICE="iPhone 17" sysl test . --target aarch64-ios-simulator
+```
+
+Every flag above means what it does on the Mac, and so does everything the report says. It needs Xcode
+and an iOS runtime, which Xcode adds under Settings > Components. [`sysl run`](#run) takes the same
+target.
+
+**`SYSL_IOS_DEVICE` names the device**, by its name or its UDID. Without it the run is on the first
+available iPhone of the newest iOS installed. One device serves the whole run, and it is chosen before
+the build starts. **The device is not booted, and a booted one is left as it is**: the program runs
+against the device's system libraries without its home screen or its services, so a test can use
+Foundation but cannot open a window.
+
+**What the program is given is what it would have here**: its arguments, its input, both its output
+streams, the working directory, the `TMPDIR` and your environment variables. Files are the Mac's, so a
+test reads the fixtures beside it. The exception is what the device has its own of: `HOME`, which is the
+device's data directory, `PATH`, and the variables of the dynamic linker and the system's frameworks
+(`DYLD_…`, `XPC_…`, `__CF…`). A variable named `SIMCTL_CHILD_<NAME>` sets even those.
+
+A program ended by a signal exits with `128` plus its number, as it does under a shell, and a program
+under `sysl run` then also has a line from `simctl` on its standard error, `Child process terminated with
+signal 5: …`.
+
+**The device's own target is refused**, because sysl does not install programs on a phone:
+
+```
+sysl: error: 'test' runs what it builds, and 'aarch64-ios' is a device, which sysl cannot start a program on — '--target aarch64-ios-simulator' runs it in the iOS simulator on this Mac
+```
+
+#### On a microcontroller
+
 **None of this mechanism exists on a microcontroller.** A board has no processes, no `argv` and no
 exit status, so `sysl test` cannot run code there. [`sysl.harness`](/library/harness/) covers that
 case: a framework linked *into* the image, which names its tests, locates a failure and prints a
@@ -1866,7 +1904,8 @@ machine, it says so and stops rather than guessing, because a wrong guess produc
 looks correct and is not.
 
 `run` executes what it builds, which only the current machine can do, so a cross target is refused
-before the build starts:
+before the build starts. The one other target it runs is `aarch64-ios-simulator`, on an Apple silicon
+Mac ([in the iOS simulator](#in-the-ios-simulator)):
 
 ```
 sysl: error: 'run' executes what it builds, and 'x86_64-linux' is not this machine — use 'sysl build --target x86_64-linux'

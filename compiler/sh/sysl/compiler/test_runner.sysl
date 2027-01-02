@@ -428,8 +428,7 @@ private struct Schedule
         val began = monotonic()
         val from = if kind == OneTest then self.groups[lane][row - self.lanes[lane].first - self.lanes[lane].lead()].file
                    else self.groups[lane][0].file
-        val child = start(self.exe_for(from), [name], "", test_child_env(self.share).view(), true,
-                          limit * 1000, group = Group.New).ok()
+        val child = test_started(self.exe_for(from), name, self.share, limit).ok()
 
         child match
             Some(c) ->
@@ -755,10 +754,16 @@ end BoundedRun
 // part is only the limit it set. Output goes to files rather than pipes (`sysl.process`), so what a
 // stopped test printed before it was stopped is all still there to show.
 private run_bounded(exe: string, name: string, seconds: int) -> BoundedRun =
-    start(exe, [name], "", test_child_env(mem_share(Tests, 1)).view(), true, seconds * 1000,
-          group = Group.New) match
+    test_started(exe, name, mem_share(Tests, 1), seconds) match
         Err(_) -> BoundedRun(NotStarted, "", false)
         Ok(child) -> bounded(child, child.wait())
+
+// That process started, here or in the iOS simulator (`program_launch`).
+private test_started(exe: string, name: string, share: Option[u64], seconds: int) -> Result[&Child, IoError]
+    val launch = program_launch(exe, [name], test_child_env(share))
+
+    start(launch.program, launch.args.view(), "", launch.env.view(), true, seconds * 1000, group = Group.New)
+end test_started
 
 // What a process of the test binary is started with: the running compiler's variables, and `share` of
 // the memory budget as `MARSHAL_MEM_BYTES` where there is a budget (`mem_share`) -- so a test's own
@@ -787,8 +792,8 @@ private bounded(child: &Child, answer: Result[Output, IoError]) -> BoundedRun
     answer match
         Err(_) -> ()
         Ok(o) ->
-            raw = o.text + o.err.unwrap_or("")
             state = shell_status(o.status)
+            raw = o.text + program_said(o.err.unwrap_or(""), state)
 
             o.status match
                 TimedOut -> timed_out = true
