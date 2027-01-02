@@ -2,6 +2,7 @@ module sh.sysl.compiler
 @tests
 
 import sysl.buf.{Buf, buf}
+import sysl.text.Search
 
 // The whole-program checks' shortcuts hold their answers to the ones worked out the long way.
 //
@@ -9,7 +10,8 @@ import sysl.buf.{Buf, buf}
 //   application** (`fpa.sysl`'s `apply`), and follows an argument's paths once for both what is
 //   written through it and where (`FBody.rooted`). Every answer it gives of a program -- per function
 //   and parameter, what is kept, what answers, what is written and what is let out, and what the
-//   function answers -- is the same with the shortcut off (`fpa_reapply`).
+//   function answers -- is the same with the shortcut off (`fpa_reapply`). Where something has moved,
+//   only the entries of the summary that are new or follow an argument that moved are applied again.
 // - **The keeps analysis draws its components again where a walk strays** (`keeps.sysl`'s
 //   `settle_components`) rather than going back to rounds over everything. Every answer it gives is the
 //   same as the rounds' (`keeps_redraw`).
@@ -149,6 +151,48 @@ ckm_fpa_pointee_grew()
 
     assert(on == off, s"answered again:\n$on\nworked out:\n$off")
     assert(on.contains("hop answers \n  0 kept ε answers  writes false out true\n  1 kept ε"), on)
+
+// What the analysis answers of `hop`'s two parameters in `text`, which is the same with the shortcut off,
+// keeps both of them: each comes to be kept by one path alone.
+private ckm_keeps_both(what: string, text: string)
+    val (on, _) = ckm_fpa(text, true)
+    val (off, _) = ckm_fpa(text, false)
+
+    assert(on == off, s"$what, answered again:\n$on\nworked out:\n$off")
+
+    val at = on.index_of("hop answers").unwrap()
+    val hop = on[at..<on.bytes.len]
+
+    assert(hop.contains("\n  0 kept ε") && hop.contains("\n  1 kept ε"), s"$what:\n$hop")
+end ckm_keeps_both
+
+// `hop(a, b)` runs `body` twice, with `setup` before it and `after` once it is done.
+private ckm_hop(helper: string, setup: string, body: string, after: string) -> string =
+    helper + s"\n\nhop(a: *int, b: *int)\n    $setup\n    var i = 0\n    while i < 2\n        i += 1\n        $body\n" +
+        s"    $after\n\nmain()\n    hop(&spare, &spare)\n"
+
+// Each call below is applied a second time with one of its two arguments leading somewhere new, and what is
+// new is kept in the end only if the entry that follows that argument is applied again.
+@test("ckm: an entry of a summary is applied again where either argument it follows has moved")
+ckm_fpa_either_moved()
+    val stow = "stow(pp: **int, v: *int)\n    *pp = v"
+
+    ckm_keeps_both("the value stored moved", ckm_hop(stow, "var x: *int = null\n    var v = a", "stow(&x, v)\n        v = b", "held = x"))
+
+    // `y` is given `a` only by the second application, whose value is the one the first was handed.
+    ckm_keeps_both("the place stored in moved",
+                   ckm_hop(stow, "var x: *int = null\n    var y = b\n    var d = &x", "stow(d, a)\n        d = &y", "held = y"))
+    ckm_keeps_both("what the place leads to moved",
+                   ckm_hop("stow(pp: ***int, v: *int)\n    **pp = v", "var x: *int = null\n    var y = b\n    var d = &x",
+                           "stow(&d, a)\n        d = &y", "held = y"))
+    ckm_keeps_both("the value answered moved",
+                   ckm_hop("same(v: *int) -> *int = v", "var v = a\n    var r: *int = null", "r = same(v)\n        v = b", "held = r"))
+end ckm_fpa_either_moved
+
+// `p` holds the address of each of `s`'s fields, which are one local's storage at two places.
+@test("ckm: two addresses in one local's storage are each followed")
+ckm_fpa_two_places()
+    ckm_keeps_both("two places of one local", ckm_hop("one()\n    ()", "var s = S(a, b)\n    var p = &s.a", "p = &s.b", "held = *p"))
 
 @test("ckm: the keeps analysis answers every program the same drawing its components again as in rounds")
 ckm_keeps_same()

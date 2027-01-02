@@ -231,10 +231,11 @@ struct FBody
     reach: Map[u64, Option[Buf[Map[string, bool]]]]
 
     // **Each call's last application of a summary, by node** (`apply`), and the cells the one under
-    // way has read so far (`logging`, `log`).
+    // way has read so far (`logging`, `log`), each for the argument it is following.
     applied: Map[usize, &FApplied]
     logging: bool
-    log: Buf[(&FCell, usize)]
+    log: Buf[FRead]
+    following: usize
 
     // How many times a cell a path can be followed into -- a local's storage or a heap object --
     // has grown, which says whether a path followed earlier is still what following it would give.
@@ -260,14 +261,26 @@ struct FLetOut
 end FLetOut
 
 // **What one application of a summary at a call was made from, and what it answered**: the summary
-// by its size (a function's summary is only ever replaced by a larger one), each argument's atoms by
+// by its size (a function's summary is only ever added to), each argument's atoms by
 // key, and every cell it read with how many atoms the cell held then. Applied again to the same, it
 // reads the same, adds only what it added before -- which is all there -- and answers the same.
 struct FApplied
     size: int
     argv: Buf[Buf[u64]]
-    reads: Buf[(&FCell, usize)]
+    reads: Buf[FRead]
     out: Buf[FAtom]
+
+    // How many entries of each kind the summary had (`marks_of`), and how large the summary of the closure
+    // behind each argument was (`closures_behind`).
+    marks: Buf[usize]
+    behind: Buf[int]
+end FApplied
+
+// A cell read while argument `arg` was followed, with how many atoms it held.
+struct FRead
+    cell: &FCell
+    len: usize
+    arg: usize
 
 // -- the whole program ----------------------------------------------------------------------------
 
@@ -357,13 +370,14 @@ fpa_analyze(a: &Analysis, funcs: Buf[TFunc], links: bool = false, module_calls: 
 
             if fx.mistaken.has(funcs[fi].name) then continue
 
-            val sum = walk_func(fx, fi)
+            val sum = fx.sums[fi]
+            val was = sum.size
+
+            walk_func(fx, fi, sum)
 
             if fx.tracing && sum.size > 100 then eprints(s"FPA-SUM ${funcs[fi].name} ${sum.size} writes ${sum.writes.len()}\n")
 
-            if sum.size > fx.sums[fi].size
-                fx.sums[fi] = sum
-
+            if sum.size > was
                 for c in callers[fi]
                     if comp_of[c] == ci
                         pending[rank[c]] = true
@@ -590,17 +604,17 @@ end callee_components
 //
 // **A body walked again starts from what its last walk settled on**: it is walked again only because a
 // callee's summary grew, and summaries only grow, so everything it held then it holds now.
-private walk_func(fx: &Fpa, fi: usize) -> &FpaSum
+private walk_func(fx: &Fpa, fi: usize, sum: &FpaSum)
     val fb = fx.bodies.get(fi) match
         Some(was) -> settle(was)
         None -> settle_body(fx, fx.funcs[fi])
 
     fx.bodies.put(fi, fb)
-    summarize(fb)
+    summarize(fb, sum)
 end walk_func
 
 private settle_body(fx: &Fpa, f: TFunc) -> &FBody =
-    settle(FBody(fx, f, map(), map(), map(), map(), false, 0, buf(), map(), map(), buf(), map(), map(), map(), false, buf(), 0))
+    settle(FBody(fx, f, map(), map(), map(), map(), false, 0, buf(), map(), map(), buf(), map(), map(), map(), false, buf(), 0, 0))
 
 // Walks a body until no cell it read grows. A cell counts as read in this walk when its `read` is this
 // walk's number, `fx.walks`.
@@ -639,13 +653,13 @@ end settle
 
 // The summary of a settled body: what is kept, with everything a kept heap object or local holds; what
 // the answer is made of, through every heap object it holds; and what is stored through each
-// parameter.
-private summarize(fb: &FBody) -> &FpaSum
+// parameter. Each is added to `sum`, the function's one summary, after what an earlier walk put there.
+private summarize(fb: &FBody, sum: &FpaSum)
     val f = fb.f
-    val sum = empty_sum(f.params.len())
 
-    for i in 0..<f.params.len()
-        sum.promises.push(call_promise(f, i))
+    if sum.promises.is_empty()
+        for i in 0..<f.params.len()
+            sum.promises.push(call_promise(f, i))
 
     for i in 0..<f.params.len()
         if is_ptr_type(f.params[i].1) && holds_string(f.marks.copies, f.params[i].0)
@@ -681,7 +695,6 @@ private summarize(fb: &FBody) -> &FpaSum
     var seen: Map[string, bool] = map()
 
     if fpa_holds(fb.fx(), f.ret_ty) then answer_from(fb, sum, cell(fb, "$ret"), buf(), &seen)
-    sum
 end summarize
 
 // **What is stored through parameter `dest` where its value along `at` points**, from its cell `name`:
@@ -1193,7 +1206,7 @@ private cell(fb: &FBody, name: string) -> Buf[FAtom]
 
     c.read = fb.fx().walks
 
-    if fb.logging then fb.log.push((c, c.atoms.len()))
+    if fb.logging then fb.log.push(FRead(c, c.atoms.len(), fb.following))
 
     c.atoms
 end cell
@@ -1520,8 +1533,12 @@ private project(fb: &FBody, v: Buf[FAtom], st: FStep) -> Buf[FAtom]
 
     out.reserve(v.len())
 
+    // The addresses followed so far. A value may hold one address in a hundred places, and the storage it
+    // points at, which may hold as many more, is the same read from each.
+    var followed: Map[u64, bool] = map()
+
     for a in v
-        project_one(fb, a, st, &out)
+        project_one(fb, a, st, &out, &followed)
 
     distinct(out)
 end project
@@ -1560,7 +1577,7 @@ private distinct(v: Buf[FAtom]) -> Buf[FAtom]
     out
 end distinct
 
-private project_one(fb: &FBody, a: FAtom, st: FStep, out: *Buf[FAtom])
+private project_one(fb: &FBody, a: FAtom, st: FStep, out: *Buf[FAtom], followed: *Map[u64, bool])
     if !a.off.is_empty()
         val h = a.off[0]
 
@@ -1570,7 +1587,7 @@ private project_one(fb: &FBody, a: FAtom, st: FStep, out: *Buf[FAtom])
 
             // A parameter's value is not followed into: what is there is anything at or below it.
             if a.root.starts_with("p") then out.push(at_place(fb, buf(), a, extend(a.path, tilde_step())))
-            else project_one(fb, moved(fb, buf(), a), st, out)
+            else project_one(fb, moved(fb, buf(), a), st, out, followed)
         else if h.s == st.s
             out.push(moved(fb, tail(a.off), a))
         else if !is_field_step(h.s) || !is_field_step(st.s)
@@ -1596,6 +1613,13 @@ private project_one(fb: &FBody, a: FAtom, st: FStep, out: *Buf[FAtom])
     else
         // An address: what the storage it points at holds, at the place it points.
         if st.s == "*"
+            // The root and the path along it, which the key's top half names.
+            val address = a.key >> 32
+
+            if followed.has(address) then return
+
+            followed.put(address, true)
+
             for b in along(fb, cell(fb, a.root), a.path)
                 out.push(b)
         else
@@ -3531,7 +3555,7 @@ private call(fb: &FBody, e: TExpr, name: string, args: Buf[TExpr], argv: Buf[Buf
                 for v in argv
                     lend(fb, v)
 
-            return apply(fb, e, fb.fx().sums[i], args, argv)
+            return apply(fb, e, fb.fx().sums[i], args, argv, true)
         None -> ()
 
     fb.fx().an().tables.externs.get(name) match
@@ -3577,32 +3601,170 @@ end call
 // add is already there, so all it does is read those cells again -- which is what makes a later growth
 // of one send the body round, and is done here as it would have been -- and answer what it answered.
 // Most of a walk after the first is calls whose arguments have not moved.
-private apply(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: Buf[Buf[FAtom]]) -> Buf[FAtom]
+//
+// **Where something has moved, only what may come out different is worked out** (`due_of`): each entry of
+// a summary adds what it does whatever the others do, so one that was applied before and follows no
+// argument that moved has nothing to add. That holds of a summary that is added to where it is, whose
+// entries keep their places (`grows`), and not of one put together for the call (`done_by_all`); nor
+// while what is let out is asked (`FBody.watch`).
+private apply(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: Buf[Buf[FAtom]], grows: bool = false) -> Buf[FAtom]
     val id = node_id(e)
+    val fx = fb.fx()
+    val behind = closures_behind(fx, args, argv.len())
+    var due = sum
+    var before: Buf[FAtom] = buf()
+    var log: Buf[FRead] = buf()
 
     if reapplying
         fb.applied.get(id) match
             Some(was) ->
-                if was.size == sum.size && same_argv(was.argv, argv) && reads_unmoved(was.reads)
-                    for r in was.reads
-                        r.0.read = fb.fx().walks
+                val moved = moved_args(was, argv, behind)
 
-                    fb.fx().reapplied += 1
+                if was.size == sum.size && !any_moved(moved)
+                    for r in was.reads
+                        r.cell.read = fx.walks
+
+                    fx.reapplied += 1
                     return copy_of(was.out)
+                end if
+
+                if grows && fb.watch.is_none()
+                    due = due_of(sum, was.marks, moved)
+                    before = was.out
+
+                    for r in was.reads
+                        if !moved[r.arg]
+                            r.cell.read = fx.walks
+                            log.push(r)
                 end if
             None -> ()
     end if
 
     fb.logging = true
-    fb.log = buf()
+    fb.log = log
 
-    val out = traced_apply(fb, e, sum, args, argv)
+    val more = traced_apply(fb, e, due, args, argv)
+    val out = if before.is_empty() then more else joined(before, more)
 
     fb.logging = false
-    fb.applied.put(id, FApplied(sum.size, argv_keys(argv), fb.log, copy_of(out)))
+    fb.applied.put(id, FApplied(sum.size, argv_keys(argv), fb.log, copy_of(out), if grows then marks_of(sum) else buf(), behind))
     fb.log = buf()
     out
 end apply
+
+// What a call answered before, and what it answers besides.
+private joined(a: Buf[FAtom], b: Buf[FAtom]) -> Buf[FAtom]
+    var out = copy_of(a)
+
+    join_into(&out, b)
+    distinct(out)
+end joined
+
+// Whether each argument leads anywhere it did not when the call was last applied: its atoms are others, a cell read
+// while it was followed has grown -- a cell only ever gains atoms, so one that holds as many holds the same -- or the
+// body of the closure it is has, which says what a path through it leads to (`argument_along`).
+private moved_args(was: &FApplied, argv: Buf[Buf[FAtom]], behind: Buf[int]) -> Buf[bool]
+    var out: Buf[bool] = buf()
+
+    for k in 0..<argv.len()
+        out.push(was.behind[k] != behind[k] || !same_keys(was.argv[k], argv[k]))
+
+    for r in was.reads
+        if r.cell.atoms.len() != r.len then out[r.arg] = true
+
+    out
+end moved_args
+
+// How large the summary of the closure's body behind each of `n` arguments is, or -1 where none is in sight.
+private closures_behind(fx: &Fpa, args: Buf[TExpr], n: usize) -> Buf[int]
+    var out: Buf[int] = buf()
+
+    for k in 0..<n
+        out.push(if k >= args.len() then -1 else closure_behind(fx, args[k]) match
+            Some(i) -> fx.sums[i].size
+            None -> -1)
+
+    out
+end closures_behind
+
+// The body of the closure an argument is, where its type is erased and the closure is in sight.
+private closure_behind(fx: &Fpa, arg: TExpr) -> Option[usize] = *arg.kind match
+    TErase(value, _, _) -> erased_closure(value).and_then((b) -> fx.index.get(closure_body_name(b)))
+    _ -> None
+
+private any_moved(moved: Buf[bool]) -> bool
+    for m in moved
+        if m then return true
+
+    false
+end any_moved
+
+// How many entries of each kind a summary has, parameter by parameter and then those of the whole.
+private marks_of(sum: &FpaSum) -> Buf[usize]
+    var out: Buf[usize] = buf()
+
+    for k in 0..<sum.kept.len()
+        out.push(sum.kept[k].len())
+        out.push(sum.answers[k].len())
+        out.push(sum.lent[k].len())
+
+    out.push(sum.writes.len())
+    out.push(sum.fresh.len())
+    out.push(sum.foreign.len())
+    out.push(sum.outer.len())
+    out.push(sum.outer_at.len())
+    out
+end marks_of
+
+// What follows the first `n`.
+private later[T](b: Buf[T], n: usize) -> Buf[T]
+    var out: Buf[T] = buf()
+
+    for i in n..<b.len()
+        out.push(b[i])
+
+    out
+end later
+
+// **What of a summary is still to be done at a call it was applied at before**: every entry it has gained since it had
+// the entries `marks` counts, and every one that follows an argument that has moved. What the rest add was added then.
+private due_of(sum: &FpaSum, marks: Buf[usize], moved: Buf[bool]) -> &FpaSum
+    val out = empty_sum(0)
+    val n = sum.kept.len()
+
+    for k in 0..<n
+        val again = k < moved.len() && moved[k]
+
+        // What is kept for as long as the receiver's scope lasts is stored in the receiver (`ScopeHolds`).
+        val scoped = k < sum.promises.len() && sum.promises[k] == ScopeHolds && !moved.is_empty() && moved[0]
+
+        out.kept.push(if again || scoped then sum.kept[k] else later(sum.kept[k], marks[k * 3]))
+        out.answers.push(if again then sum.answers[k] else later(sum.answers[k], marks[k * 3 + 1]))
+        out.lent.push(if again then sum.lent[k] else later(sum.lent[k], marks[k * 3 + 2]))
+    end for
+
+    for i in 0..<sum.writes.len()
+        val w = sum.writes[i]
+
+        if i >= marks[n * 3] || (w.0 < moved.len() && moved[w.0]) || (w.1 < moved.len() && moved[w.1])
+            out.writes.push(w)
+
+    for i in 0..<sum.foreign.len()
+        val w = sum.foreign[i]
+
+        if i >= marks[n * 3 + 2] || (w.0 < moved.len() && moved[w.0]) then out.foreign.push(w)
+
+    for i in 0..<sum.outer_at.len()
+        val w = sum.outer_at[i]
+
+        if i >= marks[n * 3 + 4] || (w.0 < moved.len() && moved[w.0]) then out.outer_at.push(w)
+
+    out.fresh = later(sum.fresh, marks[n * 3 + 1])
+    out.outer = later(sum.outer, marks[n * 3 + 3])
+    out.promises = sum.promises
+    out.size = sum.size
+    out
+end due_of
 
 // Whether an application is answered from the last one where nothing it was made from moved; off only
 // for a test holding the answers to those of working every application out (`fpa_reapply`).
@@ -3632,31 +3794,15 @@ private argv_keys(argv: Buf[Buf[FAtom]]) -> Buf[Buf[u64]]
     out
 end argv_keys
 
-// Whether the arguments are the ones whose keys `was` holds, atom for atom.
-private same_argv(was: Buf[Buf[u64]], argv: Buf[Buf[FAtom]]) -> bool
-    if was.len() != argv.len() then return false
+// Whether an argument is the one whose keys these are, atom for atom.
+private same_keys(keys: Buf[u64], v: Buf[FAtom]) -> bool
+    if keys.len() != v.len() then return false
 
-    for k in 0..<argv.len()
-        val keys = was[k]
-        val v = argv[k]
-
-        if keys.len() != v.len() then return false
-
-        for j in 0..<v.len()
-            if keys[j] != v[j].key then return false
-    end for
+    for j in 0..<v.len()
+        if keys[j] != v[j].key then return false
 
     true
-end same_argv
-
-// Whether no cell an application read has grown since: a cell only ever gains atoms, so one that
-// holds as many holds the same.
-private reads_unmoved(reads: Buf[(&FCell, usize)]) -> bool
-    for r in reads
-        if r.0.atoms.len() != r.1 then return false
-
-    true
-end reads_unmoved
+end same_keys
 
 // A body's applications are forgotten once its component is settled, since no summary it applies
 // changes after that.
@@ -3697,20 +3843,18 @@ private promised_away(args: Buf[TExpr], k: usize, p: Buf[FStep]) -> bool =
 private argument_along(fb: &FBody, args: Buf[TExpr], argv: Buf[Buf[FAtom]], k: usize, p: Buf[FStep],
                        memo: *Map[u32, Buf[FAtom]]) -> Buf[FAtom]
     if k < args.len() && fpa_path_reaches(p)
-        *args[k].kind match
-            TErase(value, _, _) -> erased_closure(value).and_then((b) -> fb.fx().index.get(closure_body_name(b))) match
-                Some(i) ->
-                    val sum = fb.fx().sums[i]
-                    var out: Buf[FAtom] = buf()
-                    var along: Map[u32, Buf[FAtom]] = map()
+        closure_behind(fb.fx(), args[k]) match
+            Some(i) ->
+                val sum = fb.fx().sums[i]
+                var out: Buf[FAtom] = buf()
+                var along: Map[u32, Buf[FAtom]] = map()
 
-                    if !sum.answers.is_empty()
-                        for item in sum.answers[0]
-                            join_into(&out, anywhere_in(fb, summary_along(fb, argv[k], item.0, &along)))
+                if !sum.answers.is_empty()
+                    for item in sum.answers[0]
+                        join_into(&out, anywhere_in(fb, summary_along(fb, argv[k], item.0, &along)))
 
-                    return out
-                None -> ()
-            _ -> ()
+                return out
+            None -> ()
     end if
 
     summary_along(fb, argv[k], p, memo)
@@ -3748,6 +3892,7 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
         // The paths of one parameter share their beginnings, so each is followed once.
         var memo: Map[u32, Buf[FAtom]] = map()
 
+        fb.following = k
         memos.push(memo)
         stamps.push(fb.rooted)
 
@@ -3791,9 +3936,7 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
 
             if promise == Unpromised || !promised_away(args, k, p) then keep(fb, got, noted)
             else if promise == ScopeHolds
-                var scope: Map[u32, Buf[FAtom]] = map()
-
-                store_at(fb, written_at(fb, argv[0], buf(), &scope), anywhere_in(fb, got))
+                store_at(fb, argv[0], anywhere_in(fb, got))
             end if
         end for
 
@@ -3826,6 +3969,8 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
 
     for d in 0..<argv.len()
         var memo: Map[u32, Buf[FAtom]] = if reapplying && d < memos.len() && stamps[d] == fb.rooted then memos[d] else map()
+
+        fb.following = d
 
         for g in groups
             if g.0 != d || g.2.is_empty() then continue
@@ -3861,6 +4006,7 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
         if w.0 < argv.len()
             var memo: Map[u32, Buf[FAtom]] = map()
 
+            fb.following = w.0
             store_at(fb, written_at(fb, argv[w.0], w.1, &memo), single(atom(fb, buf(), "g", buf())))
         end if
 
@@ -3868,6 +4014,7 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
         if w.0 < argv.len()
             var memo: Map[u32, Buf[FAtom]] = map()
 
+            fb.following = w.0
             store_through(fb, argv[w.0], w.1, single(atom(fb, buf(), w.2, buf())), &memo)
         end if
 
