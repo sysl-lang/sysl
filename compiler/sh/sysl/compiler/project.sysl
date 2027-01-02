@@ -343,7 +343,14 @@ end walk_tree
 //
 // A root that names a **file** rather than a directory contributes nothing, which is the same rule
 // again: naming a file compiles that file alone, so there is no tree for C to have travelled with.
-c_sources(root: string, os: Option[Os]) -> Result[Buf[string], Selection]
+//
+// Objective-C is part of it on a system that has it, and no part of it anywhere else (`compiled_on`).
+c_sources(root: string, os: Option[Os]) -> Result[Buf[string], Selection] =
+    Ok(compiled_here(carried_sources(root, os)?, os))
+
+// The same files before the ones this system does not compile are left out, which is what a manifest's
+// `defines` is held to: a key naming a `.m` names a file the package carries on every machine.
+carried_sources(root: string, os: Option[Os]) -> Result[Buf[string], Selection]
     var out: Buf[string] = buf()
 
     if !is_directory(root) then return Ok(out)
@@ -362,7 +369,7 @@ c_sources(root: string, os: Option[Os]) -> Result[Buf[string], Selection]
         if !claimed_by_library(root, declared, item) then kept.push(item)
 
     Ok(kept)
-end c_sources
+end carried_sources
 
 private walk_c(root: string, excluded: Buf[string], path: string, dir: Buf[string], os: Option[Os],
                within: Option[string], out: *Buf[string]) -> Result[unit, Selection]
@@ -377,7 +384,7 @@ private walk_c(root: string, excluded: Buf[string], path: string, dir: Buf[strin
 
     if mine
         for item in here.files
-            if item.ends_with(".c") then out.push(item)
+            if is_foreign_source(item) then out.push(item)
 
     for sub in here.subs
         if walked_into(root, dir, sub.0, excluded)
@@ -399,10 +406,13 @@ end walk_c
 // Each such directory of a project's own tree is one sentence carrying both remedies -- the `.sysl`
 // that makes it a module, or the `exclude` entry that says it is meant to be none; a
 // dependency's are not asked about, being nothing its consumer can change.
-stray_c_warnings(root: string) -> Buf[string]
-    var dirs: Buf[string] = buf()
+//
+// `os` is the system being built for, where there is one: a directory of `.m` files alone is no more
+// worth a word on a system that compiles none of them than a `.m` beside a module is.
+stray_c_warnings(root: string, os: Option[Os] = None) -> Buf[string]
+    var dirs: Buf[(string, string)] = buf()
 
-    if is_directory(root) then walk_stray_c(root, excluded_dirs(root), absolute_path(root), buf(), None, None, &dirs).unwrap_or(())
+    if is_directory(root) then walk_stray_c(root, excluded_dirs(root), absolute_path(root), buf(), None, None, os, &dirs).unwrap_or(())
 
     var out: Buf[string] = buf()
 
@@ -414,10 +424,10 @@ stray_c_warnings(root: string) -> Buf[string]
     val file = basename(manifest_path(root))
     val base = absolute_path(root)
 
-    for item in dirs
+    for (item, held) in dirs
         if claimed_by_library(root, declared, item) then continue
 
-        out.push(s"'${item}' holds C and no sysl, so it is not a module and its '.c' files are " +
+        out.push(s"'${item}' holds $held files are " +
             "compiled by nothing — a directory becomes one by holding the '.sysl' that declares " +
             s"those 'extern's; add \"${relative_to(base, item)}\" to 'exclude' in $file if that is intended")
 
@@ -425,16 +435,26 @@ stray_c_warnings(root: string) -> Buf[string]
 end stray_c_warnings
 
 private walk_stray_c(root: string, excluded: Buf[string], path: string, dir: Buf[string], os: Option[Os],
-                     within: Option[string], out: *Buf[string]) -> Result[unit, Selection]
+                     within: Option[string], building: Option[Os],
+                     out: *Buf[(string, string)]) -> Result[unit, Selection]
     val here = contents(root, path, os, within)?
     var sysl = false
     var c = false
+    var objc = false
 
     for item in here.files
         if is_sysl_file(item) then sysl = true
-        if item.ends_with(".c") then c = true
 
-    if !dir.is_empty() && c && !sysl then out.push(path)
+        if compiled_on(item, building)
+            if is_objective_c(item) then objc = true else c = true
+
+    if !dir.is_empty() && !sysl
+        val rest = "and no sysl, so it is not a module and its"
+
+        if c && objc then out.push((path, s"C and Objective-C $rest '.c' and '.m'"))
+        else if c then out.push((path, s"C $rest '.c'"))
+        else if objc then out.push((path, s"Objective-C $rest '.m'"))
+    end if
 
     for sub in here.subs
         if walked_into(root, dir, sub.0, excluded)
@@ -444,7 +464,7 @@ private walk_stray_c(root: string, excluded: Buf[string], path: string, dir: Buf
                 below.push(dir[k])
 
             below.push(basename(sub.0))
-            walk_stray_c(root, excluded, sub.0, below, os, sub.1, out)?
+            walk_stray_c(root, excluded, sub.0, below, os, sub.1, building, out)?
         end if
 
     Ok(())

@@ -4337,7 +4337,8 @@ for, and that building it for another fails loudly.
 Nothing declares it and nothing lists it: the build already walks every directory, and a C file found
 in one that holds source is compiled for the same target and linked with the program that uses the
 library. The sysl side reaches it through the `extern` that was already the way to name a symbol
-the linker has — so the *language* gains nothing, and the whole of the feature is in the build.
+the linker has — so the *language* gains nothing, and the whole of the feature is in the build. On an
+Apple target the same goes for [Objective-C in a `.m` file](#objective-c-on-an-apple-target).
 
 **A module, and not merely a directory.** A project is not the only thing that writes into its own
 tree: `cmake -B build` puts a build directory *inside* it and fills that with generated C meant for
@@ -4413,7 +4414,7 @@ The number has to come from the headers, and C is what reads headers.
 Three build rules:
 
 - **A member is named after the path it was found at**, directories included — `demo/util.c` becomes
-  `demo.util.o`. A basename alone would not do: `ar r` replaces by name, so two modules each holding
+  `demo.util.o`, and `demo/util.m` becomes `demo.util.m.o`. A basename alone would not do: `ar r` replaces by name, so two modules each holding
   a `util.c` would have the second evict the first, and the library would ship missing whatever only
   the first defined.
 - **The C files are fingerprinted with the sysl ones.** A library's shims are as much its source as
@@ -4426,6 +4427,44 @@ Three build rules:
   include a header, in a `__posix__` folder no freestanding build ever looks in, so it goes on
   building for every target the toolchain can lower for — and the file that would not compile there
   is not skipped by a rule about headers, it is simply not part of that build.
+
+### Objective-C, on an Apple target
+
+**A `.m` file beside a module is compiled and linked as a `.c` is**, which is how a package reaches
+AppKit, Metal or any other framework whose interface is Objective-C. Every rule above holds for it:
+the module it sits in, the include paths and `defines` it is compiled with, the directory that selects
+it, and the rebuild when it or a header it imports is edited. The sysl side sees C functions, and
+names the frameworks with `@link`:
+
+```
+@link(framework: "Foundation")
+
+extern "host_name_length" host_name_length() -> int
+```
+
+```objc
+#import <Foundation/Foundation.h>
+
+int host_name_length(void) {
+    return (int)NSProcessInfo.processInfo.hostName.length;
+}
+```
+
+- **Any other target leaves the file out**, without a word. A package for several systems carries the
+  `.m` beside whatever answers on the others, puts the `@link` and the `extern`s only the `.m` defines
+  under `#if macos`, and needs nothing in its manifest.
+- **Automatic reference counting is always on** (`-fobjc-arc`), so a file holds no `retain`, `release`
+  or `[super dealloc]`. An object handed to sysl as a pointer is handed over with `__bridge_retained`
+  and taken back with `__bridge_transfer`.
+- **clang's modules are off**: a framework is included with `#import <AppKit/AppKit.h>`, and
+  `@import AppKit;` is an error.
+- **A `.m` that links no framework links the runtime itself**, with `@link("objc")`. Foundation, and
+  every framework built on it, brings the runtime along.
+- **Objective-C++ is not supported.** A manifest naming a `.mm` file is refused, and one beside a module
+  is compiled by nothing.
+
+An Objective-C block calls back into sysl the way a C function does, through an `@export`ed function's
+C name.
 
 ## `c const` — a value only the C compiler can work out
 

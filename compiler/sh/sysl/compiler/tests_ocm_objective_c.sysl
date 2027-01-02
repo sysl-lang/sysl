@@ -1,0 +1,504 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{join, Search}
+
+// **Objective-C in a `.m` beside a package's sysl** (`foreign_source.sysl`): compiled and linked
+// wherever a `.c` is on an Apple target, left out without a word on any other. The cases that compile
+// one need Foundation's headers, so they run on macOS; what the other targets make of the same package
+// is asked everywhere.
+
+private ocm_ready() -> bool = pkc_ready() && os_apple(host_os())
+
+private ocm_drop(dirs: []string)
+    for d in dirs
+        remove_dir_all(d).unwrap_or(())
+
+private ocm_target(name: string) -> Target = target_named(name).unwrap()
+
+// A module over one `.m`: Foundation does the work, and a header beside it scales the answer.
+private val OcmNote: string = "module note\n#if macos\n@link(framework: \"Foundation\")\n#endif\n\n" +
+    "extern \"note_length\" c_length(n: int) -> int\n\nlength(n: int) -> int = c_length(n)\n"
+
+private ocm_note_m(adds: int) -> string =
+    "#import <Foundation/Foundation.h>\n#import \"note.h\"\n\nint note_length(int n) {\n" +
+    "    NSString *s = [@\"\" stringByPaddingToLength: n withString: @\"ab\" startingAtIndex: 0];\n" +
+    s"    return (int)s.length * NOTE_SCALE + $adds;\n}\n"
+
+private ocm_note_h(scale: int) -> string = s"#define NOTE_SCALE $scale\n"
+
+private ocm_manifest(name: string) -> string = s"package { name = \"$name\", version = \"1.0.0\" }\n"
+
+// The package, with whatever its manifest says beyond its name.
+private ocm_package(extra: string = "") -> string =
+    absolute_path(pkc_tree("sysl-ocm-pkg", ["sysl.hocon", ocm_manifest("notes") + extra, "note/note.sysl", OcmNote,
+                                            "note/note.m", ocm_note_m(0), "note/note.h", ocm_note_h(10)]))
+
+private ocm_app(deps: string, program: string) -> string =
+    pkc_tree("sysl-ocm-app", ["sysl.hocon", ocm_manifest("app") + s"dependencies { $deps }\n", "main.sysl", program])
+
+// What a tree compiles for a target, each file under the tree's own root.
+private ocm_units(root: string, target: string) -> string
+    var out: Buf[string] = buf()
+
+    tree_c_units(root, ocm_target(target)) match
+        Err(e) -> return s"refused: ${e.why}"
+        Ok(units) ->
+            for u in units
+                out.push(relative_to(root, u.src))
+
+    join(out.view(), " ")
+end ocm_units
+
+// The line clang was last given for a file, or nothing.
+private ocm_line(file: string) -> string
+    var out = ""
+    val lines = c_compile_commands()
+
+    for line in lines
+        if line.contains(s"/$file ") then out = line
+
+    out
+end ocm_line
+
+// -- every command that compiles C -----------------------------------------------------------------
+
+@test("ocm: build compiles a '.m' beside a module and links the framework it uses")
+ocm_build()
+    if !ocm_ready() then return
+
+    val root = ocm_package()
+
+    write_text(s"$root/main.sysl", "println(note.length(4))\n").unwrap()
+
+    val said = pkc_ran(root)
+
+    ocm_drop([root])
+    assert_eq(said, "40\n")
+
+@test("ocm: a test build does too")
+ocm_test()
+    if !ocm_ready() then return
+
+    val root = ocm_package()
+
+    val expecting = (n: int) -> write_text(s"$root/note/tests.sysl", "module note\n@tests\n\n@test\n" +
+                                           s"as_long() = assert_eq(length(3), $n)\n").unwrap()
+
+    expecting(30)
+
+    val right = pkc_cli(["sysl", "test", root])
+
+    expecting(31)
+
+    val wrong = pkc_cli(["sysl", "test", root])
+
+    ocm_drop([root])
+    assert_eq(right.0, 0, right.1)
+    assert(wrong.0 != 0, "a wrong expectation must fail, or the test ran nothing")
+
+@test("ocm: build-lib compiles it to a member of its whole name, beside a '.c' of the same one")
+ocm_build_lib()
+    if !ocm_ready() then return
+
+    val root = ocm_package()
+
+    write_text(s"$root/note/note.c", "int note_plain(void) { return 7; }\n").unwrap()
+
+    forget_c_compiles()
+
+    val got = pkc_cli(["sysl", "build-lib", root])
+    val objc = ocm_line("note/note.m")
+    val c = ocm_line("note/note.c")
+
+    ocm_drop([root])
+    assert_eq(got.0, 0, got.1)
+    assert(objc.ends_with("/note.note.m.o"), objc)
+    assert(c.ends_with("/note.note.o"), c)
+
+@test("ocm: build-c puts it in the archive a C program links")
+ocm_build_c()
+    if !ocm_ready() then return
+
+    val root = ocm_package()
+
+    write_text(s"$root/main.sysl", "@export(\"ocm_answer\")\nanswer(n: int) -> int = note.length(n) + plain()\n\n" +
+               "extern \"note_plain\" plain() -> int\n").unwrap()
+    write_text(s"$root/note/note.c", "int note_plain(void) { return 7; }\n").unwrap()
+
+    val out = make_temp_dir("sysl-ocm-c").unwrap()
+
+    write_text(s"$out/main.c", "#include <stdio.h>\nint ocm_answer(int);\n" +
+               "int main(void) { printf(\"%d\\n\", ocm_answer(2)); return 0; }\n").unwrap()
+
+    val got = clx_ran(["sysl", "build-c", root, "-o", s"$out/libnotes.a"])
+    val linked = capture("clang", [s"$out/main.c", s"$out/libnotes.a", "-framework", "Foundation", "-lm", "-o",
+                                   s"$out/app"], "", [], true).unwrap()
+    val said = capture(s"$out/app", [], "", [], true) match
+        Ok(o) -> o.text
+        Err(_) -> "it could not be run"
+
+    ocm_drop([root, out])
+    assert_eq(got.0, 0, got.2)
+    assert(linked.status.ok(), linked.err.unwrap_or(""))
+    assert_eq(said, "27\n")
+
+// -- wherever the package came from -----------------------------------------------------------------
+
+@test("ocm: a path dependency's '.m' is compiled into the program that takes it")
+ocm_path_dependency()
+    if !ocm_ready() then return
+
+    val pkg = ocm_package()
+    val app = ocm_app(s"n { path = \"$pkg\" }", "println(note.length(5))\n")
+    val said = pkc_ran(app)
+
+    ocm_drop([app, pkg])
+    assert_eq(said, "50\n")
+
+@test("ocm: so is a workspace member's")
+ocm_workspace_member()
+    if !ocm_ready() then return
+
+    val root = pkc_tree("sysl-ocm-ws", ["sysl.hocon", "workspace = [\"app\", \"notes\"]\n",
+                                        "notes/sysl.hocon", ocm_manifest("notes"), "notes/note/note.sysl", OcmNote,
+                                        "notes/note/note.m", ocm_note_m(0), "notes/note/note.h", ocm_note_h(10),
+                                        "app/sysl.hocon", ocm_manifest("app") + "dependencies { notes { workspace = true } }\n",
+                                        "app/main.sysl", "println(note.length(6))\n"])
+    val said = pkc_ran(s"$root/app")
+
+    ocm_drop([root])
+    assert_eq(said, "60\n")
+
+@test("ocm: so is a source root's")
+ocm_source_root()
+    if !ocm_ready() then return
+
+    val pkg = ocm_package()
+    val app = ocm_app("", "println(note.length(7))\n")
+    val said = pkc_ran(app, ["--lib", pkg])
+
+    write_text(s"$pkg/note/note.m", ocm_note_m(1)).unwrap()
+
+    val edited = pkc_ran(app, ["--lib", pkg])
+
+    ocm_drop([app, pkg])
+    assert_eq(said, "70\n")
+    assert_eq(edited, "71\n")
+
+private ocm_git(dir: string, args: []const string)
+    var all: Buf[string] = buf()
+
+    for a in ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t"]
+        all.push(a)
+
+    for a in args
+        all.push(a)
+
+    val o = capture("git", all.view(), "", [], true).unwrap()
+
+    assert(o.status.ok(), s"git ${args[0]} failed: ${o.err.unwrap_or("")}")
+end ocm_git
+
+@test("ocm: so is a fetched package's")
+ocm_fetched()
+    if !ocm_ready() then return
+
+    val base = absolute_path(make_temp_dir("sysl-ocm-git").unwrap())
+    val dir = s"$base/e/notes.git"
+
+    make_dir_all(s"$dir/note").unwrap()
+    write_text(s"$dir/sysl.hocon", ocm_manifest("notes")).unwrap()
+    write_text(s"$dir/note/note.sysl", OcmNote).unwrap()
+    write_text(s"$dir/note/note.m", ocm_note_m(0)).unwrap()
+    write_text(s"$dir/note/note.h", ocm_note_h(10)).unwrap()
+    ocm_git(dir, ["init", "--quiet"])
+    ocm_git(dir, ["add", "-A"])
+    ocm_git(dir, ["commit", "--quiet", "-m", "one"])
+    ocm_git(dir, ["tag", "v1.0.0"])
+    pkc_set_env("GIT_CONFIG_COUNT", "1")
+    pkc_set_env("GIT_CONFIG_KEY_0", s"url.file://$base/.insteadOf")
+    pkc_set_env("GIT_CONFIG_VALUE_0", "https://github.com/")
+
+    val app = ocm_app("notes { git = \"github.com/e/notes\", version = \"1.0.0\" }", "println(note.length(8))\n")
+
+    // The copy goes in the project, so the machine's own cache is left alone.
+    make_dir_all(s"$app/vendor").unwrap()
+
+    val said = pkc_ran(app)
+
+    ocm_drop([base, app])
+    assert_eq(said, "80\n")
+end ocm_fetched
+
+// -- a target without Objective-C ------------------------------------------------------------------
+
+@test("ocm: every Apple target compiles the '.m', and no other one does")
+ocm_targets()
+    val root = ocm_package()
+
+    write_text(s"$root/note/other.c", "int note_other(void) { return 1; }\n").unwrap()
+
+    for name in ["aarch64-macos", "x86_64-macos"]
+        assert_eq(ocm_units(root, name), "note/note.m note/other.c", name)
+
+    for name in ["x86_64-linux", "aarch64-android", "thumbv7em-freestanding"]
+        assert_eq(ocm_units(root, name), "note/other.c", name)
+
+    ocm_drop([root])
+
+@test("ocm: the package builds for Linux and for Android with its '.m' left out and nothing said of it")
+ocm_built_elsewhere()
+    if !pkc_ready() then return
+
+    val root = ocm_package()
+
+    write_text(s"$root/note/other.c", "int note_other(void) { return 1; }\n").unwrap()
+
+    for name in ["x86_64-linux", "aarch64-android"]
+        forget_c_compiles()
+
+        val got = clx_ran(["sysl", "build-lib", root, "--target", name])
+
+        assert_eq(got.0, 0, got.2)
+        assert(ocm_line("note/other.c") != "", s"the '.c' beside it is compiled for $name")
+        assert_eq(ocm_line("note/note.m"), "", name)
+        assert(!(got.1 + got.2).contains("note.m"), got.1 + got.2)
+
+    ocm_drop([root])
+
+@test("ocm: a '.m' reaches the keys of the machines that compile it and no other's")
+ocm_keys()
+    if !pkc_ready() then return
+
+    val root = ocm_package("c { up { root = \"up\", sources = [\"lib.m\", \"lib.c\"] } }\n")
+
+    make_dir_all(s"$root/up").unwrap()
+    write_text(s"$root/up/lib.m", "int up_m(void) { return 1; }\n").unwrap()
+    write_text(s"$root/up/lib.c", "int up_c(void) { return 1; }\n").unwrap()
+
+    val prints = (name: string) -> std_fingerprint(root, ocm_target(name)).unwrap()
+    val runs = (name: string) -> run_cache_key_of("run", root, ocm_target(name), DefaultOptimization, None).unwrap()
+    val mac = (prints("aarch64-macos"), runs("aarch64-macos"))
+    val linux = (prints("x86_64-linux"), runs("x86_64-linux"))
+
+    write_text(s"$root/note/note.m", ocm_note_m(1)).unwrap()
+
+    val walked = (prints("aarch64-macos"), runs("aarch64-macos"))
+
+    assert(walked.0 != mac.0 && walked.1 != mac.1, "an edited '.m' beside a module must miss")
+    write_text(s"$root/up/lib.m", "int up_m(void) { return 2; }\n").unwrap()
+
+    val listed = (prints("aarch64-macos"), runs("aarch64-macos"))
+
+    assert(listed.0 != walked.0 && listed.1 != walked.1, "an edited '.m' of a library must miss")
+    assert_eq(prints("x86_64-linux"), linux.0)
+    assert_eq(runs("x86_64-linux"), linux.1)
+    write_text(s"$root/up/lib.c", "int up_c(void) { return 2; }\n").unwrap()
+    assert(prints("x86_64-linux") != linux.0 && runs("x86_64-linux") != linux.1, "and the '.c' beside it does")
+    ocm_drop([root])
+end ocm_keys
+
+// -- how it is compiled ----------------------------------------------------------------------------
+
+@test("ocm: a '.m' that does not compile is named")
+ocm_an_error()
+    if !ocm_ready() then return
+
+    val root = ocm_package()
+
+    write_text(s"$root/main.sysl", "println(note.length(4))\n").unwrap()
+    write_text(s"$root/note/note.m", "int note_length(int n) { return [n nothing_here]; }\n").unwrap()
+
+    val said = pkc_ran(root)
+
+    ocm_drop([root])
+    assert(said.contains("note/note.m did not compile (") && said.contains("note/note.m:1:"), said)
+
+@test("ocm: clang's modules are off, so '@import' is refused by clang")
+ocm_modules_are_off()
+    if !ocm_ready() then return
+
+    val root = ocm_package()
+
+    write_text(s"$root/main.sysl", "println(note.length(4))\n").unwrap()
+    write_text(s"$root/note/note.m", "@import Foundation;\nint note_length(int n) { return n; }\n").unwrap()
+
+    val said = pkc_ran(root)
+
+    ocm_drop([root])
+    assert(said.contains("note/note.m did not compile (") && said.contains("modules are disabled"), said)
+
+@test("ocm: an edit to the '.m', and one to a header it imports, is in the next build")
+ocm_rebuilt()
+    if !ocm_ready() then return
+
+    val root = ocm_package()
+
+    write_text(s"$root/main.sysl", "println(note.length(4))\n").unwrap()
+
+    val first = pkc_ran(root)
+
+    write_text(s"$root/note/note.m", ocm_note_m(1)).unwrap()
+
+    val source_edited = pkc_ran(root)
+
+    write_text(s"$root/note/note.h", ocm_note_h(20)).unwrap()
+
+    val header_edited = pkc_ran(root)
+
+    ocm_drop([root])
+    assert_eq(first + source_edited + header_edited, "40\n41\n81\n")
+
+@test("ocm: reference counting is clang's: an object nothing releases is deallocated")
+ocm_arc()
+    if !ocm_ready() then return
+
+    val root = pkc_tree("sysl-ocm-arc", ["main.sysl", "@link(framework: \"Foundation\")\n\n" +
+                                         "extern \"ocm_gone\" gone() -> int\n\nprintln(gone())\n",
+                                         "thing.m", "#import <Foundation/Foundation.h>\n" +
+                                         "#if !__has_feature(objc_arc)\n#error no reference counting\n#endif\n" +
+                                         "static int gone;\n@interface OcmThing : NSObject\n@end\n" +
+                                         "@implementation OcmThing\n- (void)dealloc { gone += 1; }\n@end\n" +
+                                         "int ocm_gone(void) {\n    for (int i = 0; i < 3; i++) {\n" +
+                                         "        OcmThing *t = [[OcmThing alloc] init];\n        (void)[t hash];\n" +
+                                         "    }\n    return gone;\n}\n"])
+    val said = pkc_ran(root)
+
+    ocm_drop([root])
+    assert_eq(said, "3\n")
+
+@test("ocm: it is asked for last, past any flag of the build's, and never of a '.c'")
+ocm_arc_flag()
+    if !ocm_ready() then return
+
+    val dir = absolute_path(make_temp_dir("sysl-ocm-flag").unwrap())
+    val cc = find_clang(host_target(), None).unwrap()
+
+    write_text(s"$dir/a.m", "int ocm_a(void) { return A; }\n").unwrap()
+    write_text(s"$dir/a.c", "int ocm_b(void) { return A; }\n").unwrap()
+
+    var macros: Buf[string] = buf()
+
+    macros.push("A=1")
+    forget_c_compiles()
+    compile_c(cc, s"$dir/a.m", s"$dir/m.o", host_target(), "1", no_probe(), macros).unwrap()
+    compile_c(cc, s"$dir/a.c", s"$dir/c.o", host_target(), "1", no_probe(), macros).unwrap()
+
+    val objc = ocm_line("a.m")
+    val c = ocm_line("a.c")
+
+    ocm_drop([dir])
+    assert(objc.contains(s" -DA=1 -fobjc-arc $dir/a.m -o "), objc)
+    assert(c.contains(s" -DA=1 $dir/a.c -o "), c)
+end ocm_arc_flag
+
+@test("ocm: 'a.c' and 'a.m' in one module are two objects of one program")
+ocm_one_stem()
+    if !ocm_ready() then return
+
+    val root = pkc_tree("sysl-ocm-stem", ["main.sysl", "extern \"ocm_from_c\" c() -> int\n" +
+                                          "extern \"ocm_from_m\" m() -> int\n\nprintln(c(), m())\n",
+                                          "a.c", "int ocm_from_c(void) { return 1; }\n",
+                                          "a.m", "int ocm_from_m(void) { return 2; }\n"])
+    val said = pkc_ran(root)
+
+    ocm_drop([root])
+    assert_eq(said, "1 2\n")
+
+@test("ocm: a block hands each element to an exported sysl function")
+ocm_block_calls_sysl()
+    if !ocm_ready() then return
+
+    val root = pkc_tree("sysl-ocm-block", ["main.sysl", "println(tally.each(), tally.seen)\n",
+                                           "tally/tally.sysl", "module tally\n@link(framework: \"Foundation\")\n\n" +
+                                           "extern \"ocm_each\" each() -> int\n\nvar seen = 0\n\n" +
+                                           "@export(\"ocm_note\")\nnote(n: int) -> int\n    seen += n\n    seen\n",
+                                           "each.m", "#import <Foundation/Foundation.h>\n" +
+                                           "extern int ocm_note(int n);\n\nint ocm_each(void) {\n" +
+                                           "    __block int last = 0;\n" +
+                                           "    [@[@1, @20, @300] enumerateObjectsUsingBlock:\n" +
+                                           "        ^(NSNumber *n, NSUInteger i, BOOL *stop) { last = ocm_note(n.intValue); }];\n" +
+                                           "    return last;\n}\n"])
+    val said = pkc_ran(root)
+
+    ocm_drop([root])
+    assert_eq(said, "321 321\n")
+
+// -- the manifest ----------------------------------------------------------------------------------
+
+@test("ocm: a 'defines' key gives a '.m' its macros, and is no mistake on a machine that leaves it out")
+ocm_defines()
+    val root = ocm_package("defines { \"note/note.m\" { NOTE_ON = 1 } }\n")
+    val units = tree_c_units(root, ocm_target("aarch64-macos")) match
+        Ok(us) -> us
+        Err(e) -> panic(e.why)
+    val linux = ocm_units(root, "x86_64-linux")
+
+    ocm_drop([root])
+    assert_eq(units.len(), 1)
+    assert_eq(join(units[0].macros.view(), " "), "NOTE_ON=1")
+    assert_eq(linux, "")
+
+@test("ocm: a library's list names a '.m' outright or by a pattern")
+ocm_library_sources()
+    val root = ocm_package("c { up { root = \"up\", sources = [\"one.m\", \"more/*.m\", \"two.c\"] } }\n")
+
+    make_dir_all(s"$root/up/more").unwrap()
+
+    for file in ["one.m", "two.c", "more/three.m", "more/four.c"]
+        write_text(s"$root/up/$file", "\n").unwrap()
+
+    val mac = ocm_units(root, "aarch64-macos")
+    val linux = ocm_units(root, "x86_64-linux")
+
+    write_text(s"$root/sysl.hocon", ocm_manifest("notes") + "c { up { root = \"up\", sources = [\"gone.m\"] } }\n").unwrap()
+
+    val missing = ocm_units(root, "x86_64-linux")
+
+    ocm_drop([root])
+    assert_eq(mac, "note/note.m up/one.m up/two.c up/more/three.m")
+    assert_eq(linux, "up/two.c")
+    assert(missing.starts_with("refused: 'c.up.sources' names 'up/gone.m', which this package does not hold"), missing)
+
+private ocm_refused(block: string) -> string =
+    read_manifest(ocm_manifest("p") + block) match
+        Ok(_) -> "accepted"
+        Err(why) -> why
+
+@test("ocm: Objective-C++ is refused by name, wherever a manifest lists files")
+ocm_objective_cpp()
+    val why = "names an Objective-C++ file, which is not supported — a package carries C in a '.c' file " +
+              "and Objective-C in a '.m' file"
+
+    assert(ocm_refused("defines { \"note/note.mm\" { A = 1 } }").contains(s"'defines.\"note/note.mm\"' $why"),
+           ocm_refused("defines { \"note/note.mm\" { A = 1 } }"))
+    assert(ocm_refused("c { up { sources = [\"{a.m,b.mm}\"] } }").contains(s"'c.up.sources' entry 'b.mm' $why"),
+           ocm_refused("c { up { sources = [\"{a.m,b.mm}\"] } }"))
+    assert(ocm_refused("c { up { sources = [\"src/*.mm\"] } }").contains(s"'c.up.sources' entry 'src/*.mm' $why"),
+           ocm_refused("c { up { sources = [\"src/*.mm\"] } }"))
+
+@test("ocm: a directory of '.m' files that is no module is warned of where they would be compiled")
+ocm_stray()
+    val root = ocm_package()
+
+    make_dir_all(s"$root/apple").unwrap()
+    make_dir_all(s"$root/both").unwrap()
+    write_text(s"$root/apple/a.m", "\n").unwrap()
+    write_text(s"$root/both/b.m", "\n").unwrap()
+    write_text(s"$root/both/b.c", "\n").unwrap()
+
+    val mac = stray_c_warnings(root, Some(ocm_target("aarch64-macos").os))
+    val linux = stray_c_warnings(root, Some(ocm_target("x86_64-linux").os))
+
+    ocm_drop([root])
+    assert_eq(mac.len(), 2)
+    assert(mac[0].contains("/apple' holds Objective-C and no sysl, so it is not a module and its '.m' files are compiled by nothing"),
+           mac[0])
+    assert(mac[1].contains("/both' holds C and Objective-C and no sysl, so it is not a module and its '.c' and '.m' files are"),
+           mac[1])
+    assert_eq(linux.len(), 1)
+    assert(linux[0].contains("/both' holds C and no sysl, so it is not a module and its '.c' files are"), linux[0])

@@ -323,6 +323,29 @@ bca_program_links_an_archive()
     assert_eq(said, "p: 101 own\n4\n")
 end bca_program_links_an_archive
 
+@test("C files of one name in several trees are each in the archive, whatever the case of the name")
+bca_one_c_name_in_three_trees()
+    if !bca_ready() then return
+
+    val of = (name: string) -> s"package { name = \"$name\", version = \"1.0.0\" }\n"
+    val root = pkc_tree("sysl-bca-names", ["sysl.hocon", "workspace = [\"app\", \"one\", \"two\"]\n",
+        "app/sysl.hocon", of("app") + "dependencies { one { workspace = true }, two { workspace = true } }\n",
+        "app/main.sysl", "extern \"bca_own\" own() -> int\n\n@export(\"bca_sum\")\n" +
+                         "sum() -> int = own() + first.get() + second.get()\n",
+        "app/shim.c", "int bca_own(void) { return 1; }\n",
+        "one/sysl.hocon", of("one"), "one/shim.c", "int bca_first(void) { return 20; }\n",
+        "one/first/first.sysl", "module first\n\nextern \"bca_first\" c() -> int\n\nget() -> int = c()\n",
+        "two/sysl.hocon", of("two"), "two/Shim.c", "int bca_second(void) { return 300; }\n",
+        "two/second/second.sysl", "module second\n\nextern \"bca_second\" c() -> int\n\nget() -> int = c()\n"])
+    val (code, out, err) = clx_ran(["sysl", "build-c", s"$root/app", "-o", s"$root/app.a"])
+    val said = bca_linked_run(root, "#include <stdio.h>\nint bca_sum(void);\n" +
+                              "int main(void) { printf(\"%d\\n\", bca_sum()); return 0; }\n", [s"$root/app.a"])
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(code, Fine, out + err)
+    assert_eq(said, "321\n")
+end bca_one_c_name_in_three_trees
+
 @test("one archive alone links and runs as before")
 bca_one_archive_alone()
     if !bca_ready() then skip("no clang or no standard library")

@@ -4057,7 +4057,7 @@ rather than the consumer's. Which of miniz's four `MINIZ_NO_*` switches are set 
 package a caller-owned codec with no allocator in it; a program that depends on it has no more
 business choosing them than choosing its warning flags.
 
-A `defines` block says so. Each sub-block is a `.c` file **the package carries**, named relative to
+A `defines` block says so. Each sub-block is a `.c` or `.m` file **the package carries**, named relative to
 the package root, and what follows is what that file is compiled with:
 
 ```hocon
@@ -4121,7 +4121,7 @@ the block configures the C the package itself holds, and there is no such C file
 ```
 
 This is the one mistake a `defines` block can make that reading the manifest cannot catch. Every
-other way of getting it wrong — a key that is not a `.c` file, a macro name the preprocessor would
+other way of getting it wrong — a key that is not a `.c` or `.m` file, a macro name the preprocessor would
 not take, a `false` — is refused when the file is read. A path that is merely *wrong* would compile
 perfectly, under the library's defaults, and only a `c const` measuring a configured struct would
 ever notice.
@@ -4201,7 +4201,7 @@ Each key is one library, named for refusals to call it by:
 | `root` | where the library's tree is, relative to the package root; the package root if left out |
 | `include` | the directories its files are compiled with `-I` on, relative to `root`, searched in the order written |
 | `include_private` | directories only its own files read, searched ahead of `include` — never the package's shims, probes or dependents |
-| `sources` | the files it compiles, relative to `root`: named outright, or by a pattern |
+| `sources` | the `.c` and `.m` files it compiles, relative to `root`: named outright, or by a pattern |
 | `exclude` | files taken back out of what the patterns match, by path or by pattern |
 | `defines` | the macros every one of them is compiled with, as a `defines` block's are |
 | `export` | include roots it publishes to the C of the packages that depend on this one; `true` publishes its `include` roots |
@@ -4211,6 +4211,11 @@ Each key is one library, named for refusals to call it by:
 even in a directory that holds sysl, so a driver nobody listed stays out however the tree is laid
 out, and a directory of C no list reaches is not a stray to warn about. A library that lists no
 `sources` claims no C: it is a header library, there to be read or published.
+
+**Objective-C is listed as C is.** A `.m` file in `sources`, or as a `defines` key, is compiled on an
+Apple target and left out on any other
+([ffi](/reference/ffi/#objective-c-on-an-apple-target)), where the entry is still held to naming a file
+the package carries. A `.mm` file is refused: Objective-C++ is not supported.
 
 **A pattern is allowed here, where a `defines` key may not use one.** A vendored tree is upstream's
 and changes only when somebody re-vendors it, and the diff of that commit shows every file the new

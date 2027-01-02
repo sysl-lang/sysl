@@ -2,7 +2,8 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.Source
 import sysl.buf.{Buf, buf}
-import sysl.text.{join, str_builder, Search}
+import sysl.container.{Set, set}
+import sysl.text.{join, str_builder, Search, to_lower}
 import sysl.fs.{canonicalize, exists, is_file, make_temp_dir, remove_dir_all, remove_file, make_dir_all, pending_name, publish_file, write_text}
 import sysl.process.{run as run_child, pid, Status, Var}
 import sysl.env.{get as env_var}
@@ -1984,6 +1985,14 @@ private build_c_members(clang: string, archiver: string, staging: string, path: 
         Ok(library) -> library
         Err(_) -> ""
 
+    // **A member's name says where in its own tree a file was, and several trees are archived here**, so
+    // two of them may each have a `shim.c` in one place. The second is numbered rather than written over
+    // the first. Names are told apart without their case, the objects being files of one directory on a
+    // disk that may not tell it either.
+    var taken: Set[string] = set()
+
+    taken.add(SyslibCodeMember)
+
     for root in trees
         val is_std = root == std_tree
         var built: Buf[string] = buf()
@@ -1997,7 +2006,15 @@ private build_c_members(clang: string, archiver: string, staging: string, path: 
             Ok(us) -> us
 
         for unit in units
-            val obj = s"$staging/${native_member(root, unit.src)}"
+            val named = native_member(root, unit.src)
+            var member = named
+            var n = 1
+
+            while !taken.add(to_lower(member))
+                n += 1
+                member = s"$n.$named"
+
+            val obj = s"$staging/$member"
 
             _ = make_dir_all(parent_of(obj).unwrap_or("."))
 
@@ -3002,7 +3019,7 @@ private native_objects(clang: string, path: string, exe: string, t: Target,
         trees.push(path)
 
         // The project's own C that nothing compiles is named here, where the rest is gathered.
-        val strays = stray_c_warnings(path)
+        val strays = stray_c_warnings(path, Some(t.os))
 
         for item in exclude_warnings(path)
             eprints(s"sysl: warning: ${item}\n")

@@ -185,9 +185,11 @@ read_c_library(name: string, sub: Value, forced: Option[string] = None,
         val expanded = expand_alternatives(item, s"'c.$name.sources' entry '", "'")?
 
         for one in expanded
-            if !one.ends_with(".c")
-                return Err(s"'c.$name.sources' entry '$one' does not name a '.c' file — a header " +
-                           "is reached through 'include', and only a translation unit is compiled")
+            foreign_source_refusal(s"'c.$name.sources' entry '$one'", one,
+                                   "a header is reached through 'include', and only a translation " +
+                                   "unit is compiled") match
+                Some(why) -> return Err(why)
+                None -> ()
 
             pattern_shape(s"c.$name.sources", one)?
 
@@ -584,10 +586,13 @@ end CRefusal
 //   `include` roots and is compiled with every library's macros, for the reason a `c const` probe
 //   is (`probe_cflags_for`): a shim that includes `tusb.h` has to see the configuration the objects
 //   beside it were built with, or it is compiled against a different library.
+//
+// A `.m` on a system without Objective-C is left out of the answer and of nothing before it: the
+// manifest is held to every file the package carries, so a mistake in it is one on every machine.
 tree_c_units(tree: string, t: Target) -> Result[Buf[CUnit], CRefusal]
     var out: Buf[CUnit] = buf()
 
-    val found = c_sources(tree, Some(t.os)) match
+    val found = carried_sources(tree, Some(t.os)) match
         Err(e) -> return Err(CRefusal(e.message, false))
         Ok(cs) -> cs
 
@@ -632,6 +637,8 @@ tree_c_units(tree: string, t: Target) -> Result[Buf[CUnit], CRefusal]
     val shared = package_c_flags(tree, declared)
 
     for item in found
+        if !compiled_on(item, Some(t.os)) then continue
+
         var macros = shared.1.copy()
 
         add_unique(&macros, defines_for(declared, item))
@@ -639,6 +646,8 @@ tree_c_units(tree: string, t: Target) -> Result[Buf[CUnit], CRefusal]
         out.push(CUnit(item, joined_flags(joined_flags(configured, shared.0), published), macros))
 
     for item in listed
+        if !compiled_on(item.0, Some(t.os)) then continue
+
         val lib = declared.c_libraries[item.1]
         var own = configured.copy()
 
@@ -1025,15 +1034,15 @@ end c_block_text
 // Every file a tree's libraries compile or could include -- each listed source, and every file under
 // an include or export root -- as `(place, text)`, for the run cache's key. A header edited inside a
 // vendored tree changes the objects compiled from it, and a run that replayed the old binary would
-// be answering about a library nobody has any more.
-c_library_inputs(tree: string, m: &Manifest) -> Buf[(string, string)]
+// be answering about a library nobody has any more. A source `os` does not compile is no input.
+c_library_inputs(tree: string, m: &Manifest, os: Os) -> Buf[(string, string)]
     var out: Buf[(string, string)] = buf()
     var dirs: Buf[string] = buf()
 
     for lib in m.c_libraries
         // A pattern's matches are hashed as what they are now, so a file the next release adds
         // misses too. A pattern that will not expand is the build's to refuse, not the cache's.
-        val files = library_files(tree, lib).unwrap_or(lib.sources)
+        val files = compiled_here(library_files(tree, lib).unwrap_or(lib.sources), Some(os))
 
         for rel in files
             val file = under(tree, rel)

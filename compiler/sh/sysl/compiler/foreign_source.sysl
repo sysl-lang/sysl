@@ -1,0 +1,49 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+
+// **The files beside a package's sysl that clang compiles**: C in a `.c`, Objective-C in a `.m`. Every
+// walk, list and cache key asks here which a file is and whether the machine being built for compiles
+// it, so the two kinds are taken, left out and keyed alike wherever one is met.
+//
+// **Objective-C is an Apple system's** (`os_apple`). Anywhere else a `.m` is left out without a word: a
+// package carries one beside the `.c` or the sysl that answers on the other machines, and a build for
+// one of those has nothing to do with it -- it is not compiled, not archived and in no key.
+
+// Whether a file is one clang compiles into an object of its own, on some machine.
+is_foreign_source(path: string) -> bool = path.ends_with(".c") || is_objective_c(path)
+
+is_objective_c(path: string) -> bool = path.ends_with(".m")
+
+// Whether a build for this system compiles the file. With no system named it is the question of whether
+// any does.
+compiled_on(path: string, os: Option[Os]) -> bool
+    if !is_objective_c(path) then return is_foreign_source(path)
+
+    os match
+        Some(o) -> os_apple(o)
+        None -> true
+end compiled_on
+
+// The files of a list that a build for this system compiles, in the order they were in.
+compiled_here(files: Buf[string], os: Option[Os]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for item in files
+        if compiled_on(item, os) then out.push(item)
+
+    out
+end compiled_here
+
+// Why a manifest's `who` -- `'defines."shim.mm"'`, `'c.up.sources' entry 'shim.mm'` -- may not name
+// this file, or nothing where it names one that is compiled. `otherwise` ends the sentence about a file
+// that is no source at all.
+foreign_source_refusal(who: string, path: string, otherwise: string) -> Option[string]
+    if is_foreign_source(path) then return None
+
+    if path.ends_with(".mm")
+        return Some(s"$who names an Objective-C++ file, which is not supported — a package carries " +
+                    "C in a '.c' file and Objective-C in a '.m' file")
+
+    Some(s"$who does not name a '.c' or '.m' file — $otherwise")
+end foreign_source_refusal
