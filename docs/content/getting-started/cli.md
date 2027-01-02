@@ -766,8 +766,9 @@ Foundation but cannot open a window.
 **What the program is given is what it would have here**: its arguments, its input, both its output
 streams, the working directory, the `TMPDIR` and your environment variables. Files are the Mac's, so a
 test reads the fixtures beside it. The exception is what the device has its own of: `HOME`, which is the
-device's data directory, `PATH`, and the variables of the dynamic linker and the system's frameworks
-(`DYLD_…`, `XPC_…`, `__CF…`). A variable named `SIMCTL_CHILD_<NAME>` sets even those.
+device's data directory, and the variables of the dynamic linker and the system's frameworks
+(`DYLD_…`, `XPC_…`, `__CF…`). A variable named `SIMCTL_CHILD_<NAME>` sets even those. A program in the
+simulator can start others, and your `PATH` finds the Mac's; an iPhone lets no app do that.
 
 A program ended by a signal exits with `128` plus its number, as it does under a shell, and a program
 under `sysl run` then also has a line from `simctl` on its standard error, `Child process terminated with
