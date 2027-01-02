@@ -1,0 +1,47 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// `give_back_heap` (`heap_memory.sysl`), on the one system where it does something. Blocks freed between
+// live ones are what an allocator keeps: the last block made stays live, so the heap's top never falls.
+
+#if linux
+@test("memory freed between live blocks goes back to the system")
+hpt_freed_between_live()
+    val before = own_resident()
+    var held: Buf[&Buf[u8]] = buf()
+    var kept: Buf[&Buf[u8]] = buf()
+
+    for i in 0..<16384
+        var block: Buf[u8] = buf()
+
+        for _ in 0..<16384
+            block.push(u8(i % 251 + 1))
+
+        val shared: &Buf[u8] = block
+
+        if i % 64 == 63 then kept.push(shared) else held.push(shared)
+
+    val full = own_resident()
+
+    assert(full > before + 200000000)
+    held.clear()
+    give_back_heap()
+
+    val after = own_resident()
+
+    assert(after < before + (full - before) / 4)
+
+    // What stayed live is as it was.
+    for i in 0..<kept.len()
+        assert_eq(kept[i].len(), usize(16384))
+        assert_eq(kept[i][16383], u8((i * 64 + 63) % 251 + 1))
+end hpt_freed_between_live
+#else
+@test("giving memory back is harmless where no call does it")
+hpt_harmless()
+    give_back_heap()
+    assert(own_resident() > 0)
+end hpt_harmless
+#endif
