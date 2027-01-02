@@ -915,7 +915,7 @@ refused_features(note: string -> unit) -> bool = feature_conflict() match
         true
     None -> false
 
-// `sysl build-c [--target <name>] [--cc <path>] [-O<level>] [-o <archive>] [--header <path>]
+// `sysl build-c [--target <name>] [--cc <path>] [--ar <path>] [-O<level>] [-o <archive>] [--header <path>]
 // [--emit-llvm <out.ll>] <path>` -- a module compiled to a static archive and a C header, for a C
 // project to link against, and with `--emit-llvm` the LLVM text the archive was compiled from.
 //
@@ -928,6 +928,7 @@ private build_c_command(args: []const string, note: string -> unit) -> int
     var header: Option[string] = None
     var guard: Option[string] = None
     var ll: Option[string] = None
+    var ar: Option[string] = None
     var level: Option[string] = None
     var shared = false
     var lib = SharedLib(None, None, None, None, None)
@@ -972,7 +973,8 @@ private build_c_command(args: []const string, note: string -> unit) -> int
                 "--soname" -> lib with { soname = given }
                 _ -> lib with { version_script = given }
         else if args[i] == "--target" || args[i] == "--cc" || args[i] == "-o" || args[i] == "--output" ||
-                args[i] == "--header" || args[i] == "--emit-llvm" || args[i] == "--header-guard"
+                args[i] == "--header" || args[i] == "--emit-llvm" || args[i] == "--header-guard" ||
+                args[i] == "--ar"
             if i + 1 >= args.len
                 mistakes.push(missing_value(args[i]))
                 break
@@ -986,6 +988,7 @@ private build_c_command(args: []const string, note: string -> unit) -> int
             // (`repeated_flag_refusal`).
             if flag == "--target" then named = Some(args[i])
             else if flag == "--cc" then cc = Some(args[i])
+            else if flag == "--ar" then ar = Some(args[i])
             else if flag == "--header" then header = Some(args[i])
             else if flag == "--header-guard" then guard = Some(args[i])
             else if flag == "--emit-llvm" then ll = Some(args[i])
@@ -1039,7 +1042,7 @@ private build_c_command(args: []const string, note: string -> unit) -> int
 
     // The two paths written are said by the build, ahead of the advice about what to link them with.
     build_c_archive(file, named, cc, at, out, header, note, lto_flag(), ll, if shared then Some(lib) else None,
-                    guard) match
+                    guard, ar) match
         Err(why) ->
             say_failure(why, note)
             Failed
@@ -1052,7 +1055,7 @@ private shared_setting(flag: string) -> bool =
         flag == "--soname" || flag == "--version-script"
 
 private build_c_usage() -> string =
-    "usage: sysl build-c [--target <name>] [--cc <path>] [-O<level>] [-o <archive>] " +
+    "usage: sysl build-c [--target <name>] [--cc <path>] [--ar <path>] [-O<level>] [-o <archive>] " +
     "[--header <path>] [--header-guard <NAME>] [--emit-llvm <out.ll>] [--lto thin|full] [--shared [--install-name <name>] " +
     "[--current-version <v>] [--compatibility-version <v>] [--soname <name>] [--version-script <file>]] " +
     where_flags() + " " + feature_flags() +
@@ -1063,6 +1066,7 @@ private build_c_usage() -> string =
     "--current-version and --compatibility-version set its versions\n" +
     "  --soname <name>  the ELF soname (default the file's name); --version-script <file> replaces " +
     "the script that exports the '@export' symbols\n" +
+    "  --ar <path>  the llvm-ar to gather the archive with, used as given\n" +
     "  --header-guard <NAME>  the macro the header's include guard tests, in place of the one made " +
     "from the project's name\n" +
     "  --emit-llvm <out.ll>  also write the LLVM text the archive is compiled from, exactly as clang " +
@@ -2219,7 +2223,7 @@ private test_usage() -> string = "usage: sysl test [--filter <text>] [--file <na
     "[-p <member>] [--target <name>] [--cc <path>] [-O<level>] " + where_flags() + " " + feature_flags() + " " +
     "[--option <name=value>] " + pipeline_usage() + " [<path>]"
 
-// `sysl build-lib [--std] [--target <name>] <path>` -- a library held to being a library for one
+// `sysl build-lib [--std] [--target <name>] [--ar <path>] <path>` -- a library held to being a library for one
 // machine.
 //
 // **`--std` says the tree is sysl's own standard module**, which is the one thing an ordinary
@@ -2233,6 +2237,7 @@ private test_usage() -> string = "usage: sysl test [--filter <text>] [--file <na
 private build_lib_command(args: []const string, note: string -> unit) -> int
     var named: Option[string] = None
     var level: Option[string] = None
+    var ar: Option[string] = None
     var std = false
     var file = ""
     var mistakes: Buf[string] = buf()
@@ -2262,6 +2267,14 @@ private build_lib_command(args: []const string, note: string -> unit) -> int
 
             i += 1
             named = Some(args[i])
+        else if args[i] == "--ar"
+            if i + 1 >= args.len
+                mistakes.push(missing_value(args[i]))
+                break
+            end if
+
+            i += 1
+            ar = Some(args[i])
         else if args[i] == "--std"
             std = true
         else if took_level(args, i).0 != 0
@@ -2303,7 +2316,7 @@ private build_lib_command(args: []const string, note: string -> unit) -> int
         Ok(resolved) -> resolved
 
     if !std
-        return build_library_of(file, named, at) match
+        return build_library_of(file, named, at, ar) match
             Err(why) ->
                 say_failure(why, note)
                 Failed
@@ -2312,7 +2325,7 @@ private build_lib_command(args: []const string, note: string -> unit) -> int
                 Fine
     end if
 
-    build_std_artifact_of(file, named, None, at) match
+    build_std_artifact_of(file, named, None, at, ar) match
         Err(refusal) ->
             note(refused(refusal.message))
             Failed
@@ -2326,7 +2339,7 @@ private build_lib_command(args: []const string, note: string -> unit) -> int
 end build_lib_command
 
 private build_lib_usage() -> string =
-    "usage: sysl build-lib [--std] [--target <name>] [-O<level>] " + where_flags() + " " + feature_flags() +
+    "usage: sysl build-lib [--std] [--target <name>] [-O<level>] [--ar <path>] " + where_flags() + " " + feature_flags() +
     " <path>"
 
 // What is said of `-o` given to `build-lib`, which is refused before anything is read.
@@ -2492,7 +2505,7 @@ usage() -> string = "usage: sysl --version | --help | emit-ast [--no-spans] <fil
     "emit-typed [--no-spans] [--tables] [--target <name>] <path> | " +
     "emit-llvm [--target <name>] [-O<level>] <path> | " +
     "build [--target <name>] [--cc <path>] [-O<level>] [-o <exe>] <path> | " +
-    "build-c [--target <name>] [--cc <path>] [-O<level>] [-o <archive>] [--header <path>] " +
+    "build-c [--target <name>] [--cc <path>] [--ar <path>] [-O<level>] [-o <archive>] [--header <path>] " +
     "[--emit-llvm <out.ll>] [--lto thin|full] [--shared] <path> | emit-header [--target <name>] <path> | " +
     "run [--target <name>] [--cc <path>] [-O<level>] <path> [-- <args>] | " +
     "test [--filter <text>] [--file <name>] [--fail-fast] [--show-output] [--jobs <n>] [--build-jobs <n>] [--timeout <seconds>] [--target <name>] [--cc <path>] [-O<level>] <path> | " +

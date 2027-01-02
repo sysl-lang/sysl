@@ -462,7 +462,12 @@ reload**: the loader does not see a new file, so opening the path answers with t
 macOS a process with the old pages mapped can be killed outright for running a file whose signature
 no longer matches. Move a new build into place, as `build-c` does; never copy it over.
 
-Like `build-lib`, `build-c` needs `llvm-ar` as well as `clang`. [FFI](/reference/ffi/) covers
+Like `build-lib`, `build-c` needs `llvm-ar` as well as `clang`. It takes the one belonging to the
+clang it builds with: `llvm-ar` in the directory that clang really lives in, then, for a clang named
+with a version such as `clang-19`, `llvm-ar-19` beside it or on the `PATH`.
+[Installation](/getting-started/installation/) lists where it looks after that. `--ar <path>` names
+the archiver instead, on `build-c` and `build-lib`: it is used as given, and one that cannot be run
+is refused. [FFI](/reference/ffi/) covers
 `@export` itself: what may be exported, how a symbol is named, and how module storage with a computed
 initializer is initialized when there is no entry point to do it.
 
