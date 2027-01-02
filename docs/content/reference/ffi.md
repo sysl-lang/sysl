@@ -2473,7 +2473,8 @@ author chose and can hand to a linker, which is exactly the distinction the stan
 The two lists are said separately because they are answered differently: a `@link` name goes on the
 line as `-l<name>`, while a `pkg_config` module is named so the C project can ask *its* `pkg-config`
 for the flags — `pkg-config --libs libbrotlienc` — since a package binds an installed library through
-its manifest and may say `@link` nowhere.
+its manifest and may say `@link` nowhere. An archive for another machine, an iPhone's or a board's, names
+the modules and no command, since this machine's `pkg-config` would answer with this machine's libraries.
 
 `sysl emit-header` prints the same declarations without building anything, for a project that
 generates its headers as a build step.

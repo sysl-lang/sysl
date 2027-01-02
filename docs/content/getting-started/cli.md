@@ -368,7 +368,8 @@ named for where it is — its directory's own name, resolved even when it was gi
 file's stem — with eight hex digits of its canonical path's fingerprint after the name
 (`SYSL_LIB_3F09A1C2_H`), so two such headers included in one C file never hide each other. Both paths are reported on stderr, together with the libraries the C project's link line still
 needs: what `@link` named, and the `pkg_config` modules the packages in the build require, given as
-the `pkg-config --libs …` command that produces their flags. A missing library shows up on the C
+the `pkg-config --libs …` command that produces their flags — or by name alone where the archive is for
+another machine, whose libraries this machine's `pkg-config` does not know. A missing library shows up on the C
 side as an unresolved sysl symbol, which looks like a missing definition rather than a missing
 archive, so `build-c` lists them up front. With `--no-std-lib` the standard library is folded into
 the object, and the archive is self-contained.
@@ -768,7 +769,9 @@ streams, the working directory, the `TMPDIR` and your environment variables. Fil
 test reads the fixtures beside it. The exception is what the device has its own of: `HOME`, which is the
 device's data directory, and the variables of the dynamic linker and the system's frameworks
 (`DYLD_…`, `XPC_…`, `__CF…`). A variable named `SIMCTL_CHILD_<NAME>` sets even those. A program in the
-simulator can start others, and your `PATH` finds the Mac's; an iPhone lets no app do that.
+simulator can start others, and your `PATH` finds the Mac's; an iPhone lets no app do that. One built for
+the simulator and started that way needs `DYLD_ROOT_PATH` from the test's own environment, which a child
+given a clean environment does not have and the Mac's `sh` and `env` do not pass on.
 
 A program ended by a signal exits with `128` plus its number, as it does under a shell, and a program
 under `sysl run` then also has a line from `simctl` on its standard error, `Child process terminated with

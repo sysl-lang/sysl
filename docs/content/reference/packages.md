@@ -2457,8 +2457,8 @@ is never at the mercy of what happens to be installed.
 
 **A build for another machine is not asked at all.** `pkg-config` answers for the machine it runs on,
 and a cross build's headers and library are the target's. A freestanding program compiled against your
-laptop's `/opt/homebrew` would link and be wrong somewhere you cannot see it, so a target that is not
-this machine is refused rather than answered:
+laptop's `/opt/homebrew` would link and be wrong somewhere you cannot see it, and an iPhone's would not
+link at all, so a target that is not this machine is refused rather than answered:
 
 ```
 this project needs the 'sdl3' library and this is a build for 'thumbv7m-freestanding' rather than

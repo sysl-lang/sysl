@@ -70,7 +70,7 @@ threads making the first call together both ask and both keep the same answer, s
 
 | target | what answers |
 |---|---|
-| macOS on AArch64 | `sysctlbyname("hw.optional.arm.FEAT_…")`, one key per name |
+| macOS and iOS on AArch64 | `sysctlbyname("hw.optional.arm.FEAT_…")`, one key per name; the iOS simulator answers for the Mac's processor |
 | Linux and Android on AArch64 | a bit of `getauxval(AT_HWCAP)` or `getauxval(AT_HWCAP2)` — what the kernel lets user code run |
 | x86-64 | `cpuid`, with `xgetbv` saying whether the system saves the AVX and AVX-512 registers |
 

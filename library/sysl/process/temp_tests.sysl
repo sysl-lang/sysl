@@ -15,6 +15,8 @@ import sysl.testing.compiler
 
 private val tmr_source = raw"""
     import sysl.fs.{IoError, metadata, temp_dir, temp_file, temp_root}
+    import sysl.process.capture
+    import sysl.text.Search
     import sysl.threads.{Mutex, Thread, spawn}
 
     struct Work
@@ -51,6 +53,7 @@ private val tmr_source = raw"""
             "root" -> println(temp_root())
             "dir" -> println(shown(temp_dir(args[2])))
             "file" -> println(shown(file_path(args[2])))
+            "capture" -> println(capture("ls", [temp_root()]).unwrap().text.contains("sysl-proc-"))
             _ ->
                 val w: &Work = Work(Mutex.new(0), 50, args[1] == "dirs")
                 var threads: [4]Option[Thread] = [None; 4]
@@ -177,6 +180,21 @@ tmr_fallback_when_unset()
     assert(made.starts_with(s"ok ${tmr_fallback()}/sysl-tmr-fallback-"), made)
     assert(made.ends_with(" 448\n"), made)
     remove_dir_all(made[3..<made.len - 5]).unwrap()
+    remove_dir_all(root).unwrap()
+
+// The child lists the root while its own output is being caught, so it sees the file it writes to. With
+// a home of the test's own, iOS's fallback is a directory nothing else makes a file in.
+@test("tmr: what a child prints is caught in a file under the same root, TMPDIR set or not")
+tmr_capture_file_is_under_the_root()
+    val root = tmr_program()
+
+    make_dir(s"$root/tmp").unwrap()
+
+    for tmp in [s"$root/t", s"$root/t//", ""]
+        val env: []const Var = [Var("TMPDIR", tmp), Var("HOME", root)]
+
+        assert_eq(capture(s"$root/prog", ["capture"], env = env).unwrap().text, "true\n", tmp)
+
     remove_dir_all(root).unwrap()
 
 @test("tmr: a root that is not there is answered as it is, and nothing can be made in it")
